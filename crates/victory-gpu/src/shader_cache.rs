@@ -105,7 +105,7 @@ fn build() -> [u8; 32] {
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a translation ([`KEYED`]).
-        for name in KEYED {
+        for name in KEYED.iter().copied().chain(std::iter::once("VICTORY_LDS_INIT_HOIST")) {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
