@@ -1780,6 +1780,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
+            #[cfg(feature = "diagnostics")]
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             if crate::shadow::grow() {
                 if let Some(shown) = host.shown(index) {
@@ -1797,8 +1798,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // here, a view's own bytes whose window moved (`view_home` counts
         // from the window's start), a title buffer made or let go since the
         // slot was. Made again once, on what is found now; what it showed is
-        // retired by `keep`.
-        if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
+        // retired by `keep`. With windows over the pool in place
+        // (`crate::inplace::views_on`) too: mostly a slot made on one that
+        // was let go since.
+        if (crate::shadow::grow() || crate::inplace::views_on()) && host.shows(index, &shadow.buffer) == Some(false) {
+            if crate::inplace::views_on() {
+                HEAP_VIEWS_REMADE.fetch_add(1, Ordering::Relaxed);
+            }
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
