@@ -163,6 +163,17 @@ if ($RyzenCopias) {
     $settings.VICTORY_SEND_RECORD_OVERLAP = '1'
     $settings.VICTORY_PLACED_SCAN = '1'
     $settings.VICTORY_PLACE_TAKEN = '1'
+    $settings.VICTORY_REFRESH_DIRTY_PAGES = '1'
+    $settings.VICTORY_REFRESH_SPARSE_RANGES = '1'
+    $settings.VICTORY_MAINTENANCE_BATCHES = '1'
+    $settings.VICTORY_CONSTANT_FANOUT = '1'
+    $settings.VICTORY_DRAW_STORAGE = '1'
+    $settings.VICTORY_RECT_WRITTEN_COMPONENTS = '1'
+    # Avoid polling the otherwise idle compute queue, and use D3D12's small
+    # texture placement when accepted by the device on this 8 GiB adapter.
+    $settings.VICTORY_CARD_AWAKE = '0'
+    $settings.VICTORY_POOL_SMALL = '1'
+    $settings.VICTORY_SWEEP_EVERY_MS = '15000'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }

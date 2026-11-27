@@ -1222,6 +1222,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        if crate::host::refresh_ranges::on() && view_kind(&view) == Some(ResourceType::Uav) {
+            shadow.saw_unordered_view();
+        }
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1266,11 +1269,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+    let sparse = crate::host::refresh_ranges::on();
+    let mut groups = crate::host::refresh_ranges::Groups::default();
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        if sparse { groups.observe(key, (span.1 as usize, span.2 as usize), (*from as usize, *to as usize)); }
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
@@ -1299,7 +1305,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             next_unwatched.insert(id, (frame, *from, *to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        let parts = if sparse && every == 1 {
+            groups.take(std::sync::Arc::as_ptr(shadow) as usize).filter(|_| shadow.read_only_refresh())
+        } else { None };
+        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from)), parts));
     }
     *unwatched = next_unwatched;
     drop(kept);
@@ -1329,8 +1338,35 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        if crate::asked_for!("VICTORY_DRAW_STORAGE") {
+            self.reset_storage();
+        } else {
+            *self = State::default();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Keep the recording thread's CPU-side storage between list resets.
+    /// Only empty collections cross the reset. Drop handles all live dynamic
+    /// slots before a new recording can use them. No title or card bytes move.
+    fn reset_storage(&mut self) {
+        let mut next = State::default();
+        macro_rules! keep_empty {
+            ($($field:ident),+ $(,)?) => {$(
+                self.$field.clear();
+                std::mem::swap(&mut next.$field, &mut self.$field);
+            )+};
+        }
+        keep_empty!(graphics, compute, targets, target_handles, viewports, scissors,
+                    ambient_tables, fresh_tables, root_srv_slots, root_uav_slots);
+        #[cfg(feature = "diagnostics")]
+        keep_empty!(user);
+        // An unsubmitted recording still owns its slots. The old State's
+        // destructor releases them. Submitted lists have already drained them.
+        if self.dynamic.is_empty() {
+            std::mem::swap(&mut next.dynamic, &mut self.dynamic);
+        }
+        *self = next;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1513,7 +1549,18 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let overflow;
+        let descriptors = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref()));
+        let rtvs: &[_] = if crate::asked_for!("VICTORY_DRAW_STORAGE") && views.len() <= inline.len() {
+            for (handle, descriptor) in inline.iter_mut().zip(descriptors) {
+                *handle = descriptor;
+            }
+            &inline[..views.len()]
+        } else {
+            overflow = descriptors.collect::<Vec<_>>();
+            &overflow
+        };
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -2476,8 +2523,8 @@ impl State {
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+            for refresh in heap_buffer_pass(heap, host, frame) {
+                list.defer_heap_refresh(refresh);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6236,6 +6283,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn recording_storage_starts_the_next_list_with_clean_bindings() {
+        let mut state = super::State::default();
+        state.set_constants(false, 3, &[123, 456], 0);
+        state.set_constants(true, 5, &[789], 0);
+        state.targets.push(7);
+        state.target_handles.push(85);
+        state.host_roots = [4, 8];
+        state.sampler_seen = 9;
+        state.recording = 4711;
+        state.tables_gone = true;
+        let caps = (state.graphics.capacity(), state.compute.capacity(), state.target_handles.capacity());
+        state.reset_storage();
+        assert_eq!(caps, (state.graphics.capacity(), state.compute.capacity(), state.target_handles.capacity()));
+        assert!(state.graphics.is_empty() && state.compute.is_empty() && state.targets.is_empty() && state.target_handles.is_empty());
+        assert_eq!((state.sampler_seen, state.recording, state.tables_gone, state.host_roots), (0, 0, false, [0; 2]));
+        assert_eq!(state.rebinds(), [0; 2]);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

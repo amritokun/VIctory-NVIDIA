@@ -66,9 +66,22 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     };
     let start = Instant::now();
     let all: Vec<_> = list.split(';').filter_map(asked).collect();
+    // VICTORY_PROFILE_WAIT=1 arms each measurement separately. The driver
+    // creates <output>.start after the untimed loading or the FPS benchmark.
+    // Only this process is sampled; the normal rendering path is unchanged.
+    let wait = std::env::var("VICTORY_PROFILE_WAIT").as_deref() == Ok("1");
     std::thread::spawn(move || {
         for one in all {
-            profile(one, start, phase);
+            let began = if wait {
+                let trigger = std::path::PathBuf::from(format!("{}.start", one.3));
+                while !trigger.is_file() {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Instant::now()
+            } else {
+                start
+            };
+            profile(one, began, phase);
         }
     });
 }

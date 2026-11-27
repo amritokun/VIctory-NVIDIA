@@ -894,6 +894,15 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Only a host heap already behind a live title heap can own these dynamic
+/// slots. The registry read keeps the heap alive through the CPU writes.
+#[cfg(windows)]
+pub(crate) fn with_constant_heap(heap: usize, f: impl FnOnce(&host::HostHeap)) {
+    with_heap(heap, |heap| {
+        if let Some(Some(host)) = heap.host.get() { f(host); }
+    });
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

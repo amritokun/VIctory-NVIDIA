@@ -3772,8 +3772,7 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let holds = Self::constant_holds();
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -3811,6 +3810,75 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
+    }
+
+    fn constant_holds() -> bool {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"))
+    }
+
+    /// Several distinct slots of the pending submission read exactly the same
+    /// bytes of the same card buffer. Make the descriptors once on this CPU
+    /// thread and copy them whole to each shader-visible destination. The
+    /// buffer itself never moves. Each destination keeps its own reference.
+    pub(crate) fn constants_at(&self, indices: &[u32], buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        let Some(&first) = indices.first() else { return };
+        if indices.len() == 1 {
+            self.constant_at(first, buffer, gpu, size);
+            return;
+        }
+        let twin = |i: u32| (i as usize) < self.twins.len();
+        let first = indices.iter().copied().find(|&i| twin(i)).unwrap_or(first);
+        let stage = staged(false, 0).zip(staged(false, 1));
+        let (Some((cbv, raw)), Some(host)) = (stage, host()) else {
+            for &i in indices { self.constant_at(i, buffer, gpu, size); }
+            return;
+        };
+        if self.sampler || constant_bytes(size) == 0 {
+            for &i in indices { self.constant_at(i, buffer, gpu, size); }
+            return;
+        }
+        // constant_at publishes the first view and leaves its descriptors in
+        // this thread's unbound staging heap. A raw source is used only if the
+        // first slot also has a raw twin.
+        self.constant_at(first, buffer, gpu, size);
+        let holds = Self::constant_holds();
+        const SLOTS: usize = 64;
+        let mut src = [cbv; 2 * SLOTS];
+        let mut dst = [cbv; 2 * SLOTS];
+        for chunk in indices.chunks(SLOTS) {
+            let mut n = 0;
+            for &i in chunk {
+                if i == first { continue; }
+                src[n] = cbv;
+                dst[n] = self.cpu(i);
+                n += 1;
+                if twin(i) {
+                    src[n] = raw;
+                    dst[n] = self.cpu(self.raw + i);
+                    n += 1;
+                }
+            }
+            if n == 0 { continue; }
+            // SAFETY: both arrays hold n single descriptors of the same type.
+            // Only CPU-only staging descriptors are sources. All destinations
+            // are disjoint and belong to this worker's reserved dynamic slots.
+            unsafe {
+                host.device.CopyDescriptors(n as u32, dst.as_ptr(), None, n as u32, src.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            for &i in chunk {
+                if i == first { continue; }
+                if let Some(shown) = self.twins.get(i as usize) { shown.store(true, Ordering::Relaxed); }
+                #[cfg(feature = "diagnostics")]
+                for at in [Some(i), twin(i).then_some(self.raw + i)].into_iter().flatten() {
+                    if let Some(written) = self.written.get(at as usize) {
+                        written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+                    }
+                }
+                self.write_stride(i, 0);
+                self.keep(i, holds.then(|| buffer.clone()));
+            }
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -5999,6 +6067,102 @@ mod tests {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// A shader reads every sparse destination, including after a subset is
+    /// overwritten. A second pass reads the raw twins on heaps that have them.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with shared test buffers"]
+    fn constant_fanout_reaches_every_slot() {
+        let host = host().expect("D3D12 adapter");
+        let mut heap = HostHeap::new(false, 256).expect("view heap");
+        // A compact twin table for this fixture also works on devices whose
+        // full production heap cannot accommodate two million raw twins.
+        // SAFETY: the descriptor heap is live and the query has no arguments.
+        assert!(unsafe { heap.heap.GetDesc() }.NumDescriptors >= 610);
+        heap.raw = 512;
+        heap.twins = (0..98).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let (input, data) = host.upload_buffer(1024).expect("test upload");
+        let (out, result) = host.shared_buffer(1024).expect("test output");
+        // SAFETY: two aligned words within the mapping, before submission.
+        let gpu = unsafe {
+            data.cast::<u32>().write(19);
+            data.add(256).cast::<u32>().write(41);
+            input.GetGPUVirtualAddress()
+        };
+        let all: Vec<_> = (1..194u32).collect();
+        let odd: Vec<_> = all.iter().copied().filter(|i| i % 2 == 1).collect();
+        heap.constants_at(&all, &input, gpu, 16);
+        heap.constants_at(&odd, &input, gpu + 256, 16);
+        for raw in [false, true] {
+            let (table, declaration, read) = if raw {
+                ("SRV(t0)", "ByteAddressBuffer input : register(t0);", "input.Load(0)")
+            } else {
+                ("CBV(b0)", "cbuffer Data : register(b0) { uint value; };", "value")
+            };
+            let source = format!(r#"{declaration}
+                cbuffer Index : register(b1) {{ uint at; }};
+                RWByteAddressBuffer target : register(u0);
+                [RootSignature("DescriptorTable({table}),RootConstants(num32BitConstants=1,b1),UAV(u0)")]
+                [numthreads(1,1,1)] void main() {{ target.Store(at * 4, {read}); }}"#);
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+            let list = host.new_list().unwrap();
+            // SAFETY: the embedded signature matches the shader, the source
+            // views and output are live, and the output is mapped for 256 words.
+            unsafe {
+                std::ptr::write_bytes(result, 0, 1024);
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                }).unwrap();
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                for &i in all.iter().filter(|&&i| !raw || (i as usize) < heap.twins.len()) {
+                    list.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(i + if raw { heap.raw } else { 0 }));
+                    list.list.SetComputeRoot32BitConstant(1, i, 0);
+                    list.list.Dispatch(1, 1, 1);
+                }
+                list.close();
+                host.execute_sync_internal(&list);
+                for &i in all.iter().filter(|&&i| !raw || (i as usize) < heap.twins.len()) {
+                    assert_eq!(result.cast::<u32>().add(i as usize).read_volatile(), if i % 2 == 1 { 41 } else { 19 }, "slot {i}, raw {raw}");
+                }
+            }
+        }
+    }
+
+    /// Wall time of descriptor construction and publication before the GPU
+    /// can consume the submission. Alternate order to share warmed driver state.
+    #[test]
+    #[ignore = "native timing of repeated dynamic constant views"]
+    fn timing_repeated_constant_publication() {
+        let host = host().expect("D3D12 adapter");
+        let heap = HostHeap::new(false, 2048).expect("view heap");
+        let (buffer, _) = host.upload_buffer(1 << 20).expect("upload");
+        // SAFETY: a live upload buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        for reuse in [1, 4, 16, 64] {
+            let groups: Vec<Vec<u32>> = (0..1024 / reuse).map(|j| (0..reuse).map(|k| j + k * (1024 / reuse)).collect()).collect();
+            let mut times = [Vec::new(), Vec::new()];
+            for iter in 0..41 {
+                for mode in [iter % 2, 1 - iter % 2] {
+                    let begin = std::time::Instant::now();
+                    for (view, slots) in groups.iter().enumerate() {
+                        let at = gpu + view as u64 * 256;
+                        if mode == 1 { heap.constants_at(slots, &buffer, at, 64); }
+                        else { for &slot in slots { heap.constant_at(slot, &buffer, at, 64); } }
+                    }
+                    if iter != 0 { times[mode].push(begin.elapsed().as_micros()); }
+                }
+            }
+            times.iter_mut().for_each(|t| t.sort_unstable());
+            println!("1024 constant slots, {reuse} per view: old/new median {} / {} us, p95 {} / {} us",
+                times[0][19], times[1][19], times[0][37], times[1][37]);
+        }
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
