@@ -1098,7 +1098,7 @@ impl Memory {
                 // submissions, the note costs the next one a page's look.)
                 if land_sent() {
                     let entry = self.entry(page) as usize;
-                    crate::watch::wrote(entry, 8);
+                    crate::watch::wrote_owned(entry, 8);
                     note_landed(&self.directory.1, entry, entry + 8);
                 }
             }
@@ -1312,7 +1312,7 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::wrote_owned(self.entry(page) as usize, 8);
         // The entry goes up with this submission, with the page's bytes
         // ([`land_sent`]).
         if land_sent() {
@@ -1354,7 +1354,7 @@ impl Memory {
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::wrote_owned(held.at + at, n);
                 if land_sent() {
                     note_landed(shadow, held.at + at, held.at + at + n);
                     LANDED_BYTES[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1384,7 +1384,7 @@ impl Memory {
                             != std::slice::from_raw_parts(side.add(base + from), to - from)
                     }
             } {
-                crate::watch::wrote(held.at + from, to - from);
+                crate::watch::wrote_owned(held.at + from, to - from);
                 note_landed(shadow, held.at + from, held.at + to);
             }
             shadow.resend(base + from, base + to);

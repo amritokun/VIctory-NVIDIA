@@ -84,7 +84,12 @@ struct Pass {
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        let code = compile(
+            SCATTER,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -140,7 +145,12 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.size >= size)
+            .min_by_key(|(_, m)| m.size)
+            .map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -148,7 +158,11 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let mapped = if on_card() {
+        host.mapped_card_buffer(size, false)
+    } else {
+        None
+    };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
@@ -173,7 +187,8 @@ pub(super) fn give_back(memory: Memory) {
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
 /// microseconds until the snapshot is ready, and lists recorded during it.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
@@ -186,6 +201,23 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+}
+
+/// A frozen layout and a GPU reference to its immutable upload. The card
+/// plan holds the matching Memory until its final native fence completes.
+pub(super) struct Frozen {
+    upload: ID3D12Resource,
+    copies: Vec<Copy>,
+}
+
+impl Own {
+    pub(super) fn split(self) -> (Memory, Frozen) {
+        let frozen = Frozen {
+            upload: self.memory.buffer.clone(),
+            copies: self.copies,
+        };
+        (self.memory, frozen)
+    }
 }
 
 /// Runs whose pairs are one piece of work.
@@ -213,7 +245,9 @@ pub(super) fn take_and_record<R>(
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let resources = dirty.iter().map(|(shadow, ranges)| (shadow.card_data() as usize, ranges.as_slice()));
+    let resources = dirty
+        .iter()
+        .map(|(shadow, ranges)| (shadow.card_data() as usize, ranges.as_slice()));
     let grouped = crate::asked_for!("VICTORY_SUBMIT_UPLOAD_BATCH");
     let (at, copies, work) = if grouped {
         layout::plan(resources)
@@ -227,7 +261,11 @@ pub(super) fn take_and_record<R>(
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(
+            copy.runs
+                .iter()
+                .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
+        );
     }
     let mapping = memory.data;
     let one = |i: usize| {
@@ -250,7 +288,10 @@ pub(super) fn take_and_record<R>(
     let bulk_bytes = moves.iter().map(|m| m.2 as u64).sum();
     STATS[0].fetch_add(bulk_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(
+        copies.iter().map(|c| u64::from(c.pairs.1)).sum(),
+        Ordering::Relaxed,
+    );
     let snapshot = Own { memory, copies };
     // The frozen CPU sides feed disjoint offsets in one upload mapping.
     // Pack the scatter words and copy the long runs in one worker round.
@@ -259,7 +300,12 @@ pub(super) fn take_and_record<R>(
     // A lone scatter job with less than a worker's share of bulk runs stays
     // inline, as it did before; waking helpers for these stalls short lists.
     let share_workers = work.len() > 1 || bulk_bytes >= layout::BULK_BYTES as u64;
-    if grouped && share_workers && !work.is_empty() && !moves.is_empty() && crate::aspect::target().is_none() {
+    if grouped
+        && share_workers
+        && !work.is_empty()
+        && !moves.is_empty()
+        && crate::aspect::target().is_none()
+    {
         let bulk = layout::bulk_parts(&moves);
         let fill = |i: usize| {
             if let Some(part) = bulk.get(i) {
@@ -277,7 +323,10 @@ pub(super) fn take_and_record<R>(
         // closed list after the workers join. One MiB of bulk gives the
         // helpers useful work while the caller records. The up-copy probe
         // inspects the source and keeps the original ordering.
-        if crate::asked_for!("VICTORY_SEND_RECORD_OVERLAP") && bulk_bytes >= layout::BULK_BYTES as u64 && !upcheck::on() {
+        if crate::asked_for!("VICTORY_SEND_RECORD_OVERLAP")
+            && bulk_bytes >= layout::BULK_BYTES as u64
+            && !upcheck::on()
+        {
             let result = crate::land::each_under_while(jobs, &fill, || record(Some(&snapshot)));
             STATS[4].fetch_add(1, Ordering::Relaxed);
             STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -309,63 +358,128 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
-            }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
-                if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
-                }
-                state = Some(write);
-            }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
-            }
-        }
-        // SAFETY: the caller's; live objects.
+        // SAFETY: the caller established the shadow states and upload lifetime.
         unsafe {
-            if !first.is_empty() {
-                list.ResourceBarrier(&first);
-            }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
-                list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
-                    }
-                }
-            }
-            if !last.is_empty() {
-                list.ResourceBarrier(&last);
-            }
-        }
+            record_layout(
+                host,
+                list,
+                &self.memory.buffer,
+                &self.copies,
+                dirty,
+                |(s, _)| &s.buffer,
+                |(s, _)| s.card_sides().is_some_and(|(_, hash, _)| hash.is_some()),
+                |(s, _)| looked(s),
+            )
+        };
     }
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+impl Frozen {
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(super) fn fixture(upload: ID3D12Resource, bytes: usize) -> Self {
+        Self {
+            upload,
+            copies: vec![Copy {
+                runs: vec![(0, 0, bytes)],
+                pairs: (bytes as u64, 1),
+            }],
+        }
+    }
+
+    pub(super) unsafe fn record(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        inputs: &[super::prefix::Input],
+    ) {
+        // SAFETY: the prefix owns an immutable upload layout and frozen target
+        // references. The upcheck path, which may change initial states, is excluded.
+        unsafe {
+            record_layout(
+                host,
+                list,
+                &self.upload,
+                &self.copies,
+                inputs,
+                |input| &input.buffer,
+                |input| input.hashes.is_some(),
+                |_| false,
+            )
+        };
+    }
+}
+
+/// # Safety
+/// The list is open, each target is in the indicated incoming state, and the
+/// upload slots and target references stay live until native completion.
+unsafe fn record_layout<T>(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    upload: &ID3D12Resource,
+    copies: &[Copy],
+    targets: &[T],
+    buffer: impl Fn(&T) -> &ID3D12Resource,
+    has_hash: impl Fn(&T) -> bool,
+    looked: impl Fn(&T) -> bool,
+) {
+    debug_assert_eq!(targets.len(), copies.len());
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    for (target, copy) in targets.iter().zip(copies) {
+        let dst = buffer(target);
+        for &(a, from, n) in &copy.runs {
+            // SAFETY: the caller's; live buffers, ranges inside them.
+            unsafe { list.CopyBufferRegion(dst, a as u64, upload, from, n as u64) };
+        }
+        let mut state = (looked(target) || !copy.runs.is_empty()).then_some(dest);
+        if copy.pairs.1 > 0 {
+            if let Some(was) = state {
+                first.push(transition(dst, was, write));
+            }
+            state = Some(write);
+        }
+        let hashed = has_hash(target);
+        if let Some(was) = state
+            && hashed
+            && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+        {
+            last.push(transition(dst, was, read));
+        }
+    }
+    // SAFETY: the caller's; live objects.
+    unsafe {
+        if !first.is_empty() {
+            list.ResourceBarrier(&first);
+        }
+        if let Some(pass) = pass(host)
+            && copies.iter().any(|c| c.pairs.1 > 0)
+        {
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress());
+            for (target, copy) in targets.iter().zip(copies).filter(|(_, c)| c.pairs.1 > 0) {
+                list.SetComputeRootUnorderedAccessView(2, buffer(target).GetGPUVirtualAddress());
+                const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                let (at, words) = copy.pairs;
+                let mut done = 0;
+                while done < words {
+                    let n = (words - done).min(MOST);
+                    let constants = [at as u32 + done * 8, n];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    list.Dispatch(n.div_ceil(64), 1, 1);
+                    done += n;
+                }
+            }
+        }
+        if !last.is_empty() {
+            list.ResourceBarrier(&last);
+        }
     }
 }

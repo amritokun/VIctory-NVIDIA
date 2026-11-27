@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -499,6 +499,55 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// Displaced descriptor owners from one recording thread. Keep each COM
+/// reference until at least the fence it would have received individually.
+/// A full group and the tail of a draw each take the global queue lock once.
+pub(crate) struct ListedRetirements {
+    owners: [Option<ID3D12Resource>; 32],
+    len: usize,
+    after: u64,
+}
+
+static LISTED_RETIRE_BATCHES: AtomicU64 = AtomicU64::new(0);
+static LISTED_RETIRED_OWNERS: AtomicU64 = AtomicU64::new(0);
+
+impl ListedRetirements {
+    pub(crate) fn new() -> Self {
+        Self { owners: [const { None }; 32], len: 0, after: 0 }
+    }
+
+    pub(crate) fn push(&mut self, owner: ID3D12Resource) {
+        let queued = crate::queue::queued();
+        self.after = self.after.max(STARTED.load(Ordering::Acquire) + queued);
+        self.owners[self.len] = Some(owner);
+        self.len += 1;
+        if self.len == self.owners.len() {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.len == 0 { return; }
+        let after = std::mem::take(&mut self.after);
+        let n = std::mem::take(&mut self.len);
+        LISTED_RETIRE_BATCHES.fetch_add(1, Ordering::Relaxed);
+        LISTED_RETIRED_OWNERS.fetch_add(n as u64, Ordering::Relaxed);
+        let owners = self.owners[..n].iter_mut().filter_map(Option::take);
+        if bury_lag() == 0 && after <= FINISHED.load(Ordering::Acquire) {
+            RETIREMENTS[0].fetch_add(n as u64, Ordering::Relaxed);
+            owners.for_each(drop);
+        } else {
+            RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner())
+                .extend(owners.map(|r| (after, Retired::Resource(r))));
+        }
+    }
+}
+
+impl Drop for ListedRetirements {
+    fn drop(&mut self) { self.flush(); }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -2331,6 +2380,25 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
+/// The same piece coverage feeds the inline list and the immutable FIFO prefix.
+fn card_hash_ranges(shadow: &crate::shadow::Shadow, ranges: &[(usize,usize)], whole: bool, joins: bool, mut record: impl FnMut(crate::shadow::CardSpan)) {
+    if whole {
+        record(shadow.card_run(0, usize::MAX));
+    } else if joins && crate::asked_for!("VICTORY_CARD_HASH_BATCH") {
+        compare_runs::rehash_sorted(ranges, |from, to| shadow.card_run(from, to), &mut record);
+    } else {
+        let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+        for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+            match runs.last_mut() {
+                Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                _ => runs.push(run),
+            }
+        }
+        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+        runs.into_iter().for_each(record);
+    }
+}
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -2426,6 +2494,8 @@ struct CardPlan {
     /// A private job table and descriptors per batch, covering both native
     /// phases. The pool checks the actual queue fence before recycling them.
     maintenance: Vec<maintenance::Batch>,
+    /// A separate FIFO prefix may own hash leases until the final signal.
+    queued_hash_batch: bool,
 }
 
 impl CardPlan {
@@ -4139,6 +4209,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod prefix;
 mod send_thread;
 pub(crate) mod sets;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4707,7 +4778,7 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, future: Option<u64>) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4756,15 +4827,21 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut maintenance = Vec::new();
         let batch_hashes = maintenance_batches();
+        let prefix_fence = future.filter(|_| flown && prefix::on() && !upcheck::on());
+        let mut recipe = None;
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
-        let (own, recorded) = send::take_and_record(self, &dirty, |own| -> windows::core::Result<Option<Prelude>> {
+        let (mut own, recorded) = send::take_and_record(self, &dirty, |own| -> windows::core::Result<Option<Prelude>> {
             if dirty.is_empty() {
                 return Ok(None);
             }
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
+            if let Some(fence) = prefix_fence.filter(|_| own.is_some()) {
+                recipe = Some(prefix::Recipe::capture(&dirty,&whole,work,batch_hashes,fence));
+                return Ok(Some(sync));
+            }
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
@@ -4854,23 +4931,7 @@ impl Host {
                                 }
                             }
                         };
-                        if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            record(shadow.card_run(0, usize::MAX));
-                        } else if joins && crate::asked_for!("VICTORY_CARD_HASH_BATCH") {
-                            compare_runs::rehash_sorted(ranges, |from, to| shadow.card_run(from, to), &mut record);
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                            runs.into_iter().for_each(&mut record);
-                        }
+                        card_hash_ranges(shadow, ranges, whole.iter().any(|s| Arc::ptr_eq(s, shadow)), joins, &mut record);
                         CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
                     }
@@ -4888,17 +4949,31 @@ impl Host {
             recorded?;
             Ok(Some(sync))
         });
+        let queued_hash_batch = recipe.as_ref().is_some_and(prefix::Recipe::may_batch);
+        let mut frozen_memory = None;
         if let Some(sync) = recorded.unwrap_or_else(|e| fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"))) {
             // The workers have finished this submission's upload. The
             // previous submission's lists must reach the queue before its
             // successor's new bytes. The send worker never takes QUEUE_ORDER.
-            let list = sync.1.cast().unwrap_or_else(|e| fail(format_args!("no host interface for a card sync list ({e})")));
-            send_thread::wait_idle();
-            let executing = std::time::Instant::now();
-            // SAFETY: a closed list with live resources, its upload published
-            // by the join, and the queue ordering lock held when relaying.
-            unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
-            lean::card_part(lean::CardPart::ExecuteSync, executing);
+            if let Some(recipe) = recipe {
+                // This plan retains the upload allocation and allocator through
+                // the final fence. The worker only needs immutable metadata.
+                let (memory,send) = own.take().expect("queued prefix requires its own upload").split();
+                frozen_memory=Some(memory);
+                let packet = prefix::Packet {epoch:sent_as, pair: sync.clone(), recipe, send};
+                if let Err(packet) = send_thread::hand_over_prefix(packet) {
+                    send_thread::wait_idle();
+                    packet.issue(self).unwrap_or_else(|e|fail(format_args!("could not issue the inline upload prefix ({e})")));
+                }
+            } else {
+                let list = sync.1.cast().unwrap_or_else(|e| fail(format_args!("no host interface for a card sync list ({e})")));
+                send_thread::wait_idle();
+                let executing = std::time::Instant::now();
+                // SAFETY: a closed list with live resources, its upload published
+                // by the join, and the queue ordering lock held when relaying.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+                lean::card_part(lean::CardPart::ExecuteSync, executing);
+            }
             used.push((false, sync));
         }
         drop(order);
@@ -4910,8 +4985,9 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            sends: own.map(send::Own::memory),
+            sends: frozen_memory.or_else(|| own.map(send::Own::memory)),
             maintenance,
+            queued_hash_batch,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5306,7 +5382,11 @@ impl Host {
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => {
+                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                    send_thread::wait_prefix();
+                    *order
+                }
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -5367,6 +5447,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                send_thread::wait_prefix();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -6336,7 +6417,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let mut card = self.card_before(&declared, &picked, flown);
+        let mut card = self.card_before(&declared, &picked, flown, late.then(|| *submitted + 1));
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6348,7 +6429,7 @@ impl Host {
         }
         let mut checker_at = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if card.as_ref().is_some_and(|c| !c.maintenance.is_empty()) {
+            if card.as_ref().is_some_and(|c| !c.maintenance.is_empty() || c.queued_hash_batch) {
                 checker_at = Some(lists.len());
             }
             lists.push(Some(check));
@@ -8626,6 +8707,13 @@ fn submit_split_line(frames: f64) {
     lean::walks_line(frames);
     sets::line(frames);
     send_thread::line(frames);
+    prefix::line(frames);
+    crate::descriptor::host::listed_copy_line(frames);
+    let batches = LISTED_RETIRE_BATCHES.swap(0, Ordering::Relaxed);
+    let owners = LISTED_RETIRED_OWNERS.swap(0, Ordering::Relaxed);
+    if batches > 0 {
+        tracing::info!("listed descriptor retirements per frame: {:.1} displaced owners in {:.1} groups", owners as f64 / frames, batches as f64 / frames);
+    }
     crate::watch::ask_line(frames);
     crate::shadow::wide_line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -9248,6 +9336,20 @@ impl Batch {
         }
     }
 
+    /// Match the journal asking and the update. A hole may have neither a
+    /// kernel asking nor a current host copy. It is irrelevant to this read.
+    fn parts_clean(groups: Option<&refresh_ranges::Groups>, by: lean::Poll, shadow: &crate::shadow::Shadow,
+        from: usize, to: usize) -> Option<bool> {
+        let mut parts = groups?.parts(std::ptr::from_ref(shadow) as usize, (from, to), || shadow.read_only_refresh())?;
+        let clean = parts.all(|(a, b)| lean::polled(by, shadow, a, b - a));
+        shadow.read_only_refresh().then_some(clean)
+    }
+
+    fn inputs_clean(groups: Option<&refresh_ranges::Groups>, by: lean::Poll, shadow: &crate::shadow::Shadow,
+        from: usize, to: usize) -> bool {
+        Self::parts_clean(groups, by, shadow, from, to).unwrap_or_else(|| lean::polled(by, shadow, from, to - from))
+    }
+
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
@@ -9348,7 +9450,7 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && lean::polled(lean::Poll::One, &shadow, from, to - from)) {
+        if !(crate::watch::light() && Self::inputs_clean(self.read_ranges.as_deref(), lean::Poll::One, &shadow, from, to)) {
             Self::update(&shadow, from, to, self.read_ranges.as_deref());
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -9358,16 +9460,25 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize, groups: Option<&refresh_ranges::Groups>) {
+    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize, groups: Option<&refresh_ranges::Groups>) -> usize {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let mut copied = 0;
-        Self::visit_reads(groups, shadow, from, to, |(a, b)| copied += shadow.update(a, b - a));
+        Self::visit_reads(groups, shadow, from, to, |(a, b)| {
+            if (a, b) != (from, to) {
+                // Another island may be the one that made the flush dirty.
+                // Avoid asking Windows and publishing the clean island again.
+                if crate::watch::light() && shadow.nothing_new(a, b - a) { return; }
+                shadow.remember_islands();
+            }
+            copied += shadow.update(a, b - a);
+        });
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -9447,10 +9558,10 @@ impl Batch {
     }
 
     /// Remove clean ranges in place, keeping the order of all dirty ones.
-    fn retain_dirty(spans: &mut Vec<crate::shadow::RefreshSpan>, by: lean::Poll) {
+    fn retain_dirty(spans: &mut Vec<crate::shadow::RefreshSpan>, by: lean::Poll, groups: Option<&refresh_ranges::Groups>) {
         use crate::shadow::REFRESH_GROUP;
         if spans.len() < REFRESH_GROUP || !crate::shadow::batch_refreshes() {
-            spans.retain(|(copy, from, to)| !lean::polled(by, copy, *from, to - from));
+            spans.retain(|(copy, from, to)| !Self::inputs_clean(groups, by, copy, *from, *to));
             return;
         }
         let mut kept = 0;
@@ -9459,6 +9570,10 @@ impl Batch {
             let clean = lean::polled_group(by, &spans[first..end]);
             for i in first..end {
                 if clean & (1 << (i - first)) == 0 {
+                    // A whole-range proof includes every input. Its absence
+                    // proves nothing about the disjoint views themselves.
+                    let (shadow, from, to) = &spans[i];
+                    if Self::parts_clean(groups, by, shadow, *from, *to) == Some(true) { continue; }
                     spans.swap(kept, i);
                     kept += 1;
                 }
@@ -9531,7 +9646,7 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            Self::retain_dirty(&mut spans, lean::Poll::Front);
+            Self::retain_dirty(&mut spans, lean::Poll::Front, self.read_ranges.as_deref());
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
@@ -9553,7 +9668,7 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && lean::polled(lean::Poll::Front, shadow, *from, to - from) {
+            if many && Self::inputs_clean(groups.as_deref(), lean::Poll::Front, shadow, *from, *to) {
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -9606,7 +9721,7 @@ impl Batch {
         let groups = self.read_ranges.clone();
         lean::spread(due.len(), small, move |i| {
             let (shadow, from, to) = &due[i];
-            if !lean::polled(lean::Poll::Ahead, shadow, *from, *to - *from) {
+            if !Self::inputs_clean(groups.as_deref(), lean::Poll::Ahead, shadow, *from, *to) {
                 Self::update(shadow, *from, *to, groups.as_deref());
             }
         });
@@ -9719,7 +9834,7 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            Self::retain_dirty(&mut self.refreshes, lean::Poll::Barrier);
+            Self::retain_dirty(&mut self.refreshes, lean::Poll::Barrier, self.read_ranges.as_deref());
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -9748,7 +9863,7 @@ impl Batch {
                 // first ([`lean::spread`]); the heap's thousands are not.
                 lean::spread(refreshes.len(), refreshes.len() <= FEW, move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from) {
+                    if refreshes.len() > FEW && Self::inputs_clean(groups.as_deref(), lean::Poll::Barrier, shadow, *from, *to) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -9760,7 +9875,7 @@ impl Batch {
                     .drain(..)
                     .map(|(shadow, from, to)| {
                         let groups = groups.clone();
-                        Box::new(move || Self::update(&shadow, from, to, groups.as_deref())) as Box<dyn FnOnce() + Send>
+                        Box::new(move || { Self::update(&shadow, from, to, groups.as_deref()); }) as Box<dyn FnOnce() + Send>
                     })
                     .collect();
                 crate::shadow::wide_run(jobs);
@@ -12021,6 +12136,73 @@ mod refresh_tests {
             batch.flush(lean::Cause::End);
         }
         crate::watch::ask_once_end();
+    }
+
+    #[test]
+    fn sparse_repeated_partial_views_copy_nothing_until_their_bytes_change() {
+        let length = 48 * PAGE;
+        let at = title(length, false);
+        // SAFETY: prefault the private allocation before measuring. A first
+        // touch on Windows can itself appear in the next write-watch asking.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, length) };
+        let mut side = vec![0xa5; length];
+        let mut control = side.clone();
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), length as u64, false);
+        let dense = Shadow::unbacked(at as u64, control.as_mut_ptr(), length as u64, false);
+        let spans = [1, 15, 29].map(|p| (at + p*PAGE + 1024, at + p*PAGE + 49*1024));
+        let (from, to) = (spans[0].0, spans[2].1);
+        let mut groups = super::refresh_ranges::Groups::default();
+        let mut bounds = (usize::MAX, 0);
+        for span in spans {
+            groups.observe(Arc::as_ptr(&copy) as usize, bounds, span);
+            bounds = (bounds.0.min(span.0), bounds.1.max(span.1));
+        }
+        let round = || {
+            crate::watch::ask_once(&spans);
+            let clean = Batch::inputs_clean(Some(&groups), lean::Poll::Front, &copy, from, to);
+            // Force the update as well: it must not copy clean parts even
+            // when a flush still reached its worker because of other work.
+            let moved = Batch::update(&copy, from, to, Some(&groups));
+            crate::watch::ask_once_end();
+            (clean, moved)
+        };
+        assert_eq!(Batch::update(&dense, from, to, None), to - from);
+        assert_eq!(Batch::update(&dense, from, to, None), 0);
+        assert_eq!(round(), (false, 3*48*1024));
+        // Other tests can end the process-wide asking between our two calls.
+        // Even if that happens there must still be no data movement.
+        let mut clean = false;
+        for _ in 0..100 {
+            let (seen, moved) = round();
+            assert_eq!(moved, 0);
+            clean |= seen;
+            if clean { break; }
+        }
+        assert!(clean);
+
+        let read = spans[1].0 + 39;
+        let gap = at + 7*PAGE + 73;
+        // SAFETY: the joined writer owns these private, distinct bytes.
+        std::thread::scope(|threads| { threads.spawn(move || unsafe {
+            (read as *mut u8).write_volatile(77);
+            (gap as *mut u8).write_volatile(42);
+        }); });
+        let (clean, moved) = round();
+        assert!(!clean);
+        assert!(moved > 0 && moved <= 48*1024);
+        assert_eq!((side[read-at], side[gap-at]), (77, 0xa5));
+
+        // Overflow the per-copy island budget with unrelated, larger,
+        // partial pages. A lost stamp safely falls back to a fresh copy.
+        for p in 32..47 {
+            let lo = at + p*PAGE + 1;
+            assert_eq!(Batch::update(&copy, lo, lo + 56*1024, None), 56*1024);
+        }
+        assert!(round().1 > 0);
+        assert_eq!(round().1, 0);
+        // A real consumer of the gap sees the CPU write in the dense path.
+        assert!(Batch::update(&copy, from, to, None) > 0);
+        assert_eq!(side[gap-at], 42);
     }
 
     /// Whatever is written where, by the title or by us, and whichever

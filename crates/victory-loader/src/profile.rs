@@ -6,7 +6,8 @@
 //! runs: its top frame says which (`ntdll`'s system calls).
 //!
 //! The file: `thread <id> <start> <cpu ms> <samples> <name>`, then
-//! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
+//! `affinity <id> <group> <mask> <priority>` for available Windows threads,
+//! then `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
 //! frame at that moment.
 
@@ -16,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetThreadGroupAffinity, GetThreadPriority, GetThreadTimes, OpenThread,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::locate;
@@ -169,6 +171,14 @@ fn write(
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
         if !t.handle.is_null() {
+            let mut group = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY::default();
+            // SAFETY: choose opened the handle with query access. Windows
+            // initializes the output structure on success.
+            if unsafe { GetThreadGroupAffinity(t.handle, &mut group) } != 0 {
+                // SAFETY: the same live handle with query access.
+                let priority = unsafe { GetThreadPriority(t.handle) };
+                writeln!(out, "affinity {id} {} {:#x} {priority}", group.Group, group.Mask)?;
+            }
             // SAFETY: opened by `choose`.
             unsafe { CloseHandle(t.handle) };
         }

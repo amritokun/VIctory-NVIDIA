@@ -55,18 +55,26 @@ impl Groups {
 
     pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
 
+    pub(super) fn parts(&self, key: usize, bounds: Part, safe: impl FnOnce() -> bool) -> Option<impl Iterator<Item = Part> + '_> {
+        let parts = self.0.get(&key)?;
+        if !safe() || parts.iter().any(|&(a, b)| a <= bounds.0 && bounds.1 <= b) {
+            return None;
+        }
+        Some(parts.iter().filter_map(move |&(a, b)| {
+            let part = (a.max(bounds.0), b.min(bounds.1));
+            (part.0 < part.1).then_some(part)
+        }))
+    }
+
     /// Intersect the proven union of ALL recorded reads with this flush's
     /// bounds. A later request overlapping the boundary is conservatively
     /// covered in both flushes. Each copy's parts stay on the same worker.
     pub(super) fn visit(&self, key: usize, bounds: Part, safe: impl FnOnce() -> bool, mut apply: impl FnMut(Part)) {
-        let Some(parts) = self.0.get(&key).filter(|_| safe()) else { apply(bounds); return; };
+        let Some(parts) = self.parts(key, bounds, safe) else { apply(bounds); return; };
         let mut visited = 0;
-        for &(a, b) in parts {
-            let part = (a.max(bounds.0), b.min(bounds.1));
-            if part.0 < part.1 {
-                visited += part.1 - part.0;
-                apply(part);
-            }
+        for part in parts {
+            visited += part.1 - part.0;
+            apply(part);
         }
         if visited < bounds.1 - bounds.0 {
             SAVED[0].fetch_add(1, Ordering::Relaxed);

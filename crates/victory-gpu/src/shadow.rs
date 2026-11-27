@@ -47,7 +47,8 @@ pub(crate) struct Shadow {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    ranged: Mutex<receipts::Receipts>,
+    sparse_receipts: std::sync::Once,
     /// Changes before pending ranges or per-copy freshness notes are edited
     /// under their locks. A worker's earlier positive answer then expires.
     refresh_revision: AtomicU64,
@@ -1691,6 +1692,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 mod indexed;
 mod recent;
+mod receipts;
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
@@ -3885,6 +3887,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            sparse_receipts: std::sync::Once::new(),
             refresh_revision: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -4803,7 +4806,7 @@ impl Shadow {
         if self.pending_any.load(Ordering::Acquire) || to.div_ceil(PAGE) - from / PAGE > 16 { return None; }
         let copied = self.copied.try_lock().ok()?;
         let ranged = self.ranged.try_lock().ok()?;
-        let taken = ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0);
+        let taken = ranged.covering(from, to);
         let same = journal.unchanged(from, to, start / PAGE, &copied, taken);
         #[cfg(feature = "diagnostics")]
         if same {
@@ -4824,7 +4827,15 @@ impl Shadow {
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged.covering(from, to)
+    }
+
+    /// The submitting worker reached a split range of a read-only host copy.
+    /// Enable extra partial-page proofs without changing its data or stamps.
+    pub(crate) fn remember_islands(&self) {
+        self.sparse_receipts.call_once(|| {
+            self.ranged.lock().unwrap_or_else(|e| e.into_inner()).enable_islands();
+        });
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5019,10 +5030,7 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            ranged.note(from, to, now);
         }
         bytes
     }
