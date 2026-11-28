@@ -770,6 +770,9 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // Drivers compiling large shaders under Wine/vkd3d-proton overflow
+                // the 2 MiB default stack.
+                .stack_size(64 * 1024 * 1024)
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself

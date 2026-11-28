@@ -11,13 +11,13 @@
 //! Threads created without a stack size take the executable's default.
 //! Host graphics drivers compiling the title's large shaders on such threads
 //! (vkd3d-proton's and the drivers' own, under Wine too) overflow the
-//! linker's default of 1 MiB: reserve 16 MiB instead.
+//! linker's default of 1 MiB: reserve 64 MiB instead.
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
-        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        println!("cargo:rustc-link-arg-bins=/STACK:67108864");
     }
 }
