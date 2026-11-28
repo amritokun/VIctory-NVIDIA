@@ -136,6 +136,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
+        // Likewise for the opt-in GPU 64 KiB dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`).
+        if victory_shader::emit::dirty_bitmap() {
+            tracing::info!(
+                "VICTORY_DIRTY_BITMAP=1: shader buffer writes are tracked in a 64 KiB dirty-page bitmap (u250)"
+            );
+            bytes.extend_from_slice(b"VICTORY_DIRTY_BITMAP=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -381,6 +388,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    out.push(u8::from(s.dirty_tracked));
     out
 }
 
@@ -449,6 +457,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let dirty_tracked = r.take(1)?[0] != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -459,6 +468,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        dirty_tracked,
     })
 }
 
@@ -493,6 +503,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            dirty_tracked: true,
         }
     }
 
@@ -617,6 +628,7 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            "VICTORY_DIRTY_BITMAP",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
