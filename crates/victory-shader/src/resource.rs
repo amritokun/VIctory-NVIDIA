@@ -368,7 +368,7 @@ pub fn track(
         let proof = t
             .waterfall(block, &accesses, &reads)
             .ok()
-            .or_else(|| waterfall_shape_on().then(|| t.waterfall_shape(block, &accesses, &reads, &loads)).flatten());
+            .or_else(|| waterfall_shape_for(stage).then(|| t.waterfall_shape(block, &accesses, &reads, &loads)).flatten());
         if let Some(proof) = proof {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
@@ -2692,18 +2692,35 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
     }
 }
 
-/// Whether a waterfall loop the per-lane form cannot follow is still proven
-/// by its exact shape ([`Tracer::waterfall_shape`], VIctory-Neo 37b0ace;
-/// `VICTORY_WATERFALL_SHAPE=1`; off by default in this fork). Its effect is
-/// part of the shader cache's key (`victory_gpu::shader_cache`).
+/// Where a waterfall loop the per-lane form cannot follow is still proven
+/// by its exact shape ([`Tracer::waterfall_shape`], VIctory-Neo 37b0ace),
+/// as `VICTORY_WATERFALL_SHAPE` says: `1`, in every stage (Neo's way);
+/// `compute`, in compute programs only; anything else or unset, nowhere (as
+/// before Neo). The answer is part of the shader cache's key
+/// (`victory_gpu::shader_cache`, [`waterfall_shape_mode`]).
 ///
 /// On an RTX 3070 Ti the skin of a face in a cutscene came out as coloured
-/// stripes with it, and in a run before that as nothing; with
-/// `VICTORY_WATERFALL_SHAPE=0` the same shot drew the face right
-/// (2026-11-28). It saved some 3 ms of the card a frame on an RTX 3090 Ti.
-pub fn waterfall_shape_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_some_and(|v| v == "1"))
+/// stripes with it in every stage, and in a run before that as nothing;
+/// without it the same shot drew the face right (2026-11-28). It saved some
+/// 3 ms of the card a frame on an RTX 3090 Ti (one compute program alone
+/// 3.5 ms), and 3 to 5 frames a second on the boat here: `compute` is for
+/// keeping that where no face is drawn.
+pub fn waterfall_shape_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WATERFALL_SHAPE").as_deref().map(str::trim) {
+        Ok("1") => 2,
+        Ok("compute") => 1,
+        _ => 0,
+    })
+}
+
+/// Whether [`waterfall_shape_mode`] proves waterfalls by their shape in `stage`.
+fn waterfall_shape_for(stage: HwStage) -> bool {
+    match waterfall_shape_mode() {
+        2 => true,
+        1 => matches!(stage, HwStage::Cs),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
