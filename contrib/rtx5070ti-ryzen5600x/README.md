@@ -105,10 +105,17 @@ Conflicts were resolved by keeping both sides; the notable ones:
 | No new reference when a slot keeps the same resource | `descriptor/host.rs` `keep_ref` | none (same result) | AddRef/Release per draw on the same few resources from all recording threads |
 | Sampler runs share slots, 1024-slot pool | `pipeline/host.rs` | `VICTORY_PIPELINE_SAMPLER_REUSE=1` (F1: PIPELINE CACHE REUSE) | The 256-slot pool filled while loading; later stages fell back to static samplers and missed the library (864 bypasses -> 0; 2,858 pipelines from the library before the world) |
 | F1: NEURAL RENDERING (INSERT) | `apps/victory/src/play.rs` `load_neural`, `main.rs`, `host/menu.rs` | off by default | DLSS 5 Neural Rendering through the OptiScaler DLSS5 mod, below |
+| Planning the card's steps: `does_of()` sizes its two vectors for every step at once | `host/card_steps.rs` | none (same result) | Growing them from nothing, for each submission, was 0.85 ms a frame of the submitting thread in a heavy scene |
+| Retired objects go into 8 queues, one per thread, instead of one lock | `host.rs` `retired_queue` | none (same result) | The pool threads making the card steps' constant views stood in line for it: 0.8 ms a frame |
+| F1: SKIP SAME PAGES (TEST): a refresh passes over 4 KiB pieces whose 64-bit hash says they hold the same bytes | `shadow.rs` `copy_skipping`, `piece_hash64` | `VICTORY_PAGE_SKIP=1` (off by default) | 82.5 % of the pieces a refresh took again were the same bytes; only copies no shader is declared to write, below |
+| F1: HELPER THREADS (TEST): the refreshes' helper threads, live (AUTO / 6 / 8) | `shadow.rs` `wide_active` | `VICTORY_WIDE_THREADS` (AUTO: 3/8 of the processors) | 8 always made, the unused ones sleep; refreshes 22.6 -> 15.2 ms in heavy scenes with 8, below |
+| F1: GUARDS LOCK SPIN (TEST): the guards' lock spin, live (25 / 100 us / off) | `watch.rs` `guards_spin_us` | `VICTORY_GUARDS_SPIN_US` (25) | No measurable effect at 100 us; kept for comparisons |
+| Whole-page check of rewritten pages (stats only) | `shadow.rs` `compare_whole` | `VICTORY_REFRESH_SPLIT=1` | Measures how much of what a refresh copies is the same bytes again, and how fast both sides read |
 
 Tested in our older round and **left off** because they made it slower on this CPU: batched resource
 retirement together with raised helper-thread priority (-12 %), list-held descriptors (-6 %), and
-`VICTORY_PORT_CONSTANTS` (5-7 fps: the card reads title memory over PCIe).
+`VICTORY_PORT_CONSTANTS` (5-7 fps: the card reads title memory over PCIe). (The retirement queues above
+are another thing: the same objects, at the same time, into one queue per thread.)
 
 ### DLSS 5 Neural Rendering (experimental)
 
@@ -185,6 +192,56 @@ thread waiting for the card, ms per frame.*
   the motion vectors. At ~15 rendered fps that is ~130 ms; how it looks **in motion** was not measured
   here (F6 compares it with the model every frame and with off).
 
+### Host-copy refreshes, measured before building (28 Nov, evening)
+
+Each idea here was given a ceiling from a CPU profile and the log first, measured with a stats-only
+build where it could be, and only then built with a live F1 switch to compare standing still. The
+profile is a heavy scene (Series X, DLSS Quality, frame generation 3X, ~95 ms a frame, 486 frames).
+
+**Most of what a refresh copies is the same bytes again.** The write watch names the 4 KiB pages the
+title wrote, not those it changed. A stats-only build compared 1 rewritten page in 256 whole with the
+copy's CPU side before the copy (`scripts/whole-page-check.py`): **82.5 %** of the 4 KiB pieces were
+equal (75 % in copies shaders write); a piece that changed changed almost whole (83 % of its 64-byte
+lines); the CPU side read at 4.0 GB/s and title memory at 3.9 GB/s, so comparing against the CPU
+side would cost more than copying (~15 ms a frame for the 60 MB). Upstream's `VICTORY_SEND_CHANGED`
+(only the dwords that changed) is the same idea and is off because the room lost its indirect light:
+the title writes a value again over what a shader changed on the card, and skipping it leaves the
+shader's. So SKIP SAME PAGES keeps a 64-bit hash of each piece (XXH3's long loop, AVX2, ~24 GB/s), and
+passes over only copies no shader is declared to write and whose CPU side nothing but refreshes ever
+wrote; a landing, merge, copy back or placed copy marks a copy as written by others for good.
+
+| | Skip off | Skip on |
+|---|---|---|
+| Sent up to the card per frame | 40 MB | **23 MB** |
+| Copies in the card's memory (submitting thread) | 15.0 ms | 15.2 ms |
+| Of it, taking the bytes out of the CPU side | 4.4 ms | 3.3 ms |
+
+The mechanism works (30 MB a frame passed over) but the frame barely moves: the card copies cost per
+call, not per byte, and a refresh still has to **read** title memory to know it is the same (41.7 MB in
+9.6 ms of threads either way). About 1-3 % at most. No visual problem was seen in ~10 minutes with it on.
+
+**The planning of the card's steps** (10 ms a frame in the profile, half of it waiting): two cuts
+above, ~2 ms (11.8 -> 9.9 ms at 50-60k calls, 13.3 -> 10.7 ms at 60-75k).
+
+**The refresh runs in parallel but stalls.** Its five threads (four helpers and the submitting one)
+each spend ~12.5 ms a frame in its work, on a processor only a quarter of that time: ~7.4 ms a frame
+(all threads) in line for the guards' lock, which holds `VirtualProtect` calls; ~7.8 ms copying title
+memory while not running; ~3.5 ms in the write journal's lock; ~4.6 ms in the batch's queue. With 8
+helpers (F1 HELPER THREADS), from one session where the switches were changed while moving between
+scenes, compared by scene weight (`scripts/compare-switches.py`):
+
+| Calls per frame | 4 helpers | 8 helpers |
+|---|---|---|
+| 50-60k | 10.44 fps | 10.69 fps (+2.3 %) |
+| 60-70k | 9.04 fps | 9.56 fps (+5.8 %) |
+| Refreshes, heavy scenes (>= 60k) | 22.6 ms | **15.2 ms** |
+
+The refreshes are clearly shorter; the frame gains less, and how much is not settled by so few
+seconds. The submitting thread's wait for flights it reads from swung between 4 and 29 ms between
+places in the same session, so whether it is the next limit is not known yet. A 100 us guards' spin
+changed nothing. The profile played here now has 8 helpers and the skip on
+(`config/victory-settings.example.txt`).
+
 ## Findings worth knowing on this hardware
 
 - **DLAA on Series S crashes at load**: the scene goes from 1280x720 to 1920x1080, the title's own
@@ -223,9 +280,12 @@ thread waiting for the card, ms per frame.*
 | `scripts/compare-neural-rendering.py` | Frame rate and card waits per DLSS 5 setting from the game's log, at the same scene weight |
 | `scripts/close-background-apps.ps1` | Closes background programs before playing (`-WhatIf` lists them) |
 | `scripts/compare-logs.py` | Compares fixed-spot runs from the frame-rate lines, with standard errors |
+| `scripts/whole-page-check.py` | How much of what a refresh copies is the same bytes, from the game's log (`VICTORY_REFRESH_SPLIT=1`) |
+| `scripts/compare-switches.py` | Frame rate and the submitting thread's parts per F1 test-switch setting, at the same scene weight |
 | `config/victory-settings.example.txt` | The F1 choices played with (DLSS Quality; the screenshots were DLAA) |
 
 ## Tests
 
-`cargo test --release -p victory-gpu --lib`: **587 passed, 0 failed** on this branch (the two indirect
-budget tests that failed before were fixed upstream).
+`cargo test --release -p victory-gpu --lib`: **592 passed, 0 failed** on this branch (the two indirect
+budget tests that failed before were fixed upstream; five new: the 64-bit hash and its AVX2 path,
+only changed pieces copied and sent, only safe copies skipped, the live switches).

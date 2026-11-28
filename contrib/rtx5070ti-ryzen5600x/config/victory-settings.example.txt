@@ -12,3 +12,7 @@ VICTORY_AMBIENT=1
 VICTORY_AMBIENT_SPECULAR=
 VICTORY_PIPELINE_SAMPLER_REUSE=1
 VICTORY_NEURAL=1
+# The refreshes' helper threads (F1 HELPER THREADS): 8, against 4 by default on 12 logical
+# processors; and SKIP SAME PAGES on (README, Host-copy refreshes). Both live in F1.
+VICTORY_WIDE_THREADS=8
+VICTORY_PAGE_SKIP=1
