@@ -579,12 +579,44 @@ pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
 }
 
-/// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program
-/// that does not translate with the branches that close or leave its loops taken by each host
-/// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
-/// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
-/// its dispatch was dropped and diving showed a field of white flares (#539, #570).
+/// Emits a program whose earlier stages already ran ([`emit_loops`]). One that does not
+/// translate after a region was refused that the LDS write-only shortcut would have taken
+/// ([`lds::take_shortcut_refusal`]) is tried once more with that shortcut on, on a host of
+/// 32-lane waves ([`lds::last_resort_allowed`]): the proofs that replaced the shortcut (#43) are
+/// still tried first, but eight compute programs of the game that translated with it were left
+/// at 64 lanes by them and dropped, missing shading on faces and small details (#1435).
+/// `VICTORY_LDS_WRITE_ONLY_OK=0` keeps the proofs alone; `=1` has the shortcut on from the start.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    lds::take_shortcut_refusal();
+    let first = emit_loops(c, native, p, st, io, res);
+    let refused = lds::take_shortcut_refusal();
+    if !matches!(first, Err(ShaderError::Unsupported { .. })) || !refused || !lds::last_resort_allowed() {
+        return first;
+    }
+    match lds::with_last_resort(|| emit_loops(c, native, p, st, io, res)) {
+        Ok(shader) => {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("LDS-WRITE-ONLY last resort: the program translates only with the write-only shortcut");
+            }
+            Ok(shader)
+        }
+        Err(_) => first,
+    }
+}
+
+/// [`emit_once`]; a wave64 compute program that does not translate with the branches that close
+/// or leave its loops taken by each host wave together ([`loops_wave`]) is tried once more
+/// without them, as before that step: the underwater picture's program (`926c46bab3b86bd6`)
+/// translated before it and no longer did, so its dispatch was dropped and diving showed a field
+/// of white flares (#539, #570).
+fn emit_loops(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

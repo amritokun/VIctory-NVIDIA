@@ -150,18 +150,63 @@ pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -
     f()
 }
 
+thread_local! {
+    /// [`super::emit`]'s last try at a program the proofs left at 64 lanes: the write-only
+    /// shortcut on, for this thread's translation of it ([`with_last_resort`]).
+    static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A region was refused on this thread that the write-only shortcut would have taken
+    /// ([`take_shortcut_refusal`]).
+    static SHORTCUT_WOULD_TAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
 /// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
-/// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
+/// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts. Also on
+/// for [`super::emit`]'s last try at a program ([`with_last_resort`]).
 fn lds_write_only_ok() -> bool {
     if super::lower::host_max_wave() != 32 {
         return false;
+    }
+    if LAST_RESORT.get() {
+        return true;
     }
     #[cfg(test)]
     if let Some(enabled) = TEST_LDS_WRITE_ONLY_OK.get() {
         return enabled;
     }
     std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_some_and(|v| v == "1")
+}
+
+/// Whether a region the write-only shortcut would have taken was refused on this thread since
+/// the last call; clears it.
+pub(super) fn take_shortcut_refusal() -> bool {
+    SHORTCUT_WOULD_TAKE.replace(false)
+}
+
+/// Whether [`super::emit`] may try a program once more with the write-only shortcut: on a host
+/// of 32-lane waves, while `VICTORY_LDS_WRITE_ONLY_OK` is unset (`1` has the shortcut on from
+/// the start, `0` keeps the proofs alone).
+pub(super) fn last_resort_allowed() -> bool {
+    if super::lower::host_max_wave() != 32 {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_LDS_WRITE_ONLY_OK.get().is_some() {
+        return false;
+    }
+    std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+}
+
+/// `f` with the write-only shortcut on, on this thread ([`super::emit`]'s last try).
+pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LAST_RESORT.set(self.0);
+        }
+    }
+    let _guard = Reset(LAST_RESORT.replace(true));
+    f()
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -351,6 +396,9 @@ pub(super) fn analyze(
                 if write_only_ok && !has_plain_read[r] {
                     continue;
                 }
+                if !has_plain_read[r] {
+                    SHORTCUT_WOULD_TAKE.set(true);
+                }
                 return Err(if has_plain_read[r] {
                     Refusal::ReadWriteOverlap
                 } else {
@@ -367,6 +415,7 @@ pub(super) fn analyze(
                 if write_only_ok {
                     continue;
                 }
+                SHORTCUT_WOULD_TAKE.set(true);
                 if has_provable_shared_waw(&region_accesses[r]) {
                     return Err(Refusal::WriteWriteOverlap);
                 }
