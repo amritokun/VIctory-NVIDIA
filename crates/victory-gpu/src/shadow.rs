@@ -2505,19 +2505,10 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
-/// Whether a refresh of a copy in the card's memory takes, and sends up,
-/// the dwords that title memory changed and no others
-/// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
-/// took them, whole). Off since run tile1-0: the room lost its indirect light
-/// and geometry exploded; run bis1-0, the same but for this, was right.
-///
-/// A page that counts as written is mostly not the title's doing, or not all
-/// of it: a word the title wrote, and around it what shaders wrote and the
-/// title never touched; or only what the relay put into title memory, which
-/// the card and the CPU's side hold already ([`Shadow::card_merge_relay`]).
-/// Sent up whole, such a page goes over whatever the card holds there that
-/// did not come back yet, or never will (a write through a view nobody
-/// declared): what stood on the card, newer, was gone.
+/// Whether a refresh of a copy in the card's memory that no shader was ever
+/// declared to write takes, and sends up, the dwords that title memory
+/// changed and no others (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages
+/// written since it last took them, whole).
 ///
 /// What it rests on: the CPU's side is what the card's side was last known
 /// to hold, for every range no shader may be writing (no refresh touches
@@ -2527,13 +2518,22 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// no shader writes less, and the title's bytes beside a changed one in its
 /// dword are those the CPU's side holds.
 ///
-/// A page never taken goes up whole as long as no shader's write was ever
-/// declared for the copy. After that it is compared as any other: the CPU's
-/// side and the card's began as zeros, both.
+/// Only for copies no shader was ever declared to write
+/// ([`Shadow::written`] false, and not a [`Shadow::keep_stores`] one): for
+/// the others the card's side may hold something newer than the CPU's side,
+/// which this cannot know — a title write that put back the value the CPU's
+/// side already held would send nothing over it. That is what run tile1-0
+/// found when this was tried on every copy (the room lost its indirect
+/// light and geometry exploded; run bis1-0, the same but for this, was
+/// right). The others take whole ranges, as before ([`sends_changed`]).
 ///
-/// What it cannot know: that the title wrote a value over the same value.
-/// Where a shader wrote in between, through a view nobody declared, the
-/// shader's stays.
+/// A page never taken goes up whole as long as no shader's write was ever
+/// declared for the copy: the CPU's side and the card's began as zeros,
+/// both. After that it is compared as any other.
+///
+/// What it cannot know for such a copy: that the title wrote a value over
+/// the same value it already held. The card's side holds that value too
+/// (nothing else writes it), so there is nothing to send.
 fn send_changed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2545,9 +2545,21 @@ fn send_changed() -> bool {
     })
 }
 
+/// Whether a refresh of a copy takes, and sends up, only the dwords title
+/// memory changed: a copy whose shaders store what they do not declare
+/// ([`Shadow::keep_stores`]), or [`send_changed`] for one no shader was ever
+/// declared to write. `false`: the pages written since it last took them,
+/// whole ([`Shadow::copy`], the way every copy went before).
+fn sends_changed(changes_only: bool, written: bool, send: bool) -> bool {
+    changes_only || (send && !written)
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
-/// held the same, bytes to go up, and the runs they are.
+/// held the same, bytes to go up, and the runs they are. (For the
+/// diagnostics line: a page of every copy a refresh takes pays four atomics,
+/// and several threads take pages at once.)
+#[cfg(feature = "diagnostics")]
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`SEND`], taken.
@@ -2595,6 +2607,22 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         return unsafe { word_runs_avx2(title, held) };
     }
     dword_runs(at, title, held, 0)
+}
+
+/// A page of title memory that a refresh of a copy in the card's memory
+/// takes: the runs of `held` that differ from `title` ([`word_runs`] — the
+/// dwords no shader writes less than), `held` made to hold `title` there, and
+/// nothing else touched. `whole`: all of it, as a page never taken goes up.
+/// `at` is the page's title address, which the dwords are cut on.
+///
+/// The runs are what goes to the card ([`Shadow::card_changed_runs`]): a page
+/// that did not change costs no copy and no send (`VICTORY_SEND_CHANGED`).
+fn take_page(at: usize, title: &[u8], held: &mut [u8], whole: bool) -> Vec<(usize, usize)> {
+    let runs = if whole { vec![(0, held.len())] } else { word_runs(at, held, title) };
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
 }
 
 /// # Safety
@@ -3165,6 +3193,106 @@ mod landing_tests {
         copy.take_landed(from, to);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::{PAGE, Shadow, sends_changed, take_page};
+
+    /// The changed-only path end to end, on a copy in the card's memory: a
+    /// page that did not change takes and sends nothing, one that did sends
+    /// exactly its changed dwords, and no byte beside them goes up.
+    /// (`VICTORY_SEND_CHANGED`'s path for copies no shader was ever declared
+    /// to write; [`Shadow::keep_stores`] takes the same one without the
+    /// switch.)
+    #[test]
+    fn a_copy_takes_and_sends_only_the_dwords_that_changed() {
+        const BYTE: u8 = 7;
+        // Title memory (ours: the refresh reads it through the kernel, as of
+        // any title memory), page-aligned in this room.
+        let room = vec![BYTE; 2 * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        // (Where that page begins in the room: the two need not be aligned
+        // alike.)
+        let page = title - room.as_ptr() as usize;
+        // The copy's CPU side, which the card's side holds too (both began
+        // as zeros, then took the page whole).
+        let mut side = vec![BYTE; PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), PAGE as u64, true);
+        copy.keep_stores();
+        let (from, to) = (title, title + PAGE);
+        // A page never taken goes up whole.
+        assert_eq!(copy.take(from, to, false), PAGE);
+        assert_eq!(copy.take_dirty(), [(0, PAGE)]);
+        assert_eq!(side, room[page..page + PAGE]);
+        // Taken before: nothing changed, so nothing is taken and nothing is
+        // sent up.
+        copy.take(from, to, true);
+        assert_eq!(copy.take_dirty(), []);
+        assert_eq!(side, room[page..page + PAGE]);
+        // The title writes one dword: that dword, and nothing beside it.
+        // SAFETY: inside the room, which outlives the copy.
+        unsafe { std::ptr::write_unaligned((title + 0x100) as *mut u32, 0x1234_5678) };
+        copy.take(from, to, true);
+        assert_eq!(copy.take_dirty(), [(0x100, 0x104)]);
+        assert_eq!(&side[0x100..0x104], &0x1234_5678u32.to_ne_bytes()[..]);
+        assert!(side[..0x100].iter().chain(&side[0x104..]).all(|&b| b == BYTE));
+        // Two dwords far apart: two runs, and no other byte.
+        // SAFETY: as above.
+        unsafe {
+            std::ptr::write_unaligned((title + 0x200) as *mut u32, 0x0bad_f00d);
+            std::ptr::write_unaligned((title + 0x1000) as *mut u32, 0xdead_beef);
+        }
+        copy.take(from, to, true);
+        assert_eq!(copy.take_dirty(), [(0x200, 0x204), (0x1000, 0x1004)]);
+        assert_eq!(&side[0x204..0x1000], &room[page + 0x204..page + 0x1000]);
+        assert_eq!(&side[0x1004..], &room[page + 0x1004..page + PAGE]);
+    }
+
+    /// A range of several pages takes, and sends up, the pages and dwords
+    /// that changed only: pages that did not change run nothing at all.
+    #[test]
+    fn a_range_takes_the_dwords_that_changed_and_no_others() {
+        const PAGES: usize = 3;
+        let title: Vec<u8> = (0..PAGES * PAGE).map(|i| (i * 31 + i / 977) as u8).collect();
+        let mut changed = title.clone();
+        changed[PAGE + 8..PAGE + 12].copy_from_slice(&[1, 2, 3, 4]);
+        changed[PAGE + 40..PAGE + 44].copy_from_slice(&[5, 6, 7, 8]);
+        let mut held = title.clone();
+        let mut runs = Vec::new();
+        for page in 0..PAGES {
+            let (lo, hi) = (page * PAGE, (page + 1) * PAGE);
+            let got = take_page(0x8000 + lo, &changed[lo..hi], &mut held[lo..hi], false);
+            runs.extend(got.into_iter().map(|(a, n)| (lo + a, n)));
+        }
+        assert_eq!(runs, [(PAGE + 8, 4), (PAGE + 40, 4)]);
+        assert_eq!(held, changed);
+        // The same range again, nothing changed: nothing is taken.
+        let mut same = held.clone();
+        let mut runs = Vec::new();
+        for page in 0..PAGES {
+            let (lo, hi) = (page * PAGE, (page + 1) * PAGE);
+            let got = take_page(0x8000 + lo, &changed[lo..hi], &mut same[lo..hi], false);
+            runs.extend(got.into_iter().map(|(a, n)| (lo + a, n)));
+        }
+        assert!(runs.is_empty(), "{runs:?}");
+        assert_eq!(same, held);
+    }
+
+    /// The changed-only path is for copies no shader was ever declared to
+    /// write; a copy shaders write takes whole pages, as before, whatever the
+    /// switch says.
+    #[test]
+    fn the_changed_only_path_is_for_copies_no_shader_wrote() {
+        // (stores what it does not declare, written, VICTORY_SEND_CHANGED)
+        assert!(sends_changed(false, false, true), "no shader writes it: dwords");
+        assert!(!sends_changed(false, true, true), "a shader writes it: whole pages");
+        assert!(!sends_changed(false, false, false), "the switch off: whole pages");
+        // A copy whose shaders store what they do not declare takes the
+        // changed dwords either way, as it did.
+        assert!(sends_changed(true, false, false));
+        assert!(sends_changed(true, true, true));
     }
 }
 
@@ -4566,7 +4694,7 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| self.sends_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -4588,25 +4716,34 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = take_page(at, title, held, whole);
                 for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
         to - from
+    }
+
+    /// Whether a refresh of this copy takes, and sends up, only the dwords
+    /// title memory changed, and no shader of it was ever declared to write
+    /// ([`sends_changed`], [`send_changed`]).
+    fn sends_changed(&self) -> bool {
+        sends_changed(self.changes_only.load(Ordering::Relaxed), self.written(), send_changed())
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
