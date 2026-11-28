@@ -1794,11 +1794,21 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
-        let last = &mut *last;
         // An early refresh ([`Staging::refresh_early`]) leaves the marks
         // to the submission's: a mark set since it was asked keeps it out.
         let early = EARLY.get();
+        let mut last = if early {
+            // The mapping read guard is already held. The submission can
+            // hold `last` while waiting for that guard, so only try here.
+            match self.last.try_lock() {
+                Ok(last) => last,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return 0,
+            }
+        } else {
+            waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let last = &mut *last;
         if early
             && (self.exact.load(std::sync::atomic::Ordering::Relaxed)
                 || self.once.load(std::sync::atomic::Ordering::Relaxed)
@@ -1808,6 +1818,11 @@ impl Staging {
                 // what is written here is what that refresh would find.
                 || self.uploaded.load(std::sync::atomic::Ordering::Acquire))
         {
+            return 0;
+        }
+        // Partial reads may need to wait for a remap. Only the submission
+        // can take the mapping guard afresh to check the new views.
+        if early && last.partial.is_some() {
             return 0;
         }
         let exact = !early && self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -2783,6 +2798,13 @@ mod title_memory_tests {
 
             map(1, 0xa9);
             assert_eq!(crate::frame::current(), frame);
+            {
+                let _mapped = crate::watch::title_memory_reading_of(base as usize, stage.read);
+                super::EARLY.set(true);
+                let early_read = stage.refresh_timed();
+                super::EARLY.set(false);
+                assert_eq!(early_read, 0, "early refresh leaves the new view pending for submission");
+            }
             assert_eq!(stage.refresh_timed(), stage.read);
             let last = stage.last.lock().unwrap_or_else(|e| e.into_inner());
             assert_ne!(last.hash, first, "newly mapped bytes enter the staging upload");
