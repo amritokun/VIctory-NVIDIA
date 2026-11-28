@@ -148,11 +148,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    new_memory(host, if size > kept() {size} else {size.max(8 << 20).next_power_of_two()})
+    new_memory(host, allocation_size(size, kept()))
 }
-fn new_memory(host:&Host,size:u64)->Option<Memory>{
+
+// Leave headroom for reuse only if the rounded block itself can be retained.
+fn allocation_size(request: u64, budget: u64) -> u64 {
+    request.max(8 << 20).checked_next_power_of_two()
+        .filter(|&rounded| rounded <= budget).unwrap_or(request)
+}
+
+fn new_memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -168,12 +173,24 @@ fn new_memory(host:&Host,size:u64)->Option<Memory>{
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let budget = kept();
+    if memory.size > budget {
+        return; // Never reusable: release the D3D12 resource without taking SPARE.
     }
+    let evicted = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        // Was within budget before the push. Removing the largest (at least
+        // as large as the added block) is always sufficient. Order is not
+        // needed: consumers already find the smallest fitting block.
+        if spare.iter().map(|m| m.size).sum::<u64>() > budget {
+            let i = spare.iter().enumerate().max_by_key(|(_, m)| m.size).unwrap().0;
+            Some(spare.swap_remove(i))
+        } else {
+            None
+        }
+    };
+    drop(evicted); // No allocator or driver destruction inside the pool lock.
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -362,4 +379,30 @@ impl Own {
     pub(super) fn memory(self) -> Blocks {
         self.memory
     }
+}
+
+#[test]
+fn round_only_to_retainable_sizes() {
+    const M: u64 = 1 << 20;
+    for (request, expected) in [(1, 8*M), (257*M, 512*M), (512*M, 512*M),
+        (512*M+1, 512*M+1), (513*M, 513*M), (768*M, 768*M),
+        (768*M+1, 768*M+1), (u64::MAX, u64::MAX)] {
+        assert_eq!(allocation_size(request, 768*M), expected);
+    }
+    assert_eq!(allocation_size(129*M, 256*M), 256*M);
+}
+
+#[test]
+#[ignore = "native D3D12 allocation of a 513 MiB upload buffer in an isolated test process"]
+fn retain_and_reuse_513_mib_upload() {
+    let host = host().expect("D3D12 host required");
+    let size = 513 << 20;
+    assert_eq!(kept(), 768 << 20);
+    let block = memory(host, size).expect("upload");
+    let addr = unsafe { block.buffer.GetGPUVirtualAddress() };
+    assert_eq!(unsafe { block.buffer.GetDesc() }.Width, size);
+    give_back(block);
+    assert!(SPARE.lock().unwrap().iter().any(|m| m.size == size && unsafe { m.buffer.GetGPUVirtualAddress() } == addr));
+    let second = memory(host, size).expect("reuse");
+    assert_eq!(unsafe { second.buffer.GetGPUVirtualAddress() }, addr);
 }
