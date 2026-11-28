@@ -1249,14 +1249,13 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
+    /// - first retries for textures whose memory was missing or partial;
+    /// - then new textures, the newest write first and the oldest next, in
     ///   turns: slot order served the low slots of a backlog of
     ///   25,000-40,000 while the textures of the shot on screen waited
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    ///   first 3D frames);
+    /// - then rechecks of textures that already have a complete upload.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let (due, _) = self.due_and_census(frame);
@@ -1344,19 +1343,28 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        let count = max.min(again.len() + fresh.len());
+        let mut order = Vec::with_capacity(count);
+        let mut known = Vec::with_capacity(count);
+        let push_retries = |order: &mut Vec<_>, known: &mut Vec<_>, complete: bool| {
+            let room = count - order.len();
+            for &(_, index, write, checked) in again.iter().filter(|e| e.3.is_some() == complete).take(room) {
+                order.push((index, write));
+                known.push(checked);
+            }
+        };
+        push_retries(&mut order, &mut known, false);
         let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
+        while new < old && order.len() < count {
             order.push((fresh[new].1, fresh[new].2));
             new += 1;
-            if new < old && order.len() < max {
+            if new < old && order.len() < count {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
             }
         }
-        order.truncate(max);
         known.resize(order.len(), None);
+        push_retries(&mut order, &mut known, true);
         (order, known)
     }
 }
@@ -6719,6 +6727,20 @@ mod tests {
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
+    }
+
+    #[test]
+    fn complete_upload_rechecks_do_not_delay_new_textures() {
+        let complete: Checked = (0x10000, 4096, 123, 0, 1);
+        let entries = || Due {
+            again: vec![(0, 1, 4, Some(complete)), (0, 2, 3, None)],
+            fresh: vec![(0, 3, 2), (0, 4, 1)],
+        };
+        assert_eq!(entries().ordered(2), (vec![(2, 3), (3, 2)], vec![None, None]));
+        assert_eq!(
+            entries().ordered(4),
+            (vec![(2, 3), (3, 2), (4, 1), (1, 4)], vec![None, None, None, Some(complete)]),
+        );
     }
 
     /// What the pass tells of several slots under one take of the lock ends

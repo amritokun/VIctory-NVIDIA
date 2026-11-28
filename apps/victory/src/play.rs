@@ -62,7 +62,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_PLACED_READS", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
@@ -144,7 +143,8 @@ const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 fn resolutions() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(victory_hle::console::SERIES_X_PICTURES.iter().map(|&(key, _)| key))
 }
-const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
+const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const RENDER_TESTS: [&str; 2] = ["saved", "performance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
@@ -179,6 +179,10 @@ pub(crate) struct Play {
     /// (The default now; still taken.)
     #[arg(long)]
     no_framegen_ready: bool,
+    /// Measure rendered FPS with frame generation unloaded for this launch.
+    /// Use saved DLSS settings or select DLSS Performance for the test.
+    #[arg(long, value_parser = RENDER_TESTS)]
+    render_test: Option<String>,
     /// Which frame generation: auto (DLSS frame generation where the card has
     /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
     /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
@@ -293,17 +297,15 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let render_test = o.render_test.as_deref();
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES")
         .filter(|r| victory_hle::console::SERIES_X_PICTURES.iter().any(|(key, _)| key == r))
         .unwrap_or(&o.res);
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
-    if series_s && dlss == "ultraperformance" {
-        dlss = "performance";
-    }
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
-    let s_res = saved("VICTORY_MENU_S_RES")
+    let mut s_res = saved("VICTORY_MENU_S_RES")
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
@@ -312,6 +314,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
     {
         dlss = *mode;
+    }
+    if render_test == Some("performance") {
+        dlss = "performance";
+        s_res = "540";
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
@@ -322,6 +328,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             times = n;
         }
     }
+    let framegen_ready = o.framegen_ready && !o.no_framegen_ready;
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
@@ -348,7 +355,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         if framegen {
             framegen_x = Some(times);
-        } else if o.framegen_ready && !o.no_framegen_ready {
+        } else if framegen_ready {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -370,7 +377,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+    if dlss_on && fg_type != "dlss" && (framegen || framegen_ready) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -393,6 +400,27 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    if render_test.is_some() {
+        // A saved advanced switch or --set can otherwise re-enable the
+        // frame-generation swap chain after the menu choice was resolved.
+        // Keep the texture budget for comparable runs in the same scene.
+        s.retain(|k, _| {
+            !matches!(
+                k.as_str(),
+                "VICTORY_FRAMEGEN"
+                    | "VICTORY_FRAMEGEN_X"
+                    | "VICTORY_FSR_FRAMEGEN"
+                    | "VICTORY_MFG_UNLOCKER"
+                    | "VICTORY_MFG_UNLOCKER_DLL"
+            )
+        });
+        framegen_x = None;
+        if let Some(dir) = streamline.filter(|_| render_test == Some("performance")) {
+            s.insert("VICTORY_DLSS".to_owned(), "1".to_owned());
+            s.insert("VICTORY_DLSS_MODE".to_owned(), dlss.to_owned());
+            s.insert("VICTORY_STREAMLINE_DIR".to_owned(), dir.to_string_lossy().into_owned());
+        }
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -866,11 +894,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+    let performance_test = o.render_test.as_deref() == Some("performance");
+    if (performance_test || picked.unwrap_or(o.dlss.as_str()) != "off") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
+    anyhow::ensure!(streamline.is_some() || !performance_test, "the DLSS Performance test needs the NVIDIA Streamline files");
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    if let Some(test) = &o.render_test {
+        println!("Rendered FPS test ({test} DLSS). Frame generation is unloaded for this launch.");
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -888,7 +921,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
     // on such a card with DLSS on, where the choice was never made and no mod DLL is beside us.
     let mods = mod_dlls(&here);
-    if s.contains_key("VICTORY_DLSS")
+    if o.render_test.is_none()
+        && s.contains_key("VICTORY_DLSS")
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
@@ -960,7 +994,8 @@ fn quoted(text: &str) -> String {
 /// again with (`VICTORY_MENU_ARGS`, after `& '<victory.exe>'` in PowerShell):
 /// this start's own options, so those given on the command line (`--series-s`,
 /// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
-/// still win over them, as at every start. A preload is not asked again.
+/// still win over them, apart from the temporary render test. A preload is
+/// not asked again.
 fn restart_args(o: &Play, exe: &Path) -> String {
     let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
     if o.series_s {
@@ -972,6 +1007,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     }
     if o.framegen_ready && !o.no_framegen_ready {
         args.push("--framegen-ready".to_owned());
+    }
+    if let Some(test) = &o.render_test {
+        args.extend(["--render-test".to_owned(), quoted(test)]);
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
     for more in &o.more {
@@ -1003,6 +1041,7 @@ mod tests {
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
+            render_test: None,
             fg_type: "auto".to_owned(),
             fps: 1000,
             more: Vec::new(),
@@ -1179,22 +1218,41 @@ mod tests {
     }
 
     #[test]
-    fn ultrawide_accepts_ultra_performance_without_changing_output_size() {
-        let menu = parse_menu("VICTORY_MENU_RES=3440x1440\nVICTORY_MENU_DLSS=ultraperformance\n");
-        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+    fn render_test_uses_saved_ultrawide_without_either_frame_generation_backend() {
+        let menu = parse_menu(
+            "VICTORY_MENU_RES=3440x1440\nVICTORY_MENU_DLSS=quality\nVICTORY_MENU_FRAMEGEN=6\n\
+             VICTORY_AMBIENT_REFLECT=1\nVICTORY_FRAMEGEN=1\nVICTORY_FSR_FRAMEGEN=1\n",
+        );
+        let mut o = options();
+        o.framegen_ready = true;
+        o.render_test = Some("saved".to_owned());
+        o.more.push("VICTORY_FRAMEGEN_X=4".to_owned());
+        let (s, series_s) = settings(&o, &menu, Some(Path::new("x")));
         assert!(!series_s);
         assert_eq!(s["VICTORY_DISPLAY_WIDE"], "3440x1440");
-        assert_eq!(s["VICTORY_DLSS_MODE"], "ultraperformance");
-        assert_eq!(s["VICTORY_MENU_DLSS"], "ultraperformance");
+        assert_eq!(s["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
         assert_eq!(s["VICTORY_AMBIENT_REFLECT"], "1");
-        assert_eq!(s["VICTORY_PLACED_READS"], "1");
+        assert_eq!(s["VICTORY_TEXTURE_ROOM_PERCENT"], "74");
+        for key in ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN", "VICTORY_FRAMEGEN_X"] {
+            assert!(!s.contains_key(key), "{key} should not be set in this test");
+        }
+        assert!(restart_args(&o, Path::new("game.exe")).contains("--render-test 'saved'"));
+    }
 
-        let mut menu = menu;
-        menu.push(("VICTORY_MENU_CONSOLE".to_owned(), "series-s".to_owned()));
-        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
-        assert!(series_s);
+    #[test]
+    fn performance_test_uses_performance_dlss_even_with_a_saved_override() {
+        let menu = parse_menu(
+            "VICTORY_MENU_RES=3440x1440\nVICTORY_MENU_DLSS=off\nVICTORY_DLSS=0\nVICTORY_DLSS_MODE=quality\n",
+        );
+        let mut o = options();
+        o.render_test = Some("performance".to_owned());
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s["VICTORY_DISPLAY_WIDE"], "3440x1440");
+        assert_eq!(s["VICTORY_DLSS"], "1");
         assert_eq!(s["VICTORY_DLSS_MODE"], "performance");
-        assert_eq!(s["VICTORY_MENU_S_RES"], "540");
+        assert_eq!(s["VICTORY_MENU_DLSS"], "performance");
+        assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
     }
 
     #[test]

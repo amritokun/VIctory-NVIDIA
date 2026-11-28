@@ -276,7 +276,7 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 struct Calls {
     /// Optimal render sizes by output size and mode.
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
-    /// The mode, sizes and preset the last options named.
+    /// The mode and sizes of the last recorded evaluation.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
     /// the frame whose simulation began.
@@ -295,6 +295,15 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Input and output sizes of the last recorded DLSS pass for the stats panel.
+pub(crate) fn dlss_sizes() -> Option<([u32; 2], [u32; 2])> {
+    if DLSS_READY.load(Acquire) && !DLSS_GIVEN_UP.load(Relaxed) {
+        CALLS.try_lock().ok()?.last.map(|(_, render, output)| (render, output))
+    } else {
+        None
+    }
 }
 
 // Counters since the last frame-rate line: upscalings done by DLSS, failed,
@@ -1116,7 +1125,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
-            if framegen {
+            if framegen && framegen_wanted() != 0 {
                 note(host, &up, id);
             }
             dlss && evaluate(host, &up, id)
@@ -1396,7 +1405,6 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
-    calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -1429,6 +1437,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
+    calls.last = Some((mode, camera.render, output));
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -1534,6 +1543,11 @@ pub(crate) fn before_target_draw(
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
 ) {
+    // The proxy can stay ready for a later F1 toggle. An explicit OFF
+    // needs no full-size colour copy in front of every HUD composite.
+    if framegen_wanted() == 0 {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {

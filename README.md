@@ -139,25 +139,28 @@ internal pixels than Quality. F3 shows rendering FPS and GPU time for
 comparison. [CPU buffer comparisons](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/145)
 and [write-watch lookups](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/469).
 
-**Testing for 30 rendered FPS**
+**Rendered FPS tests**
 
-The performance build reuses spare upload buffers, filters unchanged copies
-before refreshing them, and reduces descriptor lock contention. It enables
-**GPU CONSTANT COPIES** in F1. **DIRECT CONSTANT FILLS** is an optional
-submission path for waits that remain. Static-sampler ordering lets the
-driver reuse more of its compiled pipelines after the first run.
-[Upload-buffer reuse](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/700),
-[refresh and descriptor work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/814),
-and [direct constant fills](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/740).
+`Play-Performance.cmd` starts with DLSS Performance and frame generation
+unloaded. At 3440×1440, the expected DLSS input is 1720×720.
+`Play-Without-FrameGen.cmd` uses your saved upscaling mode and also unloads
+frame generation. Keep the same save, camera position, and output mode for
+both tests. F3 shows the rendered FPS and the last DLSS input and output sizes.
+The two launchers use temporary settings. Run `victory.exe` to play with your
+saved choices. [Frame generation and presentation timing](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/544).
 
-For a repeatable comparison, use the same save and camera angle. Set **FRAME
-GENERATION** to **OFF**, then save and restart. Let the shader cache settle
-and check **FPS**, **SUBMIT BUSY** and **GPU BUSY** in F3. The target is 33.3 ms
-per rendered frame. When GPU Busy is high, **DLSS PERFORMANCE** renders the
-scene at 1720×720 for 3440×1440 output. **ULTRA PERFORMANCE** renders at about
-1146×480, with softer scene detail. The two modes use the full ultrawide output
-and HUD. For a separate CPU-side test, enable **DIRECT CONSTANT FILLS** and
-restart while using the same DLSS mode.
+**Pop-in and flicker**
+
+The texture queue serves incomplete uploads and new textures before it
+rechecks already uploaded textures. Uploads also check at submission
+whether the GPU has already supplied newer texture data.
+[Queue ordering](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/814)
+and [upload ordering](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/33).
+
+If objects disappear and the play log reports indirect records running
+empty for want of their list's budget, try **EXTENDED INDIRECT LIMIT** in
+F1 and restart. It allows heavier lists to finish and can increase GPU time.
+[Indirect draw budget](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/72).
 
 **Building it yourself instead**
 

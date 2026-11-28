@@ -26,7 +26,8 @@
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
 //! groups counted as 64 threads, mesh groups as 128): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! garbage records cannot run for seconds either. `VICTORY_INDIRECT_EXTENDED=1`
+//! raises the per-list budget to 2^30 while keeping the per-record limits.
 //!
 //! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex instances, 65,535
 //! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
@@ -62,7 +63,10 @@ RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
+#ifndef LIST_BUDGET_SHIFT
+#define LIST_BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << LIST_BUDGET_SHIFT;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -302,10 +306,22 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// The budget shared by normal and batched clamps. Heavy lists can
+/// opt into the larger limit tested in upstream PR #72.
+pub(crate) fn list_budget_bits() -> u32 {
+    static EXTENDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EXTENDED.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_EXTENDED")) { 30 } else { 27 }
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define LIST_BUDGET_SHIFT {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        list_budget_bits(),
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
