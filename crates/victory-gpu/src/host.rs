@@ -9021,6 +9021,24 @@ mod wide_refresh_tests {
         assert!(!wide_refresh_enabled(Some("0"), Some(16)));
         assert!(wide_refresh_enabled(Some("auto"), Some(4)));
     }
+
+    /// Refreshes left after the looks wake threads only when they are many
+    /// or long; with `VICTORY_SPREAD_FEW=0` as before. (Either way the
+    /// same refreshes are done: only where.)
+    #[test]
+    fn few_short_refreshes_stay_on_the_submitting_thread() {
+        use super::spread;
+        let _held = crate::switch::hold_for_test();
+        crate::switch::set_for_test("VICTORY_SPREAD_FEW", Some(true));
+        assert!(!spread(4, 4 << 10, true));
+        assert!(!spread(31, 255 << 10, true));
+        assert!(spread(32, 0, false));
+        assert!(spread(2, 256 << 10, false));
+        crate::switch::set_for_test("VICTORY_SPREAD_FEW", Some(false));
+        assert!(spread(4, 4 << 10, true));
+        assert!(!spread(400, 64 << 20, false));
+        crate::switch::set_for_test("VICTORY_SPREAD_FEW", None);
+    }
 }
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -9297,6 +9315,35 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Whether refreshes left after the looks at them, `n` with ranges of
+/// `bytes` in all, are worth waking threads for: 32 or more, or 256 KiB of
+/// ranges (the most they can copy), unless `VICTORY_SPREAD_FEW=0`: then as
+/// before, `before` says (4 or more in a flush, any in front of the steps).
+///
+/// A frame makes some 70 calls on several threads, each waking a sleeping
+/// helper (50 microseconds or more) for what the submitting thread does in
+/// a few microseconds alone, once the quick look has left out the
+/// refreshes that copy nothing (a play log of 2026-11-28, on hcx work).
+fn spread(n: usize, bytes: usize, before: bool) -> bool {
+    const MANY: usize = 32;
+    const LONG: usize = 256 << 10;
+    if few_stay() { n >= MANY || bytes >= LONG } else { before }
+}
+
+/// [`spread`]'s switch, `VICTORY_SPREAD_FEW`.
+fn few_stay() -> bool {
+    #[cfg(test)]
+    if let Some(on) = crate::switch::set_in_test("VICTORY_SPREAD_FEW") {
+        return on;
+    }
+    crate::toggled!("VICTORY_SPREAD_FEW")
+}
+
+/// The bytes of `refreshes`' ranges, in all.
+fn range_bytes(refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> usize {
+    refreshes.iter().map(|r| r.2 - r.1).sum()
+}
+
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
@@ -9501,11 +9548,28 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+        Self::front_refreshes(&mut self.ahead_now, spans, due);
+        // The time counted is the time it took, not the threads' sum.
+        let took = started.elapsed().as_micros() as u64;
+        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The refreshes in front of the steps, `spans`, and the textures `due`
+    /// ([`Batch::refresh_front`]): those the looks know copy nothing are left
+    /// out, the others done, on several threads when worth it ([`spread`]).
+    fn front_refreshes(
+        ahead_now: &mut crate::watch::Ahead,
+        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
-        let mut spans = spans;
-        Self::told_clean(&mut self.ahead_now, &mut spans);
+        Self::told_clean(ahead_now, &mut spans);
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
@@ -9517,9 +9581,11 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
+        let wide = due.len() > 1 || spread(spans.len(), range_bytes(&spans), true);
+        // (Counted here, after the looks have left out those that copy
+        // nothing: `each` takes both.)
+        let (spans_n, due_n) = (spans.len(), due.len());
+        let each = move |i: usize| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -9531,17 +9597,18 @@ impl Batch {
                 return;
             }
             Self::update(shadow, *from, *to);
-        });
+        };
+        let n = spans_n + due_n;
+        if wide {
+            FLUSHES[3].fetch_add(spans_n as u64, Ordering::Relaxed);
+            // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
+            crate::shadow::wide_each_from(n, due_n, crate::shadow::wide_chunk(), each);
+        } else {
+            (0..n).for_each(each);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
-        // The time counted is the time it took, not the threads' sum.
-        let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
-        PREPARING[0].fetch_add(took, Ordering::Relaxed);
-        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
@@ -9575,12 +9642,19 @@ impl Batch {
         Self::told_clean(&mut self.ahead_now, &mut due);
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
+        let wide = spread(due.len(), range_bytes(&due), true);
+        let n = due.len();
+        let each = move |i: usize| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
-        });
+        };
+        if wide {
+            crate::shadow::wide_each(n, each);
+        } else {
+            (0..n).for_each(each);
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -9680,7 +9754,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide_refresh() && spread(self.refreshes.len(), range_bytes(&self.refreshes), self.refreshes.len() >= 4) {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -13022,6 +13096,7 @@ mod refresh_tests {
     /// known.
     #[test]
     fn the_quick_look_knows_clean_copies_and_every_writer_has_it_forget() {
+        let _held = crate::switch::hold_for_test();
         for view in [false, true] {
             let region = title(4 * PAGE, view);
             // SAFETY (all of them): the test's own memory.
@@ -13091,6 +13166,82 @@ mod refresh_tests {
         assert!(!quick_look(&copy, (plain as usize, plain as usize + 2 * PAGE), plain as usize, PAGE, false), "not watched");
     }
 
+    /// The refreshes in front of the steps (`Batch::front_refreshes`):
+    /// fewer than 256, half of them clean, which the quick look misses (it
+    /// noted only the second of the two pages each took apart) and
+    /// `nothing_new` leaves out. The others are refreshed and nothing past
+    /// them is looked at, with the quick look on and off, on one thread
+    /// and on several.
+    #[test]
+    fn refreshes_in_front_of_the_steps_some_left_out_by_nothing_new() {
+        const COPIES: usize = 40;
+        let _held = crate::switch::hold_for_test();
+        let region = title(2 * COPIES * PAGE, false);
+        // SAFETY (all of them): the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 2 * COPIES * PAGE) };
+        let copies: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..COPIES)
+            .map(|i| {
+                let (at, data) = (region + 2 * i * PAGE, memory(2 * PAGE));
+                (Shadow::unbacked(at as u64, data, (2 * PAGE) as u64, false), at, data)
+            })
+            .collect();
+        let probe = {
+            let at = title(2 * PAGE, false);
+            unsafe { std::ptr::write_bytes(at as *mut u8, 1, 2 * PAGE) };
+            (Shadow::unbacked(at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false), at)
+        };
+        let mut asked: Vec<(usize, usize)> = copies.iter().map(|c| (c.1, c.1 + 2 * PAGE)).collect();
+        asked.push((probe.1, probe.1 + 2 * PAGE));
+        let mut round = 0u8;
+        for clean_check in [false, true] {
+            for few_stay in [false, true] {
+                crate::switch::set_for_test("VICTORY_CLEAN_CHECK", Some(clean_check));
+                crate::switch::set_for_test("VICTORY_SPREAD_FEW", Some(few_stay));
+                let what = format!("quick look {clean_check}, few stay {few_stay}");
+                // Again if a submission of another test ended the asking.
+                let mut left_out = false;
+                for _ in 0..100 {
+                    round = round.wrapping_add(1);
+                    // The odd copies written before the asking.
+                    for c in copies.iter().skip(1).step_by(2) {
+                        unsafe { ((c.1 + PAGE + 100) as *mut u8).write_volatile(round) };
+                    }
+                    let _one = one_submission();
+                    crate::watch::ask_once(&asked);
+                    // The even ones taken, a page at a time.
+                    for c in copies.iter().step_by(2) {
+                        c.0.update(c.1, PAGE);
+                        c.0.update(c.1 + PAGE, PAGE);
+                    }
+                    let mut ahead = crate::watch::Ahead::default();
+                    ahead.update();
+                    // The quick look misses them, and `nothing_new` sees a copy
+                    // taken so as clean (asked of one beside: it notes the
+                    // range clean when it says so, and the look would know).
+                    probe.0.update(probe.1, PAGE);
+                    probe.0.update(probe.1 + PAGE, PAGE);
+                    left_out = copies.iter().step_by(2).all(|c| !c.0.clean(c.1, 2 * PAGE, &ahead))
+                        && probe.0.why_not_new(probe.1, 2 * PAGE).is_ok();
+                    let spans: Vec<_> = copies.iter().map(|c| (c.0.clone(), c.1, c.1 + 2 * PAGE)).collect();
+                    Batch::front_refreshes(&mut ahead, spans, Vec::new());
+                    crate::watch::ask_once_end();
+                    for c in &copies {
+                        let same = unsafe {
+                            std::slice::from_raw_parts(c.1 as *const u8, 2 * PAGE) == std::slice::from_raw_parts(c.2, 2 * PAGE)
+                        };
+                        assert!(same, "{what}: the copy at {:#x} differs from title memory", c.1);
+                    }
+                    if left_out {
+                        break;
+                    }
+                }
+                assert!(left_out, "{what}: the even copies were never left to nothing_new alone");
+            }
+        }
+        crate::switch::set_for_test("VICTORY_CLEAN_CHECK", None);
+        crate::switch::set_for_test("VICTORY_SPREAD_FEW", None);
+    }
+
     /// Whatever the title writes before a submission's asking is in every
     /// copy that submission refreshes, whichever way each refresh goes (the
     /// quick look, `nothing_new`, a copy): four threads write rising numbers
@@ -13100,6 +13251,7 @@ mod refresh_tests {
     #[test]
     fn a_range_written_before_the_asking_is_always_refreshed_under_racing_writes() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let _held = crate::switch::hold_for_test();
         const COPIES: usize = 48;
         const VIEWS: usize = 16;
         const SLOTS: usize = 4;
@@ -13156,7 +13308,13 @@ mod refresh_tests {
             })
             .collect();
         let quick = super::CLEANS.load(Ordering::Relaxed);
-        for round in 0..ROUNDS {
+        let began = std::time::Instant::now();
+        for round in 0.. {
+            // (Until the writers wrote enough as well: beside other tests a
+            // write may wait a while in its fault.)
+            if round >= ROUNDS && (written.load(Ordering::Relaxed) >= 2_000 || began.elapsed().as_secs() >= 20) {
+                break;
+            }
             // What title memory holds now, before the asking.
             let before: Vec<u64> = slots.iter().map(|s| unsafe { (s.1 as *const u64).read_volatile() }).collect();
             {
@@ -13358,6 +13516,7 @@ mod refresh_tests {
     #[test]
     #[ignore = "benchmark"]
     fn refreshes_at_a_frames_shape() {
+        let _held = crate::switch::hold_for_test();
         const PLAIN: usize = 5_000;
         const VIEWS: usize = 1_000;
         const HEAP: usize = 4_100;
