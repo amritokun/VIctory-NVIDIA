@@ -4,6 +4,9 @@ Notes from first runs on one Linux PC on 2026-11-27. Windows remains what the
 project is written for. These runs were short and do **not** show that the
 title is stable or playable under Proton.
 
+For the system Wine with vkd3d-proton instead of Proton, see
+[linux-wine.md](linux-wine.md).
+
 ## Tested on
 
 | | |
