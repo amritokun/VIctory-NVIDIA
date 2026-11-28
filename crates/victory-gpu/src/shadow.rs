@@ -79,6 +79,10 @@ pub(crate) struct Shadow {
     /// submitting thread's, and must never be copying while the copy becomes
     /// one that shaders write.
     refreshing: Mutex<()>,
+    /// Refreshes at the title's submit of this copy so far, and whether the
+    /// last refresh was one (for `VICTORY_REFRESH_CHECK`'s word on it).
+    ahead_refreshes: AtomicU64,
+    last_ahead: std::sync::atomic::AtomicBool,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -5307,6 +5311,8 @@ impl Shadow {
             before: Mutex::default(),
             merging: RwLock::default(),
             refreshing: Mutex::new(()),
+            ahead_refreshes: AtomicU64::new(0),
+            last_ahead: std::sync::atomic::AtomicBool::new(false),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
@@ -6237,6 +6243,7 @@ impl Shadow {
         }
         // (Only with the switch: nothing else refreshes beside the submission.)
         let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
+        self.last_ahead.store(false, Ordering::Relaxed);
         self.update_held(address, len)
     }
 
@@ -6253,6 +6260,8 @@ impl Shadow {
         if self.not_ahead(cards).is_some() || self.writes_pending() {
             return None;
         }
+        self.ahead_refreshes.fetch_add(1, Ordering::Relaxed);
+        self.last_ahead.store(true, Ordering::Relaxed);
         Some(self.update_held(address, len))
     }
 
@@ -6567,6 +6576,14 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
+                                // How it is watched (1 the kernel, 2 not, 3
+                                // guarded), and the refreshes at the title's
+                                // submit: of it so far, whether this was one,
+                                // and on which thread this one ran.
+                                watched = self.watched.load(Ordering::Relaxed),
+                                ahead_refreshes = self.ahead_refreshes.load(Ordering::Relaxed),
+                                this_one_ahead = self.last_ahead.load(Ordering::Relaxed),
+                                thread = std::thread::current().name().unwrap_or("?"),
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
