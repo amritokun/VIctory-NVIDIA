@@ -424,6 +424,20 @@ impl Drop for SyncedHeaps {
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+///
+/// Three switches, each on unless `=0`, take work out of it that the
+/// measured run showed to be for nothing (release run 2026-11-28 16:38,
+/// 9.5 ms a frame at 350-530 changed pages, 22 MB read):
+/// `VICTORY_SYNC_CAP` asks the write watch about, reads and compares only
+/// the slots the host has counterparts for ([`ask_end`]; this heap has
+/// 1,245,184 title slots and 737,856 host ones, so 41 % of it was walked
+/// for nothing, and 49 % of the bytes read were past the last slot looked
+/// at); `VICTORY_SYNC_WORDS` mirrors each changed record from the words
+/// this pass already read instead of reading them again from title memory
+/// ([`crate::host::mirror_words`] — 12,000 to 14,000 scattered records a
+/// frame); `VICTORY_SYNC_JOIN` dispatches the records of earlier rounds
+/// (`copied_before`) with the changed ones instead of in a batch of their
+/// own, which is one fewer wake of the helper threads per round.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -456,24 +470,45 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+        // What is to be mirrored: those of the changed pages, and these.
+        let mut make: Vec<MakeOne> = Vec::new();
+        if crate::toggled!("VICTORY_SYNC_JOIN") {
+            // (`copied_tabled` is one word of ours per slot, so the check
+            // here is as cheap as where it was: the mirrors wait for the
+            // batch the changed records make, below, and cost no wake of
+            // the helpers of their own.)
+            for &index in &before {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    tabled += 1;
+                    continue;
                 }
+                mirrored += 1;
+                kinds[4] += 1;
+                make.push(MakeOne { index, words: None });
             }
-        });
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
-        // Those of the changed pages, made together at the end.
-        let mut make: Vec<u32> = Vec::new();
+        } else {
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
+                }
+            });
+            let of_tables = of_tables.into_inner();
+            tabled += of_tables;
+            mirrored += before.len() as u64 - of_tables;
+            kinds[4] += before.len() as u64 - of_tables;
+        }
+        // Nothing past the last slot the host has a counterpart for can be
+        // mirrored: the title's records there read a null slot either way.
+        let cap = crate::toggled!("VICTORY_SYNC_CAP");
+        let mirror_end = start + u64::from(mirrored_count) * step;
+        let asked_to = if cap { ask_end(start, end, step, mirrored_count) } else { end };
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        let taken = written.take(start as usize, asked_to as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -490,6 +525,7 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
+        let words_known = crate::toggled!("VICTORY_SYNC_WORDS");
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
@@ -497,6 +533,13 @@ pub(crate) fn sync_heaps() {
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                // (`VICTORY_SYNC_CAP=0`: the whole part, as before. The
+                // records past `mirror_end` have no host counterpart, so the
+                // records looked at and mirrored are the same either way.)
+                let to = if cap { to.min(mirror_end as usize) } else { to };
+                if from >= to {
+                    continue;
+                }
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
@@ -576,7 +619,10 @@ pub(crate) fn sync_heaps() {
                         out.nothing += 1;
                         continue;
                     }
-                    out.make.push(index);
+                    // (`VICTORY_SYNC_WORDS=0`: the three words read again
+                    // from title memory by `mirror`, as before.)
+                    let words = words_known.then(|| [word(0), word(1), word(2)]);
+                    out.make.push(MakeOne { index, words });
                     out.kinds[if samplers {
                         3
                     } else if word(0) != VIEW_TAG {
@@ -611,8 +657,18 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+            for one in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                let handle = start + u64::from(one.index) * step;
+                match one.words {
+                    // The record's words are the ones this pass read: title
+                    // memory is not read again for it.
+                    Some(words) => {
+                        host.mirror_words(one.index, handle, words, false);
+                    }
+                    None => {
+                        host.mirror(one.index, handle, false);
+                    }
+                }
             }
         });
         spent[2] += since(began);
@@ -677,11 +733,24 @@ struct SyncPart {
     looked: u64,
     tabled: u64,
     nothing: u64,
-    make: Vec<u32>,
+    make: Vec<MakeOne>,
     wait: Vec<u32>,
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+}
+
+/// A slot [`sync_heaps`] is to mirror, with the record's words where the
+/// pass that found it read them (`VICTORY_SYNC_WORDS=0`: `None`, and
+/// [`crate::descriptor::host::HostHeap::mirror`] reads them from title
+/// memory, as before).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct MakeOne {
+    index: u32,
+    /// `[tag, i, generation]`, the record as the title had it when it was
+    /// read and compared.
+    words: Option<[u32; 3]>,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -773,12 +842,31 @@ pub(crate) fn sync_line(frames: f64) {
             pages as f64 / frames
         );
     }
+    // Which of `sync_heaps`'s three switches are off, for the line below:
+    // nothing when all are on, as they are unless told otherwise.
+    let off = {
+        let mut off = String::new();
+        for (name, on) in [
+            ("VICTORY_SYNC_CAP", crate::toggled!("VICTORY_SYNC_CAP")),
+            ("VICTORY_SYNC_WORDS", crate::toggled!("VICTORY_SYNC_WORDS")),
+            ("VICTORY_SYNC_JOIN", crate::toggled!("VICTORY_SYNC_JOIN")),
+        ] {
+            if !on {
+                off.push_str(if off.is_empty() { " (off: " } else { ", " });
+                off.push_str(name);
+            }
+        }
+        if !off.is_empty() {
+            off.push(')');
+        }
+        off
+    };
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
+         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making{off}",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -799,6 +887,23 @@ pub(crate) fn sync_line(frames: f64) {
     );
 }
 
+/// The end of the description-heap range [`sync_heaps`] asks the write
+/// watch about and reads ([`sync_heaps`]'s `VICTORY_SYNC_CAP`): the last
+/// page that holds a slot the host has a counterpart for, or the heap's end
+/// if that is nearer. `mirrored_count` is the first title slot with no host
+/// counterpart (`Heap::desc.count` against the host heap's, the latter
+/// short of the dynamic slots the host keeps past the title's).
+///
+/// The end of that page rather than the address of that slot: `Tracked::take`
+/// notes a page as seen only if it was given the page whole, and one cut
+/// short would be asked about again at every round.
+#[cfg(windows)]
+fn ask_end(start: u64, end: u64, step: u64, mirrored_count: u32) -> u64 {
+    let page = crate::watch::PAGE as u64;
+    let last = start.saturating_add(u64::from(mirrored_count).saturating_mul(step));
+    last.div_ceil(page).saturating_mul(page).min(end)
+}
+
 /// Title descriptor slots in a changed byte range that have host counterparts.
 /// `range_end` is exclusive.
 #[cfg(windows)]
@@ -814,6 +919,50 @@ fn changed_slots(
     let first = from / step;
     let last = to.div_ceil(step).min(u64::from(mirrored_count));
     first.min(last)..last
+}
+
+#[cfg(all(test, windows))]
+mod ask_end_tests {
+    use super::{ask_end, changed_slots};
+
+    /// The range asked about and read holds every slot the host has a
+    /// counterpart for, whole pages only, and never passes the heap's end.
+    /// The slots `changed_slots` names are the same whether the part was cut
+    /// at [`ask_end`]'s or the heap's.
+    #[test]
+    fn the_range_asked_about_holds_every_mirrored_slot() {
+        let page = crate::watch::PAGE as u64;
+        // The title's heap this fork runs against: 1,245,184 slots of 32
+        // bytes, of which the host mirrors the first 737,856.
+        let (start, count, mirrored) = (0x1_0000_0000u64, 1_245_184u32, 737_856u32);
+        let step = 32u64;
+        let end = start + u64::from(count) * step;
+        let asked = ask_end(start, end, step, mirrored);
+        assert!(asked % page == 0, "the range ends with a whole page");
+        assert!(asked >= start + u64::from(mirrored) * step, "every mirrored slot is in it");
+        assert!(asked - (start + u64::from(mirrored) * step) < page, "no more than the page that holds the last");
+        assert!(asked <= end);
+        // The records the parts of it hold are those of the whole heap's
+        // parts: nothing past `mirrored` was ever looked at either way.
+        for from_page in 0..count / 2048 {
+            let from = (start + u64::from(from_page) * page) as usize;
+            let to_whole = ((from as u64) + page).min(end) as usize;
+            let to_cut = ((from as u64) + page).min(asked) as usize;
+            if from >= to_cut {
+                continue;
+            }
+            assert_eq!(
+                changed_slots(from, to_whole, start as usize, step, mirrored),
+                changed_slots(from, to_cut, start as usize, step, mirrored),
+                "part at page {from_page}"
+            );
+        }
+        // A host heap as big as the title's: the heap's end.
+        assert_eq!(ask_end(start, end, step, count), end);
+        // No slot at all: the first page, nothing more.
+        assert_eq!(ask_end(start, end, step, 0), start);
+        assert_eq!(ask_end(start + 8, end, step, 0), start + page);
+    }
 }
 
 /// The title's view heap that shaders of a list without one get their views

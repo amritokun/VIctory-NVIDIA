@@ -101,7 +101,13 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    /// The asking that last found each page of the range written
+    /// ([`Tracked::take`]), one word a page, 0 for a page never taken: the
+    /// range is one heap of descriptors of some 500 pages, and every round
+    /// of the record mirroring asks about all of it again (a `BTreeMap` of
+    /// those pages cost 30 to 50 ns a lookup, a round, of the time it spent
+    /// asking).
+    seen: Mutex<Vec<u64>>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -114,7 +120,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(vec![0; end.div_ceil(PAGE) - start / PAGE]),
     })
 }
 
@@ -787,19 +793,24 @@ impl Tracked {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.start / PAGE;
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+            // (A page outside the range: taken as never taken, and not noted:
+            // asked about again, as a page that is not there is.)
+            let slot = page.wrapping_sub(base);
+            let last = seen.get(slot).copied().unwrap_or(0);
+            if last >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
                 continue;
             }
             // Keep partial pages dirty: the caller has not taken the rest.
             if (page * PAGE).max(self.start) >= from
                 && ((page + 1) * PAGE).min(self.end) <= to
+                && let Some(slot) = seen.get_mut(slot)
             {
-                seen.insert(page, write);
+                *slot = write;
             }
-            new.push((page, last.unwrap_or(0)));
+            new.push((page, last));
         }
         // Of a page taken before, the parts written since, where they are
         // known (`VICTORY_TAKE_PARTS=0`: the page).
