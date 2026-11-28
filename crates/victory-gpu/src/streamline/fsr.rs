@@ -558,7 +558,18 @@ pub(crate) fn before_present(
     if !line {
         once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
     }
-    let wanted = super::framegen_wanted() != 0 && line;
+    // The base-pace guard observed this present and answers whether the
+    // base can carry generated frames: its thresholds, hysteresis and the
+    // VICTORY_FRAMEGEN_FORCE escape are its module's. It can only say no --
+    // every other switch-off arm here is theirs, untouched.
+    let pace_ok = super::pace::frame();
+    if !pace_ok && super::framegen_wanted() != 0 {
+        once!(
+            warn,
+            "frame generation: the base frame's median is past the refuse line; generated frames wait for the base to recover (VICTORY_FRAMEGEN_FORCE=1 overrides)"
+        );
+    }
+    let wanted = super::framegen_wanted() != 0 && line && pace_ok;
     let fresh = if wanted { super::fresh_inputs() } else { None };
     // The context, made at the first upscaling (its sizes are the title's)
     // and again when they change.

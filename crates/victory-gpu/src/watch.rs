@@ -2819,6 +2819,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // The memory is mapped again: recorded unmapped ranges under it said the
+    // opposite of what is true now.
+    crate::resource::remapped(at as u64, len as u64);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -2829,6 +2832,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Placed host copies over this range have lost their source. Recorded in
+    // O(1) here; the sweep walks them -- a walk on this thread cost 975 ms of
+    // every second of a load (Marvisak/VIctory #432's first form).
+    crate::resource::unmapped(at as u64, len as u64);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
