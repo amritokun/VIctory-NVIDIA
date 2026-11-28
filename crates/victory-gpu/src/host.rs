@@ -76,7 +76,27 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+///
+/// Copia +gerenc xbox: in [`RETIRE_QUEUES`] queues, each thread putting into
+/// its own ([`retired_queue`]). The pool's threads that make the card steps'
+/// constant views retire a slot's old resource for each, and stood in line
+/// for the one lock: 0.8 of 1.0 ms a frame of it waiting, in a heavy scene
+/// (profile 2026-11-28 15:13).
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRE_QUEUES] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRE_QUEUES];
+/// How many queues [`RETIRED`] has.
+const RETIRE_QUEUES: usize = 8;
+
+/// The calling thread's queue of [`RETIRED`].
+fn retired_queue() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    thread_local! {
+        static AT: usize = {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed) % RETIRE_QUEUES
+        };
+    }
+    &RETIRED[AT.with(|at| *at)]
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -481,7 +501,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -497,7 +517,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -519,14 +539,12 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for queue in &RETIRED {
+        let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+        done.extend(retired.drain(..n));
+    }
     drop(done);
 }
 
@@ -8598,6 +8616,7 @@ fn submit_split_line(frames: f64) {
     );
     lean::line(frames);
     crate::shadow::refresh_split_line(frames);
+    crate::shadow::page_skip_line(frames);
     lean::walks_line(frames);
     sets::line(frames);
     send_thread::line(frames);

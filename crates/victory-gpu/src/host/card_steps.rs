@@ -532,13 +532,18 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// its place in it). `written`: what flights may write.
 pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
     let _walk = lean::walking(lean::Walk::DoesOf);
-    let mut does = Vec::new();
+    // Copia +gerenc xbox: room for every step from the start. Grown from
+    // nothing, the two vectors were reallocated and their new memory faulted
+    // in for each submission: 0.85 ms a frame of the submitting thread in a
+    // heavy scene (profile 2026-11-28 15:13).
+    let room: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(room);
     // a set stands in a submission many times; its refreshes are the same
     // every time, so only its first occurrence adds entries.
     let mut once = sets::Once::default();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(room);
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             if let Step::RefreshSet(set) = step {

@@ -94,6 +94,15 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Copia +gerenc xbox: something other than a refresh's copy wrote the
+    /// CPU side (a landing, a merge, a copy back, a placed copy): its
+    /// [`Shadow::hashes`] may no longer say what it holds, and no page of it
+    /// is passed over again ([`page_skip`]).
+    foreign: std::sync::atomic::AtomicBool,
+    /// With [`page_skip`]: per 4 KiB of title memory from the copy's first
+    /// one on, a hash of what the CPU side holds there ([`piece_hash64`]),
+    /// 0 where it is not known.
+    hashes: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -2856,6 +2865,198 @@ fn whole_line(frames: f64) {
     );
 }
 
+/// Copia +gerenc xbox (2026-11-28): whether a refresh passes over the 4 KiB
+/// pieces of title memory that hold the same bytes as the CPU side of the
+/// copy, known by a hash of each ([`Shadow::copy_skipping`]):
+/// `VICTORY_PAGE_SKIP=1`, and live in F1 ([`set_page_skip`]).
+///
+/// The write watch names what the title wrote, not what it changed: 82.5 %
+/// of the 4 KiB pieces a refresh took again in a heavy scene were the same
+/// bytes (a whole-page check of 1 page in 256, `VICTORY_REFRESH_SPLIT=1`),
+/// and each was copied into the CPU side and sent to the card again.
+/// Reading the CPU side to compare costs more than copying (4 GB/s); a hash
+/// kept beside it costs a read of what the copy reads anyway.
+///
+/// Only copies no shader was declared to write, and whose CPU side nothing
+/// but refreshes wrote ([`Shadow::skippable`]): there the CPU side is what
+/// the card holds, so the same bytes again change nothing. Where a shader
+/// writes, the title's same bytes may have to go over what it wrote (what
+/// broke `VICTORY_SEND_CHANGED`), and those are copied as before. A shader
+/// write through a view nobody declared is what this cannot see.
+static PAGE_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn page_skip() -> bool {
+    static READ: std::sync::Once = std::sync::Once::new();
+    READ.call_once(|| {
+        if std::env::var_os("VICTORY_PAGE_SKIP").is_some_and(|v| v == "1") {
+            PAGE_SKIP.store(true, Ordering::Relaxed);
+        }
+    });
+    PAGE_SKIP.load(Ordering::Relaxed)
+}
+
+/// The F1 menu's switch of [`page_skip`], from the next refresh on. Turned
+/// off, every copy forgets what it knew of the pieces it copies again, so
+/// turning it on later begins from what is copied then.
+pub(crate) fn set_page_skip(value: &str) {
+    page_skip();
+    let on = value == "1";
+    PAGE_SKIP.store(on, Ordering::Relaxed);
+    tracing::info!("page hash skip: {} (VICTORY_PAGE_SKIP)", if on { "on" } else { "off" });
+}
+
+/// Pieces passed over between two copied ones that still go to the card
+/// with them, as one range: sending 8 KiB of the same bytes costs less than
+/// another copy command and another range to look after.
+const SKIP_GAP: usize = 2 * KERNEL_PAGE;
+
+/// Since the last line ([`Shadow::copy_skipping`]): [0] bytes of whole
+/// pieces hashed, [1] of them passed over, [2] ranges that went on as
+/// changed, [3] nanoseconds in it (all threads), [4] bytes it was asked for.
+static SKIP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Logs and clears [`SKIP`], per frame.
+pub(crate) fn page_skip_line(frames: f64) {
+    let c: [f64; 5] = std::array::from_fn(|i| SKIP[i].swap(0, Ordering::Relaxed) as f64);
+    if c[4] == 0.0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let pct = if c[0] > 0.0 { 100.0 * c[1] / c[0] } else { 0.0 };
+    tracing::info!(
+        "page hash skip per frame (VICTORY_PAGE_SKIP=1): {:.1} MB asked, {:.1} MB of whole pieces hashed, {:.1} MB of them the same and passed over ({pct:.1} %), {:.0} ranges went on as changed, {:.2} ms on all threads",
+        c[4] / 1e6 / frames,
+        c[0] / 1e6 / frames,
+        c[1] / 1e6 / frames,
+        c[2] / frames,
+        c[3] / 1e6 / frames,
+    );
+}
+
+const P32_1: u64 = 0x9E37_79B1;
+const P64_1: u64 = 0x9E37_79B1_85EB_CA87;
+
+/// The accumulators' first values (XXH3's).
+const HASH_INIT: [u64; 8] = [
+    0xC2B2_AE3D,
+    P64_1,
+    0xC2B2_AE3D_27D4_EB4F,
+    0x1656_67B1_9E37_79F9,
+    0x85EB_CA77_C2B2_AE63,
+    0x85EB_CA77,
+    0x27D4_EB2F_1656_67C5,
+    P32_1,
+];
+
+/// The key: a window of 8 of the first 24 slides along by one each stripe,
+/// the last 8 scramble (as XXH3's 192-byte secret). splitmix64's numbers.
+const HASH_SECRET: [u64; 24] = {
+    let mut key = [0u64; 24];
+    let mut x = 0u64;
+    let mut i = 0;
+    while i < 24 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        key[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    key
+};
+
+/// Copia +gerenc xbox: a 64-bit hash of `bytes` (a multiple of 64 of them,
+/// a 4 KiB piece in use), never 0 (that is "not known"), for
+/// [`Shadow::copy_skipping`]. XXH3's long loop with numbers of its own: per
+/// 64-byte stripe eight 64-bit lanes add the product of the halves of the
+/// data under a sliding key, and the data itself beside; every 16 stripes
+/// the lanes are scrambled; at the end folded by 128-bit products. ~24 GB/s
+/// and more from the cache; the chance that a change keeps the hash is
+/// 2^-64 a piece.
+pub(crate) fn piece_hash64(bytes: &[u8]) -> u64 {
+    debug_assert!(bytes.len().is_multiple_of(64));
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature is there.
+        return unsafe { piece_hash64_avx2(bytes) };
+    }
+    piece_hash64_plain(bytes)
+}
+
+fn piece_hash64_plain(bytes: &[u8]) -> u64 {
+    let mut acc = HASH_INIT;
+    for (s, stripe) in bytes.chunks_exact(64).enumerate() {
+        let key = &HASH_SECRET[s % 16..s % 16 + 8];
+        let d: [u64; 8] = std::array::from_fn(|j| u64::from_le_bytes(stripe[j * 8..j * 8 + 8].try_into().unwrap_or([0; 8])));
+        for j in 0..8 {
+            let dk = d[j] ^ key[j];
+            acc[j] = acc[j].wrapping_add(d[j ^ 1]).wrapping_add((dk & 0xFFFF_FFFF).wrapping_mul(dk >> 32));
+        }
+        if s % 16 == 15 {
+            for (j, a) in acc.iter_mut().enumerate() {
+                *a = (*a ^ (*a >> 47) ^ HASH_SECRET[16 + j]).wrapping_mul(P32_1);
+            }
+        }
+    }
+    hash_merge(&acc, bytes.len())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn piece_hash64_avx2(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    // SAFETY: 8 lanes each.
+    let mut acc = unsafe { [_mm256_loadu_si256(HASH_INIT.as_ptr().cast()), _mm256_loadu_si256(HASH_INIT[4..].as_ptr().cast())] };
+    let prime = _mm256_set1_epi32(P32_1 as i32);
+    for (s, stripe) in bytes.chunks_exact(64).enumerate() {
+        for (h, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: 32 of the stripe's 64 bytes, and 4 of the key's 24
+            // lanes from `s % 16 + 4 h` (at most 23).
+            unsafe {
+                let d = _mm256_loadu_si256(stripe.as_ptr().add(32 * h).cast());
+                let k = _mm256_loadu_si256(HASH_SECRET.as_ptr().add(s % 16 + 4 * h).cast());
+                let dk = _mm256_xor_si256(d, k);
+                let product = _mm256_mul_epu32(dk, _mm256_srli_epi64::<32>(dk));
+                // Each lane takes the data of the one beside it (j ^ 1).
+                let beside = _mm256_shuffle_epi32::<0b01_00_11_10>(d);
+                *acc = _mm256_add_epi64(*acc, _mm256_add_epi64(product, beside));
+            }
+        }
+        if s % 16 == 15 {
+            for (h, acc) in acc.iter_mut().enumerate() {
+                let a = _mm256_xor_si256(*acc, _mm256_srli_epi64::<47>(*acc));
+                // SAFETY: 4 of the key's last 8 lanes.
+                let a = _mm256_xor_si256(a, unsafe { _mm256_loadu_si256(HASH_SECRET.as_ptr().add(16 + 4 * h).cast()) });
+                // A 64-bit lane times a 32-bit number: low half, high half.
+                let lo = _mm256_mul_epu32(a, prime);
+                let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), prime);
+                *acc = _mm256_add_epi64(lo, _mm256_slli_epi64::<32>(hi));
+            }
+        }
+    }
+    let mut out = [0u64; 8];
+    // SAFETY: 8 lanes each.
+    unsafe {
+        _mm256_storeu_si256(out.as_mut_ptr().cast(), acc[0]);
+        _mm256_storeu_si256(out[4..].as_mut_ptr().cast(), acc[1]);
+    }
+    hash_merge(&out, bytes.len())
+}
+
+/// The lanes as one, folded and mixed; 0 becomes 1.
+fn hash_merge(acc: &[u64; 8], len: usize) -> u64 {
+    let mut h = (len as u64).wrapping_mul(P64_1);
+    for i in 0..4 {
+        let (a, b) = (acc[2 * i] ^ HASH_SECRET[2 * i + 3], acc[2 * i + 1] ^ HASH_SECRET[2 * i + 4]);
+        let m = u128::from(a) * u128::from(b);
+        h = h.wrapping_add(m as u64 ^ (m >> 64) as u64);
+    }
+    h ^= h >> 37;
+    h = h.wrapping_mul(0x1656_6791_9E37_79F9);
+    h ^= h >> 32;
+    h.max(1)
+}
+
 /// Logs and clears [`REFRESH_SPLIT`], per frame; nothing if the switch is off
 /// or nothing was counted.
 pub(crate) fn refresh_split_line(frames: f64) {
@@ -3701,6 +3902,148 @@ mod merge_piece_tests {
 }
 
 #[cfg(test)]
+mod page_skip_tests {
+    use super::{KERNEL_PAGE, PAGE, Shadow, piece_hash64, piece_hash64_plain};
+
+    /// Bytes from a seed (xorshift), as many as asked.
+    fn noise(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// The wide hash is the plain one, and it is never 0.
+    #[test]
+    fn the_wide_hash_is_the_plain_one() {
+        for seed in 1..40u64 {
+            let piece = noise(seed, KERNEL_PAGE);
+            let h = piece_hash64(&piece);
+            assert_eq!(h, piece_hash64_plain(&piece), "seed {seed}");
+            assert_ne!(h, 0);
+        }
+        assert_ne!(piece_hash64(&[0u8; KERNEL_PAGE]), 0);
+        assert_eq!(piece_hash64(&[0u8; KERNEL_PAGE]), piece_hash64_plain(&[0u8; KERNEL_PAGE]));
+    }
+
+    /// Any bit changed changes the hash, and so do two stripes swapped, two
+    /// lanes swapped in a stripe, and the same bytes in another order.
+    #[test]
+    fn a_change_changes_the_hash() {
+        for base in [vec![0u8; KERNEL_PAGE], vec![0xFFu8; KERNEL_PAGE], noise(7, KERNEL_PAGE)] {
+            let h = piece_hash64(&base);
+            let mut seen = std::collections::HashSet::new();
+            for at in 0..KERNEL_PAGE {
+                for bit in [0, 3, 7] {
+                    let mut piece = base.clone();
+                    piece[at] ^= 1 << bit;
+                    let g = piece_hash64(&piece);
+                    assert_ne!(g, h, "byte {at} bit {bit}");
+                    assert!(seen.insert(g), "byte {at} bit {bit} hashes as another change");
+                }
+            }
+        }
+        let piece = noise(9, KERNEL_PAGE);
+        let h = piece_hash64(&piece);
+        let mut swapped = piece.clone();
+        swapped.copy_within(0..64, 64 * 20);
+        swapped[..64].copy_from_slice(&piece[64 * 20..64 * 21]);
+        assert_ne!(piece_hash64(&swapped), h);
+        let mut lanes = piece.clone();
+        lanes.copy_within(0..8, 8);
+        lanes[..8].copy_from_slice(&piece[8..16]);
+        assert_ne!(piece_hash64(&lanes), h);
+        let mut turned = piece.clone();
+        turned.reverse();
+        assert_ne!(piece_hash64(&turned), h);
+    }
+
+    /// A refresh that passes over the same bytes: the first time it copies
+    /// everything; then only the pieces that changed are copied and go to
+    /// the card, joined over a gap of up to two pieces; a piece cut by the
+    /// range is copied and forgotten; and after a copy without hashing (the
+    /// switch off) the pieces it took are copied again once.
+    #[test]
+    fn only_pieces_that_changed_are_copied_and_sent() {
+        const PIECES: usize = 24;
+        let room = vec![0u8; PIECES * KERNEL_PAGE + PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let mut side = vec![0u8; PIECES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        let write = |piece: usize, value: u8| {
+            // SAFETY: in `room`.
+            unsafe { ((title + piece * KERNEL_PAGE + 77) as *mut u8).write_volatile(value) }
+        };
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        let all = (title, title + PIECES * KERNEL_PAGE);
+        for piece in 0..PIECES {
+            write(piece, piece as u8 + 1);
+        }
+        // Nothing known yet: all of it.
+        assert_eq!(copy.copy_skipping(all.0, all.1), PIECES * KERNEL_PAGE);
+        assert_eq!(super::joined(copy.take_dirty()), [part(0, PIECES)]);
+        assert!((0..PIECES).all(|p| side[p * KERNEL_PAGE + 77] == p as u8 + 1));
+        // The same bytes again: nothing copied, nothing sent.
+        assert_eq!(copy.copy_skipping(all.0, all.1), PIECES * KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), []);
+        // The title wrote the same value: still nothing.
+        write(5, 6);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), []);
+        // One piece changed; then two with one between them, joined; then two
+        // with three between them, apart.
+        write(5, 99);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), [part(5, 6)]);
+        assert_eq!(side[5 * KERNEL_PAGE + 77], 99);
+        write(8, 98);
+        write(10, 97);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), [part(8, 11)]);
+        write(13, 96);
+        write(17, 95);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), [part(13, 14), part(17, 18)]);
+        assert_eq!((side[13 * KERNEL_PAGE + 77], side[17 * KERNEL_PAGE + 77]), (96, 95));
+        // A piece cut by the range: copied, and not known after.
+        copy.copy_skipping(title + 2 * KERNEL_PAGE + 100, title + 3 * KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), [(2 * KERNEL_PAGE + 100, 3 * KERNEL_PAGE)]);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), [part(2, 3)]);
+        // A copy that does not hash forgets what it took.
+        copy.copy(title + 20 * KERNEL_PAGE, title + 22 * KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), [part(20, 22)]);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), [part(20, 22)]);
+        copy.copy_skipping(all.0, all.1);
+        assert_eq!(copy.take_dirty(), []);
+        assert_eq!(&side[..], &room[title - room.as_ptr() as usize..][..PIECES * KERNEL_PAGE]);
+        drop(room);
+    }
+
+    /// What may be passed over: not a copy shaders write, nor one something
+    /// else wrote.
+    #[test]
+    fn only_copies_nothing_else_writes_are_passed_over() {
+        let mut side = vec![0u8; 4 * KERNEL_PAGE];
+        let copy = Shadow::unbacked(0x10_0000, side.as_mut_ptr(), side.len() as u64, true);
+        assert!(copy.skippable());
+        copy.written.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!copy.skippable());
+        let other = Shadow::unbacked(0x20_0000, side.as_mut_ptr(), side.len() as u64, true);
+        other.foreign.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!other.skippable());
+        let by_dwords = Shadow::unbacked_by_address(0x30_0000, side.as_mut_ptr(), side.len() as u64, false);
+        assert!(!by_dwords.skippable());
+    }
+}
+
+#[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
@@ -4055,6 +4398,8 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            foreign: Default::default(),
+            hashes: std::sync::OnceLock::new(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -4305,6 +4650,7 @@ impl Shadow {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                self.foreign.store(true, Ordering::Relaxed);
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
@@ -4772,6 +5118,7 @@ impl Shadow {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        self.foreign.store(true, Ordering::Relaxed);
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let start = self.start as usize;
@@ -5175,6 +5522,7 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        self.foreign.store(true, Ordering::Relaxed);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
@@ -5205,8 +5553,12 @@ impl Shadow {
                 let written = self.card.is_some() && (self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed));
                 sample_rewrites(self.data as *const u8, self.start as usize, from, to, written);
             }
+            if page_skip() && self.skippable() {
+                return self.copy_skipping(from, to);
+            }
             return self.copy(from, to);
         };
+        self.foreign.store(true, Ordering::Relaxed);
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
@@ -5244,10 +5596,106 @@ impl Shadow {
         to - from
     }
 
+    /// Whether [`Shadow::copy_skipping`] may pass over its pieces: nothing
+    /// but refreshes ever wrote its CPU side, and no shader was declared to
+    /// write it, so the card's side (or what shaders read) is the CPU side.
+    fn skippable(&self) -> bool {
+        !self.foreign.load(Ordering::Relaxed)
+            && !self.written.load(Ordering::Relaxed)
+            && !self.changes_only.load(Ordering::Relaxed)
+            && self.place.is_none()
+            && !self.mapped
+            && !crate::host::upcheck::on()
+    }
+
+    /// The hash slots of the 4 KiB pieces of title memory `[from, to)`
+    /// touches (inside the buffer, `from < to`).
+    fn hash_slots(&self, from: usize, to: usize) -> std::ops::Range<usize> {
+        let first = self.start as usize / KERNEL_PAGE;
+        from / KERNEL_PAGE - first..(to - 1) / KERNEL_PAGE + 1 - first
+    }
+
+    /// What was known of the pieces `[from, to)` touches is not.
+    fn forget_hashes(&self, from: usize, to: usize) {
+        if let Some(hashes) = self.hashes.get().filter(|_| from < to) {
+            for slot in &hashes[self.hash_slots(from, to)] {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [`Shadow::copy`] passing over each whole 4 KiB piece of title memory
+    /// whose hash is the one of what the CPU side holds there: the same bytes
+    /// again ([`page_skip`]). Only what is copied counts as changed and goes
+    /// to the card, joined across short gaps ([`SKIP_GAP`]).
+    fn copy_skipping(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            /// Title memory, as read: up to a 64 KiB page.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let began = std::time::Instant::now();
+        let hashes = self.hashes.get_or_init(|| (0..self.hash_slots(start, end).end).map(|_| AtomicU64::new(0)).collect());
+        let first = start / KERNEL_PAGE;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let (mut hashed, mut same) = (0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                // (Pages that are not there read as zeros, as `copy` has them.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let mut p = at;
+                while p < at + n {
+                    let q = ((p / KERNEL_PAGE + 1) * KERNEL_PAGE).min(at + n);
+                    let bytes = &title[p - at..q - at];
+                    let slot = &hashes[p / KERNEL_PAGE - first];
+                    let hash = (q - p == KERNEL_PAGE).then(|| piece_hash64(bytes));
+                    if hash.is_some() {
+                        hashed += KERNEL_PAGE as u64;
+                    }
+                    if hash.is_some_and(|h| slot.load(Ordering::Relaxed) == h) {
+                        same += KERNEL_PAGE as u64;
+                    } else {
+                        // SAFETY: inside the mapping of the CPU side (`p` and
+                        // `q` are within the buffer), which nothing else
+                        // writes there: the parts of a refresh lie apart.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(p - start), q - p) };
+                        // After the bytes: a hash never says more than they hold.
+                        slot.store(hash.unwrap_or(0), Ordering::Relaxed);
+                        match runs.last_mut() {
+                            Some(last) if p - start <= last.1 + SKIP_GAP => last.1 = q - start,
+                            _ => runs.push((p - start, q - start)),
+                        }
+                    }
+                    p = q;
+                }
+                at += n;
+            }
+        });
+        for &(a, b) in &runs {
+            self.changed(a, b);
+        }
+        self.card_changed_runs(runs.iter().copied());
+        SKIP[0].fetch_add(hashed, Ordering::Relaxed);
+        SKIP[1].fetch_add(same, Ordering::Relaxed);
+        SKIP[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        SKIP[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        SKIP[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+        to - from
+    }
+
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // Copied without hashing: what was known of these pieces is not.
+        self.forget_hashes(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5334,6 +5782,7 @@ impl Shadow {
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
+            self.foreign.store(true, Ordering::Relaxed);
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
@@ -5491,6 +5940,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
+        self.foreign.store(true, Ordering::Relaxed);
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
@@ -5559,6 +6009,7 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
+        self.foreign.store(true, Ordering::Relaxed);
         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;
@@ -5700,6 +6151,7 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            self.foreign.store(true, Ordering::Relaxed);
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);

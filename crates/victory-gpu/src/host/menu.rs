@@ -110,6 +110,14 @@ const ABOUT_NEURAL: [&str; 3] = [
     "DETAIL, PASSES, CACHE, PRE-SR. FRAME GEN STAYS AS IT IS.",
     "APPLIES AT THE NEXT START. IF THE GAME FAILS, TURN IT OFF.",
 ];
+/// Copia +gerenc xbox (2026-11-28): a refresh passes over the 4 KiB pieces the title wrote with
+/// the same bytes (`crate::shadow::page_skip`, `VICTORY_PAGE_SKIP`), live, to compare standing still.
+const PAGE_SKIP: &str = "VICTORY_PAGE_SKIP";
+const ABOUT_PAGE_SKIP: [&str; 3] = [
+    "TEST: A PAGE THE GAME WROTE WITH THE SAME BYTES IS NOT",
+    "COPIED OR SENT TO THE CARD AGAIN (ONLY WHERE NO SHADER",
+    "WRITES). CHANGES AT ONCE: IF SOMETHING BREAKS, TURN OFF.",
+];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
@@ -194,6 +202,7 @@ const ITEMS: &[Item] = &[
     // (the title's guide buffers are not identified), so Super Resolution still does the upscaling. Needs DLSS on.
     Item { var: "VICTORY_DLSS_RR", label: "RAY RECONSTRUCTION (LOADS ONLY)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+    Item { var: PAGE_SKIP, label: "SKIP SAME PAGES (TEST)", values: &[("", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
@@ -658,6 +667,8 @@ impl Menu {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == NEURAL) {
             ABOUT_NEURAL
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == PAGE_SKIP) {
+            ABOUT_PAGE_SKIP
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
@@ -791,6 +802,7 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            PAGE_SKIP => crate::shadow::set_page_skip(value),
             _ => {}
         }
     }
@@ -1275,6 +1287,8 @@ mod tests {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == NEURAL {
                     assert_eq!(about, ABOUT_NEURAL);
+                } else if at < ITEMS.len() && ITEMS[at].var == PAGE_SKIP {
+                    assert_eq!(about, ABOUT_PAGE_SKIP);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
                 } else {
@@ -1306,10 +1320,15 @@ mod tests {
         assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         assert_eq!(ITEMS.iter().filter(|i| i.var == NEURAL).count(), 1);
-        for line in ABOUT_NEURAL {
+        for line in ABOUT_NEURAL.iter().chain(&ABOUT_PAGE_SKIP) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
+        // The page skip: one row, live, every label drawable.
+        let skip = ITEMS.iter().filter(|i| i.var == PAGE_SKIP).collect::<Vec<_>>();
+        assert_eq!(skip.len(), 1);
+        assert!(skip[0].live);
+        assert!(skip[0].label.bytes().chain(skip[0].values.iter().flat_map(|(_, l)| l.bytes())).all(|c| glyph(c) != glyph(b'#')));
         // Frame generation turned on in a run started without it (no Streamline in tests): a
         // restart is required, and the menu says so; OFF needs no word.
         for line in ABOUT_FRAMEGEN_RESTART {
