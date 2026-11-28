@@ -4709,18 +4709,27 @@ pub(crate) const MESH_OUT_BYTES: u64 = 32 << 20;
 /// leaves mesh pipelines refused on such a host, as before. Logged once.
 pub(crate) fn mesh_fallback() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var("VICTORY_MESH_FALLBACK").ok();
-        let on = match asked.as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => host().is_some_and(|h| !h.mesh_shaders()),
-        };
-        if on {
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let asked = std::env::var("VICTORY_MESH_FALLBACK").ok();
+    let on = match asked.as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        // (Asked again once there is a host to ask.)
+        _ => match host() {
+            Some(h) => !h.mesh_shaders(),
+            None => return false,
+        },
+    };
+    let on = *ON.get_or_init(|| on);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
             tracing::info!("mesh programs run as compute shaders, their output drawn by a vertex shader of ours");
-        }
-        on
-    })
+        });
+    }
+    on
 }
 
 impl Host {

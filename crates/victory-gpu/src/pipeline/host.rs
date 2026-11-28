@@ -515,7 +515,7 @@ impl HostPipeline {
         super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" || mesh_compute && cs.stage == "mesh" => Some(cs),
+            [cs] if cs.stage == "compute" || (mesh_compute && cs.stage == "mesh") => Some(cs),
             _ => None,
         };
         if compute.is_none()
