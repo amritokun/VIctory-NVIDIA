@@ -57,13 +57,27 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// 1: enabled, with the host display's minimum, peak and full-frame
+/// luminance in `info`; 2: disabled, the title renders SDR.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    #[cfg(windows)]
+    let display = victory_gpu::hdr::enable();
+    #[cfg(not(windows))]
+    let display: Option<[f32; 3]> = None;
+    let Some(luminance) = display else {
+        tracing::info!(
+            preference,
+            "HDR mode: disabled (SDR presentation; VICTORY_HDR=1 with HDR on in Windows: HDR10)"
+        );
+        return 2;
+    };
+    put(info.cast::<[f32; 3]>(), luminance);
+    tracing::info!(
+        preference,
+        ?luminance,
+        "HDR mode: enabled (HDR10 presentation)"
+    );
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

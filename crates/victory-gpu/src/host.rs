@@ -11018,6 +11018,21 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// HDR10 on the 10-bit swap chain while the title renders HDR.
+fn colour_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    if !crate::hdr::on() {
+        return;
+    }
+    let space = if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    };
+    // SAFETY: a live swap chain.
+    let (support, set) = unsafe { (swap_chain.CheckColorSpaceSupport(space).unwrap_or(0), swap_chain.SetColorSpace1(space)) };
+    tracing::info!(space = space.0, support, ?set, "HDR: the swap chain's colour space (12: HDR10; support 1: presentable)");
+}
+
 const BUFFERS: u32 = 2;
 
 /// The swap chain and whether making or resizing it may be tried now: a
@@ -11708,24 +11723,25 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
+        let hdr = crate::hdr::on();
+        let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
-            Some((
-                over,
-                D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
-            ))
+            Some((over, D3D12_RESOURCE_STATES(over_state as i32), crate::compose::view(&over_desc)?))
         });
-        let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        } else {
-            let Some(format) = swap_format(desc.Format) else {
-                tracing::warn!(format = desc.Format.0, "cannot present this format");
-                return None;
-            };
-            format
+        // What the composer draws: the scene plane with the interface plane
+        // over it, and with HDR also the scene plane alone, as HDR10.
+        let planes = crate::compose::view(&desc).filter(|_| over.is_some() || hdr).map(|base| (base, over));
+        let format = match planes {
+            Some(_) if hdr => DXGI_FORMAT_R10G10B10A2_UNORM,
+            Some(_) => DXGI_FORMAT_R8G8B8A8_UNORM,
+            None => {
+                let Some(format) = swap_format(desc.Format) else {
+                    tracing::warn!(format = desc.Format.0, "cannot present this format");
+                    return None;
+                };
+                format
+            }
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -11746,8 +11762,8 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    drop(presentation);
+                    return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                 }
             }
         }
@@ -11769,6 +11785,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    colour_space(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
@@ -11789,8 +11806,8 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    drop(presentation);
+                    return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                 }
             }
         }
@@ -11826,14 +11843,18 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
-                copy.keep(over);
+            let composed = if let Some((base_fmt, over)) = planes {
+                if let Some((over, ..)) = over {
+                    copy.keep(over);
+                }
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state, _)) = over
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
@@ -11843,18 +11864,20 @@ impl Host {
                         self,
                         compose_slot,
                         list,
-                        [(texture, base_fmt), (over, over_fmt)],
+                        ((texture, base_fmt), over.map(|(over, _, over_fmt)| (over, over_fmt))),
                         &back,
                         (width, height),
                     ) {
                         copy.close();
                         drop(back);
-                        drop(presenter);
+                        drop(presentation);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, video);
+                        return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
+                    if let Some((_, _, over_fmt)) = over
+                        && !ONCE.swap(true, Ordering::Relaxed)
+                    {
                         tracing::info!(
                             frame,
                             width,
@@ -11868,7 +11891,9 @@ impl Host {
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state, _)) = over
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
                     }
                     post.push(transition(
@@ -12097,6 +12122,7 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            colour_space(&swap_chain, format);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

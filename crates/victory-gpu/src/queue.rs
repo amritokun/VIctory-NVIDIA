@@ -971,6 +971,24 @@ extern "system" fn present(
     if !behind::on() {
         release_held(forces());
     }
+    #[cfg(windows)]
+    if crate::hdr::on() {
+        for (i, space) in crate::hdr::PLANE_SPACES
+            .iter()
+            .enumerate()
+            .take(planes as usize)
+        {
+            let at = plane_parameters
+                .cast::<RetailPlane>()
+                .wrapping_add(i)
+                .cast::<u8>()
+                .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+            let mut bytes = [0; 4];
+            if crate::host::read_into(at, &mut bytes) {
+                space.store(u32::from_ne_bytes(bytes), Ordering::Relaxed);
+            }
+        }
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
