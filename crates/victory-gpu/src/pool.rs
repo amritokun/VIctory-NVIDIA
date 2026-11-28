@@ -61,7 +61,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
-    if stats_on() {
+    // The census every five seconds (the 4 KiB question of `stats_on` only
+    // with it): what holds the card's memory, in every run.
+    {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
             stats();
@@ -133,20 +135,46 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch; and
+/// their bytes in all.
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, _, _) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        self.take_in(start, len, align)
+    }
+
+    /// The free range that holds `len` bytes at a multiple of `align` with
+    /// the least left over (its start, and the bytes left over).
+    fn best(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        self.0
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                // Lazily: for a range too small the difference would wrap.
+                (at + len <= start + size).then(|| (start, start + size - (at + len)))
+            })
+            .min_by_key(|&(_, left)| left)
+    }
+
+    /// `len` bytes at a multiple of `align` from the free range that starts
+    /// at `start`.
+    fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
+        let size = *self.0.get(&start)?;
+        let at = start.next_multiple_of(align);
+        if at + len > start + size {
+            return None;
+        }
+        self.1 -= len;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -158,6 +186,7 @@ impl Ranges {
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -235,13 +264,31 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if first_fit() {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+        } else {
+            // The fullest block it fits in, in the range it fits best
+            // ([`first_fit`]).
+            let best = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, block)| {
+                    let block = block.as_ref().filter(|b| ripe.is(b))?;
+                    let (start, left) = block.free.best(len, align)?;
+                    Some(((block.free.1, left), i, start))
+                })
+                .min_by_key(|&(key, ..)| key);
+            if let Some((_, i, start)) = best {
+                found = self.blocks[i].as_mut().and_then(|b| b.free.take_in(start, len, align)).map(|at| (i, at));
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -369,6 +416,52 @@ impl<B: Clone> Pool<B> {
     }
 }
 
+/// `VICTORY_POOL_FIT=first`: a texture takes the first range it fits in, in
+/// the first block (as before). Otherwise the fullest block it fits in, in
+/// the range that leaves the least over: blocks fill up or empty out, and an
+/// empty one goes back to the system, where first fit left holes everywhere
+/// (1.6 to 1.9 GB free inside the blocks of an RTX 5060 Laptop for a whole
+/// session, log of 2026-11-28 10:58, with the card over its budget).
+fn first_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POOL_FIT").is_ok_and(|v| v.trim() == "first"))
+}
+
+/// The key of the object a pooled texture holds ([`give_back_with`]).
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// The block a texture of the pool lies in; `None`: not one of the pool's.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut object: *mut c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    // SAFETY: the data under that key is a pointer to a `Reclaim` of ours,
+    // which the call hands out with a reference taken.
+    unsafe {
+        texture.GetPrivateData(&RECLAIM_KEY, &mut size, Some((&raw mut object).cast())).ok()?;
+        if object.is_null() || size as usize != std::mem::size_of::<*mut c_void>() {
+            return None;
+        }
+        let block = (*object.cast::<Reclaim>()).piece.block;
+        release(object);
+        Some(block)
+    }
+}
+
+/// The bytes textures hold in each block of textures now, by block (0 for a
+/// block let go): what eviction under pressure takes from first, the least
+/// held first, so that blocks empty out and go back to the system
+/// (`crate::resource::let_go_idle`). Pieces that rest count as free.
+pub(crate) fn block_held() -> Vec<u64> {
+    let pool = lock(&TEXTURES);
+    let mut held: Vec<u64> = pool.blocks.iter().map(|b| b.as_ref().map_or(0, |b| BLOCK - b.free.1)).collect();
+    for (_, piece) in &pool.resting {
+        if let Some(h) = held.get_mut(piece.block) {
+            *h = h.saturating_sub(piece.len);
+        }
+    }
+    held
+}
+
 /// A pool's blocks at one moment: how many there are and how many of them
 /// are empty; the bytes free in them now, in how many ranges, the largest of
 /// those, and the bytes in ranges of 1 MiB and more; the bytes of pieces
@@ -474,6 +567,18 @@ fn stats() {
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
+    let evicted = crate::resource::eviction_counts();
+    tracing::info!(
+        "evictions since the start: {} idle host copies of textures let go ({} MB), {} made again ({} MB); {} let go though table \
+         slots showed them ({} MB), {} of those back within two seconds",
+        evicted[0],
+        evicted[1] >> 20,
+        evicted[2],
+        evicted[3] >> 20,
+        evicted[4],
+        evicted[5] >> 20,
+        evicted[6],
+    );
     tracing::info!(
         "texture blocks (VICTORY_POOL_STATS=1): {} of them ({} MB), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
          {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
@@ -768,7 +873,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+    const KEY: GUID = RECLAIM_KEY;
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -885,6 +990,36 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_best_range_leaves_least_over_and_the_total_follows() {
+        let mut r = Ranges::new(1024);
+        // holes of 300 at 0, 100 at 400, 200 at 600 (the rest taken)
+        assert_eq!(r.take(1024, 1), Some(0));
+        assert_eq!(r.1, 0);
+        r.give(0, 300);
+        r.give(400, 100);
+        r.give(600, 200);
+        assert_eq!(r.1, 600);
+        // 90 bytes: the 100 at 400 fits best; first fit would cut the 300
+        assert_eq!(r.best(90, 1), Some((400, 10)));
+        assert_eq!(r.take_in(400, 90, 1), Some(400));
+        assert_eq!(r.1, 510);
+        // 150 bytes: the 200 at 600, not the 300 at 0
+        assert_eq!(r.best(150, 1), Some((600, 50)));
+        // alignment counts: 64-aligned in the hole at 600 starts at 640
+        assert_eq!(r.take_in(600, 150, 64), Some(640));
+        assert_eq!(r.1, 360);
+        assert_eq!(r.best(1000, 1), None);
+        assert_eq!(r.take_in(123, 1, 1), None);
+        r.give(400, 90);
+        r.give(640, 150);
+        r.give(300, 100);
+        r.give(500, 100);
+        r.give(800, 224);
+        assert!(r.whole(1024));
+        assert_eq!(r.1, 1024);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {

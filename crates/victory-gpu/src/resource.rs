@@ -1460,6 +1460,24 @@ pub(crate) fn want_level(this: This, first: u32) {
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// For the census line (`crate::pool`): idle host copies let go and their
+/// bytes, made again and their bytes ([`KINDS`]); copies let go though table
+/// slots showed them, their bytes, and those back within two seconds
+/// ([`SLOT_EVICT`]).
+#[cfg(windows)]
+pub(crate) fn eviction_counts() -> [u64; 7] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        KINDS[2].load(Relaxed),
+        KINDS[3].load(Relaxed),
+        KINDS[4].load(Relaxed),
+        KINDS[5].load(Relaxed),
+        SLOT_EVICT[0].load(Relaxed),
+        SLOT_EVICT[1].load(Relaxed),
+        SLOT_EVICT[4].load(Relaxed),
+    ]
+}
+
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
 #[cfg(windows)]
@@ -2341,15 +2359,37 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    // With a limit: first the copies of their own (letting one go gives its
+    // memory back at once), then those in the blocks textures hold least of
+    // (`VICTORY_EVICT_ORDER=age`: the longest idle first, as before). A piece
+    // let go in a block others still hold gives the system nothing back, only
+    // a hole: with the longest idle first the card stood over its budget for
+    // a whole session with 1.6 to 1.9 GB free inside the blocks (RTX 5060
+    // Laptop, log of 2026-11-28 10:58). Blocks emptied go back
+    // (`crate::pool::room`). Within one of those, the longest idle first.
+    let mut by_age: Vec<(u64, u64, usize)> = Vec::new();
     if most != u64::MAX {
+        static BY_AGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let by_block = !*BY_AGE.get_or_init(|| std::env::var("VICTORY_EVICT_ORDER").is_ok_and(|v| v.trim() == "age"));
+        let held = if by_block { crate::pool::block_held() } else { Vec::new() };
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                let order = if by_block {
+                    let block = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(host, _)| crate::pool::block_of(&host.texture));
+                    match block {
+                        // Of its own: first.
+                        Some(None) => 0,
+                        // In a block: by the bytes that block holds, in MiB.
+                        Some(Some(block)) => 1 + (held.get(block).copied().unwrap_or(0) >> 20),
+                        None => u64::MAX,
+                    }
+                } else {
+                    0
+                };
+                by_age.push((order, used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
@@ -2371,7 +2411,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(.., at)| at)) {
         if bytes >= most {
             break;
         }
