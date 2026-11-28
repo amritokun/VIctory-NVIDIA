@@ -1072,3 +1072,41 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// An EXEC skip is taken by the console wave. A nonempty mask must reach
+/// its body, which restores EXEC before writing to all 64 lanes.
+fn restore_saved_exec_shader() -> HostShader {
+    let mut c = Code::default();
+    c.a.vop1("v_mov_b32", 2, int(100));
+    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.branch("s_cbranch_execz", "skip");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
+    c.a.vop1("v_mov_b32", 2, int(200));
+    c.label("skip");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
+    c.vop2("v_lshlrev_b32", 5, int(2), 0);
+    c.store(2, 5, 0);
+
+    let program = native(&c.words(), 64, 0);
+    assert!(super::widens_exec(&program));
+    let container = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    super::folded(&container, &program, false).expect("production folded lowering")
+}
+
+#[test]
+fn restore_saved_exec_lowers_with_wave_wide_control() {
+    let mut shader = restore_saved_exec_shader();
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut shader.dxil).expect("valid folded DXIL");
+    }
+}
+
+#[test]
+fn restore_saved_exec_reactivates_skipped_lanes() {
+    let shader = restore_saved_exec_shader();
+    for (active, expected) in [(0, 100), (1, 200), (33, 200), (64, 200)] {
+        let Some(out) = run(&shader, &[active], 64) else { return };
+        assert_eq!(out, vec![expected; 64], "guest EXEC had {active} active lanes");
+    }
+}
