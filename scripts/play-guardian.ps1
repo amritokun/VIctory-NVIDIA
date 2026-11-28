@@ -1,0 +1,54 @@
+# Guardian's launcher: `victory.exe play` with the lighting settings Guardian adds.
+#
+#   scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+#       Series S profile, DLSS Quality, no frame rate cap
+#   ... -Preload            make every shader and the pipelines of earlier runs first (a while)
+#   ... -SeriesX            the Series X profile (2560x1440) in place of Series S
+#   ... -Dlss performance   off, dlaa, quality, balanced or performance
+#   ... -Fps 30             a frame rate cap (30 is the title's own; 1000: none)
+#   ... -Set 'VICTORY_AMBIENT_FLOOR=0'    add or override a switch
+#   ... -Set 'VICTORY_X=1','VICTORY_Y=2'  more than one
+#
+# The first start builds the layer if `target\release\victory.exe` is not there
+# (a few minutes). Settings, saves, caches and logs go where upstream's do:
+# `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [switch]$SeriesX,
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateRange(1, 1000)][int]$Fps = 1000,
+    [switch]$Preload,
+    [string[]]$Set = @()
+)
+$repo = Split-Path -Parent $PSScriptRoot
+$victory = Join-Path $repo 'target\release\victory.exe'
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+if (-not (Test-Path -LiteralPath $victory)) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."
+        return
+    }
+    Push-Location $repo
+    try { cargo build --release --locked -p victory } finally { Pop-Location }
+    if (-not (Test-Path -LiteralPath $victory)) { Write-Host "The build did not make $victory."; return }
+}
+$arguments = @('play', $Exe, '--dlss', $Dlss, '--fps', "$Fps")
+if (-not $SeriesX) { $arguments += '--series-s' }
+if ($Preload) { $arguments += '--preload' }
+# Guardian's lighting settings (a name given in -Set wins; README, "What Guardian adds"):
+# - VICTORY_AMBIENT=0.4: the share of the stand-in for ray-traced light. At upstream's 0.8 the
+#   picture went white while driving and rooms had white frost on floors on an RTX 4070.
+# - VICTORY_AMBIENT_FLOOR=0.02: a least level of light at night. '0' turns it off.
+# - VICTORY_AMBIENT_REFLECT=1 with VICTORY_AMBIENT_REFLECT_IN: the reflections held to the
+#   light around them after their two temporal resolves. '0' for the first turns it off.
+$defaults = @(
+    'VICTORY_AMBIENT=0.4', 'VICTORY_AMBIENT_FLOOR=0.02', 'VICTORY_AMBIENT_REFLECT=1',
+    'VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha'
+)
+# (`powershell -File` hands 'A=1','B=2' over as one text: taken apart again here, at the
+# commas a setting's name follows.)
+$Set = @($Set | ForEach-Object { $_ -split ',(?=VICTORY_[A-Z0-9_]+=)' } | Where-Object { $_ })
+$given = $Set | ForEach-Object { ($_ -split '=', 2)[0] }
+foreach ($s in $defaults) { if (($s -split '=', 2)[0] -notin $given) { $arguments += @('--set', $s) } }
+foreach ($s in $Set) { $arguments += @('--set', $s) }
+& $victory @arguments

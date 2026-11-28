@@ -1,3 +1,131 @@
+# Guardian
+
+Guardian is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+by trustno1-coder, which is itself a fork of
+[VIctory](https://github.com/Marvisak/VIctory): a compatibility layer that runs
+an Xbox Series title natively on Windows from files **you** supply.
+
+Guardian's work is on the branch `Guardian`: upstream's release v2026.11.28.03
+plus the three fixes below. Everything else is upstream's, and so is the rest
+of this page from [VIctory on NVIDIA](#victory-on-nvidia) down.
+
+> **This repository contains no game files, code or assets.** You need your
+> own legally obtained copy of the title. It is not affiliated with or endorsed
+> by the title's developer or publisher, nor by NVIDIA.
+
+## What Guardian adds
+
+| Fix | What you see without it | Switch | Tested in game |
+| --- | --- | --- | --- |
+| **Head fix**: the head's blend-shape pipeline is made ready before its first dispatch (from [Vice-Tay](https://github.com/TaynanGT/Vice-Tay), change 372) | The main character's head stays without its skin for the whole run. The game bakes that map once, and the bake was dropped when its pipeline was still compiling | On by default. `VICTORY_HEAD_MAP_WAIT=0` turns it off | Yes, on an RTX 4070 |
+| **Night floor**: a least level under the estimate of the diffuse light | Night interiors and unlit ground come out nearly black. Ray tracing is off, and its stand-in estimates light from what is on screen; at night hardly anything on screen is lit | `VICTORY_AMBIENT_FLOOR=<level>`. Off unless set. The launcher sets 0.02 | Not yet on this base. It worked in Guardian's earlier build on another base |
+| **Reflection hold**: the reflections are held to the light around them, right after their two temporal resolves | White frost on interior floors and furniture, glowing table tops, white specks in the air of rooms | `VICTORY_AMBIENT_REFLECT=1` with `VICTORY_AMBIENT_REFLECT_IN=<names>`. Off unless both are set. The launcher sets both | Not yet on this base. It worked in Guardian's earlier build on another base |
+
+## How to launch Guardian
+
+### What you need
+
+- Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an SSD and an
+  NVIDIA GeForce RTX card with a recent driver.
+- [Rust](https://rustup.rs) and the
+  [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+  with "Desktop development with C++".
+- **Your own dump** of the title's Xbox Series build v1.0.2.1: the folder with
+  `game_scarlett_master.exe`. Keep it outside this folder.
+
+There is no Guardian download. The `victory.exe` of upstream's releases does
+not have these fixes, so Guardian is built from this source.
+
+### The first start
+
+In PowerShell:
+
+```powershell
+git clone -b Guardian https://github.com/Zulenka/Guardian
+cd Guardian
+.\Get-NVIDIA-DLSS.cmd
+powershell -ExecutionPolicy Bypass -File scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Preload
+```
+
+1. `git clone -b Guardian` gets the branch with the fixes.
+2. `Get-NVIDIA-DLSS.cmd` downloads NVIDIA's DLSS files from NVIDIA's own
+   GitHub, once (about 70 MB). They are NVIDIA's and not part of this
+   repository. Without them the game runs with its own upscaling.
+3. In the last line, put the path to **your** `game_scarlett_master.exe`.
+   The script builds the layer first if it is not built yet, which takes a
+   few minutes.
+4. `-Preload` makes every shader before the game starts. That takes a while,
+   possibly a long time, and saves the stutter of making them while you play.
+
+### Every start after that
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+```
+
+Add `-Preload` again after a graphics driver update, or after an update of
+Guardian that changes how shaders are translated.
+
+### The launcher's options
+
+| Option | What |
+| --- | --- |
+| *(none)* | Series S profile (1280x720 inside), DLSS Quality, no frame rate cap |
+| `-SeriesX` | the Series X profile (2560x1440): sharper, slower |
+| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
+| `-Fps 30` | a frame rate cap (30 is the title's own) |
+| `-Preload` | make every shader before the game starts |
+| `-Set 'VICTORY_X=1'` | add or override any switch; `-Set 'VICTORY_X=1','VICTORY_Y=2'` for more than one |
+
+### What the launcher sets
+
+These four settings are the difference between `scripts\play-guardian.ps1` and
+a plain `victory.exe play`. A name given with `-Set` wins over them.
+
+| Setting | What it does |
+| --- | --- |
+| `VICTORY_AMBIENT=0.4` | The share of the stand-in for ray-traced light. Upstream's value is 0.8; on an RTX 4070 that turned the picture white while driving |
+| `VICTORY_AMBIENT_FLOOR=0.02` | The night floor. `0` turns it off |
+| `VICTORY_AMBIENT_REFLECT=1` | The reflection hold. `0` turns it off |
+| `VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` | The two resolves the hold runs after |
+
+### Without the launcher
+
+The same start, by hand, once `target\release\victory.exe` is built
+(`cargo build --release --locked -p victory`):
+
+```powershell
+target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss quality --set VICTORY_AMBIENT=0.4 --set VICTORY_AMBIENT_FLOOR=0.02 --set VICTORY_AMBIENT_REFLECT=1 --set VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha
+```
+
+### In the game, and where things are
+
+- **F1** brings up upstream's settings menu, **F3** its stats panel.
+- Logs: `%LOCALAPPDATA%\victory\logs`, the newest
+  `victory-nvidia-play-<date>-<time>-<number>.log`.
+- Saves: `%LOCALAPPDATA%\victory\data`.
+- To keep all of it somewhere else, set `VICTORY_HOME` to that folder before
+  starting.
+
+### Checking that the reflection hold runs
+
+The play log says `the reflection hold is enabled` when the two settings are
+taken, and counts the holds. A warning that starts with
+`no hold of the reflections` means it found nothing to hold and did nothing;
+the picture is then as it is without the hold.
+
+### Updating
+
+```powershell
+git pull
+cargo build --release --locked -p victory
+```
+
+The launcher builds only when `target\release\victory.exe` is missing, so
+build by hand after a pull.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
