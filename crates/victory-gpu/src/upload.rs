@@ -24,6 +24,32 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// A cheap necessary condition for a contiguous allocation. Full arenas
+    /// and arenas with too few free blocks never need a bitmap walk.
+    free: usize,
+}
+
+impl Arena {
+    fn new(at: usize, blocks: usize) -> Self {
+        Self { at, taken: vec![false; blocks], free: blocks }
+    }
+
+    fn take(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.free {
+            return None;
+        }
+        let first = gap(&self.taken, n)?;
+        self.taken[first..first + n].fill(true);
+        self.free -= n;
+        Some(first)
+    }
+
+    fn give(&mut self, first: usize, n: usize) {
+        let blocks = &mut self.taken[first..first + n];
+        debug_assert!(blocks.iter().all(|&taken| taken));
+        blocks.fill(false);
+        self.free += n;
+    }
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -44,6 +70,9 @@ fn low() -> bool {
 
 /// The first place of `n` free blocks side by side.
 fn gap(taken: &[bool], n: usize) -> Option<usize> {
+    if n == 0 || n > taken.len() {
+        return None;
+    }
     let mut free = 0;
     for (i, &t) in taken.iter().enumerate() {
         free = if t { 0 } else { free + 1 };
@@ -236,7 +265,7 @@ impl Upload {
         }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
+        let found = arenas.iter_mut().enumerate().find_map(|(a, arena)| Some((a, arena.take(n)?)));
         let (a, first) = match found {
             Some(place) => place,
             None => {
@@ -250,13 +279,13 @@ impl Upload {
                 };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
-                (arenas.len() - 1, 0)
+                let mut arena = Arena::new(at, blocks);
+                let first = arena.take(n).expect("fresh arena fits request");
+                arenas.push(arena);
+                (arenas.len() - 1, first)
             }
         };
-        let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
-        let at = arena.at + first * BLOCK;
+        let at = arenas[a].at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
         Some(Upload(Kind::Low(at, len)))
@@ -276,7 +305,7 @@ impl Drop for Upload {
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            arena.give(first, len.max(1).div_ceil(BLOCK));
         }
     }
 }
@@ -334,6 +363,48 @@ mod tests {
             assert_eq!(*(a as *const u8), 0);
             (b as *mut u8).add(BLOCK - 1).write(7);
         }
+    }
+
+    #[test]
+    fn arena_free_count_preserves_first_fit_for_every_small_bitmap() {
+        for mask in 0u16..256 {
+            let bitmap: Vec<bool> = (0..8).map(|bit| mask & (1 << bit) != 0).collect();
+            let free = bitmap.iter().filter(|&&taken| !taken).count();
+            for n in 0..=9 {
+                let mut arena = Arena { at: 0, taken: bitmap.clone(), free };
+                let expected = if n == 0 || n > bitmap.len() {
+                    None
+                } else {
+                    bitmap.windows(n).position(|w| w.iter().all(|&taken| !taken))
+                };
+                assert_eq!(arena.take(n), expected, "mask={mask}, n={n}");
+                if let Some(first) = expected {
+                    assert_eq!(arena.free, free - n);
+                    assert!(arena.taken[first..first + n].iter().all(|&taken| taken));
+                    arena.give(first, n);
+                }
+                assert_eq!(arena.free, free);
+                assert_eq!(arena.taken, bitmap);
+            }
+        }
+    }
+
+    #[test]
+    fn full_arenas_are_skipped_and_released_space_is_reused() {
+        let mut arenas: Vec<_> = (0..400).map(|i| {
+            let mut arena = Arena::new(i * ARENA, ARENA / BLOCK);
+            assert_eq!(arena.take(ARENA / BLOCK), Some(0));
+            arena
+        }).collect();
+        arenas.push(Arena::new(400 * ARENA, ARENA / BLOCK));
+        let first = arenas.iter_mut().enumerate()
+            .find_map(|(i, arena)| arena.take(2).map(|start| (i, start)));
+        assert_eq!(first, Some((400, 0)));
+        arenas[17].give(9, 2);
+        let first = arenas.iter_mut().enumerate()
+            .find_map(|(i, arena)| arena.take(2).map(|start| (i, start)));
+        assert_eq!(first, Some((17, 9)));
+        assert_eq!(arenas[17].free, 0);
     }
 
     #[test]
