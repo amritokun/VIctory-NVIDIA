@@ -14,10 +14,10 @@
 //! per level, counted in bytes), with at most the staging buffer's worth of
 //! compressed source in flight. Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination (an address, or physical pages). Completion is what stays
-//! in order: a status entry is written once every request enqueued before
-//! it on its queue has finished, with the first failure (in queue order)
-//! since the previous status entry, or success.
+//! destination (an address, or physical pages). Completion entries stay
+//! in queue order: a status or event is signaled after all earlier reads
+//! finish. A status reports the first failure since the previous status,
+//! or success. An event leaves those failures available to the next status.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -42,6 +42,25 @@ const FACTORY: Guid = Guid::new(
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
+const IUNKNOWN_IID: Guid = Guid::new(
+    0x0000_0000,
+    0x0000,
+    0x0000,
+    [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+const QUEUE_IID: Guid = Guid::new(
+    0xa3f6_649a,
+    0x8c2c,
+    0x4b3a,
+    [0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc],
+);
+const QUEUE1_IID: Guid = Guid::new(
+    0x3c02_cb0c,
+    0xc050,
+    0x4195,
+    [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5],
+);
+const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
@@ -198,17 +217,31 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's output slot. Failed creation leaves it empty.
+    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    // SAFETY: the title passes the requested IID (null tolerated).
+    if let Some(&iid) = unsafe { iid.as_ref() }
+        && iid != QUEUE_IID
+        && iid != QUEUE1_IID
+        && iid != IUNKNOWN_IID
+    {
+        tracing::warn!(iid = %iid, "dstorage: unknown queue interface requested");
+        return E_NOINTERFACE;
+    }
     let name = text(desc.name);
     tracing::info!(
         source = desc.source_type,
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.unknown,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -574,10 +607,10 @@ struct Lane {
     clock: u64,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
-    /// Submitted, by sequence number: reads not started, status entries
+    /// Submitted, by sequence number: reads not started, completions
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Read)>,
-    statuses: VecDeque<(u64, Status)>,
+    completions: VecDeque<(u64, Completion)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -954,7 +987,8 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => lane.completions.push_back((seq, Completion::Status(status))),
+                Command::Event(handle) => lane.completions.push_back((seq, Completion::Event(handle))),
             }
         }
         lane.flush();
@@ -969,7 +1003,7 @@ impl Lane {
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
-            statuses: VecDeque::new(),
+            completions: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
@@ -978,34 +1012,49 @@ impl Lane {
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.completions.len() + self.running.len()
     }
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
+        while let Some(&(seq, _)) = self.completions.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, completion)) = self.completions.pop_front() else {
                 return;
             };
-            // The common success case leaves the map untouched. Only
-            // consume failures belonging to this status interval.
-            let mut first = None;
-            while self.failures.first_key_value().is_some_and(|(&at, _)| at < seq) {
-                let (_, result) = self.failures.pop_first().expect("first failure exists");
-                first.get_or_insert(result);
+            match completion {
+                Completion::Status(status) => {
+                    // The common success case leaves the map untouched. Only
+                    // consume failures belonging to this status interval.
+                    let mut first = None;
+                    while self.failures.first_key_value().is_some_and(|(&at, _)| at < seq) {
+                        let (_, result) = self.failures.pop_first().expect("first failure exists");
+                        first.get_or_insert(result);
+                    }
+                    if stream_log::on() {
+                        let at = stream_log::now();
+                        stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                        status.written().store(at, Ordering::Relaxed);
+                    }
+                    status
+                        .entry()
+                        .store(first.unwrap_or(S_OK), Ordering::Release);
+                }
+                Completion::Event(handle) => {
+                    // SAFETY: the caller keeps the Win32 event alive until it
+                    // is signaled, as for other borrowed queue destinations.
+                    let signalled = unsafe {
+                        windows_sys::Win32::System::Threading::SetEvent(handle as windows_sys::Win32::Foundation::HANDLE)
+                    };
+                    if signalled == 0 {
+                        let error = std::io::Error::last_os_error();
+                        tracing::warn!(%error, "dstorage: queue completion event could not be signaled");
+                    }
+                }
             }
-            if stream_log::on() {
-                let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
-                status.written().store(at, Ordering::Relaxed);
-            }
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
         }
     }
 }
@@ -1035,7 +1084,7 @@ fn close_lane(id: u64) {
     lane.closed = true;
     lane.unsubmitted.clear();
     lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
+    lane.completions.clear(); // releases any status arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1084,6 +1133,12 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    Event(usize),
+}
+
+enum Completion {
+    Status(Status),
+    Event(usize),
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1167,7 +1222,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Event(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1783,21 +1838,45 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
-/// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
-    missing::<0> as *const (),
+extern "system" fn enqueue_set_event(this: QueueRef, handle: *mut c_void) {
+    if !handle.is_null() {
+        queue(this, Command::Event(handle as usize));
+    }
+}
+
+extern "system" fn queue_query(this: *mut Instance<Queue>, iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `iid` is passed by the caller (null tolerated).
+    match unsafe { iid.as_ref() } {
+        Some(&iid) if iid == IUNKNOWN_IID || iid == QUEUE_IID || iid == QUEUE1_IID => {
+            add_ref_instance(this);
+            put(out, this.cast())
+        }
+        _ => {
+            // SAFETY: checked non-null; this is the caller's output slot.
+            unsafe { out.write(std::ptr::null_mut()) };
+            E_NOINTERFACE
+        }
+    }
+}
+
+/// Slots by the 2020 order plus `IDStorageQueueX1::EnqueueSetEvent` (`0x60`).
+static QUEUE_VTABLE: Methods<13> = Methods([
+    queue_query as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),   // 0x18
+    enqueue_status as *const (),    // 0x20
+    missing::<5> as *const (),      // 0x28 (2020: fence signal)
+    submit as *const (),            // 0x30
+    missing::<7> as *const (),      // 0x38 (2020: cancel by tag)
+    close as *const (),             // 0x40
+    missing::<9> as *const (),      // 0x48 (2020: error event)
+    missing::<10> as *const (),     // 0x50 (2020: error record)
+    missing::<11> as *const (),     // 0x58 (2020: queue info)
+    enqueue_set_event as *const (), // 0x60 (IDStorageQueueX1)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2598,5 +2677,87 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn queued_event_waits_only_for_earlier_reads_and_preserves_errors() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        // SAFETY: this test owns the event and keeps it live across both flushes.
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            assert!(!event.is_null());
+            let mut lane = Lane::new(0, 16);
+            lane.running.extend([1, 4]);
+            lane.failures.insert(0, END_OF_FILE);
+            lane.completions.push_back((3, Completion::Event(event as usize)));
+
+            lane.flush();
+            let before = WaitForSingleObject(event, 0);
+            lane.running.remove(&1);
+            lane.flush();
+            let after = WaitForSingleObject(event, 0);
+            CloseHandle(event);
+
+            assert_eq!(before, WAIT_TIMEOUT);
+            assert_eq!(after, WAIT_OBJECT_0);
+            assert!(lane.completions.is_empty());
+            assert_eq!(lane.failures.get(&0), Some(&END_OF_FILE));
+            assert!(lane.running.contains(&4));
+        }
+    }
+
+    #[test]
+    fn queue_x1_query_and_enqueue_set_event_signals_after_reads() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc {
+            source_type: 1,
+            capacity: 0x80,
+            priority: 0,
+            name: c"x1".as_ptr(),
+            unknown: 1,
+        };
+        assert_eq!(create(factory(), &desc, &QUEUE1_IID, std::ptr::null_mut()), E_POINTER);
+        let mut q1 = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(create(factory(), &desc, &FACTORY, &mut q1), E_NOINTERFACE);
+        assert!(q1.is_null());
+        assert_eq!(create(factory(), &desc, &QUEUE1_IID, &mut q1), S_OK);
+        let mut queried = std::ptr::null_mut();
+        let qi: extern "system" fn(*mut c_void, *const Guid, Out) -> HRESULT = call(q1, 0x00);
+        assert_eq!(qi(q1, &QUEUE1_IID, std::ptr::null_mut()), E_POINTER);
+        assert_eq!(qi(q1, &QUEUE1_IID, &mut queried), S_OK);
+        assert_eq!(queried, q1);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(q1, 0x10);
+        assert_eq!(release(queried), 1);
+        assert_eq!(qi(q1, &FACTORY, &mut queried), E_NOINTERFACE);
+        assert!(queried.is_null());
+
+        // SAFETY: manual-reset unsignaled event owned by this test.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        let src = pattern(4096);
+        let mut dst = vec![0u8; src.len()];
+        let req = request(MEMORY_SOURCE, dst.as_mut_ptr().cast(), dst.len(), src.as_ptr().cast(), 0, src.len());
+        enqueue(q1, &req);
+        let set_event: extern "system" fn(*mut c_void, *mut c_void) = call(q1, 0x60);
+        set_event(q1, event);
+        // SAFETY: the event should still be unsignaled before Submit.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, windows_sys::Win32::Foundation::WAIT_TIMEOUT);
+        void(q1, 0x30); // submit
+
+        // SAFETY: valid event handle with 5 s timeout.
+        let wait_rc = unsafe { WaitForSingleObject(event, 5000) };
+        assert_eq!(wait_rc, 0);
+        assert_eq!(dst, src);
+        // SAFETY: valid handles.
+        unsafe { CloseHandle(event) };
+        void(q1, 0x40);
+        assert_eq!(release(q1), 0);
     }
 }
