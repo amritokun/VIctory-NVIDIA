@@ -935,7 +935,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             if let Some(reflex) = functions.reflex_set_options {
                 let options = abi::ReflexOptions {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
+                    // `VICTORY_REFLEX_BOOST=1`: low latency with boost (the card's clocks held up).
+                    mode: if crate::switch::on("VICTORY_REFLEX_BOOST") { abi::REFLEX_LOW_LATENCY_WITH_BOOST } else { abi::REFLEX_LOW_LATENCY },
                     frame_limit_us: 0,
                     use_markers_to_optimize: false,
                     virtual_key: 0,
@@ -943,7 +944,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 };
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
+                tracing::info!(code, result = abi::result_name(code), mode = options.mode, "Streamline: Reflex low latency on (needed by frame generation; mode 2: with boost)");
             }
             queue = proxied_queue(sl, device);
         }
