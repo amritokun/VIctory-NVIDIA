@@ -2473,6 +2473,21 @@ struct CardWork {
     runs_va: u64,
     /// The bytes of `runs` plans in the air hold.
     runs_at: u64,
+    /// A list's copies as descriptor tables (`card_table_batch`): the
+    /// table pass, a shader-visible heap of `now` (SRV) and `hashes` (UAV)
+    /// entries, its handles and the bytes of a descriptor.
+    table_root: ID3D12RootSignature,
+    table_pso: ID3D12PipelineState,
+    table_heap: ID3D12DescriptorHeap,
+    table_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    table_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    table_step: u32,
+    /// The descriptors plans in the air hold.
+    table_at: u32,
+    /// A dummy buffer whose raw views fill the tables' spare entries, and
+    /// the first of the `CARD_TABLE_VIEWS` SRV and UAV copies of its view
+    /// (past the plans' descriptors).
+    table_dummy: (ID3D12Resource, u32, u32),
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -2499,6 +2514,24 @@ impl CardWork {
         self.runs_at += bytes;
         Some((at, va))
     }
+
+    /// The descriptors of `n` copies for a plan: the entry of the first in
+    /// the `now` (SRV) table and in the `hashes` (UAV) table, each
+    /// `CARD_TABLE_VIEWS` long (the root signature declares that many, and
+    /// the spare ones must be valid views too: [`Host::card_fill`]). `None`
+    /// if they do not fit.
+    fn table_room(&mut self, n: u32) -> Option<(u32, u32)> {
+        if n > CARD_TABLE_VIEWS {
+            return None;
+        }
+        let srv = self.table_at;
+        let uav = srv + CARD_TABLE_VIEWS;
+        if uav + CARD_TABLE_VIEWS > CARD_TABLE_DESCRIPTORS {
+            return None;
+        }
+        self.table_at = uav + CARD_TABLE_VIEWS;
+        Some((srv, uav))
+    }
 }
 
 
@@ -2508,6 +2541,22 @@ impl CardWork {
 pub(crate) fn card_compare_pipeline(
     device: &ID3D12Device,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    card_pipeline(device, CARD_COMPARE, false)
+}
+
+/// As [`card_compare_pipeline`], for [`CARD_COMPARE_TABLE`]: a list's copies
+/// through the `now`/`hashes` descriptor tables.
+pub(crate) fn card_compare_table_pipeline(
+    device: &ID3D12Device,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    card_pipeline(device, CARD_COMPARE_TABLE, true)
+}
+
+fn card_pipeline(
+    device: &ID3D12Device,
+    source: &str,
+    table: bool,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
@@ -2515,9 +2564,9 @@ pub(crate) fn card_compare_pipeline(
     // is ours.
     unsafe {
         D3DCompile(
-            CARD_COMPARE.as_ptr().cast(),
-            CARD_COMPARE.len(),
-            windows::core::s!("card compare"),
+            source.as_ptr().cast(),
+            source.len(),
+            if table { windows::core::s!("card compare a list") } else { windows::core::s!("card compare") },
             None,
             None,
             windows::core::s!("main"),
@@ -2558,13 +2607,12 @@ pub(crate) fn card_compare_pipeline(
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 ///
-/// A pass takes the time of one piece however few its pieces are, and a
-/// frame had ~550 passes of a piece or a few each: one per run of pieces.
-/// Told `compare == 3` the pass takes its runs from `runs` instead, and a
-/// group is a piece of one of them: a copy's runs go in one dispatch, with
-/// the same pieces hashed and the same dwords of `differs` written
-/// ([`card_batch`]), so ~550 passes become one a copy
-/// (`VICTORY_CARD_PASS_BATCH`).
+/// A frame had ~550 passes of a piece or a few each: one per run of pieces
+/// (their number is not what the frame pays — [`card_pass_batch`]). Told
+/// `compare == 3` the pass takes its runs from `runs` instead, and a group
+/// is a piece of one of them: a copy's runs go in one dispatch, with the
+/// same pieces hashed and the same dwords of `differs` written
+/// ([`card_batch`]).
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), SRV(t1)"
 cbuffer Span : register(b0) {
@@ -2675,6 +2723,127 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+/// [`CARD_COMPARE`] for a whole list of copies at once
+/// ([`card_table_batch`]): each copy's buffer is an entry of the `now` table
+/// and its `before` hashes an entry of the `hashes` table, and a run's
+/// record names its copy's, so one dispatch compares every copy a
+/// submission declares, and every copy whose bytes were sent up. Same
+/// hashing and same dwords of `differs`; a record is 64 bytes.
+pub(crate) const CARD_COMPARE_TABLE: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0, numDescriptors=64)), DescriptorTable(UAV(u0, numDescriptors=64)), UAV(u64), SRV(t64)"
+cbuffer Span : register(b0) {
+    uint first;    // the dispatch's first run's record
+    uint unused0;
+    uint unused1;
+    uint pieces;   // the run records
+    uint out_at;   // the ordinal of the dispatch's first piece among the runs' pieces
+    uint compare;  // 3
+};
+// (As long as `CARD_TABLE_VIEWS`: the compiler wants a bound, and the root
+// signature declares the same one, whose spare entries must be valid views
+// too.)
+ByteAddressBuffer now[64] : register(t0);
+RWByteAddressBuffer hashes[64] : register(u0);
+RWByteAddressBuffer differs : register(u64);
+// 64 bytes per run: the first piece's ordinal among the runs' pieces (the
+// search key), its first piece, its pieces, its first dword in `differs`
+// in bytes, its mode, its copy's entry in the `now` and `hashes` tables,
+// the copy's skew, its buffer's size in bytes; the rest zero.
+ByteAddressBuffer runs : register(t64);
+#define NOW now[NonUniformResourceIndex(more.y)]
+#define HASHES hashes[NonUniformResourceIndex(more.z)]
+groupshared uint4 parts[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    // The run this group's piece is of: the last record whose ordinal is
+    // not above the piece's (a binary search, the same in every thread).
+    uint piece;
+    uint at;
+    uint mode;
+    uint skew;
+    uint size;
+    uint4 more;
+    {
+        uint g = out_at + id.x;
+        uint lower = first;
+        uint upper = first + pieces;
+        [loop]
+        while (lower < upper) {
+            uint mid = (lower + upper) >> 1u;
+            if (runs.Load(mid * 64u) <= g) { lower = mid + 1u; } else { upper = mid; }
+        }
+        uint rec = (lower - 1u) * 64u;
+        uint4 head = runs.Load4(rec);
+        more = runs.Load4(rec + 16u);
+        size = runs.Load(rec + 32u);
+        piece = head.y + (g - head.x);
+        at = head.w + (g - head.x) * 4u;
+        mode = more.x;
+        skew = more.w;
+    }
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint byte = lo + thread * 16u;
+    // Eight loads at once: one after the other, each waits for memory.
+    [loop]
+    for (; byte + 7168u < hi; byte += 8192u) {
+        uint4 v0 = NOW.Load4(byte + 0u);
+        uint4 v1 = NOW.Load4(byte + 1024u);
+        uint4 v2 = NOW.Load4(byte + 2048u);
+        uint4 v3 = NOW.Load4(byte + 3072u);
+        uint4 v4 = NOW.Load4(byte + 4096u);
+        uint4 v5 = NOW.Load4(byte + 5120u);
+        uint4 v6 = NOW.Load4(byte + 6144u);
+        uint4 v7 = NOW.Load4(byte + 7168u);
+        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    [loop]
+    for (; byte < hi; byte += 1024u) {
+        h = (h ^ NOW.Load4(byte)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+    [loop]
+    for (uint i = 1u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    if (mode != 0u) {
+        // The flag, and above it 31 bits of the hash (`torn`).
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        differs.Store(at, (folded << 1u) | (any(h != HASHES.Load4(piece * 16u)) ? 1u : 0u));
+        // With the copy-back on its own thread: the next compare of the
+        // piece finds what is written from here on.
+        if (mode == 2u) HASHES.Store4(piece * 16u, h);
+    } else {
+        HASHES.Store4(piece * 16u, h);
+    }
+}
+"#;
+
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
@@ -2711,80 +2880,212 @@ pub(crate) type CardRun = (crate::shadow::CardSpan, u32, u32);
 /// The bytes of one run's record in the run list of [`card_batch`].
 const CARD_RUN_BYTES: u64 = 32;
 
-/// Whether a copy's runs are hashed and compared in one dispatch each, from
-/// a run list on the card, instead of one dispatch per run
-/// (`VICTORY_CARD_PASS_BATCH`; on, `=0` restores a dispatch per run).
+/// How the passes over copies in the card's memory are dispatched
+/// (`VICTORY_CARD_PASS_BATCH`): 2, the default, has a list's copies bound as
+/// descriptor tables and dispatches the whole list once (a run list of 64
+/// bytes a run, `card_table_batch`); 1 puts a copy's runs in one dispatch
+/// (`card_batch`); 0 restores a dispatch per run (`card_pass`).
 ///
-/// A pass takes the time of one piece however few its pieces are. Replayed,
-/// the capture's frame has 549 of them: 397 compares and 152 hash passes
-/// after sends. One dispatch a copy takes the hash passes to 104 (a copy's
-/// rehash runs do repeat), while the compares are already one a copy (397
-/// to 394): a frame's compares are ~4 copies a submission, not many runs of
-/// one, so their count needs a list's copies bound in one dispatch (a
-/// descriptor table), not a run list. Either way the pieces hashed and the
-/// dwords of `differs` written are the same (`card_pass` is the old way,
-/// and `card_batch` builds `CARD_COMPARE`'s `compare == 3` records for the
-/// same spans).
-fn card_pass_batch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PASS_BATCH").is_none_or(|v| v != "0"))
+/// Replayed, 549 passes (397 compares, 152 hash passes after sends) become
+/// 56 with one a list, and the picture is byte-identical — but the frame is
+/// not faster (59.5 -> 60.0 ms and the passes 7.68 -> 7.56 ms in one
+/// `--compare`; 44.3 -> 44.1 in another). The cost is the pieces' bytes, not
+/// the dispatches: in that session `--skip-hash-passes` took the same 549
+/// pieces away and the frame fell 58.3 -> 50.6 ms, while passes of one piece
+/// alone cost 1.1 us with their buffers warm (`card_compare_costs`: 55 GB/s
+/// of a pass of one, 1,790 GB/s at 64 a pass). The small passes were
+/// already overlapping; what the frame pays is the 35 MB of ~550 copies read
+/// a piece at a time, cold. The next cut is that read, not the count.
+fn card_pass_batch() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CARD_PASS_BATCH") {
+        Ok(v) if v.trim() == "0" => 0,
+        Ok(v) if v.trim() == "1" => 1,
+        _ => 2,
+    })
 }
 
-/// The run list of a batched pass over `runs` and the dispatches that take
-/// it: a record per run — its first piece's ordinal among the runs' pieces
-/// (the search key), its first piece, its pieces, its first dword of
-/// `differs` in bytes, and its mode, the rest zero — and, for each
-/// dispatch, its first record and how many it takes, its pieces, and the
-/// ordinal of its first piece. At most 65,535 pieces to a dispatch, the
-/// most one can hold: a run of more is taken in parts, whose first record
-/// holds the ordinal its first piece searches for.
-pub(crate) fn card_run_list(runs: &[CardRun]) -> (Vec<u32>, Vec<(u32, u32, u32, u32)>) {
+/// How many descriptors the root signature's `now`/`hashes` tables declare:
+/// the most copies one list may batch (more fall back to a dispatch a copy).
+/// A plan's two tables are that long each, spare entries included.
+pub(crate) const CARD_TABLE_VIEWS: u32 = 64;
+
+/// The descriptors of the table-batched passes: a shader-visible heap, with
+/// `2 * CARD_TABLE_VIEWS` descriptors a plan (a table of `now` and a table
+/// of `hashes`, spare entries included).
+const CARD_TABLE_DESCRIPTORS: u32 = 1 << 14;
+
+/// One run of a table-batched pass (`card_table_batch`): its span, the dword
+/// of `differs` its first piece's result is at (0 for the hash passes), its
+/// mode, and its copy's entry in the `now` and `hashes` tables.
+pub(crate) type CardTableRun = (crate::shadow::CardSpan, u32, u32, u32, u32, u32);
+
+/// The bytes of one run's record in the run list of [`card_table_batch`].
+pub(crate) const CARD_TABLE_RUN_BYTES: u64 = 64;
+
+/// The dispatches of a list of runs' pieces: for each, its first run's
+/// record, how many records it takes, its pieces, and the ordinal of its
+/// first piece. At most 65,535 pieces to a dispatch, the most one can hold:
+/// a run of more is taken in parts, whose record holds the ordinal its
+/// first piece searches for.
+pub(crate) fn card_dispatches(pieces: &[u32]) -> Vec<(u32, u32, u32, u32)> {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    let mut records: Vec<u32> = Vec::with_capacity(runs.len() * 8);
-    let mut ordinal = 0u32;
-    for (span, at, mode) in runs {
-        records.extend_from_slice(&[ordinal, span.first, span.pieces, at * 4, *mode, 0, 0, 0]);
-        ordinal += span.pieces;
-    }
-    // The pieces as dispatches: `i` is the run a dispatch starts in, `skip`
-    // the pieces of it earlier dispatches took, and `before` the ordinal of
-    // its next piece.
+    // `i` is the run a dispatch starts in, `skip` the pieces of it earlier
+    // dispatches took, and `before` the ordinal of its next piece.
     let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
     let (mut i, mut skip, mut before) = (0usize, 0u32, 0u32);
-    while i < runs.len() {
-        let (mut pieces, mut j, mut taken) = (0u32, i, skip);
+    while i < pieces.len() {
+        let (mut done, mut j, mut taken) = (0u32, i, skip);
         loop {
-            let Some(run) = runs.get(j) else {
+            let Some(&run) = pieces.get(j) else {
                 break;
             };
-            let left = run.0.pieces - taken;
-            if pieces > 0 && pieces + left > MOST {
+            let left = run - taken;
+            if done > 0 && done + left > MOST {
                 break;
             }
-            let take = left.min(MOST - pieces);
-            pieces += take;
+            let take = left.min(MOST - done);
+            done += take;
             taken += take;
-            if taken == run.0.pieces {
+            if taken == run {
                 j += 1;
                 taken = 0;
             }
-            if pieces == MOST {
+            if done == MOST {
                 break;
             }
         }
         // (The dispatch's records: those wholly in it, and the one its last
         // piece lies in when it does not end at a run's end.)
         let n = (j - i).max(1) as u32;
-        out.push((i as u32, n, pieces, before));
-        before += pieces;
-        skip += pieces;
-        while i < runs.len() && skip >= runs[i].0.pieces {
-            skip -= runs[i].0.pieces;
+        out.push((i as u32, n, done, before));
+        before += done;
+        skip += done;
+        while i < pieces.len() && skip >= pieces[i] {
+            skip -= pieces[i];
             i += 1;
         }
     }
-    (records, out)
+    out
 }
+
+/// The run list of a batched pass over `runs` and the dispatches that take
+/// it: a record per run — its first piece's ordinal among the runs' pieces
+/// (the search key), its first piece, its pieces, its first dword of
+/// `differs` in bytes, and its mode, the rest zero ([`card_dispatches`]).
+pub(crate) fn card_run_list(runs: &[CardRun]) -> (Vec<u32>, Vec<(u32, u32, u32, u32)>) {
+    let mut records: Vec<u32> = Vec::with_capacity(runs.len() * 8);
+    let mut pieces: Vec<u32> = Vec::with_capacity(runs.len());
+    let mut ordinal = 0u32;
+    for (span, at, mode) in runs {
+        records.extend_from_slice(&[ordinal, span.first, span.pieces, at * 4, *mode, 0, 0, 0]);
+        pieces.push(span.pieces);
+        ordinal += span.pieces;
+    }
+    (records, card_dispatches(&pieces))
+}
+
+/// The run list of a table-batched pass over `runs` ([`card_table_batch`]):
+/// 64 bytes a run — the first piece's ordinal among the runs' pieces (the
+/// search key), its first piece, its pieces, its first dword of `differs` in
+/// bytes, its mode, its copy's entries in the `now` and `hashes` tables, the
+/// copy's skew, and its buffer's size in bytes — and the dispatches that
+/// take it ([`card_dispatches`]).
+pub(crate) fn card_table_list(runs: &[CardTableRun]) -> (Vec<u32>, Vec<(u32, u32, u32, u32)>) {
+    let mut records: Vec<u32> = Vec::with_capacity(runs.len() * 16);
+    let mut pieces: Vec<u32> = Vec::with_capacity(runs.len());
+    let mut ordinal = 0u32;
+    for (span, at, mode, now, hashes, size) in runs {
+        records.extend_from_slice(&[
+            ordinal,
+            span.first,
+            span.pieces,
+            at * 4,
+            *mode,
+            *now,
+            *hashes,
+            span.skew,
+            *size,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        pieces.push(span.pieces);
+        ordinal += span.pieces;
+    }
+    (records, card_dispatches(&pieces))
+}
+
+/// Dispatches `runs` — all the copies of a list — as one pass of
+/// [`CARD_COMPARE_TABLE`], their records in the run list at `table` (GPU
+/// address `table_va`), the copies' views in the heap's tables from `srv`
+/// and `uav` (`gpu_step` bytes a descriptor, `gpu_base` the heap's GPU
+/// address): a group per piece, each group resolving its run by binary
+/// search. How many it dispatched, 0 if the records do not fit in `room`.
+///
+/// # Safety
+/// The list is open with the table pass's root signature, pipeline and
+/// descriptor heap set, `differs` bound at 3, and the copies' bytes live;
+/// `table` is `room` writable bytes of the host's run list that nothing on
+/// the card reads yet, and the heap's tables at `srv`/`uav` hold the copies'
+/// views and are as long as the root signature declares.
+#[allow(clippy::too_many_arguments)]
+unsafe fn card_table_batch(
+    list: &ID3D12GraphicsCommandList,
+    runs: &[CardTableRun],
+    table: *mut u8,
+    table_va: u64,
+    room: u64,
+    srv: u32,
+    uav: u32,
+    gpu_step: u32,
+    gpu_base: u64,
+) -> u32 {
+    if runs.is_empty() {
+        return 0;
+    }
+    let (records, dispatches) = card_table_list(runs);
+    let bytes = records.len() as u64 * 4;
+    if bytes > room {
+        return 0;
+    }
+    // SAFETY: `bytes` writable bytes of the caller's; the records are ours.
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), table, bytes as usize);
+    }
+    // SAFETY: the caller's heap and views; the tables lie in it.
+    unsafe {
+        list.SetComputeRootDescriptorTable(
+            1,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_base + u64::from(srv) * u64::from(gpu_step),
+            },
+        );
+        list.SetComputeRootDescriptorTable(
+            2,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_base + u64::from(uav) * u64::from(gpu_step),
+            },
+        );
+        list.SetComputeRootShaderResourceView(4, table_va);
+    }
+    let mut passes = 0;
+    for (first, n, pieces, before) in &dispatches {
+        let constants = [*first, 0, 0, *n, *before, 3];
+        // SAFETY: the caller's list; the constants are ours.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(*pieces, 1, 1);
+        }
+        passes += 1;
+    }
+    passes
+}
+
 
 /// Dispatches `runs` (all of one copy) as one pass of [`CARD_COMPARE`], its
 /// runs in the run list at `table` (GPU address `table_va`): a group per
@@ -2954,7 +3255,8 @@ fn rehash_gap() -> u32 {
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash dispatches after ranges were sent up, the pieces they
 /// hash, and compare dispatches after the lists. A dispatch is a pass over
-/// one run or, with [`card_pass_batch`], over all of a copy's runs.
+/// one run, over all of a copy's runs, or (with [`card_pass_batch`] = 2) over
+/// all the copies of a list.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
@@ -5088,7 +5390,35 @@ impl Host {
         name(&runs, || "card compare run lists".into());
         // SAFETY: a live, mapped buffer.
         let runs_va = unsafe { runs.GetGPUVirtualAddress() };
-        Ok(CardWork {
+        // A list's copies as descriptor tables: a shader-visible heap, and
+        // the pass that reads them. Not made of a failed heap is not fatal:
+        // the list then goes a copy at a time (`card_pass_batch` = 1).
+        let (table_root, table_pso) = card_compare_table_pipeline(&self.device)?;
+        #[cfg(feature = "diagnostics")]
+        name(&table_pso, || format!("{} (a list)", crate::replay::play::COMPARE));
+        // SAFETY: plain heap creation; its handles are ours to read.
+        let table_heap: ID3D12DescriptorHeap = unsafe {
+            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: CARD_TABLE_DESCRIPTORS + 2 * CARD_TABLE_VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?
+        };
+        // SAFETY: a live heap.
+        let (table_cpu, table_gpu, table_step) = unsafe {
+            (
+                table_heap.GetCPUDescriptorHandleForHeapStart(),
+                table_heap.GetGPUDescriptorHandleForHeapStart(),
+                self.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            )
+        };
+        // The views the tables' spare entries are copies of. A buffer of
+        // 256 bytes, of a kind a raw view can be made of both ways.
+        let dummy = self.uav_buffer(256).ok_or_else(windows::core::Error::empty)?;
+        name(&dummy, || "card compare table padding".into());
+        let work = CardWork {
             sync: vec![list()?],
             check: vec![list()?],
             fetch: list()?,
@@ -5099,9 +5429,89 @@ impl Host {
             runs: (runs, runs_data, RUNS),
             runs_va,
             runs_at: 0,
+            table_root,
+            table_pso,
+            table_heap,
+            table_cpu,
+            table_gpu,
+            table_step,
+            table_at: 0,
+            table_dummy: (dummy, CARD_TABLE_DESCRIPTORS, CARD_TABLE_DESCRIPTORS + CARD_TABLE_VIEWS),
             taken: 0,
             out: 0,
-        })
+        };
+        for i in 0..CARD_TABLE_VIEWS {
+            self.card_view(&work, CARD_TABLE_DESCRIPTORS + i, &work.table_dummy.0.clone(), false);
+            self.card_view(&work, CARD_TABLE_DESCRIPTORS + CARD_TABLE_VIEWS + i, &work.table_dummy.0.clone(), true);
+        }
+        Ok(work)
+    }
+
+    /// Writes a raw buffer view of `res` — a shader's `ByteAddressBuffer` —
+    /// into the compare's descriptor heap at `slot`: unordered access for a
+    /// copy's `before` hashes, read-only for its bytes.
+    fn card_view(&self, work: &CardWork, slot: u32, res: &ID3D12Resource, unordered: bool) {
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: work.table_cpu.ptr + slot as usize * work.table_step as usize,
+        };
+        // SAFETY: a live buffer; the view is of its whole length in dwords.
+        let elements = unsafe { (res.GetDesc().Width / 4) as u32 };
+        // SAFETY: a live resource and a slot of our own heap.
+        unsafe {
+            if unordered {
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                };
+                self.device.CreateUnorderedAccessView(Some(res), None, Some(&view), handle);
+            } else {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                self.device.CreateShaderResourceView(Some(res), Some(&view), handle);
+            }
+        }
+    }
+
+    /// Copies a dummy view over `n` descriptors at `slot` on: the spare
+    /// entries of a plan's table, which the root signature declares and
+    /// which must be valid views of the kinds its arrays expect.
+    fn card_fill(&self, work: &CardWork, slot: u32, n: u32, unordered: bool) {
+        if n == 0 {
+            return;
+        }
+        let from = if unordered { work.table_dummy.2 } else { work.table_dummy.1 };
+        // SAFETY: slots of our own heap; the dummies lie past every plan's.
+        unsafe {
+            let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: work.table_cpu.ptr + i as usize * work.table_step as usize,
+            };
+            self.device.CopyDescriptorsSimple(
+                n,
+                at(slot),
+                at(from),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -5228,20 +5638,21 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // The list's copies and their runs, once: one dispatch
+                    // for all of them when their descriptors fit
+                    // (`card_table_batch`), else a copy at a time, else a
+                    // run at a time (`card_pass_batch`).
+                    let mode = card_pass_batch();
+                    let mut copies: Vec<(usize, ID3D12Resource, Vec<crate::shadow::CardSpan>)> =
+                        Vec::with_capacity(befores.len());
                     for (i, before) in befores {
                         let (shadow, ranges) = &dirty[i];
-                        let size = shadow.card_hash_size();
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in run 75): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || rehash_join() || own.is_some();
                         let gap = if rehash_join() { rehash_gap() } else { 0 };
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
@@ -5251,27 +5662,85 @@ impl Host {
                             ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
                         // The same pieces in fewer passes (`rehash_runs`,
-                        // `rehash_join`), and the runs of a copy in one
-                        // dispatch (`card_pass_batch`).
+                        // `rehash_join`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs, gap) } else { runs };
-                        let runs: Vec<CardRun> = runs.into_iter().map(|r| (r, 0, 0)).collect();
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.0.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        let mut passes = 0;
-                        if card_pass_batch() && !runs.is_empty() {
-                            let bytes = runs.len() as u64 * CARD_RUN_BYTES;
+                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        copies.push((i, before, runs));
+                    }
+                    let mut batched = false;
+                    if mode == 2 && !copies.is_empty() {
+                        let n = copies.len() as u32;
+                        if let Some((srv, uav)) = work.table_room(n) {
+                            for (k, (i, before, _)) in copies.iter().enumerate() {
+                                self.card_view(work, srv + k as u32, &dirty[*i].0.buffer, false);
+                                self.card_view(work, uav + k as u32, before, true);
+                            }
+                            // The spare entries of the tables, valid views
+                            // too: the root signature declares them.
+                            self.card_fill(work, srv + n, CARD_TABLE_VIEWS - n, false);
+                            self.card_fill(work, uav + n, CARD_TABLE_VIEWS - n, true);
+                            let rows: Vec<CardTableRun> = copies
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(k, (i, _, runs))| {
+                                    let size = dirty[*i].0.card_hash_size() as u32;
+                                    runs.iter().map(move |r| (*r, 0, 0, k as u32, k as u32, size))
+                                })
+                                .collect();
+                            let bytes = rows.len() as u64 * CARD_TABLE_RUN_BYTES;
                             if let Some((table, va)) = work.runs_room(bytes) {
-                                // SAFETY: the list is open with the compare's
-                                // signature, pipeline and views; the records
-                                // are ours until the plan is done.
-                                passes = card_batch(list, &runs, size as u32, table, va, bytes);
+                                list.SetDescriptorHeaps(&[Some(work.table_heap.clone())]);
+                                list.SetComputeRootSignature(&work.table_root);
+                                list.SetPipelineState(&work.table_pso);
+                                list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                                // SAFETY: the list is open with the table pass's
+                                // signature, pipeline, heap and results view; the
+                                // records and the copies' descriptors are ours
+                                // until the plan is done.
+                                let passes = card_table_batch(
+                                    list,
+                                    &rows,
+                                    table,
+                                    va,
+                                    bytes,
+                                    srv,
+                                    uav,
+                                    work.table_step,
+                                    work.table_gpu.ptr,
+                                );
+                                CARD_PASSES[0].fetch_add(u64::from(passes), Ordering::Relaxed);
+                                batched = passes > 0;
                             }
                         }
-                        if passes > 0 {
-                            CARD_PASSES[0].fetch_add(u64::from(passes), Ordering::Relaxed);
-                        } else {
-                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            for (run, _, _) in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
+                    }
+                    if !batched {
+                        // A copy at a time, or a run at a time.
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (i, before, runs) in copies {
+                            let shadow = &dirty[i].0;
+                            let size = shadow.card_hash_size();
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            let runs: Vec<CardRun> = runs.into_iter().map(|r| (r, 0, 0)).collect();
+                            let mut passes = 0;
+                            if mode >= 1 && !runs.is_empty() {
+                                let bytes = runs.len() as u64 * CARD_RUN_BYTES;
+                                if let Some((table, va)) = work.runs_room(bytes) {
+                                    // SAFETY: the list is open with the compare's
+                                    // signature, pipeline and views; the records
+                                    // are ours until the plan is done.
+                                    passes = card_batch(list, &runs, size as u32, table, va, bytes);
+                                }
+                            }
+                            if passes > 0 {
+                                CARD_PASSES[0].fetch_add(u64::from(passes), Ordering::Relaxed);
+                            } else {
+                                CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                for (run, _, _) in runs {
+                                    card_pass(list, &run, size as u32, 0, 0);
+                                }
                             }
                         }
                     }
@@ -5367,11 +5836,9 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    // The compared ranges of one copy in one dispatch each
-                    // (`card_pass_batch`), its own `now`/`hashes` bound: the
+                    // One dispatch for the whole list when the copies'
+                    // descriptors fit (`card_table_batch`), else a copy at a
+                    // time, else a run at a time (`card_pass_batch`). The
                     // results keep their places in `differs`.
                     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
                     for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| r.compared) {
@@ -5380,38 +5847,114 @@ impl Host {
                             None => groups.push((i, vec![i])),
                         }
                     }
-                    for (first, indices) in &groups {
-                        let head = &plan.ranges[*first];
-                        let (Some((_, Some(before), _)), size) = (head.shadow.card_sides(), head.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        list.SetComputeRootShaderResourceView(1, head.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        let runs: Vec<CardRun> = indices
-                            .iter()
-                            .map(|&i| {
-                                let r = &plan.ranges[i];
-                                (r.span, r.at, if flown && !r.picked { 2 } else { 1 })
-                            })
-                            .collect();
-                        let mut passes = 0;
-                        if card_pass_batch() {
-                            let bytes = runs.len() as u64 * CARD_RUN_BYTES;
-                            if let Some((table, va)) = work.runs_room(bytes) {
-                                // SAFETY: the list is open with the compare's
-                                // signature, pipeline and views; the records
-                                // are ours until the plan is done.
-                                passes = card_batch(list, &runs, size as u32, table, va, bytes);
+                    let mode = card_pass_batch();
+                    let mut batched = false;
+                    if mode == 2 && !groups.is_empty() {
+                        let n = groups.len() as u32;
+                        if let Some((srv, uav)) = work.table_room(n) {
+                            let mut copies = 0usize;
+                            for (k, (first, _)) in groups.iter().enumerate() {
+                                let head = &plan.ranges[*first];
+                                let Some((_, Some(before), _)) = head.shadow.card_sides() else {
+                                    continue;
+                                };
+                                self.card_view(work, srv + k as u32, &head.shadow.buffer, false);
+                                self.card_view(work, uav + k as u32, &before, true);
+                                copies += 1;
+                            }
+                            // The spare entries of the tables, valid views
+                            // too: the root signature declares them.
+                            if copies == groups.len() {
+                                let n = groups.len() as u32;
+                                self.card_fill(work, srv + n, CARD_TABLE_VIEWS - n, false);
+                                self.card_fill(work, uav + n, CARD_TABLE_VIEWS - n, true);
+                            }
+                            if copies == groups.len() {
+                                let ranges = &plan.ranges;
+                                let rows: Vec<CardTableRun> = groups
+                                    .iter()
+                                    .enumerate()
+                                    .flat_map(|(k, (_, indices))| {
+                                        let size = ranges[indices[0]].shadow.card_hash_size() as u32;
+                                        indices.iter().map(move |&i| {
+                                            let r = &ranges[i];
+                                            (
+                                                r.span,
+                                                r.at,
+                                                if flown && !r.picked { 2 } else { 1 },
+                                                k as u32,
+                                                k as u32,
+                                                size,
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                let bytes = rows.len() as u64 * CARD_TABLE_RUN_BYTES;
+                                if let Some((table, va)) = work.runs_room(bytes) {
+                                    list.SetDescriptorHeaps(&[Some(work.table_heap.clone())]);
+                                    list.SetComputeRootSignature(&work.table_root);
+                                    list.SetPipelineState(&work.table_pso);
+                                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                                    // SAFETY: the list is open with the table
+                                    // pass's signature, pipeline, heap and
+                                    // results view; the records and the copies'
+                                    // descriptors are ours until the plan is
+                                    // done.
+                                    let passes = card_table_batch(
+                                        list,
+                                        &rows,
+                                        table,
+                                        va,
+                                        bytes,
+                                        srv,
+                                        uav,
+                                        work.table_step,
+                                        work.table_gpu.ptr,
+                                    );
+                                    CARD_PASSES[2].fetch_add(u64::from(passes), Ordering::Relaxed);
+                                    batched = passes > 0;
+                                }
                             }
                         }
-                        if passes > 0 {
-                            CARD_PASSES[2].fetch_add(u64::from(passes), Ordering::Relaxed);
-                        } else {
-                            CARD_PASSES[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            for (span, at, mode) in runs {
-                                card_pass(list, &span, size as u32, at, mode);
+                    }
+                    if !batched {
+                        // A copy at a time, or a run at a time.
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (first, indices) in &groups {
+                            let head = &plan.ranges[*first];
+                            let (Some((_, Some(before), _)), size) = (head.shadow.card_sides(), head.shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            list.SetComputeRootShaderResourceView(1, head.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            // (What is only looked at keeps its hashes: what
+                            // changed there is the next declared range's to land.)
+                            let runs: Vec<CardRun> = indices
+                                .iter()
+                                .map(|&i| {
+                                    let r = &plan.ranges[i];
+                                    (r.span, r.at, if flown && !r.picked { 2 } else { 1 })
+                                })
+                                .collect();
+                            let mut passes = 0;
+                            if mode >= 1 {
+                                let bytes = runs.len() as u64 * CARD_RUN_BYTES;
+                                if let Some((table, va)) = work.runs_room(bytes) {
+                                    // SAFETY: the list is open with the compare's
+                                    // signature, pipeline and views; the records
+                                    // are ours until the plan is done.
+                                    passes = card_batch(list, &runs, size as u32, table, va, bytes);
+                                }
+                            }
+                            if passes > 0 {
+                                CARD_PASSES[2].fetch_add(u64::from(passes), Ordering::Relaxed);
+                            } else {
+                                CARD_PASSES[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                for (span, at, mode) in runs {
+                                    card_pass(list, &span, size as u32, at, mode);
+                                }
                             }
                         }
                     }
@@ -5465,6 +6008,7 @@ impl Host {
         if !relay() || work.out == 0 {
             work.taken = 0;
             work.runs_at = 0;
+            work.table_at = 0;
         }
     }
 
@@ -10282,7 +10826,11 @@ impl Meter {
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + wc_left > 0.0 {
                 let join = if rehash_join() { format!("on, across {} pieces", rehash_gap()) } else { "off".to_owned() };
-                let batch = if card_pass_batch() { "on" } else { "off" };
+                let batch = match card_pass_batch() {
+                    0 => "off, a run each",
+                    1 => "a copy each",
+                    _ => "a list each",
+                };
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}, VICTORY_CARD_REHASH_JOIN: {join}, \

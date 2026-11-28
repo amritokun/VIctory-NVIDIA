@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -530,6 +530,9 @@ pub struct Player {
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
+    /// The descriptor heap of lists edited by [`edit::batch_card_passes`],
+    /// and the bytes of one of its descriptors.
+    card_heap: Option<(Version, u32)>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
     /// What the CPU wrote between submissions, and for each submission
@@ -610,6 +613,7 @@ impl Player {
             version_of: Vec::new(),
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
+            card_heap: None,
             masters: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
@@ -2142,6 +2146,7 @@ impl Player {
         let mut jobs = Vec::new();
         let mut card = edit::CardBatched::default();
         let mut card_jobs = Vec::new();
+        let mut card_descs: Vec<(u8, u32)> = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
@@ -2188,7 +2193,7 @@ impl Player {
                 }
                 if o.batch_card_passes {
                     let done;
-                    (cmds, done) = edit::batch_card_passes(cmds, &hash, &mut card_jobs);
+                    (cmds, done) = edit::batch_card_passes(cmds, &hash, &mut card_jobs, &mut card_descs);
                     card.before += done.before;
                     card.after += done.after;
                     card.runs += done.runs;
@@ -2233,7 +2238,7 @@ impl Player {
                  (compare {} -> {}, hash {} -> {})",
                 card.before, card.after, card.runs, card.compare_before, card.compare_after, card.hash_before, card.hash_after
             ));
-            if let Err(e) = self.make_card_batches(&card_jobs) {
+            if let Err(e) = self.make_card_batches(&card_jobs, &card_descs) {
                 report.notes.push(format!("--batch-card-passes failed: {e:#}"));
             }
         }
@@ -2300,9 +2305,9 @@ impl Player {
 
     /// What lists edited by [`edit::batch_card_passes`] name: the compare
     /// pass made as `crate::host` makes it (with the batched branch), and
-    /// the run list in `jobs`.
-    fn make_card_batches(&mut self, jobs: &[u8]) -> Result<()> {
-        let (root, pso) = crate::host::card_compare_pipeline(&self.device)?;
+    /// the run list in `jobs` and the copies' views in `descs`.
+    fn make_card_batches(&mut self, jobs: &[u8], descs: &[(u8, u32)]) -> Result<()> {
+        let (root, pso) = crate::host::card_compare_table_pipeline(&self.device)?;
         self.roots.insert(edit::CARD_ROOT, root);
         self.pipelines.insert(edit::CARD_PSO, pso);
         let (table, data) = gpu::buffer(
@@ -2324,6 +2329,120 @@ impl Player {
                 subs: 1,
             },
         );
+        // The copies' views, and the spare entries of their tables: a dummy
+        // buffer's raw view, copied.
+        // SAFETY: plain heap creation; the views are of live buffers.
+        unsafe {
+            let views = crate::host::CARD_TABLE_VIEWS as usize;
+            let srv_dummy = descs.len();
+            let uav_dummy = srv_dummy + views;
+            let count = (uav_dummy + views) as u32;
+            let heap: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + i * step as usize,
+            };
+            let mut i = 0;
+            while i < descs.len() {
+                // The spare entries of a table: copies of a dummy view of
+                // the kind the table before them has.
+                if descs[i].0 == slot::EMPTY {
+                    let first = i;
+                    while i < descs.len() && descs[i].0 == slot::EMPTY {
+                        i += 1;
+                    }
+                    let from = if descs[first - 1].0 == slot::UAV { uav_dummy } else { srv_dummy };
+                    self.device.CopyDescriptorsSimple(
+                        (i - first) as u32,
+                        at(first),
+                        at(from),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                    continue;
+                }
+                let (kind, id) = descs[i];
+                let res = self.resource(id).ok_or_else(|| anyhow!("a descriptor names no buffer {id}"))?;
+                let elements = (res.GetDesc().Width / 4) as u32;
+                if kind == slot::UAV {
+                    let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: 0,
+                                NumElements: elements,
+                                StructureByteStride: 0,
+                                CounterOffsetInBytes: 0,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    self.device.CreateUnorderedAccessView(Some(res), None, Some(&view), at(i));
+                } else {
+                    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: elements,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    self.device.CreateShaderResourceView(Some(res), Some(&view), at(i));
+                }
+                i += 1;
+            }
+            // The dummy views themselves.
+            let (dummy, _) = gpu::buffer(
+                &self.device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                256,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )?;
+            let elements = 64u32;
+            for i in 0..views {
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                self.device.CreateShaderResourceView(Some(&dummy), Some(&srv), at(srv_dummy + i));
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                };
+                self.device.CreateUnorderedAccessView(Some(&dummy), None, Some(&uav), at(uav_dummy + i));
+            }
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            self.card_heap = Some((Version { heap, gpu }, step));
+        }
         Ok(())
     }
 
@@ -2901,6 +3020,11 @@ impl Player {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
                         .filter_map(|id| {
+                            // (The batched compare's heap is one of ours, not
+                            // one of the frame's.)
+                            if *id == edit::CARD_HEAP {
+                                return self.card_heap.as_ref().map(|(v, _)| Some(v.heap.clone()));
+                            }
                             Some(Some(self.descriptors.get(id)?.0.get(version)?.heap.clone()))
                         })
                         .collect();
@@ -2920,9 +3044,21 @@ impl Player {
                     heap,
                     slot,
                 } => {
-                    if let Some((versions, step)) = self.descriptors.get(heap)
-                        && let Some(v) = versions.get(version)
-                    {
+                    // (The batched compare's heap is one of ours, not the
+                    // frame's, and is written once: no versions.)
+                    let ours = if *heap == edit::CARD_HEAP {
+                        self.card_heap.as_ref().map(|(v, step)| (v, u64::from(*step)))
+                    } else {
+                        None
+                    };
+                    let found = if *heap == edit::CARD_HEAP {
+                        ours
+                    } else {
+                        self.descriptors
+                            .get(heap)
+                            .and_then(|(versions, step)| versions.get(version).map(|v| (v, *step)))
+                    };
+                    if let Some((v, step)) = found {
                         let at = D3D12_GPU_DESCRIPTOR_HANDLE {
                             ptr: v.gpu + u64::from(*slot) * step,
                         };

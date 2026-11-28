@@ -59,7 +59,7 @@ with the presented one.
 | `--compare` | runs the frame unchanged and with the experiments turn by turn, and prints the difference |
 | `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
 | `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
-| `--batch-card-passes` | the hash and compare passes over copies in the card's memory batched, as `VICTORY_CARD_PASS_BATCH` does: a copy's runs in one dispatch, from a run list |
+| `--batch-card-passes` | the hash and compare passes over copies in the card's memory batched, as `VICTORY_CARD_PASS_BATCH` does: a list's copies in one dispatch, from descriptor tables |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
