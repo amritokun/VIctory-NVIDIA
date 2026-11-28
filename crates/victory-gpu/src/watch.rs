@@ -58,7 +58,8 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
+        self.turn = self.turn.wrapping_add(1);
+        let before = self.written.note(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -85,6 +86,11 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    // (Most refreshes take pages they never took before: none to look at, and
+    // no lock for the look.)
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
@@ -124,9 +130,140 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// Whether the journal keeps the pages' askings in a `BTreeMap`
+/// (`VICTORY_JOURNAL_TREE=1`: as before the pieces), for a run that compares
+/// the two.
+fn tree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_JOURNAL_TREE"))
+}
+
+/// The askings that last found each page written: page number → the asking
+/// (0: never, as far as we know), in pieces of [`Written::PAGES`] pages made
+/// when first needed.
+///
+/// This was a `BTreeMap` of every page ever written. It holds some 100,000 of
+/// them by the end of an hour (the title writes 7,000 pages a frame and the
+/// map is never cut back), so every question about a range walked four to six
+/// of its nodes, a cache miss each: the ~8,000 refreshes a frame that were
+/// told "nothing new" (85 % of them) paid as much as the copies of the 53 MB
+/// that did change (report-copies, section 3). A piece is one array read, and
+/// the pages of a copy — 1.6 KB of a 64 KiB page — are in one piece, in cache.
+struct Written {
+    pieces: std::collections::HashMap<usize, Box<[u64]>, std::hash::BuildHasherDefault<PageHash>>,
+    /// The map this was, kept for [`tree`]; only one of the two holds
+    /// anything.
+    tree: BTreeMap<usize, u64>,
+}
+
+impl Written {
+    /// The pages of a piece: 32 MiB of title memory, a 4 KiB array.
+    const PAGES: usize = 512;
+
+    const fn new() -> Written {
+        Written {
+            pieces: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            tree: BTreeMap::new(),
+        }
+    }
+
+    /// The asking that last found `page` written (0: none known).
+    #[cfg(test)]
+    fn get(&self, page: usize) -> u64 {
+        if tree() {
+            return self.tree.get(&page).copied().unwrap_or(0);
+        }
+        self.piece_get(page)
+    }
+
+    #[cfg(test)]
+    fn piece_get(&self, page: usize) -> u64 {
+        self.pieces.get(&(page / Self::PAGES)).map_or(0, |piece| piece[page % Self::PAGES])
+    }
+
+    /// `page` was found written by asking `now`: the asking that found it
+    /// written before (0: none).
+    fn note(&mut self, page: usize, now: u64) -> u64 {
+        if tree() {
+            return self.tree.insert(page, now).unwrap_or(0);
+        }
+        self.pieces_note(page, now)
+    }
+
+    fn pieces_note(&mut self, page: usize, now: u64) -> u64 {
+        let (piece, at) = (page / Self::PAGES, page % Self::PAGES);
+        let words = self.pieces.entry(piece).or_insert_with(|| vec![0u64; Self::PAGES].into_boxed_slice());
+        let before = words[at];
+        words[at] = now;
+        before
+    }
+
+    /// The pages of `[first, last)` written at some time, in page order, into
+    /// `out`: as `range(first..last)` of the map this was. (A piece is looked
+    /// up once, whatever the range's length: a texture's 16 MiB is one.)
+    fn range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if tree() {
+            out.extend(self.tree.range(first..last).map(|(&page, &write)| (page, write)));
+            return;
+        }
+        self.pieces_into(first, last, out);
+    }
+
+    fn pieces_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if first >= last {
+            return;
+        }
+        for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
+            let Some(words) = self.pieces.get(&piece) else {
+                continue;
+            };
+            let base = piece * Self::PAGES;
+            let lo = first.max(base) - base;
+            let hi = last.min(base + Self::PAGES) - base;
+            for (at, &write) in words[lo..hi].iter().enumerate() {
+                if write != 0 {
+                    out.push((base + lo + at, write));
+                }
+            }
+        }
+    }
+
+    /// Whether no page of `[first, last)` was written after it was taken: by
+    /// an asking later than `taken`'s (by page, from `first`) or, for all of
+    /// them, `ranged`. As `range(first..last).all(..)` of the map this was.
+    fn all_taken(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        if tree() {
+            return self.tree.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged));
+        }
+        self.pieces_all_taken(first, last, taken, ranged)
+    }
+
+    fn pieces_all_taken(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        if first >= last {
+            return true;
+        }
+        for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
+            let Some(words) = self.pieces.get(&piece) else {
+                continue;
+            };
+            let base = piece * Self::PAGES;
+            let lo = first.max(base) - base;
+            let hi = last.min(base + Self::PAGES) - base;
+            for (at, &write) in words[lo..hi].iter().enumerate() {
+                if write != 0 && write > taken[base + lo + at - first].max(ranged) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: Written,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -140,6 +277,10 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Counted up on every change of `written` or `ahead`: a [`Snapshot`]
+    /// that sees it move does not answer any more (the next question takes
+    /// the journal again).
+    turn: u64,
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -149,11 +290,12 @@ struct Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
+    written: Written::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    turn: 0,
 });
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -367,7 +509,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     note_hot(&written);
     let mut j = journal_mut();
+    j.turn = j.turn.wrapping_add(1);
     j.ahead_asked = next_asking();
+    // (In page order for `covers`.)
+    asked.sort_unstable();
     j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -515,6 +660,7 @@ fn ask_early(every: std::time::Duration) {
 pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
+        j.turn = j.turn.wrapping_add(1);
         j.ahead.clear();
     }
 }
@@ -588,11 +734,14 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
+    j.turn = j.turn.wrapping_add(1);
     j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    // (In page order for `covers`.)
+    ahead.sort_unstable();
     j.ahead = ahead;
 }
 
@@ -602,6 +751,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        j.turn = j.turn.wrapping_add(1);
         j.ahead.clear();
     }
 }
@@ -658,6 +808,22 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// Whether `[first, last)` (pages) lies in one asked-ahead range of `ahead`
+/// ([`ask_ahead`], [`ask_once`]).
+///
+/// `ahead` is kept sorted by page ([`ask_ahead`], [`ask_rest`]): of the ranges
+/// whose start is at or before `first`, only the last can hold it, and the
+/// ~8,000 questions a frame about ranges this answers need no walk over every
+/// range a submission asked about. (Ranges that overlap or are out of order
+/// make it answer no where the walk would have said yes: it never says yes
+/// where no range holds the pages, which is the way it must not be wrong.)
+fn covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let at = ahead.partition_point(|&(a, _)| a <= first);
+    // (The start is compared again: a list out of order would still never
+    // say yes for a range that no one range holds.)
+    at > 0 && ahead[at - 1].0 <= first && ahead[at - 1].1 >= last
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -666,10 +832,11 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    covers(&j.ahead, first, last).then(|| {
+        let mut pages = Vec::new();
+        j.written.range_into(first, last, &mut pages);
+        (j.ahead_asked, pages)
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -685,9 +852,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        let mut pages = Vec::new();
+        j.written.range_into(first, last, &mut pages);
+        pages
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| covers(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -763,22 +934,85 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    nothing_new_in(&journal(), start, end, base, copied, ranged)
+}
+
+/// [`nothing_new`] in `j`.
+fn nothing_new_in(
+    j: &Journal,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
+    // The submission's asking first: it answers most of the ~8,000 refreshes a
+    // frame that are told "nothing new" (ASK_ONCE keeps one range for every
+    // range the submission refreshes), and the blocks' bits are two pieces of
+    // 256 KB bit arrays, a cache miss each, read only when it does not.
+    if !covers(&j.ahead, first, last) {
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known {
+            return false;
+        }
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && j.written.all_taken(first, last, taken, ranged)
+}
+
+/// The journal, as it is now, for many questions at once: a flush's ranges
+/// are then answered from one take of the global lock, not one each (see
+/// [`Snapshot::nothing_new`]).
+pub(crate) struct Snapshot {
+    journal: std::sync::RwLockReadGuard<'static, Journal>,
+    /// [`Journal::turn`] when this was taken: once it moves, the journal has
+    /// been told of a write this look does not hold, and no answer is given
+    /// from it any more.
+    turn: u64,
+}
+
+/// The journal as it is now ([`Snapshot`]).
+pub(crate) fn snapshot() -> Snapshot {
+    let journal = journal();
+    let turn = journal.turn;
+    Snapshot { journal, turn }
+}
+
+impl Snapshot {
+    /// [`nothing_new`] of `[start, end)` answered from this look at the
+    /// journal: one lock for all of a flush's ranges, where [`nothing_new`]
+    /// takes it for each. `None` if the journal was told of a write since the
+    /// look: the range is then treated as stale and [`Shadow::update`] asks
+    /// exactly.
+    ///
+    /// While a submission's one asking stands ([`ask_once`]) no other thread
+    /// asks about the ranges it covers (the kernel askings hold them), and
+    /// our own writes into title memory are told to the journal by [`wrote`]
+    /// — which moves `turn` and ends this way of answering. A note of any
+    /// other kind moves it too, and the answer goes through the exact path:
+    /// no answer is ever given from a look that a write has outrun.
+    ///
+    /// [`Shadow::update`]: crate::shadow::Shadow::update
+    pub(crate) fn nothing_new(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[u64],
+        ranged: u64,
+    ) -> Option<bool> {
+        if self.journal.turn != self.turn {
+            return None;
+        }
+        Some(nothing_new_in(&self.journal, start, end, base, copied, ranged))
+    }
 }
 
 impl Tracked {
@@ -3257,11 +3491,12 @@ mod parts_tests {
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
-            written: BTreeMap::new(),
+            written: Written::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
             kept: false,
+            turn: 0,
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
@@ -3279,6 +3514,125 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use std::collections::BTreeMap;
+
+    use super::{Written, covers};
+
+    fn journal_written() -> Written {
+        Written::new()
+    }
+
+    /// A number spread over the pages, deterministic: the same sequence every
+    /// run, so a failure says where.
+    fn spread(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed as usize) % n
+    }
+
+    /// The pieces of [`Written`] answer as the tree it replaced did, for
+    /// every question asked of it: a page's asking, a range's pages, and
+    /// whether every page of a range was taken after it was written. (The
+    /// piece code itself, whichever way `VICTORY_JOURNAL_TREE` points.)
+    #[test]
+    fn the_pieces_hold_what_the_tree_held() {
+        let mut written = journal_written();
+        let mut model: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for turn in 1..4_000u64 {
+            // (Pages over 40 pages' pieces, so the pieces are grown and hit
+            // out of order.)
+            let page = spread(&mut seed, 20_000);
+            assert_eq!(written.pieces_note(page, turn), model.insert(page, turn).unwrap_or(0));
+            assert_eq!(written.piece_get(page), turn);
+            let first = spread(&mut seed, 20_000);
+            // (Short ranges, as a refresh's, and now and then one across
+            // several pieces, as a texture's.)
+            let long = spread(&mut seed, 8) == 0;
+            let last = first + 1 + spread(&mut seed, if long { 1_200 } else { 8 });
+            let mut got = Vec::new();
+            written.pieces_into(first, last, &mut got);
+            let want: Vec<(usize, u64)> = model.range(first..last).map(|(&page, &write)| (page, write)).collect();
+            assert_eq!(got, want);
+            // What a copy that took these pages at these askings holds.
+            let taken: Vec<u64> = (0..last - first).map(|_| spread(&mut seed, 4_000) as u64).collect();
+            let ranged = if spread(&mut seed, 3) == 0 { spread(&mut seed, 4_000) as u64 } else { 0 };
+            let all_taken = want.iter().all(|&(page, write)| write <= taken[page - first].max(ranged));
+            assert_eq!(written.pieces_all_taken(first, last, &taken, ranged), all_taken, "{first}..{last}");
+        }
+    }
+
+    /// [`covers`] says yes only for a range one asked-ahead range holds, and
+    /// yes for every range that one of them does: the walk it replaced, in
+    /// order.
+    #[test]
+    fn the_asked_ahead_ranges_are_looked_up_in_order() {
+        let ahead = [(10, 20), (30, 40), (100, 110)];
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for _ in 0..10_000 {
+            let first = spread(&mut seed, 120);
+            let last = first + 1 + spread(&mut seed, 25);
+            let want = ahead.iter().any(|&(a, b)| a <= first && last <= b);
+            assert_eq!(covers(&ahead, first, last), want, "{first}..{last}");
+        }
+        assert!(covers(&ahead, 10, 20) && covers(&ahead, 12, 18));
+        assert!(!covers(&ahead, 9, 20) && !covers(&ahead, 19, 21));
+        // Out of order, and overlapping: it may say no where the walk says
+        // yes, never yes where the walk says no.
+        let messy = [(50, 60), (10, 20), (30, 55), (12, 18)];
+        for first in 0..70 {
+            for last in first + 1..70 {
+                if covers(&messy, first, last) {
+                    assert!(
+                        messy.iter().any(|&(a, b)| a <= first && last <= b),
+                        "{first}..{last} is not in any of them"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Not run with the suite: `cargo test --release -p victory-gpu --lib --
+    /// --ignored a_look_at_a_page_costs`. What an asking about one page costs,
+    /// the tree the journal held against the pieces it holds now, at the size
+    /// the journal is by the end of an hour (100,000 pages written: 7,000 a
+    /// frame, and nothing prunes it).
+    #[test]
+    #[ignore]
+    fn a_look_at_a_page_costs_less_in_pieces_than_in_a_tree() {
+        use std::time::Instant;
+        const PAGES: usize = 100_000;
+        const LOOKS: usize = 100_000;
+        let mut written = journal_written();
+        let mut tree: BTreeMap<usize, u64> = BTreeMap::new();
+        for page in 0..PAGES {
+            written.pieces_note(page, page as u64 + 1);
+            tree.insert(page, page as u64 + 1);
+        }
+        // Pages spread over the whole map, a page a look: as a refresh of
+        // 1.6 KB of a copy asks.
+        let looks: Vec<usize> = (0..LOOKS).map(|i| (i * 7_919) % PAGES).collect();
+        let mut sink = 0u64;
+        let mut pages = Vec::new();
+        let began = Instant::now();
+        for &page in &looks {
+            sink += tree.range(page..page + 1).map(|(_, &write)| write).sum::<u64>();
+        }
+        let tree_ns = began.elapsed().as_nanos() as f64 / LOOKS as f64;
+        let began = Instant::now();
+        for &page in &looks {
+            written.pieces_into(page, page + 1, &mut pages);
+            sink += pages.iter().map(|&(_, write)| write).sum::<u64>();
+        }
+        let pieces_ns = began.elapsed().as_nanos() as f64 / LOOKS as f64;
+        println!("a page's asking: {tree_ns:.0} ns in a tree of {PAGES}, {pieces_ns:.0} ns in its piece ({sink})");
+        assert!(pieces_ns * 2.0 < tree_ns, "{tree_ns:.0} ns against {pieces_ns:.0} ns");
     }
 }
 
@@ -3672,9 +4026,9 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = journal().written.get(p / PAGE + 1);
         ask_once_end();
-        assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        assert!(last > copied, "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

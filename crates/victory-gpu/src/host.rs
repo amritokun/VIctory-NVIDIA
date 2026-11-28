@@ -8307,8 +8307,10 @@ impl std::hash::Hasher for AddressHash {
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
-/// those known to copy nothing, and those done on several threads.
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// those known to copy nothing, those done on several threads, the refreshes
+/// a flush asked about before refreshing any (VICTORY_REFRESH_BULK), and the
+/// nanoseconds that asking took.
+static FLUSHES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -8367,7 +8369,7 @@ impl Split {
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-    let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let f: [f64; 6] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -8376,12 +8378,12 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
-         before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
-         in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
-         submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
-         swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
-         reset and given back)",
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.1} of it asking about {:.0} of them first), {:.0} \
+         on several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before \
+         copies among them), {:.1} snapshots, {:.1} for copies in the card's memory, {:.1} sending the lists \
+         (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} planning steps done on \
+         the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting for the \
+         heaps' records; after the sending {after:.1} (the flight noted, landed lists reset and given back)",
         ms[0],
         ms[8],
         ms[1],
@@ -8390,6 +8392,8 @@ fn submit_split_line(frames: f64) {
         f[0],
         f[1],
         f[2],
+        f[5] / 1e6,
+        f[4],
         f[3],
         ms[9],
         ms[10] * 1e6,
@@ -9106,11 +9110,24 @@ impl Batch {
         const FEW: usize = 256;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
+            // One look at the journal for all of the flush's ranges
+            // (`VICTORY_REFRESH_BULK=0`: one for each, as before): each look
+            // was a take of the global lock, and ~8,000 a frame were answered
+            // "nothing new".
+            let bulk = crate::toggled!("VICTORY_REFRESH_BULK");
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if bulk {
+                let seen = crate::watch::snapshot();
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(&seen, *from, *to - *from));
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
+            let took = started.elapsed();
+            PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            FLUSHES[4].fetch_add(all as u64, Ordering::Relaxed);
+            FLUSHES[5].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.

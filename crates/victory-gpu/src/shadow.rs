@@ -4184,6 +4184,35 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_asking(address, len, crate::watch::nothing_new)
+    }
+
+    /// [`Shadow::nothing_new`] answered from `seen`, one look at the journal
+    /// for a whole flush's ranges (`VICTORY_REFRESH_BULK`); `false` if that
+    /// look has been outrun, which is [`Shadow::update`]'s way (it asks, and
+    /// copies what is stale).
+    pub(crate) fn nothing_new_with(
+        &self,
+        seen: &crate::watch::Snapshot,
+        address: usize,
+        len: usize,
+    ) -> bool {
+        // (Not [`Shadow::nothing_new`] on `None`: it would take the journal
+        // again while `seen` holds it.)
+        self.nothing_new_asking(address, len, |from, to, base, copied, ranged| {
+            seen.nothing_new(from, to, base, copied, ranged).unwrap_or(false)
+        })
+    }
+
+    /// [`Shadow::nothing_new`] with `ask` answering whether nothing of a range
+    /// was written that the copy does not hold (`crate::watch::nothing_new`
+    /// or a [`crate::watch::Snapshot`]'s).
+    fn nothing_new_asking(
+        &self,
+        address: usize,
+        len: usize,
+        ask: impl FnOnce(usize, usize, usize, &[u64], u64) -> bool,
+    ) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4200,7 +4229,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = ask(from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
