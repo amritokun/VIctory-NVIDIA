@@ -15,9 +15,13 @@
 //! asking is copied again then.
 //!
 //! What it takes: copies on the CPU's side alone (not in the card's memory),
-//! write-watched or guarded, that shaders were never said to write, with no
-//! range shaders may be writing (`Shadow::update_ahead`). The rest is left to
-//! the submission.
+//! write-watched by the kernel (not guarded views: `Shadow::ahead_kind`), that
+//! shaders were never said to write, with no range shaders may be writing
+//! (`Shadow::update_ahead`). The rest is left to the submission. What the
+//! submitting thread writes into title memory meanwhile (the title's buffer
+//! copies, landings) the kernel's dirty bits see, so the submission copies it
+//! again: hence not with `VICTORY_SAFE_COPY=0`, where the kernel's own copy
+//! writes it.
 //!
 //! Why the lists are there to read: a submission's host lists are taken out of
 //! our lists when the line unfolds it (`behind::Job::unfold`, `crate::list::detach`).
@@ -44,7 +48,9 @@ type Recordings = Arc<[Arc<Recording>]>;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_REFRESH_AT_SUBMIT") && crate::watch::light();
+        // (Our own copies into title memory made in the CPU, where the kernel's
+        // dirty bits see them, not by the kernel's copy: `VICTORY_SAFE_COPY=0`.)
+        let on = crate::switch::on("VICTORY_REFRESH_AT_SUBMIT") && crate::watch::light() && crate::safecopy::on();
         if on {
             tracing::info!("host copies refreshed at the title's submit by a thread of ours (VICTORY_REFRESH_AT_SUBMIT=1)");
         }
@@ -263,7 +269,10 @@ pub(crate) fn line(frames: f64) {
     }
     let s: [f64; 10] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "host copies refreshed at the title's submit per frame (VICTORY_REFRESH_AT_SUBMIT=1): {:.1} submissions posted, {:.1}          begun, {:.1} reached by the line before they were begun, {:.1} stopped by it midway; {:.0} copies refreshed, {:.1} MB,          {:.1} ms on the thread; {:.0} found with nothing new; left to the submission: {:.0} in the card's memory, written by          shaders or not watched, {:.0} busy or found so under their lock",
+        "host copies refreshed at the title's submit per frame (VICTORY_REFRESH_AT_SUBMIT=1): {:.1} submissions posted, {:.1} \
+         begun, {:.1} reached by the line before they were begun, {:.1} stopped by it midway; {:.0} copies refreshed, {:.1} MB, \
+         {:.1} ms on the thread; {:.0} found with nothing new; left to the submission: {:.0} in the card's memory, written by \
+         shaders or not write-watched, {:.0} busy or found so under their lock",
         s[POSTS],
         s[BEGUN],
         s[LATE],

@@ -6225,9 +6225,9 @@ impl Shadow {
 
     /// [`Shadow::update`] at the title's submit (`crate::host::early_refresh`),
     /// of a copy that shaders never write: `None` if another thread is
-    /// refreshing it, or it is not such a copy (any more). In the card's
-    /// memory, not write-watched, written by shaders, or with ranges shaders
-    /// may be writing: left to the submission.
+    /// refreshing it, or it is not such a copy (any more): in the card's
+    /// memory, not write-watched by the kernel, written by shaders, or with
+    /// ranges shaders may be writing are left to the submission.
     pub(crate) fn update_ahead(&self, address: usize, len: usize) -> Option<usize> {
         let _refreshing = self.refreshing.try_lock().ok()?;
         // (Looked at under the lock: `gpu_writes` takes it before saying so.)
@@ -6238,12 +6238,13 @@ impl Shadow {
     }
 
     /// Whether a refresh at the title's submit may take the copy: on the CPU's
-    /// side alone, write-watched or guarded, never written by shaders.
+    /// side alone, write-watched by the kernel, never written by shaders.
+    /// (Not guarded view memory: the submitting thread opens a block's guards
+    /// before it copies into title memory there, and a refresh beside it could
+    /// guard the block again in between and never hear of that copy. The
+    /// kernel's dirty bits see every write.)
     pub(crate) fn ahead_kind(&self) -> bool {
-        self.place.is_none()
-            && self.card.is_none()
-            && !self.written.load(Ordering::Relaxed)
-            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+        self.place.is_none() && self.card.is_none() && !self.written.load(Ordering::Relaxed) && self.watched.load(Ordering::Relaxed) == 1
     }
 
     /// [`Shadow::update`] with `refreshing` held.
