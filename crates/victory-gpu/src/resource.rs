@@ -2337,7 +2337,7 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, set
     if settle > 0 && targets >= (most / 4).min(ENOUGH) && still_ms >= settle {
         return 0;
     }
-    let want = peak.saturating_add(peak / 2).clamp(FLOOR, most);
+    let want = peak.saturating_add(peak / 2).max(FLOOR).min(most);
     want.saturating_sub(targets)
 }
 
@@ -5786,6 +5786,7 @@ float4 lit() : SV_Target { return 1.0; }
 
         // Peak-sized reserve avoids locking out 1.5+ GiB on DLSS / Series S and settles to 0.
         assert_eq!(targets_kept_from_peak(2048 * MIB, 0, 0, 0, 10_000), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(128 * MIB, 0, 0, 0, 10_000), 128 * MIB);
         assert_eq!(targets_kept_from_peak(2048 * MIB, 1220 * MIB, 1220 * MIB, 5_000, 10_000), 610 * MIB);
         assert_eq!(targets_kept_from_peak(2048 * MIB, 1220 * MIB, 1220 * MIB, 10_000, 10_000), 0);
         assert_eq!(targets_kept_from_peak(2048 * MIB, 1565 * MIB, 1565 * MIB, 1_000, 10_000), 483 * MIB);

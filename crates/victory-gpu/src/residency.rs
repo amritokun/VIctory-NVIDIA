@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -15,9 +15,11 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
-// The texture sweep may run for seconds inside a single submitted frame.
+// The texture sweep and pipeline workers may run for seconds inside a single frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+static PIPELINE_PRESSURED: AtomicBool = AtomicBool::new(false);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -42,7 +44,7 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
+fn sample_memory(now: u64) -> (u64, u64) {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
         && NEXT_COMMIT_SAMPLE
@@ -50,9 +52,17 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
+        AVAILABLE_PHYS.store(status.ullAvailPhys, Ordering::Relaxed);
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    (
+        AVAILABLE_PHYS.load(Ordering::Relaxed),
+        AVAILABLE_COMMIT.load(Ordering::Relaxed),
+    )
+}
+
+fn sample_commit(now: u64) -> u64 {
+    sample_memory(now).1
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -107,6 +117,8 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -122,10 +134,11 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
+                "host memory pressure: limiting texture prefetch, pipeline prewarming, and idle upload storage"
             );
         } else {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            crate::pipeline::wake_workers();
         }
     }
 }
@@ -204,6 +217,56 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// Maximum number of concurrent general pipeline workers allowed and whether
+/// speculative `EARLY` / `slow` prewarming may run under the given host memory state.
+///
+/// - Critical commit (`refused`, `commit < 1536 MiB`, or `physical < 1536 MiB`):
+///   at most 1 general worker for explicitly requested draws, no speculative prewarming.
+/// - Host memory pressure (`pressured`, `physical <= 3 GiB`, or `commit <= 4 GiB`):
+///   at most 2 general workers (`(workers / 4).clamp(1, 2)`), no speculative prewarming.
+/// - Moderate headroom on limited-RAM hosts (`limited && (physical <= 4 GiB || commit <= 6 GiB)`):
+///   half of the general workers (`(workers / 2).max(2)`), speculative prewarming allowed.
+/// - Otherwise: all `workers` and speculative prewarming allowed.
+pub(crate) fn pipeline_policy(
+    workers: usize,
+    physical: u64,
+    commit: u64,
+    pressured: bool,
+    refused: bool,
+    limited: bool,
+) -> (usize, bool) {
+    let workers = workers.max(1);
+    if refused || commit < 1536 * MIB || physical < 1536 * MIB {
+        (1, false)
+    } else if pressured || physical <= 3 * GIB || commit <= 4 * GIB {
+        ((workers / 4).clamp(1, 2).min(workers), false)
+    } else if limited && (physical <= 4 * GIB || commit <= 6 * GIB) {
+        ((workers / 2).max(2).min(workers), true)
+    } else {
+        (workers, true)
+    }
+}
+
+/// Current `(active_worker_limit, allow_speculative_prewarm)` for the general
+/// pipeline worker pool of size `workers`.
+pub(crate) fn pipeline_limits(workers: usize) -> (usize, bool) {
+    let now = crate::host::coarse_ms();
+    let (physical, commit) = sample_memory(now);
+    let refused = now < RETRY_UPLOAD_AT.load(Ordering::Relaxed);
+    // Pipeline workers sample between submissions, independently of the
+    // texture sweep's pressure transitions and their diagnostic messages.
+    let pressure = next_pressure(PIPELINE_PRESSURED.load(Ordering::Relaxed), physical, commit);
+    PIPELINE_PRESSURED.store(pressure, Ordering::Relaxed);
+    pipeline_policy(
+        workers,
+        physical,
+        commit,
+        pressure,
+        refused,
+        limited_host_ram(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +318,42 @@ mod tests {
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+    }
+
+    #[test]
+    fn pipeline_policy_throttles_workers_and_pauses_prewarm_under_pressure() {
+        // Plenty of headroom: all workers active and speculative prewarming enabled.
+        assert_eq!(
+            pipeline_policy(8, 12 * GIB, 12 * GIB, false, false, true),
+            (8, true)
+        );
+        // Moderate headroom on a 32 GiB host: half the workers, prewarming still allowed.
+        assert_eq!(
+            pipeline_policy(8, 8 * GIB, 5 * GIB, false, false, true),
+            (4, true)
+        );
+        // On a >32 GiB host, 5 GiB commit without pressure does not halve the pool.
+        assert_eq!(
+            pipeline_policy(16, 8 * GIB, 5 * GIB, false, false, false),
+            (16, true)
+        );
+        // Memory pressure (or commit <= 4 GiB / physical <= 3 GiB): at most 2 workers, prewarming paused.
+        assert_eq!(
+            pipeline_policy(8, 8 * GIB, 4 * GIB, false, false, true),
+            (2, false)
+        );
+        assert_eq!(
+            pipeline_policy(16, 6 * GIB, 5 * GIB, true, false, false),
+            (2, false)
+        );
+        // Critical commit (< 1536 MiB) or recent E_OUTOFMEMORY refusal: 1 worker for requested draws, no prewarm.
+        assert_eq!(
+            pipeline_policy(8, 8 * GIB, 1024 * MIB, true, false, true),
+            (1, false)
+        );
+        assert_eq!(
+            pipeline_policy(8, 8 * GIB, 8 * GIB, false, true, true),
+            (1, false)
+        );
     }
 }

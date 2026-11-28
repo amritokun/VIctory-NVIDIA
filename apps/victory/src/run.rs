@@ -126,6 +126,15 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // DLSS relies on Streamline's present hook to retire its GPU resources.
+    // Frame generation keeps its own swap-chain setup and explicit overrides win.
+    if asked.dlss
+        && !asked.framegen
+        && !asked.fsr_framegen
+        && std::env::var_os("VICTORY_STREAMLINE_PRESENT").is_none()
+    {
+        asked.present_hook = true;
+    }
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's

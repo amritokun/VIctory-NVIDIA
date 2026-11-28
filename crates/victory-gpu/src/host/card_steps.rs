@@ -398,17 +398,37 @@ fn plan_with(
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let mut taken = vec![false; does.len()];
-    let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_copy = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Placed { .. } => has_copy = true,
+            Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
+    if !has_copy {
+        // Fills do not write title memory, so they have no dependencies on each other.
+        for &i in &more {
+            takes(&does[i])?;
+        }
+        if more.len() > MOST {
+            return Err("too many steps depend on it");
+        }
+        return Ok(more.into_iter().map(|i| (i, 0)).collect());
+    }
+
+    let mut taken = vec![false; does.len()];
+    let (mut read, mut written) = (Vec::new(), Vec::new());
+    let mut taken_count = 0;
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -416,6 +436,7 @@ fn plan_with(
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
+            taken_count += 1;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -428,7 +449,7 @@ fn plan_with(
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -504,19 +525,23 @@ fn plan_with(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
+        let mut after = |(j, at): (usize, u32)| {
             let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+                return;
             };
             if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
             }
-        }
+        };
         if writes {
+            for &step in &out {
+                after(step);
+            }
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                after(out[k]);
+            }
         }
         out.push((i, level));
     }

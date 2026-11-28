@@ -636,6 +636,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// The blocked head that already let one smaller request pass.
+    bypassed: Option<u64>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -706,6 +708,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    bypassed: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -890,31 +893,54 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut window = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let pair = lanes.start_pair(&job);
         drop(lanes);
         let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
-        reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
+        let prefetched = pair.as_ref().and_then(|(_, span)| {
+            prefetch(&job.request, span.clone(), &mut window).then_some(span.start)
+        });
+        let cached = |request: &Request| {
+            let start = usize::try_from(request.offset.checked_sub(prefetched?)?).ok()?;
+            window.get(start..start.checked_add(request.source_size as usize)?)
+        };
+        lanes = run_job(scheduler, &job, cached(&job.request), started);
+        if let Some((job, _)) = pair {
+            drop(lanes);
+            lanes = run_job(scheduler, &job, cached(&job.request), std::time::Instant::now());
         }
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
     }
+}
+
+fn run_job(
+    scheduler: &'static Scheduler,
+    job: &Job,
+    cached: Option<&[u8]>,
+    started: std::time::Instant,
+) -> MutexGuard<'static, Lanes> {
+    let traced = Traced::start(job);
+    let reading = victory_gpu::timeline::span("streaming: a request");
+    let result = execute_with_source(&job.request, cached);
+    reading.end();
+    walls_request(&job.request, &result, started);
+    stream_log::request(job, started, &result);
+    if let Some(traced) = traced {
+        traced.end(job, &result);
+    }
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    lanes.count(job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
 }
 
 impl Lanes {
@@ -939,6 +965,7 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                paired_reads = PAIRED.swap(0, Ordering::Relaxed),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -955,25 +982,42 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let heads = || {
+            self.lanes.iter().filter_map(|(&id, lane)| {
+                let &(seq, read) = lane.reads.front()?;
+                let key = (self.clock[lane.class], lane.class, lane.clock, seq, id);
+                Some((key, staging_bytes(&read.request)))
+            })
+        };
+        let (preferred, needed) = heads().min_by_key(|&(key, _)| key)?;
+        let fits = |needed| self.staged == 0 || self.staged.saturating_add(needed) <= self.staging;
+        let bypass = !fits(needed);
+        let ((_, class, _, seq, id), staging) = if bypass {
             self.starved = true;
             self.refused += 1;
-            return None;
+            // Allow one other lane to use spare staging, then drain for the
+            // blocked request. A closed lane no longer needs its reservation.
+            if self.bypassed.is_some_and(|blocked| heads().any(|(key, _)| key.3 == blocked)) {
+                return None;
+            }
+            let next = heads().filter(|&(_, bytes)| fits(bytes)).min_by_key(|&(key, _)| key)?;
+            self.bypassed = Some(preferred.3);
+            next
+        } else {
+            (preferred, needed)
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let &(_, Read { request, note }) = lane.reads.front()?;
+        if self.bypassed == Some(seq) {
+            self.bypassed = None;
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        if !bypass {
+            self.now = self.clock[class];
+        }
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
@@ -984,6 +1028,31 @@ impl Lanes {
             note,
             staging,
         })
+    }
+
+    /// Reserve one adjacent request without taking it past a queued status.
+    fn start_pair(&mut self, first: &Job) -> Option<(Job, std::ops::Range<u64>)> {
+        if self.bypassed.is_some() {
+            return None;
+        }
+        let lane = self.lanes.get_mut(&first.lane)?;
+        let &(seq, Read { request, note }) = lane.reads.front()?;
+        if first.seq.checked_add(1) != Some(seq) {
+            return None;
+        }
+        let span = paired_span(&first.request, &request)?;
+        let staging = span.end - span.start + staging_bytes(&request);
+        if self.staged.saturating_add(staging) > self.staging {
+            return None;
+        }
+        lane.reads.pop_front();
+        lane.running.insert(seq);
+        self.staged += staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        self.clock[lane.class] += size * COST[lane.class];
+        self.lane_now[lane.class] = lane.clock;
+        lane.clock += size;
+        Some((Job { lane: first.lane, seq, request, note, staging }, span))
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1160,10 +1229,15 @@ fn close_lane(id: u64) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    let abandoned = lane.reads.front().map(|(seq, _)| *seq);
     lane.closed = true;
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    if abandoned.is_some() && lanes.bypassed == abandoned {
+        lanes.bypassed = None;
+        scheduler.work.notify_all();
+    }
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1208,6 +1282,41 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // The title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
+
+fn paired_span(a: &Request, b: &Request) -> Option<std::ops::Range<u64>> {
+    if a.source.is_null()
+        || a.source != b.source
+        || a.destination.is_null()
+        || b.destination.is_null()
+        || (a.options | b.options) & !(ZLIB | BCPACK | PAGE_DESTINATION) != 0
+    {
+        return None;
+    }
+    if !(1..=64 << 10).contains(&a.source_size) || !(1..=64 << 10).contains(&b.source_size) {
+        return None;
+    }
+    let a_end = a.offset.checked_add(u64::from(a.source_size))?;
+    let b_end = b.offset.checked_add(u64::from(b.source_size))?;
+    if a.offset > b_end.saturating_add(4096) || b.offset > a_end.saturating_add(4096) {
+        return None;
+    }
+    let (start, end) = (a.offset.min(b.offset), a_end.max(b_end));
+    (end - start <= 128 << 10).then_some(start..end)
+}
+
+/// A short or refused combined read falls back to each request's own read.
+fn prefetch(request: &Request, span: std::ops::Range<u64>, window: &mut Vec<u8>) -> bool {
+    window.resize((span.end - span.start) as usize, 0);
+    // SAFETY: the title keeps the file open until both requests complete.
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let started = std::time::Instant::now();
+    let full = files.read_at(window, span.start).is_ok_and(|read| read == window.len());
+    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if full {
+        PAIRED.fetch_add(1, Ordering::Relaxed);
+    }
+    full
+}
 
 enum Command {
     Read(Read),
@@ -1673,7 +1782,7 @@ extern "system" fn query_queue(this: QueueRef, out: *mut QueueInfo) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute_with_source(request: &Request, cached: Option<&[u8]>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1702,11 +1811,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| {
+            if let Some(cached) = cached {
+                out.copy_from_slice(cached);
+                Ok(size)
+            } else {
+                read_into(request, out).map(|()| size)
+            }
+        })
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = match cached {
+        Some(cached) => Cow::Borrowed(cached),
+        None => read_source(request).map_err(|hr| fail(hr, "reading the source"))?,
+    };
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1834,6 +1953,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+static PAIRED: AtomicU64 = AtomicU64::new(0);
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
@@ -1855,7 +1975,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
+        let Some(offset) = request.offset.checked_add(done as u64) else {
+            break Err(E_INVALIDARG);
+        };
+        let error = match files.read_at(&mut out[done..], offset) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -2422,7 +2545,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute_with_source(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2517,6 +2640,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            bypassed: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2579,6 +2703,67 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn nearby_file_reads_share_a_window_and_keep_individual_results() {
+        let contents = pattern(512);
+        let (_dir, file) = file_with(&contents);
+        for offset in [176, 500] {
+            let mut first = [0u8; 64];
+            let mut next = [0u8; 64];
+            let a = request(0, first.as_mut_ptr().cast(), 64, file, 96, 64);
+            let b = request(0, next.as_mut_ptr().cast(), 64, file, offset, 64);
+            let mut l = lanes(1024);
+            let mut lane = Lane::new(0, 64);
+            lane.reads.extend([
+                (0, Read { request: a, note: Note::default() }),
+                (2, Read { request: b, note: Note::default() }),
+            ]);
+            l.lanes.insert(0, lane);
+            let first_job = l.start().unwrap();
+            // Sequence 1 can be a status entry. Do not reserve past it.
+            assert!(l.start_pair(&first_job).is_none());
+            l.lanes.get_mut(&0).unwrap().reads.front_mut().unwrap().0 = 1;
+            let (next_job, span) = l.start_pair(&first_job).unwrap();
+            assert_eq!(span, 96..offset + 64);
+            let mut window = Vec::new();
+            let full = prefetch(&a, span, &mut window);
+            assert_eq!(full, offset == 176);
+            let a_result = execute_with_source(&a, full.then(|| &window[..64]));
+            let b_result = execute_with_source(&b, full.then(|| &window[(offset - 96) as usize..]));
+            assert_eq!(a_result, Ok(()));
+            assert_eq!(first, contents[96..160]);
+            if full {
+                assert_eq!(b_result, Ok(()));
+                assert_eq!(next, contents[176..240]);
+            } else {
+                assert_eq!(b_result, Err(END_OF_FILE));
+            }
+            l.finish(&first_job, a_result);
+            l.finish(&next_job, b_result);
+            assert_eq!(l.staged, 0);
+        }
+    }
+
+    #[test]
+    fn one_small_request_can_pass_a_blocked_lane_head() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 70);
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 1, ZLIB, 10);
+        read(&mut l, 1, ZLIB, 10);
+        l.submit(0, false);
+        let first = l.start().unwrap();
+        l.submit(1, false);
+        l.clock[1] = l.clock[2] + 1;
+
+        assert_eq!(l.start().expect("a small read fits").lane, 1);
+        assert!(l.start().is_none(), "leave space for the preferred read");
+        l.finish(&first, Ok(()));
+        assert_eq!(l.start().expect("the preferred read can now run").lane, 0);
     }
 
     #[test]
