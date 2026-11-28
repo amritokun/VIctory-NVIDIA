@@ -115,6 +115,8 @@ pub(super) struct Memory {
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+// SAFETY: `ID3D12Resource` is free-threaded; callers writing `memory.data` operate on disjoint ranges.
+unsafe impl Sync for Memory {}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
@@ -248,8 +250,75 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+/// Upload buffer layout prepared before filling `memory.data`.
+/// `own()`'s D3D12 buffer handle and offsets are final and safe to record while
+/// worker threads fill disjoint ranges of `memory.data` via [`Prepared::run_job`].
+pub(super) struct Prepared<'a> {
+    own: Own,
+    work: Vec<(usize, &'a [(usize, usize)], usize)>,
+    copy_pieces: Vec<(usize, usize, usize)>,
+    copy_tasks: Vec<(usize, usize)>,
+    total_run_bytes: u64,
+    began: std::time::Instant,
+}
+
+impl<'a> Prepared<'a> {
+    pub(super) fn own(&self) -> &Own {
+        &self.own
+    }
+
+    pub(super) fn job_count(&self) -> usize {
+        self.work.len() + self.copy_tasks.len()
+    }
+
+    pub(super) fn elapsed_us(&self) -> u64 {
+        self.began.elapsed().as_micros() as u64
+    }
+
+    fn run_scatter(&self, index: usize) {
+        let (from, ranges, to) = self.work[index];
+        let mut to = to as *mut [u32; 2];
+        for &(a, b) in ranges.iter().filter(|r| short(r.0, r.1 - r.0)) {
+            for offset in (a..b).step_by(4) {
+                // SAFETY: inside the copy's mapping (its CPU side, which
+                // the thread that asked, and waits, alone writes in these
+                // ranges) and inside the memory, which has room for every
+                // pair, a piece of work's behind the last one's.
+                unsafe {
+                    let word = ((from + offset) as *const u32).read_unaligned();
+                    to.write([offset as u32, word]);
+                    to = to.add(1);
+                }
+            }
+        }
+    }
+
+    fn run_copy_task(&self, task_index: usize) {
+        let (lo, hi) = self.copy_tasks[task_index];
+        for &(from, to, len) in &self.copy_pieces[lo..hi] {
+            // SAFETY: disjoint non-overlapping destination slices in
+            // `memory.data` and read-only CPU-side source mappings.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+        }
+    }
+
+    /// Executes one independent scatter or memcpy task into `self.own.memory.data`.
+    pub(super) fn run_job(&self, index: usize) {
+        if index < self.work.len() {
+            self.run_scatter(index);
+        } else {
+            self.run_copy_task(index - self.work.len());
+        }
+    }
+
+    pub(super) fn finish(self, elapsed_us: u64) -> Own {
+        STATS[3].fetch_add(elapsed_us, Ordering::Relaxed);
+        self.own
+    }
+}
+
+/// Computes upload layout and acquires upload memory without yet copying bytes.
+pub(super) fn prepare<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Prepared<'a>> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -276,7 +345,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut work: Vec<(usize, &'a [(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
@@ -290,63 +359,46 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
-    };
-    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
-    if parallelize_copies {
-        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
-        let n_scatter = work.len();
-        let total_tasks = n_scatter + copy_tasks.len();
-        let one = |i: usize| {
-            if i < n_scatter {
-                run_scatter(i);
-            } else {
-                let (lo, hi) = copy_tasks[i - n_scatter];
-                for &(from, to, len) in &copy_pieces[lo..hi] {
-                    // SAFETY: disjoint non-overlapping destination slices in
-                    // `memory.data` and read-only CPU-side source mappings.
-                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
-                }
-            }
-        };
-        if total_tasks > 1 {
-            crate::land::each_under(total_tasks, &one);
-        } else if total_tasks == 1 {
-            one(0);
-        }
-    } else {
-        if !work.is_empty() {
-            if work.len() > 1 {
-                crate::land::each_under(work.len(), &run_scatter);
-            } else {
-                run_scatter(0);
-            }
-        }
-        for &(from, to, len) in &moves {
-            // SAFETY: inside the CPU-side mapping and `memory.data`.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
-        }
-    }
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
-    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies, used: at })
+    let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+    Some(Prepared {
+        own: Own { memory, copies, used: at },
+        work,
+        copy_pieces,
+        copy_tasks,
+        total_run_bytes,
+        began,
+    })
+}
+
+/// Takes what `dirty` sends up out of the CPU sides.
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    let prepared = prepare(host, dirty)?;
+    let parallelize_copies = !prepared.copy_tasks.is_empty()
+        && (!prepared.work.is_empty() || prepared.total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    if parallelize_copies {
+        let jobs = prepared.job_count();
+        if jobs > 1 {
+            crate::land::each_under(jobs, &|i| prepared.run_job(i));
+        } else if jobs == 1 {
+            prepared.run_job(0);
+        }
+    } else {
+        if !prepared.work.is_empty() {
+            if prepared.work.len() > 1 {
+                crate::land::each_under(prepared.work.len(), &|i| prepared.run_scatter(i));
+            } else {
+                prepared.run_scatter(0);
+            }
+        }
+        for task in 0..prepared.copy_tasks.len() {
+            prepared.run_copy_task(task);
+        }
+    }
+    let elapsed = prepared.elapsed_us();
+    Some(prepared.finish(elapsed))
 }
 
 impl Own {
