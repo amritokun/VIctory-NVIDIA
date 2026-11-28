@@ -80,6 +80,14 @@ pub(crate) fn set_in_test(name: &str) -> Option<bool> {
     SET_IN_TEST.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == name).map(|s| s.1)
 }
 
+/// Held by the tests that set switches ([`set_for_test`]) or whose
+/// asserts depend on one, so that they do not run beside each other.
+#[cfg(test)]
+pub(crate) fn hold_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Sets `name` for this test process; `None`: as the environment says.
 #[cfg(test)]
 pub(crate) fn set_for_test(name: &'static str, on: Option<bool>) {

@@ -139,7 +139,7 @@ impl Clean {
 /// after three of the copy's locks, the journal's lock, a search of the
 /// asking's ranges, a walk of the copy's pages and of the journal's tree:
 /// most of 15.2 ms a frame of the submitting thread (the play log of
-/// 2026-11-28 at 1120dd7).
+/// 2026-11-28, on hcx work).
 pub(crate) fn clean_check() -> bool {
     #[cfg(test)]
     if let Some(on) = crate::switch::set_in_test("VICTORY_CLEAN_CHECK") {
