@@ -9,10 +9,11 @@ draws a frame.
 
 | Scene (draws a frame) | At the start | At the end |
 | --- | --- | --- |
-| Light cutscenes (1,000-2,000) | 6-14, VRAM past its budget | 29-30 (the title's own cap) |
-| Heavy cutscenes, the boat (3,500-5,000) | about 17 | about 22-23 |
-| The beach (5,000-8,000) | 6-9, textures in patches | about 18-19, textures whole |
-| Seconds without a frame over 50 ms | about 25 % | about 47 % |
+| Light cutscenes (1,000-2,000) | 6-14, VRAM past its budget | 30 rendered (the title's own cap), 60 shown |
+| Medium cutscenes (2,000-3,500) | 19-25 | 26 rendered, about 52 shown |
+| Heavy cutscenes, the boat (3,500-5,000) | about 17 | 24 rendered, about 48 shown |
+| The beach (5,000-8,000) | 6-9, textures in patches | 22 rendered, about 43 shown, textures whole |
+| Frames over 50 ms, a second | 4-6 | about 3 |
 | First cutscene of a session | black for a minute, every session | right from the second session on |
 
 ## Settings (VILauncher: Arguments and Switches)
@@ -23,8 +24,12 @@ Switches, on top of VILauncher's `play-foxhound` preset:
 
 ```
 VICTORY_DLSS=1
-VICTORY_DLSS_MODE=quality
+VICTORY_DLSS_MODE=performance
 VICTORY_STREAMLINE_DIR=C:\NVIDIA\Streamline\bin\x64
+VICTORY_FSR_FRAMEGEN=1
+VICTORY_FRAMEGEN_X=2
+VICTORY_FIDELITYFX_DIR=C:\FSR
+VICTORY_TEXTURE_ROOM_PERCENT=90
 VICTORY_SHADER_CACHE_DIR=C:\VictoryCache
 VICTORY_CARD_AWAKE=0
 VICTORY_FAULT_UNLOCKED=1
@@ -40,13 +45,18 @@ VICTORY_AMBIENT_ALPHA=4
 VICTORY_LOG_FILE=C:\Users\<you>\Desktop\victory-log.txt
 ```
 
-NVIDIA's files: `scripts\get-nvidia-sdks.ps1 -To C:\NVIDIA`. Optional:
+NVIDIA's files: `scripts\get-nvidia-sdks.ps1 -To C:\NVIDIA`; AMD's:
+`scripts\get-amd-fsr.ps1 -To C:\FSR`. DLSS Performance (540p inside the
+Series S profile's 1080p) is what made room on the card for FSR 3 frame
+generation, and it rendered faster in heavy scenes too (24 against 22.6 at
+3,500-5,000 draws, 22 against 18.6 at the beach) where Quality's 720p did not
+look worth it next to frame generation. Optional:
 `VICTORY_WATER_LIGHT=0` takes away the dark blocks in the water behind boats
 (the water is then bluer and darker; no frame rate either way).
 
 Not set, on purpose: `VICTORY_OWN_CPUS` (below), `VICTORY_THIN_THREADS`,
 `VICTORY_FRAME_INTERVAL_US` (a cap under the title's rate made cutscenes
-stutter and cut their sound), frame generation (below).
+stutter and cut their sound).
 
 ## The PC itself
 
@@ -93,7 +103,7 @@ stutter and cut their sound), frame generation (below).
 | `VICTORY_WATER_LIGHT=0` for speed | The same frame rate |
 | `VICTORY_THIN_THREADS=12` with more pool threads | Textures and light came later |
 | `VICTORY_THIN_THREADS=6` with `VICTORY_OWN_CPUS=auto` | Slower everywhere: more threads on the same twelve processors |
-| FSR 3 frame generation 2x | 40-59 shown, but on 8 GB the textures waited and cutscenes went black while pipelines were made |
+| FSR 3 frame generation 2x with DLSS Quality | 40-59 shown, but on 8 GB the textures waited and cutscenes went black while pipelines were made (with DLSS Performance, the shader cache and the texture block classes it fits: above) |
 
 ## What the frame waits for now
 
