@@ -9286,26 +9286,30 @@ impl Batch {
             /// Chunk room, on the flush's threads.
             static STALE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        STALE.with_borrow_mut(|stale| {
-            stale.clear();
-            let asked = std::time::Instant::now();
-            let seen = crate::watch::snapshot();
-            for (i, (shadow, from, to)) in refreshes.iter().enumerate().take(last).skip(first) {
-                if !shadow.nothing_new_with(&seen, *from, *to - *from) {
-                    stale.push(i);
-                }
+        // The room is taken out of the `RefCell` before anything is refreshed:
+        // a refresh asks the journal again and may flush a list of its own, and
+        // a borrow held across that panics with "RefCell already borrowed".
+        let mut stale = STALE.with_borrow_mut(std::mem::take);
+        stale.clear();
+        let asked = std::time::Instant::now();
+        let seen = crate::watch::snapshot();
+        for (i, (shadow, from, to)) in refreshes.iter().enumerate().take(last).skip(first) {
+            if !shadow.nothing_new_with(&seen, *from, *to - *from) {
+                stale.push(i);
             }
-            // (Dropped before any is brought up to date: that asks the journal
-            // again, and would wait on this look.)
-            drop(seen);
-            FLUSHES[2].fetch_add((last - first - stale.len()) as u64, Ordering::Relaxed);
-            FLUSHES[4].fetch_add((last - first) as u64, Ordering::Relaxed);
-            FLUSHES[5].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            for &i in stale.iter() {
-                let (shadow, from, to) = &refreshes[i];
-                Self::update(shadow, *from, *to);
-            }
-        });
+        }
+        // (Dropped before any is brought up to date: that asks the journal
+        // again, and would wait on this look.)
+        drop(seen);
+        FLUSHES[2].fetch_add((last - first - stale.len()) as u64, Ordering::Relaxed);
+        FLUSHES[4].fetch_add((last - first) as u64, Ordering::Relaxed);
+        FLUSHES[5].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        for &i in stale.iter() {
+            let (shadow, from, to) = &refreshes[i];
+            Self::update(shadow, *from, *to);
+        }
+        stale.clear();
+        STALE.with_borrow_mut(|room| *room = stale);
     }
 }
 
