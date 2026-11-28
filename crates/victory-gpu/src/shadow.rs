@@ -73,6 +73,12 @@ pub(crate) struct Shadow {
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
     merging: RwLock<()>,
+    /// Held while the copy is refreshed ([`Shadow::update`]) and while
+    /// shaders are first said to write it ([`Shadow::gpu_writes`]): a refresh
+    /// at the title's submit (`crate::host::early_refresh`) runs beside the
+    /// submitting thread's, and must never be copying while the copy becomes
+    /// one that shaders write.
+    refreshing: Mutex<()>,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -2529,10 +2535,23 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// This thread does its own work only ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on [`wide`] work asked on this thread is done on it, and it never
+/// takes other threads' jobs: a refresh at the title's submit holds a copy's
+/// lock while it refreshes, and a job of the submission's waiting for that
+/// lock would wait for itself.
+pub(crate) fn alone() {
+    ALONE.set(true);
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || ALONE.get() {
         for job in jobs {
             job();
         }
@@ -5273,6 +5292,7 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
+            refreshing: Mutex::new(()),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
@@ -5325,6 +5345,9 @@ impl Shadow {
             list.note_batch_write(address, len);
             return;
         }
+        // Not while a refresh at the title's submit copies into it: from here
+        // on none does.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -6195,6 +6218,36 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // (Only with the switch: nothing else refreshes beside the submission.)
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
+        self.update_held(address, len)
+    }
+
+    /// [`Shadow::update`] at the title's submit (`crate::host::early_refresh`),
+    /// of a copy that shaders never write: `None` if another thread is
+    /// refreshing it, or it is not such a copy (any more). In the card's
+    /// memory, not write-watched, written by shaders, or with ranges shaders
+    /// may be writing: left to the submission.
+    pub(crate) fn update_ahead(&self, address: usize, len: usize) -> Option<usize> {
+        let _refreshing = self.refreshing.try_lock().ok()?;
+        // (Looked at under the lock: `gpu_writes` takes it before saying so.)
+        if !self.ahead_kind() || self.writes_pending() {
+            return None;
+        }
+        Some(self.update_held(address, len))
+    }
+
+    /// Whether a refresh at the title's submit may take the copy: on the CPU's
+    /// side alone, write-watched or guarded, never written by shaders.
+    pub(crate) fn ahead_kind(&self) -> bool {
+        self.place.is_none()
+            && self.card.is_none()
+            && !self.written.load(Ordering::Relaxed)
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+    }
+
+    /// [`Shadow::update`] with `refreshing` held.
+    fn update_held(&self, address: usize, len: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
