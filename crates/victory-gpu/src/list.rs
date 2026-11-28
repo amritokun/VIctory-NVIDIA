@@ -1924,14 +1924,35 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
-        _flags: u64,
+        flags: u64,
         indirect: u64,
-        _payload: u64,
+        payload: u64,
     ) {
         super::count_draw();
         if indirect != 0 {
+            // The title's zero-metadata form is one D3D12 mesh argument
+            // record (three u32 group counts, stride 12). Route it through
+            // the existing clamp and ExecuteIndirect path. Non-zero flags or
+            // payload are intentionally kept on the old safe fallback until
+            // their ABI is identified; ignoring them would change semantics.
+            if let Some((kind, stride, max, arguments)) =
+                super::mesh_indirect_call(x, flags, indirect, payload)
+            {
+                let mut ran = false;
+                with_state(this, |list, s| {
+                    ran = s.execute_indirect(list, (kind, stride, max), arguments, None);
+                });
+                if !ran {
+                    super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_why("indirect.mesh_dispatch_x_rejected".to_owned());
+                }
+                return;
+            }
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            ONCE.call_once(|| tracing::warn!(flags, payload, "indirect mesh dispatch metadata is unsupported"));
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::pipeline::note_why("indirect.mesh_dispatch_x_metadata".to_owned());
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -1984,6 +2005,39 @@ fn count_draw() {
     DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Stable diagnostic categories for indirect layouts that cannot be replayed
+/// by the host path. The actual command is still rejected; this helper only
+/// makes the reason observable and testable without guessing at its meaning.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn indirect_layout_reason(
+    arguments: usize,
+    argument_buffer: bool,
+    count_required: bool,
+    count_buffer: bool,
+) -> &'static str {
+    if arguments != 1 {
+        "indirect.signature_arguments"
+    } else if !argument_buffer {
+        "indirect.arguments_buffer"
+    } else if count_required && !count_buffer {
+        "indirect.count_buffer"
+    } else {
+        "indirect.signature_layout"
+    }
+}
+
+/// The only `DispatchMeshX` ABI form currently proven by the engine: one
+/// indirect D3D12 mesh record with three u32 group counts and no extra
+/// metadata. Unknown flags/payload stay on the safe fallback path.
+fn mesh_indirect_call(
+    x: u32,
+    flags: u64,
+    indirect: u64,
+    payload: u64,
+) -> Option<(u32, u32, u32, u64)> {
+    (indirect != 0 && flags == 0 && payload == 0).then_some((10, 12, x.max(1), indirect))
+}
+
 /// Every draw recorded since the start (the warm-up start watches it).
 static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2020,6 +2074,8 @@ extern "system" fn execute_indirect(
 ) {
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::pipeline::note_why("indirect.signature_unknown".to_owned());
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
@@ -2037,14 +2093,19 @@ extern "system" fn execute_indirect(
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+        crate::pipeline::note_why(indirect_layout_reason(
+            args.len(),
             address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
+            !count.is_null(),
+            counter.is_some(),
+        ).to_owned());
     }
     if ran {
         return;
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if host_list_held(this).is_none() {
+        crate::pipeline::note_why("indirect.host_list_unavailable".to_owned());
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2586,5 +2647,35 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn indirect_layout_failures_have_stable_categories() {
+        assert_eq!(
+            indirect_layout_reason(2, true, false, false),
+            "indirect.signature_arguments"
+        );
+        assert_eq!(
+            indirect_layout_reason(1, false, false, false),
+            "indirect.arguments_buffer"
+        );
+        assert_eq!(
+            indirect_layout_reason(1, true, true, false),
+            "indirect.count_buffer"
+        );
+        assert_eq!(
+            indirect_layout_reason(1, true, false, false),
+            "indirect.signature_layout"
+        );
+    }
+
+    #[test]
+    fn mesh_indirect_requires_zero_metadata_and_uses_one_record() {
+        assert_eq!(mesh_indirect_call(0, 0, 0x1000, 0), Some((10, 12, 1, 0x1000)));
+        assert_eq!(mesh_indirect_call(7, 0, 0x1000, 0), Some((10, 12, 7, 0x1000)));
+        assert_eq!(mesh_indirect_call(7, 1, 0x1000, 0), None);
+        assert_eq!(mesh_indirect_call(7, 0, 0x1000, 1), None);
+        assert_eq!(mesh_indirect_call(7, 0, 0, 0), None);
     }
 }

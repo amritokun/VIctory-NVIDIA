@@ -1960,6 +1960,8 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                #[cfg(all(windows, feature = "diagnostics"))]
+                crate::pipeline::note_why("descriptor.table_full".to_owned());
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -1981,6 +1983,8 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    crate::pipeline::note_why("memory.title_address_unready".to_owned());
                     return false;
                 };
                 Some(ready)
@@ -2206,6 +2210,8 @@ impl State {
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
+                #[cfg(all(windows, feature = "diagnostics"))]
+                crate::pipeline::note_why("root.uav_unbound".to_owned());
                 return false;
             };
             ready(a, &s);
@@ -2229,6 +2235,8 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::pipeline::note_why("root.uav_heap_unbound".to_owned());
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
@@ -2298,6 +2306,8 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::pipeline::note_why("root.srv_heap_unbound".to_owned());
             return false;
         };
         // A view that begins early is another view than one that does not
@@ -4536,22 +4546,18 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+            let mut selected = SelectedIndices::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
+            selected.sort_dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -4595,7 +4601,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -5638,6 +5644,98 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+/// Indices selected from a descriptor table while making a dynamic snapshot.
+///
+/// Most tables select only a handful of entries. Keeping those indices inline
+/// avoids a heap allocation in the descriptor path; unusually large tables
+/// spill to a `Vec`, so this is only an allocation reduction and does not
+/// change which descriptors are selected.
+#[derive(Debug)]
+struct SelectedIndices {
+    inline: [u32; 64],
+    len: usize,
+    spilled: Vec<u32>,
+}
+
+impl Default for SelectedIndices {
+    fn default() -> Self {
+        Self { inline: [0; 64], len: 0, spilled: Vec::new() }
+    }
+}
+
+impl SelectedIndices {
+    fn push(&mut self, value: u32) {
+        if self.spilled.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            if self.spilled.is_empty() {
+                self.spilled.extend_from_slice(&self.inline[..self.len]);
+                self.len = 0;
+            }
+            self.spilled.push(value);
+        }
+    }
+
+    fn sort_dedup(&mut self) {
+        if self.spilled.is_empty() {
+            self.inline[..self.len].sort_unstable();
+            let mut out = 0;
+            for i in 0..self.len {
+                if out == 0 || self.inline[i] != self.inline[out - 1] {
+                    self.inline[out] = self.inline[i];
+                    out += 1;
+                }
+            }
+            self.len = out;
+        } else {
+            self.spilled.sort_unstable();
+            self.spilled.dedup();
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        if self.spilled.is_empty() { &self.inline[..self.len] } else { &self.spilled }
+    }
+}
+
+impl std::ops::Deref for SelectedIndices {
+    type Target = [u32];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+#[cfg(test)]
+mod selected_indices_tests {
+    use super::SelectedIndices;
+
+    #[test]
+    fn keeps_small_selection_inline_and_deduplicated() {
+        let mut selected = SelectedIndices::default();
+        for value in [9, 2, 9, 4, 2] {
+            selected.push(value);
+        }
+        selected.sort_dedup();
+        assert_eq!(&*selected, [2, 4, 9]);
+        assert!(selected.spilled.is_empty());
+    }
+
+    #[test]
+    fn spills_only_after_inline_capacity() {
+        let mut selected = SelectedIndices::default();
+        for value in (0..65).rev() {
+            selected.push(value);
+        }
+        selected.sort_dedup();
+        assert_eq!(selected.len(), 65);
+        assert_eq!(selected.first(), Some(&0));
+        assert_eq!(selected.last(), Some(&64));
+        assert!(!selected.spilled.is_empty());
     }
 }
 

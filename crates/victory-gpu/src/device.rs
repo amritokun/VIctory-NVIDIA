@@ -280,6 +280,10 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
         _ => {
+            #[cfg(windows)]
+            if let Some(result) = host_feature_support(feature, data, size) {
+                return result;
+            }
             tracing::warn!(feature, size, "device feature query not implemented");
             return E_NOTIMPL;
         }
@@ -322,6 +326,36 @@ extern "system" fn check_feature_support(
         }
         _ => feature_levels(data),
     }
+}
+
+/// Forward feature queries whose data layouts are the PC D3D12 layouts to the
+/// actual host device. Options0 is deliberately kept above because the
+/// console-facing layout has a different field at index 11. Forwarding only
+/// the known Shader Model and Options1..19 ids lets titles discover mesh
+/// shaders and other host capabilities without claiming support or writing
+/// an unknown structure.
+#[cfg(windows)]
+fn host_feature_support(feature: u32, data: *mut c_void, size: u32) -> Option<HRESULT> {
+    // D3D12_FEATURE_SHADER_MODEL is 5; D3D12_FEATURE_D3D12_OPTIONS1 through
+    // OPTIONS19 are 6..24 in the Windows SDK. Keep this range explicit so a
+    // future feature is not passed to the host until its layout is reviewed.
+    if !(5..=24).contains(&feature) || data.is_null() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // SAFETY: the title supplied the output buffer and its byte size; the
+    // host API validates the pair before writing the selected feature data.
+    let result = unsafe {
+        host.device.CheckFeatureSupport(
+            windows::Win32::Graphics::Direct3D12::D3D12_FEATURE(feature as i32),
+            data,
+            size,
+        )
+    };
+    Some(match result {
+        Ok(()) => S_OK,
+        Err(e) => e.code().0,
+    })
 }
 
 fn feature_levels(data: *mut c_void) -> HRESULT {
