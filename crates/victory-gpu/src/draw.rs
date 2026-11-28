@@ -3771,19 +3771,40 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        use crate::ambient::{Dispatched, Role, note_reflect};
+        let role = p.stages.first().and_then(|s| s.shader.ambient);
+        if role == Some(Role::Reflect) && (x == 0 || y == 0 || z == 0) {
+            // No groups: the reflections' resolve writes nothing, and the
+            // hold would rewrite the image's earlier contents.
+            if crate::ambient::holds() {
+                note_reflect(Dispatched::Empty);
+            }
+        } else if let Some(role) = role
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && self.ambient(list, p, role, None)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            if role == Role::Reflect {
+                note_reflect(Dispatched::Direct);
+            }
         }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
-    /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+    /// (`crate::ambient`). Whether it recorded anything. `indirect`: the
+    /// clamped record of the indirect dispatch that ran a resolve of the
+    /// reflections (`Role::Reflect` alone).
+    fn ambient(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        role: crate::ambient::Role,
+        indirect: Option<crate::ambient::IndirectHold<'_>>,
+    ) -> bool {
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3851,6 +3872,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            // (Looked for at each of its places, below.)
+            Role::Reflect => REFLECTIONS[0],
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -3910,6 +3933,12 @@ impl State {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
+            }),
+            // The first of the places that holds a 2D image of the format
+            // (R32_UINT holding R9G9B9E5).
+            Role::Reflect => REFLECTIONS.iter().find_map(|&at| {
+                entry(ResourceType::Uav, at)
+                    .filter(|(d, _)| d.Format.0 == 42 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
             }),
             _ => entry(ResourceType::Uav, at),
         };
@@ -4008,9 +4037,19 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            // (They read no depth.)
+            Role::Radiance | Role::Air | Role::Reflect => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            if role == Role::Reflect {
+                // Its own line: the one below is said once, for whichever
+                // role comes first.
+                once!(
+                    program = %p.name,
+                    "no hold of the reflections: no 2D R32_UINT image at their places in the program's tables"
+                );
+                return false;
+            }
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4047,7 +4086,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -4077,13 +4116,14 @@ impl State {
             }
             return false;
         }
-        let ran = crate::ambient::after(list, role, &Views {
+        let views = Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
-        });
+        };
+        let ran = crate::ambient::after(list, role, &views, indirect);
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
@@ -5427,9 +5467,37 @@ impl State {
             && crate::ambient::on()
         {
             unsettle_indirect(list);
-            if self.ambient(list, p, role) {
+            if self.ambient(list, p, role, None) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+            }
+        }
+        // The hold of the reflections after their resolve (`Role::Reflect`,
+        // none unless `VICTORY_AMBIENT_REFLECT` and `_IN` name it): a single
+        // uncounted record can be checked inside the hold, using the clamped
+        // dimensions; the execution held back is recorded first. A counted
+        // one, one of more records and one joined to the run before it are
+        // left alone.
+        if kind == DISPATCH {
+            use crate::ambient::{Dispatched, IndirectHold, Role, note_reflect};
+            if p.stages.first().and_then(|s| s.shader.ambient) == Some(Role::Reflect)
+                && crate::ambient::on()
+                && crate::ambient::holds()
+            {
+                if counter.is_some() {
+                    note_reflect(Dispatched::Counted);
+                } else if max == 1 && !joined {
+                    if let Ok(at) = u32::try_from(at) {
+                        unsettle_indirect(list);
+                        if self.ambient(list, p, Role::Reflect, Some(IndirectHold { buffer: &bounded, at })) {
+                            self.host_pipeline = 0;
+                            self.host_roots[1] = 0;
+                            note_reflect(Dispatched::Indirect);
+                        }
+                    }
+                } else if max > 1 || joined {
+                    note_reflect(Dispatched::Multiple);
+                }
             }
         }
         // The scratch buffer stays readable as arguments: the next draw of
