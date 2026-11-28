@@ -16,6 +16,12 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    // `bindings.ini` (the MnK bindings file, written and rewritten by the
+    // program) was committed in 4715a42; without this entry the policy's own
+    // test refuses the tree. Found 2026-11-28 because CI never reached the
+    // tests -- veto and remove if the file should live outside the repo
+    // instead.
+    "ini",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
