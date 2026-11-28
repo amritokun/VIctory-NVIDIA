@@ -945,32 +945,14 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        // (11,000 slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order.)
-        if ops.len() < 256 {
-            crate::descriptor::constant_slots_batch(
-                &own.between,
-                gpu,
-                ops.iter().filter_map(|op| match op.to {
-                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                    _ => None,
-                }),
-            );
-        } else {
-            let mut parts: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
-            for op in &ops {
-                if let To::Slot(heap, index) = op.to {
-                    let part = index as usize / 4 % parts.len();
-                    parts[part].push((heap, index, gpu + op.at, op.len as u32));
-                }
-            }
-            crate::land::each_under(parts.len(), &|part| {
-                if !parts[part].is_empty() {
-                    crate::descriptor::constant_slots_batch(&own.between, gpu, parts[part].iter().copied());
-                }
-            });
-        }
+        crate::descriptor::constant_slots_batch(
+            &own.between,
+            gpu,
+            ops.iter().filter_map(|op| match op.to {
+                To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                _ => None,
+            }),
+        );
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
