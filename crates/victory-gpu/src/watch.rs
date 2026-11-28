@@ -26,6 +26,8 @@
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
+mod pages;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
@@ -194,7 +196,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 
 struct Journal {
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: pages::Pages,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -272,7 +274,7 @@ impl Ahead {
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
+    written: pages::Pages::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Ahead::new(),
     ahead_asked: 0,
@@ -1002,7 +1004,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+    let of = |j: &Journal| j.written.range(first, last);
     if j.ahead.holds(first, last) {
         return Some((j.ahead_asked, of(&j)));
     }
@@ -1023,7 +1025,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first, last) };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -1122,7 +1124,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        && j.written.none_newer(first, last, taken, ranged)
 }
 
 impl Tracked {
@@ -3649,7 +3651,7 @@ mod parts_tests {
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
-            written: BTreeMap::new(),
+            written: pages::Pages::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Ahead::new(),
             ahead_asked: 0,
@@ -4064,7 +4066,7 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = journal().written.get(p / PAGE + 1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
@@ -4089,11 +4091,11 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_first(vec![(p, p + 4 * PAGE)]).wait();
-        assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+        assert!(journal().written.get(p / PAGE + 1).is_some(), "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
         assert!(ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
-        assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+        assert!(journal().written.get(q / PAGE + 2).is_some(), "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
         ask_first(Vec::new()).wait();
