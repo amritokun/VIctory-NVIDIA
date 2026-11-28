@@ -41,6 +41,9 @@ memchr = "2.8.3"
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+# YAML loader for the workflow shape checks in xtask (0.13 keeps `on:` a string
+# rather than resolving YAML 1.1's boolean).
+yaml-rust2 = "0.13.2"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 
