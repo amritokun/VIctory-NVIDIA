@@ -24,3 +24,9 @@ Probe offline (ignorado): `wave_probe` com `WAVE_PROBE=<seu container>`. Veja RE
 
 - Execução real no jogo: exige o dump do usuário e não é um teste automatizado.
 - Fidelidade visual contra console: não há referência automatizada.
+
+## Revisão da documentação / Documentation review
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\check-docs.ps1
+```

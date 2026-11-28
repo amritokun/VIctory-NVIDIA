@@ -5,7 +5,7 @@
 1. **Nada do jogo entra no repositório.** Nem executáveis, containers, assets,
    shaders extraídos, hashes ligados a conteúdo proprietário, logs com o título ou dumps.
 2. **Nada de chaves, tokens, senhas ou e-mails pessoais** em código, testes, logs ou commits.
-3. **Nenhum caminho pessoal** (`C:\Users\...`). Use marcadores em exemplos.
+3. **Nenhum caminho pessoal** (caminhos com o nome do usuário local). Use marcadores em exemplos.
 4. **Licença:** contribuições são GPL-3.0-or-later. Não copie código de fontes
    incompatíveis; cite a origem de qualquer trecho portado.
 5. **Atribuição:** trabalho de terceiros fica com o autor e aparece em `CREDITS.md`.

@@ -100,9 +100,7 @@ the numbers and the limits of each measurement. It is not a controlled benchmark
 there were several runs, some with different binaries and configurations. When a
 comparison is not clean, we say so.
 
-**Machine:** one development machine with an NVIDIA card, Windows 11. The exact
-card model and driver are not recorded in this version of the README. Do not treat
-the numbers as reference values.
+**Machine:** NVIDIA GeForce RTX 5070 Ti (16 GB), driver 621.40, Windows 11 (build 10.0.26300). The numbers come from one machine and should not be treated as reference values.
 
 ### Measured timeline
 
