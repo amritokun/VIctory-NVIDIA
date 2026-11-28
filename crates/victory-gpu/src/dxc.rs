@@ -101,6 +101,10 @@ pub(crate) fn compile_entry(
             w!("-E"),
             PCWSTR(entry.as_ptr()),
             w!("-O3"),
+            // The layer's HLSL is written for FXC: vector `||`/`&&` and the
+            // like are HLSL 2018 rules, which 2021 (DXC's default) refuses.
+            w!("-HV"),
+            w!("2018"),
         ];
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
