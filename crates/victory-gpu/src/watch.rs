@@ -957,8 +957,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// by their bits. Else why it would have to ask.
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> Result<(), NotNew> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -968,13 +968,37 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     }
     let j = journal();
     if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
+        return Err(NotNew::Uncovered);
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
+        return Err(NotNew::NeverTaken);
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.contains(&0) {
+        return Err(NotNew::NeverTaken);
+    }
+    if j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged)) {
+        Ok(())
+    } else {
+        Err(NotNew::Written)
+    }
+}
+
+/// Why a copy's range is not known to be as it was ([`nothing_new`], and
+/// `Shadow::nothing_new` before it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotNew {
+    /// Shaders of a submission not copied back yet may be writing it.
+    Writing,
+    /// Not known to be write-watched or guarded (not asked about yet, or
+    /// found to be neither).
+    Unwatched,
+    /// Neither the submission's asking holds the range nor are its blocks
+    /// known by their bits.
+    Uncovered,
+    /// A page of it was never taken whole, and no range holding it was.
+    NeverTaken,
+    /// A page of it was found written after the copy took it.
+    Written,
 }
 
 impl Tracked {

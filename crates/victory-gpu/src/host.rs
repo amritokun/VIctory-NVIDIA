@@ -8785,6 +8785,18 @@ fn submit_split_line(frames: f64) {
              made again after flights were waited for, {more:.1} asked for more where it was made before"
         );
     }
+    let not: [f64; 5] = crate::shadow::not_new_taken().map(|n| n as f64 / frames);
+    if not.iter().sum::<f64>() > 0.0 {
+        tracing::info!(
+            "refreshes per frame not known to copy nothing: {:.0} with shader writes pending, {:.0} not watched, {:.0} not \
+             covered by the asking or the bits, {:.0} with a page never taken, {:.0} written since taken",
+            not[0],
+            not[1],
+            not[2],
+            not[3],
+            not[4]
+        );
+    }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -12751,6 +12763,46 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// Why a range is not known to be as it was: not asked about yet, not
+    /// covered by the submission's asking, never taken, written since, or
+    /// given to shaders.
+    #[test]
+    fn why_a_range_is_not_known_unchanged() {
+        use crate::watch::NotNew;
+        let region = title(4 * PAGE, false);
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 4 * PAGE) };
+        let copy = Shadow::unbacked(region as u64, memory(4 * PAGE), (4 * PAGE) as u64, false);
+        assert_eq!(copy.why_not_new(region, 2 * PAGE), Err(NotNew::Unwatched));
+        // Taken by an asking of its own: the journal knows nothing beyond.
+        copy.update(region, 2 * PAGE);
+        assert_eq!(copy.why_not_new(region, 2 * PAGE), Err(NotNew::Uncovered));
+        // Under the submission's asking, again if a submission of another
+        // test ended it.
+        let look = |at: usize, len: usize| {
+            let _one = one_submission();
+            let mut why = Err(NotNew::Uncovered);
+            for _ in 0..100 {
+                crate::watch::ask_once(&[(region, region + 4 * PAGE)]);
+                why = copy.why_not_new(at, len);
+                if why != Err(NotNew::Uncovered) {
+                    break;
+                }
+            }
+            crate::watch::ask_once_end();
+            why
+        };
+        assert_eq!(look(region, 2 * PAGE), Ok(()));
+        assert_eq!(look(region + 2 * PAGE, PAGE), Err(NotNew::NeverTaken));
+        // SAFETY: as above.
+        unsafe { ((region + PAGE + 8) as *mut u8).write_volatile(2) };
+        assert_eq!(look(region, 2 * PAGE), Err(NotNew::Written));
+        copy.update(region, 2 * PAGE);
+        assert_eq!(look(region, 2 * PAGE), Ok(()));
+        copy.writing(region + 100, 50);
+        assert_eq!(look(region, 2 * PAGE), Err(NotNew::Writing));
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go
