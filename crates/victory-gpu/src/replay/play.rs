@@ -79,6 +79,10 @@ pub struct Options {
     /// The hash and compare passes batched as `crate::host` does with
     /// `VICTORY_CARD_PASS_BATCH` (`edit::batch_card_passes`).
     pub batch_card_passes: bool,
+    /// Those passes' lists moved into the submissions' own lists, as a layer
+    /// that recorded them there would (a hash list leads the first list of
+    /// its submission, a compare list follows the last).
+    pub inline_card_passes: bool,
     pub one_submit: bool,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -129,6 +133,7 @@ impl Default for Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             batch_card_passes: false,
+            inline_card_passes: false,
             one_submit: false,
             merge: true,
             wait_all: false,
@@ -155,6 +160,7 @@ impl Options {
             || self.batch_clamps > 0
             || self.skip_hash_passes
             || self.batch_card_passes
+            || self.inline_card_passes
             || self.one_submit
             || self.wait_all
             || self.wait_lists
@@ -171,6 +177,7 @@ impl Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             batch_card_passes: false,
+            inline_card_passes: false,
             one_submit: false,
             wait_all: false,
             wait_lists: false,
@@ -282,6 +289,41 @@ impl Report {
         }
         t
     }
+}
+
+/// Moves a submission's own compare list into its last title list: the
+/// list's commands to the end (the place it ran in anyway, after all of the
+/// submission's lists), and takes the list out. How many lists were moved; 0
+/// if there is no title list to take them.
+///
+/// The hash lists are not moved: they are submissions of their own, run
+/// before the lists they are for, and moving them into a later submission
+/// changes the resources' states against the replay's copies of what the CPU
+/// wrote (the card is lost). The host cannot record into the title's closed
+/// lists either (its sends are known only when the submission is).
+fn inline_card(lists: &mut Vec<Vec<Cmd>>, kinds: &mut Vec<(bool, bool)>) -> u32 {
+    let title: Vec<usize> = (0..lists.len()).filter(|&i| kinds[i] == (false, false)).collect();
+    let Some(&last) = title.last() else {
+        return 0;
+    };
+    let (mut compares, mut moved) = (Vec::new(), 0u32);
+    let mut gone = Vec::new();
+    for i in 0..lists.len() {
+        if kinds[i].1 {
+            compares.append(&mut lists[i]);
+            gone.push(i);
+            moved += 1;
+        }
+    }
+    if moved == 0 {
+        return 0;
+    }
+    lists[last].append(&mut compares);
+    for i in gone.into_iter().rev() {
+        lists.remove(i);
+        kinds.remove(i);
+    }
+    moved
 }
 
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
@@ -2151,14 +2193,47 @@ impl Player {
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
+        let mut kinds_all: Vec<Vec<(bool, bool)>> = Vec::new();
+        let card_psos = self.pipelines_named(COMPARE);
+        let mut inlined = 0;
         for s in &self.frame.submits {
             let mut lists = Vec::new();
+            let mut kinds: Vec<(bool, bool)> = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
+                // (Which lists are ours before any edit: a hash list has
+                // passes that store, a compare one has passes that compare.)
+                let (mut hash_list, mut check_list) = (false, false);
+                {
+                    let mut bound = NONE;
+                    let mut mode = 1u32;
+                    for c in &cmds {
+                        match c {
+                            Cmd::Pipeline { pso } => bound = *pso,
+                            Cmd::Constants {
+                                graphics: false,
+                                param: 0,
+                                offset: 0,
+                                values,
+                            } if card_psos.contains(&bound) => {
+                                mode = values.get(5).copied().unwrap_or(mode);
+                            }
+                            Cmd::Dispatch { .. } if card_psos.contains(&bound) => {
+                                if mode == 0 {
+                                    hash_list = true;
+                                } else {
+                                    check_list = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let here = place;
                 place += 1;
                 if o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
+                    kinds.push((false, false));
                     continue;
                 }
                 if let Some((list, command)) = o.until
@@ -2220,8 +2295,22 @@ impl Player {
                     merged += n;
                 }
                 lists.push(cmds);
+                kinds.push((hash_list, check_list));
             }
+            kinds_all.push(kinds);
             out.push(lists);
+        }
+        if o.inline_card_passes {
+            // (A submission's own compare list goes after its last list. The
+            // hash lists are submissions of their own, run before the lists
+            // they are for: moving them across the replay's copies of what
+            // the CPU wrote changes the resources' states, and the capture's
+            // card is lost. The host cannot record into the title's closed
+            // lists either: its sends are known only when the submission is,
+            // so a hash pass would need a placeholder tail on every list.)
+            for (lists, kinds) in out.iter_mut().zip(kinds_all.iter_mut()) {
+                inlined += inline_card(lists, kinds);
+            }
         }
         if o.batch_clamps > 0 {
             report.notes.push(format!(
@@ -2241,6 +2330,12 @@ impl Player {
             if let Err(e) = self.make_card_batches(&card_jobs, &card_descs) {
                 report.notes.push(format!("--batch-card-passes failed: {e:#}"));
             }
+        }
+        if o.inline_card_passes {
+            report.notes.push(format!(
+                "--inline-card-passes: {inlined} compare lists moved to the end of their submissions' last list \
+                 (the hash lists stay: they are submissions of their own)"
+            ));
         }
         if !skip.is_empty() {
             report
