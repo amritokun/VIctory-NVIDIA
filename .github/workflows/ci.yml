@@ -29,5 +29,11 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
+      # The gate below runs the binaries this step builds -- and refuses a run
+      # that executed nothing, so a filter that matched no test cannot read as
+      # a green pass. Builds first because the gate runs its binaries with
+      # `--jobs 1`, which would otherwise serialize compilation too.
+      - name: Tests, build
+        run: cargo test --workspace --locked --no-run
+      - name: Tests, gate
+        run: cargo xtask test-gate --workspace --locked
