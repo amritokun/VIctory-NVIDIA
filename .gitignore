@@ -87,3 +87,4 @@ Thumbs.db
 
 # Guardian: where Play-Guardian.cmd remembers the path to YOUR game (never committed)
 /guardian-game-path.txt
+/guardian-options.txt

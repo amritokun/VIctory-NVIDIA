@@ -8,8 +8,8 @@ an Xbox Series title natively on Windows from files **you** supply.
 Guardian began as a fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay)
 and moved to this base on 2026-11-28 ([Credits](#credits)).
 
-Guardian's work is on the branch `Guardian`: upstream's release v2026.11.28.03
-plus the three fixes below. Everything else is upstream's, and so is the rest
+Guardian's work is on the branch `Guardian`: upstream's main as of 2026-11-28
+(71 commits after its release v2026.11.28.03) plus the three fixes below. Everything else is upstream's, and so is the rest
 of this page from [VIctory on NVIDIA](#victory-on-nvidia) down.
 
 > **This repository contains no game files, code or assets.** You need your
@@ -22,7 +22,7 @@ of this page from [VIctory on NVIDIA](#victory-on-nvidia) down.
 | --- | --- | --- | --- |
 | **Head fix**: the head's blend-shape pipeline is made ready before its first dispatch (from [Vice-Tay](https://github.com/TaynanGT/Vice-Tay), change 372) | The main character's head stays without its skin for the whole run. The game bakes that map once, and the bake was dropped when its pipeline was still compiling | On by default. `VICTORY_HEAD_MAP_WAIT=0` turns it off | Yes, on an RTX 4070 |
 | **Night floor**: a least level under the estimate of the diffuse light | Night interiors and unlit ground come out nearly black. Ray tracing is off, and its stand-in estimates light from what is on screen; at night hardly anything on screen is lit | `VICTORY_AMBIENT_FLOOR=<level>`. Off unless set. The launcher sets 0.02 | Not yet on this base. It worked in Guardian's earlier build on another base |
-| **Reflection hold**: the reflections are held to the light around them, right after their two temporal resolves | White frost on interior floors and furniture, glowing table tops, white specks in the air of rooms | `VICTORY_AMBIENT_REFLECT=1` with `VICTORY_AMBIENT_REFLECT_IN=<names>`. Off unless both are set. The launcher sets both | Not yet on this base. It worked in Guardian's earlier build on another base |
+| **Reflection hold**: the reflections are held to the light around them, right after their two temporal resolves | White frost on interior floors and furniture, glowing table tops, white specks in the air of rooms | `VICTORY_AMBIENT_REFLECT=1` with `VICTORY_AMBIENT_REFLECT_IN=<names>`. Off unless both are set. The launcher sets both | Yes, on an RTX 4070: the frost is gone. In the same run night ground outdoors showed a dark speckle; whether the hold causes it is being checked |
 
 ## How to launch Guardian
 
@@ -58,10 +58,12 @@ That is the whole launch. The first time, it does a few things once:
    `game_scarlett_master.exe` onto `Play-Guardian.cmd`. The path is remembered
    in `guardian-game-path.txt` beside the launcher; delete that file to be
    asked again.
-2. **It asks whether to make every shader first.** Yes takes a while, possibly
+2. **It asks whether to use frame generation.** See
+   [Frame generation](#frame-generation) below. The answer is remembered.
+3. **It asks whether to make every shader first.** Yes takes a while, possibly
    a long time, and saves the stutter of making them while you play.
-3. **It builds the layer.** A few minutes the first time.
-4. **The game asks whether to download NVIDIA's DLSS files** from NVIDIA's own
+4. **It builds the layer.** A few minutes the first time.
+5. **The game asks whether to download NVIDIA's DLSS files** from NVIDIA's own
    GitHub (about 70 MB). They are NVIDIA's and not part of this repository.
    Without them the game runs with its own upscaling.
 
@@ -80,17 +82,50 @@ plain start of upstream's `victory.exe`:
 | `VICTORY_AMBIENT_REFLECT=1` | The reflection hold. `0` turns it off |
 | `VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` | The two resolves the hold runs after |
 
+### Frame generation
+
+Frame generation shows extra frames between the ones the game renders, so the
+picture moves more smoothly. It does not make the game render faster. It is
+off unless you say yes when the launcher asks at its first start.
+
+| Your card | What runs | How many frames shown for each one rendered |
+| --- | --- | --- |
+| GeForce RTX 40 | DLSS frame generation | 2 |
+| GeForce RTX 50 | DLSS frame generation | 2 to 6 |
+| GeForce RTX 20 and RTX 30, other cards | AMD FSR 3 frame generation, where it can run | 2 |
+
+- **The answer is remembered** in `guardian-options.txt` beside the launcher.
+  That file holds the options of every start, `-FrameGen 2` after a yes.
+  Edit it to change them (for example `-FrameGen 4` on an RTX 50), or delete
+  it to be asked again.
+- **At every start the game says** at the top of the picture, for the first 30
+  seconds, which frame generation runs, or why none does.
+- **DLSS frame generation needs** NVIDIA's DLSS files (the download the game
+  offers at its first start) and Windows' "Hardware-accelerated GPU
+  scheduling" turned on: Settings, System, Display, Graphics, Change default
+  graphics settings. Restart Windows after turning it on.
+- **FSR 3 needs AMD's files**, which the game offers to download once from
+  AMD's own GitHub.
+- **It takes 1.5 to 2 GB of the card's memory**, so the layer keeps a fifth of
+  its texture budget free for it. On a card with little memory, textures may
+  take longer to appear.
+- Upstream's table and notes are under
+  [Frame generation: what your card supports](#frame-generation-what-your-card-supports).
+
 ### Options, if you want them
 
-None are needed. To change something, open a command prompt in Guardian's
-folder and put options after the launcher's name, for example
-`.\Play-Guardian.cmd -SeriesX -Fps 30`.
+None are needed. To change something for one start, open a command prompt in
+Guardian's folder and put options after the launcher's name, for example
+`.\Play-Guardian.cmd -SeriesX -Fps 30`. Options given this way are used in
+place of the remembered ones in `guardian-options.txt`; to change every start,
+edit that file.
 
 | Option | What |
 | --- | --- |
 | `-SeriesX` | the Series X profile (2560x1440): sharper, slower |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 30` | a frame rate cap (30 is the title's own) |
+| `-FrameGen 2` | frame generation: frames shown for each one rendered, 2 to 6 (`0`: off) |
 | `-Preload` | make every shader before the game starts. Worth doing again after a graphics driver update |
 | `-Set VICTORY_X=1` | add or override any switch; `-Set VICTORY_X=1,VICTORY_Y=2` for more than one |
 

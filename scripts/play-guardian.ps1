@@ -7,6 +7,8 @@
 #   ... -SeriesX            the Series X profile (2560x1440) in place of Series S
 #   ... -Dlss performance   off, dlaa, quality, balanced or performance
 #   ... -Fps 30             a frame rate cap (30 is the title's own; 1000: none)
+#   ... -FrameGen 2         frame generation: frames shown for each one rendered, 2 to 6
+#                           (0: off; an RTX 40 does 2, more needs an RTX 50)
 #   ... -Set 'VICTORY_AMBIENT_FLOOR=0'    add or override a switch
 #   ... -Set 'VICTORY_X=1','VICTORY_Y=2'  more than one
 #
@@ -19,6 +21,7 @@ param(
     [switch]$SeriesX,
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     [ValidateRange(1, 1000)][int]$Fps = 1000,
+    [ValidateSet(0, 2, 3, 4, 5, 6)][int]$FrameGen = 0,
     [switch]$Preload,
     [string[]]$Set = @()
 )
@@ -37,6 +40,9 @@ if (-not (Test-Path -LiteralPath $victory)) {
 $arguments = @('play', $Exe, '--dlss', $Dlss, '--fps', "$Fps")
 if (-not $SeriesX) { $arguments += '--series-s' }
 if ($Preload) { $arguments += '--preload' }
+# Frame generation on from the start (the layer picks DLSS frame generation where the card
+# has it, else AMD FSR 3, and says at the top of the picture which runs, or why none does).
+if ($FrameGen -ge 2) { $arguments += @('--framegen', "$FrameGen") }
 # Guardian's lighting settings (a name given in -Set wins; README, "What Guardian adds"):
 # - VICTORY_AMBIENT=0.4: the share of the stand-in for ray-traced light. At upstream's 0.8 the
 #   picture went white while driving and rooms had white frost on floors on an RTX 4070.
