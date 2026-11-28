@@ -273,9 +273,18 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+struct View {
+    bytes: usize,
+    section: usize,
+    offset: u64,
+    /// Increases on every new registration, including remaps in place.
+    revision: u64,
+}
+
 struct Views {
-    /// By address: bytes, the section's handle, the offset in it.
-    views: BTreeMap<usize, (usize, usize, u64)>,
+    /// By address.
+    views: BTreeMap<usize, View>,
+    revision: u64,
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
@@ -294,6 +303,7 @@ struct Views {
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
+    revision: 0,
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
@@ -340,7 +350,9 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
+        v.revision += 1;
+        let revision = v.revision;
+        v.views.insert(at, View { bytes: len, section, offset, revision });
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -363,10 +375,10 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         return;
     }
     let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.bytes > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
+        let Some(View { bytes, section, offset, .. }) = v.views.remove(&base) else {
             continue;
         };
         for k in 0..bytes.div_ceil(K64) {
@@ -394,8 +406,8 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     if start >= end || v.pages_twice == 0 {
         return out;
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.bytes > start).map(|(base, _)| *base);
+    for (&base, &View { bytes, section, offset, .. }) in v.views.range(first.unwrap_or(start)..end) {
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
@@ -413,7 +425,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     let v = views();
-    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+    let Some((&base, &View { bytes, section, offset, .. })) = v.views.range(..=page).next_back() else {
         return Vec::new();
     };
     let within = page.wrapping_sub(base);
@@ -462,35 +474,33 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// kind). The runtime's own record of what it mapped: no question to the
 /// host.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
-    let end = at.saturating_add(len);
-    let v = views();
-    let first = v.views.range(..=at).next_back();
-    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let (mut there, mut any) = (0u64, false);
-    for (&base, view) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from < to {
-            there += (to - from) as u64;
-            any = true;
-        }
+    let there = views().overlaps(at, len).map(|(from, to, _)| (to - from) as u64).sum();
+    (there != 0).then_some(there)
+}
+
+/// The newest registration among the views intersecting this range.
+pub(crate) fn latest_view(at: usize, len: usize) -> u64 {
+    views().overlaps(at, len).map(|(_, _, view)| view.revision).max().unwrap_or(0)
+}
+
+impl Views {
+    fn overlaps(&self, at: usize, len: usize) -> impl Iterator<Item = (usize, usize, &View)> {
+        let end = at.saturating_add(len);
+        let first = self.views.range(..=at).next_back();
+        let rest = self.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+        first.into_iter().chain(rest).filter_map(move |(&base, view)| {
+            let (from, to) = (base.max(at), base.saturating_add(view.bytes).min(end));
+            (from < to).then_some((from, to, view))
+        })
     }
-    any.then_some(there)
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
 pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
-    let end = at.saturating_add(len);
-    let v = views();
-    let first = v.views.range(..=at).next_back();
-    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (&base, view) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from >= to {
-            continue;
-        }
+    for (from, to, _) in views().overlaps(at, len) {
         match runs.last_mut() {
             Some((run, bytes)) if *run + *bytes == from => *bytes += to - from,
             _ => runs.push((from, to - from)),
@@ -513,15 +523,15 @@ pub(crate) enum Cover {
     Run(usize, u64),
 }
 
-fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Cover {
+fn cover_in(views: &BTreeMap<usize, View>, at: usize, len: usize) -> Cover {
     let end = at + len.max(1);
-    let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+    let Some((&base, &View { bytes, section, offset, .. })) = views.range(..=at).next_back().filter(|(base, view)| *base + view.bytes > at) else {
         return Cover::None;
     };
     let first = (section, offset + (at - base) as u64);
     let (mut reached, mut one) = (base + bytes, true);
     while reached < end {
-        let Some(&(bytes, s, o)) = views.get(&reached) else {
+        let Some(&View { bytes, section: s, offset: o, .. }) = views.get(&reached) else {
             return Cover::Holes;
         };
         one &= s == first.0 && o == first.1 + (reached - at) as u64;
@@ -544,23 +554,23 @@ pub(crate) fn stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64
     stretch_in(&v.views, at, len)
 }
 
-fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+fn stretch_in(views: &BTreeMap<usize, View>, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
     let Cover::Run(section, offset) = cover_in(views, at, len) else {
         return None;
     };
     // Every view of the stretch has the same address less section offset.
     let delta = at as i128 - offset as i128;
     let follows = |a: usize, s: usize, o: u64| s == section && a as i128 - o as i128 == delta;
-    let (&first, &(n, _, _)) = views.range(..=at).next_back()?;
+    let (&first, &View { bytes: n, .. }) = views.range(..=at).next_back()?;
     let mut start = first;
-    for (&a, &(n, s, o)) in views.range(..first).rev() {
+    for (&a, &View { bytes: n, section: s, offset: o, .. }) in views.range(..first).rev() {
         if a + n != start || !follows(a, s, o) {
             break;
         }
         start = a;
     }
     let mut stop = first + n;
-    for (&a, &(n, s, o)) in views.range(first + 1..) {
+    for (&a, &View { bytes: n, section: s, offset: o, .. }) in views.range(first + 1..) {
         if a != stop || !follows(a, s, o) {
             break;
         }
@@ -617,7 +627,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     for asked in [false, true] {
         {
             let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let (&base, &View { bytes, section, offset, .. }) = v.views.range(..=page).next_back()?;
             let within = page.wrapping_sub(base);
             if within >= bytes || !within.is_multiple_of(K64) {
                 return None;
@@ -1181,9 +1191,9 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         }
     }
     let v = views();
-    let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
-    let pages = v.views.values().filter(|view| view.0 == K64).count();
-    let big = v.views.values().map(|view| view.0).max().unwrap_or(0);
+    let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.bytes as u64).sum::<u64>());
+    let pages = v.views.values().filter(|view| view.bytes == K64).count();
+    let big = v.views.values().map(|view| view.bytes).max().unwrap_or(0);
     lines.push(format!(
         "census, the title's views of physical pages: {count} of {} MB; {pages} of them one 64 KiB page; the longest {} MB",
         bytes >> 20,
@@ -1348,13 +1358,13 @@ pub(crate) mod tests {
     fn views_say_what_one_placed_buffer_could_show() {
         let mut views = BTreeMap::new();
         let at = 0x7_0000_0000usize;
-        views.insert(at, (4 * K64, 9, 16 * K64 as u64));
+        views.insert(at, View { bytes: 4 * K64, section: 9, offset: 16 * K64 as u64, revision: 0 });
         // Continues the first in the section.
-        views.insert(at + 4 * K64, (2 * K64, 9, 20 * K64 as u64));
+        views.insert(at + 4 * K64, View { bytes: 2 * K64, section: 9, offset: 20 * K64 as u64, revision: 0 });
         // Follows in address, from elsewhere in the section.
-        views.insert(at + 6 * K64, (K64, 9, 3 * K64 as u64));
+        views.insert(at + 6 * K64, View { bytes: K64, section: 9, offset: 3 * K64 as u64, revision: 0 });
         // After a gap of one page.
-        views.insert(at + 8 * K64, (K64, 9, 4 * K64 as u64));
+        views.insert(at + 8 * K64, View { bytes: K64, section: 9, offset: 4 * K64 as u64, revision: 0 });
         assert_eq!(cover_in(&views, at + K64, 2 * K64), Cover::Run(9, 17 * K64 as u64));
         assert_eq!(cover_in(&views, at + K64, 5 * K64), Cover::Run(9, 17 * K64 as u64));
         assert_eq!(cover_in(&views, at, 7 * K64), Cover::Scattered);
@@ -1370,13 +1380,13 @@ pub(crate) mod tests {
         let mut views = BTreeMap::new();
         let at = 0x7_2000_0000usize;
         // From elsewhere in the section, just below.
-        views.insert(at - K64, (K64, 9, 40 * K64 as u64));
+        views.insert(at - K64, View { bytes: K64, section: 9, offset: 40 * K64 as u64, revision: 0 });
         for (k, n) in [(0usize, 2usize), (2, 3), (5, 1)] {
-            views.insert(at + k * K64, (n * K64, 9, ((10 + k) * K64) as u64));
+            views.insert(at + k * K64, View { bytes: n * K64, section: 9, offset: ((10 + k) * K64) as u64, revision: 0 });
         }
         // Next in memory, of another section; then a gap.
-        views.insert(at + 6 * K64, (K64, 8, 16 * K64 as u64));
-        views.insert(at + 8 * K64, (K64, 9, 18 * K64 as u64));
+        views.insert(at + 6 * K64, View { bytes: K64, section: 8, offset: 16 * K64 as u64, revision: 0 });
+        views.insert(at + 8 * K64, View { bytes: K64, section: 9, offset: 18 * K64 as u64, revision: 0 });
         let whole = Some((at, 6 * K64, 9, 10 * K64 as u64));
         assert_eq!(stretch_in(&views, at + 3 * K64 + 5, 10), whole);
         assert_eq!(stretch_in(&views, at, 6 * K64), whole);

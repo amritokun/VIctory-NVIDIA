@@ -115,45 +115,50 @@ struct Last {
 }
 
 /// State of a sparse read. The global mapping counter avoids asking the
-/// view map repeatedly. Only growth inside this texture bypasses the retry
-/// interval, so unrelated streaming cannot trigger another sparse read.
+/// view map repeatedly. Only a new view registration inside this texture
+/// bypasses the retry interval.
 struct PartialRead {
     frame: u64,
     observed_change: u64,
-    view_bytes: u64,
+    view_revision: u64,
 }
 
 impl PartialRead {
     fn new(at: usize, len: usize) -> Self {
+        let observed_change = crate::watch::changes();
+        let mut view_revision = crate::inplace::latest_view(at, len);
+        // An unlocked first fill may race the remap. Check the views again
+        // once the remap finishes before accepting their revision.
+        if !observed_change.is_multiple_of(2) || observed_change != crate::watch::changes() {
+            view_revision = 0;
+        }
         Self {
             frame: crate::frame::current(),
-            observed_change: crate::watch::changes(),
-            view_bytes: crate::inplace::shown_bytes(at, len).unwrap_or(0),
+            observed_change,
+            view_revision,
         }
     }
 
-    fn view_grew_after_remap(&mut self, at: usize, len: usize) -> bool {
+    fn view_arrived_after_remap(&mut self, at: usize, len: usize) -> bool {
         if crate::watch::changes() == self.observed_change {
             return false;
         }
         // A descriptor notification can be consumed before the mapping
         // is complete. Wait before deciding that a staging read can skip.
         let _mapped = waited(2, crate::watch::title_memory_reading);
-        self.view_grew(at, len)
+        self.view_arrived(at, len)
     }
 
-    fn view_grew(&mut self, at: usize, len: usize) -> bool {
+    fn view_arrived(&mut self, at: usize, len: usize) -> bool {
         let change = crate::watch::changes();
         if change == self.observed_change || !change.is_multiple_of(2) {
             return false;
         }
-        let bytes = crate::inplace::shown_bytes(at, len).unwrap_or(0);
-        if bytes > self.view_bytes {
+        if crate::inplace::latest_view(at, len) > self.view_revision {
             // Leave this pending until a refresh reads the new mapping.
             return true;
         }
         self.observed_change = change;
-        self.view_bytes = bytes;
         false
     }
 }
@@ -1807,12 +1812,12 @@ impl Staging {
         }
         let exact = !early && self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        let view_grew = last.partial.as_mut().is_some_and(|partial| partial.view_grew_after_remap(start, size));
-        if alone && !exact && !view_grew && last.hash.is_some() {
+        let view_arrived = last.partial.as_mut().is_some_and(|partial| partial.view_arrived_after_remap(start, size));
+        if alone && !exact && !view_arrived && last.hash.is_some() {
             return 0;
         }
         if !alone
-            && !view_grew
+            && !view_arrived
             && let Some((now, dirty)) =
                 waited(1, || crate::watch::written_since(start, start + size, if exact { 0 } else { last.asked }, false))
         {
@@ -1861,7 +1866,7 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && !view_grew && unwritten && !turn && !hot {
+            if !exact && !view_arrived && unwritten && !turn && !hot {
                 return 0;
             }
             blind = unwritten;
@@ -1919,10 +1924,10 @@ impl Staging {
             // Retry periodically even if the runtime did not report
             // additional mapped views.
             let frame = crate::frame::current();
-            if !exact && !view_grew
+            if !exact && !view_arrived
                 && last.partial.as_mut().is_some_and(|partial| {
                     frame.saturating_sub(partial.frame) < 30
-                        && !partial.view_grew(start, size)
+                        && !partial.view_arrived(start, size)
                 })
             {
                 return 0;
@@ -2710,7 +2715,7 @@ mod title_memory_tests {
                 super::PartialRead::new(base, 3 * BLOCK)
             };
             let observe = |partial: &mut super::PartialRead| {
-                partial.view_grew_after_remap(base, 3 * BLOCK)
+                partial.view_arrived_after_remap(base, 3 * BLOCK)
             };
             map(0);
             let mut partial = snapshot();
@@ -2722,10 +2727,10 @@ mod title_memory_tests {
             {
                 let _changing = crate::watch::title_memory_remapping();
                 crate::title_memory_view(base + BLOCK, BLOCK, base, BLOCK as u64);
-                assert!(!partial.view_grew(base, 3 * BLOCK), "a remap in progress is not observed");
+                assert!(!partial.view_arrived(base, 3 * BLOCK), "a remap in progress is not observed");
             }
             assert!(observe(&mut partial));
-            assert!(observe(&mut partial), "growth stays pending until read");
+            assert!(observe(&mut partial), "the arrival stays pending until read");
 
             partial = snapshot();
             assert!(!observe(&mut partial));
@@ -2759,6 +2764,7 @@ mod title_memory_tests {
             let map = |block: usize, value: u8| {
                 let _changing = crate::watch::title_memory_remapping();
                 let at = base.add(block * BLOCK);
+                crate::inplace::views_gone(at as usize, BLOCK);
                 assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
                 at.write_bytes(value, BLOCK);
                 crate::title_memory_view(at as usize, BLOCK, base as usize, (block * BLOCK) as u64);
@@ -2785,6 +2791,17 @@ mod title_memory_tests {
             expected[BLOCK..2 * BLOCK].fill(0xa9);
             assert_eq!(last.hash, Some(super::digest(&expected)));
             assert!(last.partial.is_some(), "the remainder is still sparse");
+            drop(last);
+            assert_eq!(stage.refresh_timed(), 0);
+
+            // A replacement at the same address with the same length is
+            // a new registration even when it uses the same section offset.
+            map(1, 0x53);
+            assert_eq!(crate::frame::current(), frame);
+            assert_eq!(stage.refresh_timed(), stage.read);
+            expected[BLOCK..2 * BLOCK].fill(0x53);
+            let last = stage.last.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(last.hash, Some(super::digest(&expected)));
             drop(last);
             assert_eq!(stage.refresh_timed(), 0);
 
