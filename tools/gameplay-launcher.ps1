@@ -11,13 +11,15 @@ param(
     # Internal validation mode used by maintainers; it never starts the game.
     [switch]$SelfTest,
     [switch]$SelfTestGpu,
-    [switch]$SelfTestStreams
+    [switch]$SelfTestStreams,
+    [ValidateRange(5, 300)]
+    [int]$GpuDiagnosticTimeoutSeconds = 30
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $preferredTestRoot = Join-Path $env:LOCALAPPDATA 'Victory-GameplayTest-20261128'
-$expectedExperimentalSha256 = '8A4ACE1F4D25C320D2A90D3899AD673349CBE8F641975D373F2C5A7119EA21F4'
+$expectedExperimentalSha256 = '098E15C38138BDECAE00EF3324CAB98F63B3281604E12D20B47CC3131D554FC5'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -277,7 +279,9 @@ function Get-InputSnapshot([hashtable]$state) {
     }
 }
 
-function Prepare-Profile([pscustomobject]$snapshot, [bool]$experimental) {
+function Prepare-Profile([pscustomobject]$snapshot, [bool]$experimental, [string]$console = 'series-x', [string]$resolution = '1440') {
+    if (@('series-x', 'series-s') -notcontains $console) { throw "Console inválido: $console" }
+    if (@('1440', '1080to1440', '4k') -notcontains $resolution) { throw "Resolução inválida: $resolution" }
     $profileName = if ($experimental) { 'B-experimental' } else { 'A-original' }
     $runtime = if ($experimental) { $snapshot.Experimental } else { $snapshot.Original }
     $testRoot = Get-TestRoot
@@ -303,7 +307,9 @@ function Prepare-Profile([pscustomobject]$snapshot, [bool]$experimental) {
         "game_sha256=$($snapshot.GameHash)"
         "runtime=$runtime"
         "runtime_sha256=$(Get-Sha256 $runtime)"
-        'internal_rendering=1280x720 via --res 1440 --dlss performance'
+        "console=$console"
+        "resolution=$resolution"
+        "internal_rendering=definida pelo perfil $console e --res $resolution --dlss performance"
         'frame_generation=off via --no-framegen-ready'
         'mfg_unlocker=off via VICTORY_MFG_UNLOCKER=0 and --set VICTORY_MFG_UNLOCKER=0'
         'menu_framegen=0 via VICTORY_MENU_FRAMEGEN=0 and --set VICTORY_MENU_FRAMEGEN=0'
@@ -319,7 +325,40 @@ function Prepare-Profile([pscustomobject]$snapshot, [bool]$experimental) {
         "menu=$menuPath"
         'game_files_modified=false'
     ) | Set-Content -LiteralPath $manifest -Encoding UTF8
-    return [pscustomobject]@{ ProfileName = $profileName; Runtime = $runtime; ProfileDir = $profileDir; HomeDir = $homeDir; CacheDir = $cacheDir; DataDir = $dataDir; Config = $configPath; Manifest = $manifest }
+    return [pscustomobject]@{ ProfileName = $profileName; Runtime = $runtime; ProfileDir = $profileDir; HomeDir = $homeDir; CacheDir = $cacheDir; DataDir = $dataDir; Config = $configPath; Manifest = $manifest; Console = $console; Resolution = $resolution }
+}
+
+function Assert-ProfileNotRunning([string]$profileDir) {
+    $pidPath = Join-Path $profileDir 'running.pid'
+    if (-not (Test-Path -LiteralPath $pidPath -PathType Leaf)) { return $pidPath }
+    $raw = (Get-Content -LiteralPath $pidPath -Raw -ErrorAction SilentlyContinue).Trim()
+    $pidValue = 0
+    if ([int]::TryParse($raw, [ref]$pidValue) -and $pidValue -gt 0) {
+        $existing = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+        if ($existing -and -not $existing.HasExited) {
+            throw "Já existe uma execução ativa para este perfil (PID $pidValue). Aguarde o encerramento antes de iniciar outra."
+        }
+    }
+    Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
+    return $pidPath
+}
+
+function Assert-NoOtherProfileRunning([string]$testRoot, [string]$currentProfileDir) {
+    foreach ($profileName in @('A-original', 'B-experimental')) {
+        $profileDir = Join-Path $testRoot $profileName
+        if ($profileDir -eq $currentProfileDir) { continue }
+        $pidPath = Join-Path $profileDir 'running.pid'
+        if (-not (Test-Path -LiteralPath $pidPath -PathType Leaf)) { continue }
+        $raw = (Get-Content -LiteralPath $pidPath -Raw -ErrorAction SilentlyContinue).Trim()
+        $pidValue = 0
+        if ([int]::TryParse($raw, [ref]$pidValue) -and $pidValue -gt 0) {
+            $existing = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+            if ($existing -and -not $existing.HasExited) {
+                throw "Já existe uma execução ativa no perfil $profileName (PID $pidValue). A execução simultânea de A e B foi bloqueada."
+            }
+        }
+        Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-ProcessHandleState([System.Diagnostics.Process]$process) {
@@ -359,13 +398,23 @@ function Invoke-DiagnosticProcess([string]$runtime, [string[]]$arguments, [strin
     try {
         foreach ($key in $environment.Keys) { Set-Item "Env:$key" ([string]$environment[$key]) }
         $start = Get-Date
-        $process = Start-NonInteractiveProcess $runtime $arguments $workingDirectory $stdout $stderr
+        $process = Start-NonInteractiveProcess $runtime $arguments $workingDirectory $stdout $stderr $timeoutSeconds
         $handleState = Get-ProcessHandleState $process
         $completed = $process.WaitForExit($timeoutSeconds * 1000)
-        $timedOut = -not $completed
+        $helperTimedOut = $process.VictoryTimeoutPath -and (Test-Path -LiteralPath $process.VictoryTimeoutPath -PathType Leaf)
+        $timedOut = (-not $completed) -or $helperTimedOut
         if ($timedOut) {
+            if ($process.VictoryChildPidPath -and (Test-Path -LiteralPath $process.VictoryChildPidPath -PathType Leaf)) {
+                $childPid = 0
+                if ([int]::TryParse(([System.IO.File]::ReadAllText($process.VictoryChildPidPath)).Trim(), [ref]$childPid) -and $childPid -gt 0) {
+                    Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue
+                }
+            }
             try { $process.Kill() } catch { }
-            $process.WaitForExit()
+            if (-not $process.WaitForExit(2000)) {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                $process.WaitForExit(2000)
+            }
         }
         # WaitForExit without a timeout drains redirected stdout/stderr and
         # guarantees that ExitCode is read before the Process object leaves
@@ -379,7 +428,7 @@ function Invoke-DiagnosticProcess([string]$runtime, [string[]]$arguments, [strin
         $end = Get-Date
         $stdoutLength = if (Test-Path -LiteralPath $stdout) { (Get-Item -LiteralPath $stdout).Length } else { 0 }
         $stderrLength = if (Test-Path -LiteralPath $stderr) { (Get-Item -LiteralPath $stderr).Length } else { 0 }
-        foreach ($path in @($process.VictoryScriptPath, $process.VictoryConfigPath)) {
+        foreach ($path in @($process.VictoryScriptPath, $process.VictoryConfigPath, $process.VictoryTimeoutPath, $process.VictoryChildPidPath)) {
             if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
                 Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
             }
@@ -407,9 +456,11 @@ function Invoke-DiagnosticProcess([string]$runtime, [string[]]$arguments, [strin
     }
 }
 
-function Start-NonInteractiveProcess([string]$runtime, [string[]]$arguments, [string]$workingDirectory, [string]$stdout, [string]$stderr) {
+function Start-NonInteractiveProcess([string]$runtime, [string[]]$arguments, [string]$workingDirectory, [string]$stdout, [string]$stderr, [int]$timeoutSeconds = 0) {
     $helperPath = Join-Path $workingDirectory ('.launcher-stream-helper-' + [guid]::NewGuid().ToString('N') + '.ps1')
     $configPath = Join-Path $workingDirectory ('.launcher-stream-config-' + [guid]::NewGuid().ToString('N') + '.json')
+    $timeoutPath = Join-Path $workingDirectory ('.launcher-stream-timeout-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $childPidPath = Join-Path $workingDirectory ('.launcher-stream-child-' + [guid]::NewGuid().ToString('N') + '.txt')
     $helper = @'
 param([Parameter(Mandatory = $true)][string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
@@ -426,9 +477,13 @@ $psi.RedirectStandardError = $true
 $child = New-Object System.Diagnostics.Process
 $child.StartInfo = $psi
 $null = $child.Start()
+[System.IO.File]::WriteAllText([string]$config.ChildPidPath, [string]$child.Id)
 
 # EOF is deliberate: optional launchers cannot wait for an invisible prompt.
 $child.StandardInput.Close()
+$timeoutMs = [int]$config.TimeoutMs
+$timeoutAt = if ($timeoutMs -gt 0) { [DateTime]::UtcNow.AddMilliseconds($timeoutMs) } else { $null }
+$timedOut = $false
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $outStream = [System.IO.FileStream]::new(
     [string]$config.Stdout,
@@ -452,6 +507,10 @@ $outDone = $false
 $errDone = $false
 try {
     while (-not ($outDone -and $errDone)) {
+        if (-not $timedOut -and $timeoutAt -and [DateTime]::UtcNow -ge $timeoutAt) {
+            try { $child.Kill() } catch { }
+            $timedOut = $true
+        }
         if (-not $outDone -and $outTask.IsCompleted) {
             $count = $outTask.Result
             if ($count -eq 0) { $outDone = $true } else {
@@ -471,7 +530,12 @@ try {
         }
     }
     $child.WaitForExit()
-    $code = $child.ExitCode
+    if ($timedOut) {
+        [System.IO.File]::WriteAllText([string]$config.TimeoutPath, 'timeout')
+        $code = 124
+    } else {
+        $code = $child.ExitCode
+    }
 } finally {
     $outWriter.Dispose()
     $errWriter.Dispose()
@@ -485,6 +549,9 @@ exit ([int]$code)
         WorkingDirectory = $workingDirectory
         Stdout = $stdout
         Stderr = $stderr
+        TimeoutMs = [int]$timeoutSeconds * 1000
+        TimeoutPath = $timeoutPath
+        ChildPidPath = $childPidPath
     }
     try {
         $helper | Set-Content -LiteralPath $helperPath -Encoding UTF8
@@ -493,9 +560,11 @@ exit ([int]$code)
         $process = Start-Process -FilePath $powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Argument $helperPath), '-ConfigPath', (Quote-Argument $configPath)) -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
         $process | Add-Member -NotePropertyName VictoryScriptPath -NotePropertyValue $helperPath
         $process | Add-Member -NotePropertyName VictoryConfigPath -NotePropertyValue $configPath
+        $process | Add-Member -NotePropertyName VictoryTimeoutPath -NotePropertyValue $timeoutPath
+        $process | Add-Member -NotePropertyName VictoryChildPidPath -NotePropertyValue $childPidPath
         return $process
     } catch {
-        foreach ($path in @($helperPath, $configPath)) {
+        foreach ($path in @($helperPath, $configPath, $timeoutPath, $childPidPath)) {
             if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
         }
         throw
@@ -726,6 +795,7 @@ function Invoke-GpuDiagnostic([hashtable]$state) {
         'VICTORY_MENU_FRAMEGEN=0'
         'VICTORY_FSR_FRAMEGEN=0'
         'VICTORY_INTERNAL_DXC=0'
+        "timeout_seconds=$GpuDiagnosticTimeoutSeconds"
         'diagnostic=upscaler-check --device'
         'game_started=false'
     ) + @($streamline.Files | ForEach-Object { "dependency=$($_.Name)|$($_.Path)|$($_.Length)|$($_.Sha256)" }) | Set-Content -LiteralPath $manifest -Encoding UTF8
@@ -734,10 +804,10 @@ function Invoke-GpuDiagnostic([hashtable]$state) {
     Write-Status $state "Streamline usado: $($streamline.Path)"
     Write-Status $state "Config isolada: $configPath"
     Write-Status $state "Diretório de trabalho: $diagDir"
-    $configResult = Invoke-DiagnosticProcess $runtime @('config') $diagDir $configStdout $configStderr $environment
+    $configResult = Invoke-DiagnosticProcess $runtime @('config') $diagDir $configStdout $configStderr $environment $GpuDiagnosticTimeoutSeconds
     Add-Content -LiteralPath $manifest -Value ("config_result={0}|exit_code={1}|exit_available={2}|handle={3}|stdout_bytes={4}|stderr_bytes={5}" -f $configResult.Result, $configResult.ExitCode, $configResult.ExitCodeAvailable, $configResult.HandleAvailable, $configResult.StdoutBytes, $configResult.StderrBytes)
     Write-Status $state "Preflight config: resultado=$($configResult.Result), exit=$($configResult.ExitCode), disponivel=$($configResult.ExitCodeAvailable), handle=$($configResult.HandleAvailable), CPU=$($configResult.CpuSeconds)s, stdout=$($configResult.StdoutBytes)B, stderr=$($configResult.StderrBytes)B"
-    $deviceResult = Invoke-DiagnosticProcess $runtime @('upscaler-check', '--device') $diagDir $stdout $stderr $environment
+    $deviceResult = Invoke-DiagnosticProcess $runtime @('upscaler-check', '--device') $diagDir $stdout $stderr $environment $GpuDiagnosticTimeoutSeconds
     Add-Content -LiteralPath $manifest -Value ("gpu_result={0}|exit_code={1}|exit_available={2}|handle={3}|stdout_bytes={4}|stderr_bytes={5}" -f $deviceResult.Result, $deviceResult.ExitCode, $deviceResult.ExitCodeAvailable, $deviceResult.HandleAvailable, $deviceResult.StdoutBytes, $deviceResult.StderrBytes)
     Write-Status $state "GPU diagnostic: resultado=$($deviceResult.Result), exit=$($deviceResult.ExitCode), disponivel=$($deviceResult.ExitCodeAvailable), handle=$($deviceResult.HandleAvailable), PID=$($deviceResult.ProcessId), CPU=$($deviceResult.CpuSeconds)s, wall=$($deviceResult.WallSeconds)s"
     Write-Status $state "Redirecionamento: stdout=$stdout ($($deviceResult.StdoutBytes)B); stderr=$stderr ($($deviceResult.StderrBytes)B)"
@@ -791,6 +861,16 @@ if (Test-Path -LiteralPath $experimentalDefault -PathType Leaf) { $ui.Experiment
 $form.Controls.Add($ui.Experimental)
 Add-FilePicker $ui 'Experimental' 'Selecione o runtime experimental' | Out-Null
 
+$form.Controls.Add((New-Label 'Build B' 610 146 65 25))
+$ui.ExperimentalBuild = New-Object System.Windows.Forms.ComboBox
+$ui.ExperimentalBuild.Location = New-Point 675 144
+$ui.ExperimentalBuild.Size = New-Size 135 25
+$ui.ExperimentalBuild.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$ui.ExperimentalBuild.Items.Add('Release')
+[void]$ui.ExperimentalBuild.Items.Add('DIAG')
+$ui.ExperimentalBuild.SelectedIndex = 1
+$form.Controls.Add($ui.ExperimentalBuild)
+
 $form.Controls.Add((New-Label 'Perfil selecionado' 24 146 235 25))
 $ui.Profile = New-Object System.Windows.Forms.ComboBox
 $ui.Profile.Location = New-Point 265 144
@@ -802,9 +882,9 @@ $ui.Profile.SelectedIndex = 1
 $form.Controls.Add($ui.Profile)
 
 $ui.Borderless = New-Object System.Windows.Forms.CheckBox
-$ui.Borderless.Text = 'Aplicar borderless fullscreen após iniciar'
-$ui.Borderless.Location = New-Point 610 144
-$ui.Borderless.Size = New-Size 310 25
+$ui.Borderless.Text = 'Borderless'
+$ui.Borderless.Location = New-Point 820 144
+$ui.Borderless.Size = New-Size 100 25
 $ui.Borderless.Checked = $true
 $form.Controls.Add($ui.Borderless)
 
@@ -822,8 +902,26 @@ $config.Controls.Add((New-Label 'Limite / painel' 450 25 115 25))
 $config.Controls.Add((New-Label '30 FPS / F3 habilitado' 570 25 260 25))
 $config.Controls.Add((New-Label 'Shaders / DXC' 450 53 115 25))
 $config.Controls.Add((New-Label 'Pré-compilar / DXC desligado' 570 53 260 25))
-$config.Controls.Add((New-Label 'Saída' 16 81 150 25))
-$config.Controls.Add((New-Label 'Perfil 1440; janela ajustável ao monitor' 170 81 350 25))
+$config.Controls.Add((New-Label 'Console alvo' 16 81 150 25))
+$ui.Console = New-Object System.Windows.Forms.ComboBox
+$ui.Console.Location = New-Point 170 79
+$ui.Console.Size = New-Size 180 25
+$ui.Console.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$ui.Console.Items.Add('Xbox Series X')
+[void]$ui.Console.Items.Add('Xbox Series S')
+$ui.Console.SelectedIndex = 0
+$config.Controls.Add($ui.Console)
+$config.Controls.Add((New-Label 'Resolução' 370 81 90 25))
+$ui.Resolution = New-Object System.Windows.Forms.ComboBox
+$ui.Resolution.Location = New-Point 465 79
+$ui.Resolution.Size = New-Size 180 25
+$ui.Resolution.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$ui.Resolution.Items.Add('1440 (2560x1440)')
+[void]$ui.Resolution.Items.Add('1080to1440 (1920x1080)')
+[void]$ui.Resolution.Items.Add('4k (3840x2160)')
+$ui.Resolution.SelectedIndex = 0
+$config.Controls.Add($ui.Resolution)
+$config.Controls.Add((New-Label 'Borderless pelo botão/checkbox' 660 81 210 25))
 
 $ui.Status = New-Object System.Windows.Forms.RichTextBox
 $ui.Status.Location = New-Point 24 325
@@ -833,6 +931,18 @@ $ui.Status.ReadOnly = $true
 $ui.Status.Font = [System.Drawing.Font]::new('Consolas', 9)
 $ui.Status.BackColor = [System.Drawing.Color]::White
 $form.Controls.Add($ui.Status)
+
+$experimentalBuildHandler = {
+    $relative = if ($ui.ExperimentalBuild.SelectedIndex -eq 0) { 'target\release\victory.exe' } else { 'target\diag\victory.exe' }
+    $candidate = Join-Path $repo $relative
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $ui.Experimental.Text = $candidate
+        Write-Status $ui ("Build B selecionado: {0} ({1})" -f $ui.ExperimentalBuild.SelectedItem, $candidate)
+    } else {
+        Write-Status $ui ("Build B selecionado, mas ausente: {0}" -f $candidate)
+    }
+}.GetNewClosure()
+$ui.ExperimentalBuild.Add_SelectedIndexChanged($experimentalBuildHandler)
 
 $ui.Prepare = New-Object System.Windows.Forms.Button
 $ui.Prepare.Text = 'Preparar perfil (não iniciar)'
@@ -869,6 +979,13 @@ $ui.GpuDiag.Size = New-Size 260 38
 $ui.GpuDiag.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
 $form.Controls.Add($ui.GpuDiag)
 
+$ui.Export = New-Object System.Windows.Forms.Button
+$ui.Export.Text = 'Exportar diagnóstico'
+$ui.Export.Location = New-Point 300 645
+$ui.Export.Size = New-Size 260 38
+$ui.Export.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+$form.Controls.Add($ui.Export)
+
 $verifyHandler = {
     $ui.Verify.Enabled = $false
     try {
@@ -900,8 +1017,10 @@ $prepareHandler = {
     $ui.Prepare.Enabled = $false
     try {
         $snapshot = Get-InputSnapshot $ui
-        $prepared = Prepare-Profile $snapshot ($ui.Profile.SelectedIndex -eq 1)
-        Write-Status $ui "Perfil preparado: $($prepared.ProfileName)"
+        $console = if ($ui.Console.SelectedIndex -eq 1) { 'series-s' } else { 'series-x' }
+        $resolution = @('1440', '1080to1440', '4k')[$ui.Resolution.SelectedIndex]
+        $prepared = Prepare-Profile $snapshot ($ui.Profile.SelectedIndex -eq 1) $console $resolution
+        Write-Status $ui "Perfil preparado: $($prepared.ProfileName), $($prepared.Console), resolução $($prepared.Resolution)"
         Write-Status $ui "Manifesto: $($prepared.Manifest)"
         Write-Status $ui 'Nenhum processo foi iniciado; caches e logs estão isolados.'
     } catch { Show-Error $ui 'Falha ao preparar o perfil' $_ }
@@ -913,9 +1032,16 @@ $startHandler = {
     $ui.Start.Enabled = $false
     try {
         $snapshot = Get-InputSnapshot $ui
-        $prepared = Prepare-Profile $snapshot ($ui.Profile.SelectedIndex -eq 1)
-        $stdout = Join-Path $prepared.ProfileDir 'stdout.log'
-        $stderr = Join-Path $prepared.ProfileDir 'stderr.log'
+        $console = if ($ui.Console.SelectedIndex -eq 1) { 'series-s' } else { 'series-x' }
+        $resolution = @('1440', '1080to1440', '4k')[$ui.Resolution.SelectedIndex]
+        $prepared = Prepare-Profile $snapshot ($ui.Profile.SelectedIndex -eq 1) $console $resolution
+        $pidPath = Assert-ProfileNotRunning $prepared.ProfileDir
+        Assert-NoOtherProfileRunning (Get-TestRoot) $prepared.ProfileDir
+        $runDir = Join-Path $prepared.ProfileDir 'runs'
+        if (-not (Test-Path -LiteralPath $runDir -PathType Container)) { New-Item -ItemType Directory -Force -Path $runDir | Out-Null }
+        $runId = (Get-Date).ToString('yyyyMMdd-HHmmss-fff')
+        $stdout = Join-Path $runDir ($runId + '.stdout.log')
+        $stderr = Join-Path $runDir ($runId + '.stderr.log')
         $saved = @{}
         Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { $saved[$_.Name] = $_.Value; Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
         try {
@@ -936,7 +1062,11 @@ $startHandler = {
             $env:VICTORY_STREAMLINE_DIR = $streamline.Path
             Add-Content -LiteralPath $prepared.Manifest -Value ("streamline_dir={0}`r`nstreamline_sl_interposer={1}" -f $streamline.Path, (Join-Path $streamline.Path 'sl.interposer.dll'))
             $arguments = @(
-                'play', (Quote-Argument $snapshot.Game), '--res', '1440', '--dlss', 'performance', '--no-framegen-ready', '--fps', '30', '--preload',
+                'play', (Quote-Argument $snapshot.Game)
+            )
+            if ($console -eq 'series-s') { $arguments += '--series-s' }
+            $arguments += @(
+                '--res', $resolution, '--dlss', 'performance', '--no-framegen-ready', '--fps', '30', '--preload',
                 '--set', 'VICTORY_PANEL=1',
                 '--set', 'VICTORY_MFG_UNLOCKER=0',
                 '--set', 'VICTORY_MENU_FRAMEGEN=0',
@@ -949,10 +1079,11 @@ $startHandler = {
                 Add-Content -LiteralPath $prepared.Manifest -Value 'non_interactive=on (experimental profile only)'
             }
             $process = Start-NonInteractiveProcess $prepared.Runtime $arguments $prepared.ProfileDir $stdout $stderr
+            Set-Content -LiteralPath $pidPath -Value ([string]$process.Id) -Encoding ASCII
             $launchHandle = Get-ProcessHandleState $process
             $launchExit = $null
             if ($process.HasExited) { $launchExit = Get-ProcessExitState $process }
-            Add-Content -LiteralPath $prepared.Manifest -Value ("launch_pid={0}`r`nlaunch_handle_available={1}`r`nlaunch_handle_error={2}`r`nlaunch_exit_state={3}`r`nlaunch_exit_code={4}" -f $process.Id, $launchHandle.Available, $launchHandle.Error, $(if ($launchExit) { $launchExit.State } else { 'running' }), $(if ($launchExit) { $launchExit.Code } else { '' }))
+            Add-Content -LiteralPath $prepared.Manifest -Value ("run_id={0}`r`nconsole={1}`r`nresolution={2}`r`nstdout={3}`r`nstderr={4}`r`nlaunch_pid={5}`r`nlaunch_handle_available={6}`r`nlaunch_handle_error={7}`r`nlaunch_exit_state={8}`r`nlaunch_exit_code={9}" -f $runId, $console, $resolution, $stdout, $stderr, $process.Id, $launchHandle.Available, $launchHandle.Error, $(if ($launchExit) { $launchExit.State } else { 'running' }), $(if ($launchExit) { $launchExit.Code } else { '' }))
             Start-LogMonitor $ui $stdout $stderr $process
         } finally {
             Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
@@ -987,6 +1118,19 @@ $gpuDiagHandler = {
 }.GetNewClosure()
 $ui.GpuDiag.Add_Click($gpuDiagHandler)
 
+$exportHandler = {
+    $ui.Export.Enabled = $false
+    try {
+        $root = Get-TestRoot
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
+        $path = Join-Path $root ('launcher-diagnostic-' + (Get-Date).ToString('yyyyMMdd-HHmmss-fff') + '.txt')
+        $ui.Status.Text | Set-Content -LiteralPath $path -Encoding UTF8
+        Write-Status $ui "Diagnóstico exportado para: $path"
+    } catch { Show-Error $ui 'Falha ao exportar diagnóstico' $_ }
+    finally { $ui.Export.Enabled = $true }
+}.GetNewClosure()
+$ui.Export.Add_Click($exportHandler)
+
 $closeHandler = { $ui.Form.Close() }.GetNewClosure()
 $ui.Close.Add_Click($closeHandler)
 
@@ -1002,6 +1146,23 @@ if ($SelfTest) {
             $ui.Game.Text = $experimentalDefault
             $ui.Original.Text = (Join-Path $repo 'target\release\victory.exe')
             $ui.Experimental.Text = $experimentalDefault
+            $ui.ExperimentalBuild.SelectedIndex = 0
+            if ($ui.Experimental.Text -ne (Join-Path $repo 'target\release\victory.exe')) { throw 'SELFTEST não selecionou o build Release.' }
+            $ui.ExperimentalBuild.SelectedIndex = 1
+            if ($ui.Experimental.Text -ne $experimentalDefault) { throw 'SELFTEST não selecionou o build DIAG.' }
+            $ui.Export.PerformClick()
+            $guardRoot = Get-TestRoot
+            $guardB = Join-Path $guardRoot 'B-experimental'
+            if (-not (Test-Path -LiteralPath $guardB -PathType Container)) { New-Item -ItemType Directory -Force -Path $guardB | Out-Null }
+            $guardPid = Join-Path $guardB 'running.pid'
+            Set-Content -LiteralPath $guardPid -Value ([string]$PID) -Encoding ASCII
+            try {
+                $guardRejected = $false
+                try { Assert-NoOtherProfileRunning $guardRoot (Join-Path $guardRoot 'A-original') } catch { $guardRejected = $true }
+                if (-not $guardRejected) { throw 'SELFTEST não bloqueou a execução simultânea A/B.' }
+            } finally {
+                Remove-Item -LiteralPath $guardPid -Force -ErrorAction SilentlyContinue
+            }
             if ($SelfTestGpu) {
                 $ui.GpuDiag.PerformClick()
                 if (-not $ui.LastGpuDiagnosticResult) { throw 'SELFTEST GPU não recebeu resultado do callback.' }
@@ -1014,6 +1175,12 @@ if ($SelfTest) {
                 $ui.Verify.PerformClick()
                 $ui.Profile.SelectedIndex = 1
                 $ui.Prepare.PerformClick()
+                $ui.Console.SelectedIndex = 1
+                $ui.Resolution.SelectedIndex = 1
+                $ui.Prepare.PerformClick()
+                if ($ui.Console.SelectedIndex -ne 1 -or $ui.Resolution.SelectedIndex -ne 1) {
+                    throw 'SELFTEST não preservou as seleções Series S e 1080to1440.'
+                }
                 $ui.Profile.SelectedIndex = 0
                 $ui.Prepare.PerformClick()
                 $ui.Game.Text = Join-Path ([System.IO.Path]::GetTempPath()) 'victory-launcher-no-game.exe'
@@ -1023,11 +1190,13 @@ if ($SelfTest) {
                 Write-Status $ui 'SELFTEST aprovado: verificação, callbacks e preparação A/B executados; nenhum jogo iniciado.'
             }
             $ui.Form.Close()
+            [System.Windows.Forms.Application]::ExitThread()
         } catch {
             $ui.SelfTestFailed = $true
             Write-Status $ui ("SELFTEST falhou: {0}`r`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
-            Write-Error ("SELFTEST falhou: {0}`r`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
             $ui.Form.Close()
+            [System.Windows.Forms.Application]::ExitThread()
+            Write-Error ("SELFTEST falhou: {0}`r`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace) -ErrorAction Continue
         }
     }.GetNewClosure()
     $form.Add_Shown($selfTestHandler)
