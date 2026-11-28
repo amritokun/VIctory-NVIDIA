@@ -287,6 +287,12 @@ What is known to be wrong:
   ready), so a few more textures can come late. Switched on from the menu on a
   full 12 GB card it can still say that memory is past the budget; it then
   runs, perhaps unevenly.
+- **On 8 GB cards**, `VICTORY_TEXTURE_DROP_MIPS=1` leaves out the largest
+  level of the 2D textures the title fills (they keep about a quarter of their
+  bytes), so the textures picked by index fit in the card's memory budget: on
+  an RTX 4060 Ti 8 GB, about 210 ms a frame in the first room instead of about
+  430, with 6,000 textures waiting instead of 15,000. Off by default. Ported
+  from soldsawn/victory-nvidia-8gb, originally fxceless/victory-fork#610.
 - **Frames are only generated while the game's window has the focus**, and
   about a second passes after a change before they come.
 - **The first run of every new build stutters** while the driver compiles
