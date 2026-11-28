@@ -653,13 +653,16 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
-/// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// What the steps of `runs` do, which step each is (its list by address, its
+/// place in it), and where a fill's bytes go if it has a destination of its
+/// own ([`FillTo`]: taken here, under the lock of the list the plan walks
+/// anyway, and not again for each step). `written`: what flights may write.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
+    let mut fills = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -698,10 +701,14 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
+            fills.push(match step {
+                Step::Fill(_, _, _, to) => to.clone(),
+                _ => None,
+            });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
         }
     }
-    (does, steps)
+    (does, steps, fills)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -719,7 +726,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps, _) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -734,10 +741,36 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 /// asking Windows walks the page tables, milliseconds in the title's heap).
 /// `known`: pages that could be, of the same submission: its fills' places
 /// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
+///
+/// With [`plan_fast`] a place whose pages are not all known is read in one
+/// go, and every page the read covered is known: the kernel's read of
+/// `[from, to)` says yes only if all of it was there, and a read of a place
+/// costs what a byte's read of one of its pages costs
+/// (`examples/probe_cost.rs`: 276 ns against 240 for 500 bytes). A place
+/// longer than 64 KiB is asked page by page, as before: its bytes are not
+/// worth reading to learn that.
+fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>, scratch: &mut Vec<u8>) -> bool {
     const PAGE: usize = 4096;
-    (from / PAGE..to.div_ceil(PAGE)).all(|page| {
+    let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+    if last <= first || (first..last).all(|page| known.contains_key(&page)) {
+        return true;
+    }
+    if plan_fast() && to - from <= (64 << 10) {
+        scratch.resize(to - from, 0);
+        PROBES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the scratch is ours, `to - from` bytes; the kernel checks
+        // the source.
+        if read_into(from as *const u8, scratch) {
+            for page in first..last {
+                known.insert(page, ());
+            }
+            return true;
+        }
+    }
+    // (A page that is not there: found one by one, as before.)
+    (first..last).all(|page| {
         known.contains_key(&page) || {
+            PROBES.fetch_add(1, Ordering::Relaxed);
             let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
             if there {
                 known.insert(page, ());
@@ -749,16 +782,6 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
-
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
-    }
-}
 
 /// A step done on the card.
 struct Op {
@@ -862,6 +885,35 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// of [`lay_out`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Since the last frame-rate line, where planning the card's steps spent its
+/// time, in nanoseconds: choosing them ([`plan`]), finding what each reads
+/// and whether its pages are there ([`mapped`]), laying out the buffer
+/// between ([`lay_out`]), bringing what they read up to date
+/// (`Shadow::refresh`), recording the list, and pointing the slots.
+static SPENT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Since the last frame-rate line: the pages' reads through the kernel
+/// ([`mapped`]) and the steps planned, beside [`SPENT`].
+static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLANNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether planning the card's steps takes a place's pages in one read
+/// through the kernel instead of a byte of each page, and a step's fill from
+/// the list it names once instead of once a step
+/// (`VICTORY_CARD_PLAN_FAST`; on, `=0` the old way).
+///
+/// A read of a whole place costs what a byte's read costs (276 ns against
+/// 240 for 500 bytes, `examples/probe_cost.rs`), so one read of a place is no
+/// more than the probe of its first page and it settles every page of it; the
+/// fills of a frame are 11,000 to 13,000 and a place is 500 bytes. The fill's
+/// destination was looked for per step, one lock of its list taken for each
+/// (`HostList::deferred`), where the steps of a list are walked for the plan
+/// already.
+fn plan_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PLAN_FAST").is_none_or(|v| v != "0"))
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -936,7 +988,8 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        let began = std::time::Instant::now();
+        let (mut does, steps, fills) = does_of(written, runs);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
@@ -945,7 +998,11 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        SPENT[0].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PLANNED.fetch_add(chosen.len() as u64, Ordering::Relaxed);
         spent.next("steps on the card: what holds their bytes");
+        let places_began = std::time::Instant::now();
+        let mut scratch: Vec<u8> = Vec::new();
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -990,7 +1047,7 @@ impl Host {
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, &mut room, &mut scratch) {
                         return Err("not all of what it reads is mapped");
                     }
                     read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
@@ -1006,7 +1063,7 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len, &mut room, &mut scratch) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
@@ -1020,9 +1077,9 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                _ => match &fills[i] {
+                    Some(FillTo::Slot(heap, index)) => To::Slot(*heap, *index),
+                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer.clone()),
                     None => continue,
                 },
             };
@@ -1034,6 +1091,8 @@ impl Host {
                 to,
             });
         }
+        SPENT[1].fetch_add(places_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let layout_began = std::time::Instant::now();
         // Where each place's bytes go in the buffer between: places read by a
         // slot are constant buffer views, whose address must be on 256 bytes.
         for op in &ops {
@@ -1050,6 +1109,7 @@ impl Host {
         for op in &mut ops {
             op.at = read_at[op.at as usize].at;
         }
+        SPENT[2].fetch_add(layout_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -1069,9 +1129,12 @@ impl Host {
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
             }
         }
+        let refresh_began = std::time::Instant::now();
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
+        SPENT[3].fetch_add(refresh_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let record_began = std::time::Instant::now();
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
@@ -1104,9 +1167,11 @@ impl Host {
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
+        SPENT[4].fetch_add(record_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
+        let slots_began = std::time::Instant::now();
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
@@ -1121,6 +1186,7 @@ impl Host {
                 }
             }
         });
+        SPENT[5].fetch_add(slots_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1206,6 +1272,26 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    // Where planning them went: the sum of the parts, and what they were.
+    let s: Vec<f64> = SPENT.iter().map(|x| x.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    let total: f64 = s.iter().sum();
+    let probes = PROBES.swap(0, Ordering::Relaxed) as f64 / frames;
+    let planned = PLANNED.swap(0, Ordering::Relaxed) as f64 / frames;
+    if total > 0.0 {
+        tracing::info!(
+            "planning the card's steps, per frame: {total:.2} ms for {planned:.0} steps and {probes:.0} kernel reads of their \
+             places: {:.2} ms choosing them, {:.2} finding what each reads and whether its pages are there, {:.2} laying out \
+             the buffer between, {:.2} bringing what they read up to date, {:.2} recording their list, {:.2} pointing their \
+             slots (VICTORY_CARD_PLAN_FAST: {})",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            if plan_fast() { "on" } else { "off" }
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
