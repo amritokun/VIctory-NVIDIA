@@ -1639,6 +1639,10 @@ pub(crate) fn compile(
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
+    if let Some(bytes) = crate::shader_compile::try_compile(source, entry, target) {
+        tracing::info!("compiled opt-in host shader with DXC");
+        return Ok(bytes);
+    }
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
