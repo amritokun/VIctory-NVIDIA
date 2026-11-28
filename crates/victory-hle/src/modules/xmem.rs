@@ -181,8 +181,15 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+    if !at.is_null() {
+        if placeholder {
+            victory_gpu::title_memory_placeholder(at as usize, size);
+        } else {
+            victory_gpu::title_memory_allocated(at as usize, size);
+            if kind & MEM_WRITE_WATCH != 0 {
+                victory_gpu::title_memory_write_watch(at as usize, size);
+            }
+        }
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
@@ -2191,6 +2198,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         });
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
+        } else if gone == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                size,
+                error = %std::io::Error::last_os_error(),
+                "UnmapViewOfFile2 failed: keeping view guards open"
+            );
+            victory_gpu::title_memory_remapped(at, size);
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -2821,6 +2836,17 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
+    if protect & 0xff != PAGE_READWRITE {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                at = format_args!("{:#x}", address as usize),
+                size,
+                protect = format_args!("{protect:#x}"),
+                "title VirtualProtect"
+            );
+        }
+    }
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualProtect(address, size, protect, old) }

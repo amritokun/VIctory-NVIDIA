@@ -1319,6 +1319,11 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
+            // When MnK gamepad emulation is active it owns cursor centering and maps mouse buttons
+            // onto PadState (`bindings.ini`), so exposing a separate raw mouse device fights recenter().
+            if super::mnk::enabled() {
+                return None;
+            }
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {

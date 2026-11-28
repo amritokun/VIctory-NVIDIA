@@ -1928,7 +1928,16 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or_else(
+                || {
+                    if crate::console::current() == crate::console::Console::SeriesS {
+                        1536 << 20
+                    } else {
+                        3072 << 20
+                    }
+                },
+                |mb| mb.min(8192) << 20,
+            )
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
@@ -5235,6 +5244,9 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+        // Series S (~1150-1515 MiB targets) settles under a 1536 MiB reserve.
+        assert_eq!(targets_kept(1536 * MIB, 1154 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(1536 * MIB, 1515 * MIB, 20_000, 20_000), 0);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
