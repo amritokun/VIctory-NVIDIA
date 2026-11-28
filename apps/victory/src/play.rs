@@ -144,6 +144,7 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_PROMPTS",
     "VICTORY_MOUSE_LOOK",
+    "VICTORY_MOUSE_SENSITIVITY",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];

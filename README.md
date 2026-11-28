@@ -72,6 +72,8 @@ On the supported Xbox Series build, the game shows the corresponding keyboard
 prompts by default. Animated hold prompts retain their original icons.
 Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts,
 or `--set VICTORY_MOUSE_LOOK=0` to restore IJKL for looking around.
+Use `--set VICTORY_MOUSE_SENSITIVITY=0.16` to raise the stock mouse sensitivity
+from its default of `0.12`.
 The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame

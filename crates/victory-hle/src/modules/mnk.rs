@@ -213,7 +213,18 @@ pub(crate) fn owns_cursor() -> bool {
     victory_core::pad::stock_mouse_look() || enabled()
 }
 
-pub(super) const STOCK_SENSITIVITY: f32 = 0.045;
+const STOCK_SENSITIVITY: f32 = 0.12;
+
+pub(super) fn stock_sensitivity() -> f32 {
+    static SENSITIVITY: OnceLock<f32> = OnceLock::new();
+    *SENSITIVITY.get_or_init(|| {
+        std::env::var("VICTORY_MOUSE_SENSITIVITY")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| (0.001..=2.0).contains(value))
+            .unwrap_or(STOCK_SENSITIVITY)
+    })
+}
 
 #[derive(Default)]
 struct Mouse {
@@ -280,7 +291,7 @@ impl Mouse {
             self.stick = [0.0; 2];
             return;
         }
-        let weight = -(-seconds / 0.020).exp_m1();
+        let weight = -(-seconds / 0.014).exp_m1();
         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
         for (v, d) in self
             .velocity
@@ -384,6 +395,19 @@ mod tests {
         assert!(m.stick[0] > 0.0);
         m.update_look([0, 0], start + dt * 17, dt, 0.135);
         assert_eq!(m.stick, [0.0; 2]);
+    }
+
+    #[test]
+    fn stock_look_responds_to_a_small_movement() {
+        let mut mouse = Mouse::default();
+        let now = Instant::now();
+        let tick = Duration::from_millis(8);
+        mouse.update_look([1, 0], now, tick, STOCK_SENSITIVITY);
+        let first = mouse.stick[0];
+        assert!((0.18..0.30).contains(&first));
+        mouse.update_look([3, 0], now + tick, tick, STOCK_SENSITIVITY);
+        assert!(mouse.stick[0] > first);
+        assert_eq!(mouse.stick[1], 0.0);
     }
 
     #[test]
