@@ -19,7 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $preferredTestRoot = Join-Path $env:LOCALAPPDATA 'Victory-GameplayTest-20261128'
-$expectedExperimentalSha256 = '098E15C38138BDECAE00EF3324CAB98F63B3281604E12D20B47CC3131D554FC5'
+$expectedExperimentalSha256 = 'E59EDA404A9095A1EEAE47D339F6549D75D99207FFAA27B716353926B070A4ED'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
