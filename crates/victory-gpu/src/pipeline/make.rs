@@ -452,14 +452,70 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() {
+        let cap = compute_wait_cap();
+        if p.graphics.is_none() && compute_waits() && compute_wait_left(cap, frame) {
             // Made here, or waited for while a worker makes it.
+            let began = Instant::now();
             p.make();
+            compute_waited(cap, frame, began.elapsed());
         } else {
             wait(p, crate::frame::current());
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// What a frame may spend making compute pipelines for its dispatches
+/// ([`compute_waits`]): `VICTORY_PIPELINE_COMPUTE_WAIT_MS=N`, 0 or unset: no
+/// cap, as before. A cold library can meet dozens of new compute programs in
+/// one frame, and the title's watchdog fires at 30 s. Once a frame has spent
+/// it, its other dispatches wait within the frame's budget as draws do; the
+/// one pipeline being made when the cap runs out still finishes.
+fn compute_wait_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Frame and time spent in it making compute pipelines for dispatches.
+static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+fn compute_wait_left(cap: Duration, frame: u64) -> bool {
+    if cap.is_zero() {
+        return true;
+    }
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 < cap
+}
+
+fn compute_waited(cap: Duration, frame: u64, took: Duration) {
+    if cap.is_zero() {
+        return;
+    }
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    let before = spent.1;
+    spent.1 += took;
+    if before < cap && spent.1 >= cap {
+        // At most one line a second: a cold run can spend it in every frame.
+        static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            *logged = Some(Instant::now());
+            tracing::info!(
+                frame,
+                ms = spent.1.as_millis() as u64,
+                "a frame spent its compute wait: its other dispatches wait within the frame's budget (VICTORY_PIPELINE_COMPUTE_WAIT_MS)"
+            );
+        }
+    }
 }
 
 /// Whether a dispatch waits for its compute pipeline until it is made,
@@ -943,6 +999,19 @@ mod tests {
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn a_frame_stops_making_compute_pipelines_at_its_cap() {
+        let cap = Duration::from_secs(5);
+        let frame = u64::MAX - 7;
+        assert!(compute_wait_left(cap, frame));
+        compute_waited(cap, frame, cap / 2);
+        assert!(compute_wait_left(cap, frame));
+        compute_waited(cap, frame, cap);
+        assert!(!compute_wait_left(cap, frame));
+        assert!(compute_wait_left(cap, frame + 1));
+        assert!(compute_wait_left(Duration::ZERO, frame + 1));
     }
 
     #[test]
