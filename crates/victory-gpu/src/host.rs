@@ -1904,10 +1904,14 @@ impl PlanePass {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         };
-        // SAFETY: the root signature is inside the pixel shader; the
-        // description points at live data and never releases its pointer.
+        // The root signature is made here (the shader's `[RootSignature]`
+        // is not embedded under Wine): the twin's view as a table for the
+        // pixel stage.
+        let range = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, 0);
+        let root = root_signature(device, &[root_table(&range, D3D12_SHADER_VISIBILITY_PIXEL)], "depth plane")?;
+        // SAFETY: the description points at live data and never releases
+        // its pointer.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
@@ -5061,49 +5065,26 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        let code_bytes: Vec<u8>;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            let compiled = D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            );
-            match (compiled, &code) {
-                (Ok(()), Some(code)) => {
-                    let b = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                    code_bytes = b.to_vec();
-                }
-                (compiled, _) => {
-                    let e = compiled.err().unwrap_or_else(windows::core::Error::empty);
-                    tracing::info!(error = %e, "card compare: D3DCompile failed; trying DXC (cs_6_0)");
-                    code_bytes = crate::dxc::compile(CARD_COMPARE, "cs_6_0")?;
-                }
-            }
-        }
+        // D3DCompile first, DXC when it refuses (`compile`).
+        let code_bytes = compile(CARD_COMPARE, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        // The root signature is made here, as the shader's string said:
+        // six constants at b0, a root SRV at t0, root UAVs at u0 and u1.
+        let params = [
+            root_constants(0, 6),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        ];
+        let root = root_signature(&self.device, &params, "card compare")?;
+        // SAFETY: the blob's own bytes.
         unsafe {
             let bytes: &[u8] = &code_bytes;
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
