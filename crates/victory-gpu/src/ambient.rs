@@ -580,14 +580,30 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+    // What the shaders' `RS` said, made here (not embedded under Wine):
+    // thirteen constants at b0, the depth as a table at t0 (its descriptors
+    // volatile, as the string said), the radiance (or the scattering, the
+    // reflections, the light) as a table at u0, root UAVs at u1 and u2.
+    let root = {
+        use crate::host::{root_constants, root_range, root_signature, root_table, root_view};
+        let srv = D3D12_DESCRIPTOR_RANGE1 {
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+            ..root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, 0)
+        };
+        let uav = root_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 0);
+        let params = [
+            root_constants(0, 13),
+            root_table(&srv, D3D12_SHADER_VISIBILITY_ALL),
+            root_table(&uav, D3D12_SHADER_VISIBILITY_ALL),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+        ];
+        root_signature(device, &params, "indirect light")?
+    };
+    let pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is inside the shader; plain creations.
+        // SAFETY: plain creations.
         unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -608,7 +624,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
-        root: root.ok_or_else(windows::core::Error::empty)?,
+        root,
         keep,
         mean,
         place,
@@ -698,7 +714,6 @@ pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
 }
 
 const NEUTRAL_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
 cbuffer Params : register(b0) { float level; uint width; uint height; };
 RWTexture2D<uint> light : register(u0);
 uint pack(float3 c) {
@@ -711,7 +726,6 @@ uint pack(float3 c) {
     }
     return (uint(exponent + 15) << 27) | m.r | (m.g << 9) | (m.b << 18);
 }
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void neutral(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
@@ -726,9 +740,13 @@ struct NeutralPass {
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
     let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
-    // SAFETY: the shader contains its root signature; the code lives through creation.
+    // The root signature is made here (not embedded under Wine): three
+    // constants at b0, the probe image as a table at u0.
+    let uav = crate::host::root_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 0);
+    let params = [crate::host::root_constants(0, 3), crate::host::root_table(&uav, D3D12_SHADER_VISIBILITY_ALL)];
+    let root = crate::host::root_signature(device, &params, "neutral probe")?;
+    // SAFETY: the code lives through creation.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },

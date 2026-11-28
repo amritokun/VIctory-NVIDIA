@@ -4,9 +4,17 @@
 //! billion vertices or a dispatch past the host's limits runs until the
 //! host resets the display driver. So active records are copied and clamped
 //! on the GPU into a device-local scratch buffer, just before execution, by a
-//! compute shader of ours (HLSL compiled by the system's compiler; a 5.1
-//! shader with its root signature inside), leaving the title's argument and
-//! count buffers untouched.
+//! compute shader of ours (HLSL compiled by the system's compiler as a 5.1
+//! shader; its root signature is made beside it), leaving the title's
+//! argument and count buffers untouched.
+//!
+//! The source keeps to what Wine's compiler takes as well as Microsoft's:
+//! Wine's has no methods on writable buffers but `Store*` (no `Load*`, no
+//! `Interlocked*` methods: those only as functions) and ignores a
+//! `[RootSignature]`. So the two buffers the shader writes are structured
+//! buffers of `uint` indexed in words (a root descriptor can be either; the
+//! callers refuse offsets, strides and addresses that are not multiples of
+//! 4), and the root signature is serialized here.
 //!
 //! The scratch buffer is left readable as indirect arguments after a clamp
 //! and stays so until the next clamp into it, which moves it straight back
@@ -44,7 +52,6 @@ pub(crate) mod batch;
 pub(crate) mod merge;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -58,10 +65,11 @@ cbuffer Record : register(b0) {
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
-RWByteAddressBuffer dst_args : register(u0);
+// Both written ones in words.
+RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
-RWByteAddressBuffer budget : register(u1);
+// records run empty. Word 0; words 1 and 2 are diagnostics (below).
+RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
@@ -78,7 +86,6 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -90,7 +97,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // and store nothing.
     bool active = id.x < eff_count;
     uint src_at = args_offset + id.x * stride;
-    uint dst_at = id.x * stride;
+    // In words: the stride is a multiple of 4.
+    uint dst_at = id.x * (stride / 4);
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -162,8 +170,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // (`rest`).
         // Only the group's own records are walked (one, clamped alone).
         uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
+        InterlockedOr(budget[0], 0, before);
+        // No attribute on the loop: Wine's compiler stops at the one that
+        // would let it loop on a UAV ("not yet implemented"); Microsoft's builds
+        // the loop without it.
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
@@ -174,7 +184,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (next == before) break;
             uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
+            InterlockedCompareExchange(budget[0], before, next, prev);
             if (prev == before) break;
             before = prev;
         }
@@ -196,17 +206,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // the largest cost there was (small ones are not told).
         uint told;
         if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
+            InterlockedAdd(budget[3], refused, told);
         }
         if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+            InterlockedMax(budget[4], biggest, told);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && kind > 2 && n > 0) {
         uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
+        InterlockedMax(budget[1], largest_asked, was);
+        InterlockedAdd(budget[2], all_asked, was);
     }
     if (!active) {
         return;
@@ -216,17 +226,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             draw_counts = uint2(0, 0);
         }
-        dst_args.Store2(dst_at, draw_counts);
+        dst_args[dst_at] = draw_counts.x;
+        dst_args[dst_at + 1] = draw_counts.y;
         for (uint off = 8; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            dst_args[dst_at + off / 4] = src_args.Load(src_at + off);
         }
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
         }
-        dst_args.Store3(dst_at, groups);
+        dst_args[dst_at] = groups.x;
+        dst_args[dst_at + 1] = groups.y;
+        dst_args[dst_at + 2] = groups.z;
         for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            dst_args[dst_at + off / 4] = src_args.Load(src_at + off);
         }
     }
 }
@@ -303,11 +316,20 @@ fn rest() -> u32 {
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
-/// replaced).
+/// replaced), with the clamp's root signature.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    // The batched clamp's shader has its own root signature.
+    let root = if source == batch::SOURCE { batch::root_signature(device)? } else { root_signature(device)? };
+    make_with(device, source, root)
+}
+
+/// `source` (a compute shader whose entry is `main`) compiled and made with
+/// `root`.
+fn make_with(device: &ID3D12Device, source: &str, root: ID3D12RootSignature) -> windows::core::Result<Clamp> {
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    let mut fallback: Vec<u8> = Vec::new();
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
@@ -335,14 +357,18 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             };
             tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
         }
-        return Err(e);
+        tracing::info!(error = %e, "argument clamp: D3DCompile failed; trying DXC (cs_6_0)");
+        fallback = crate::dxc::compile(source, "cs_6_0")?;
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    // SAFETY: the blob's own bytes.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let bytes: &[u8] = match (&code, fallback.is_empty()) {
+            (Some(code), true) => std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            ),
+            _ => &fallback,
+        };
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -355,6 +381,21 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
     }
+}
+
+/// The clamp's root signature, as `record_clamp_as` binds it: the record
+/// constants (six at b0), the source arguments and the count as root SRVs
+/// (t0, t1), the clamped arguments and the budget as root UAVs (u0, u1).
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use crate::host::{root_constants, root_view};
+    let params = [
+        root_constants(0, 6),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+    ];
+    crate::host::root_signature(device, &params, "argument clamp")
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
@@ -636,16 +677,23 @@ pub(crate) mod tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
 
+    // In the form Wine's compiler builds too (see the module's notes): the
+    // hit count is word 0 of a structured buffer, the root signature (one
+    // root UAV at u0) is made by [`worker`].
     const WORKER_CS: &str = r#"
-#define RS "UAV(u0)"
-RWByteAddressBuffer hits : register(u0);
-[RootSignature(RS)]
+RWStructuredBuffer<uint> hits : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint prev;
-    hits.InterlockedAdd(0, 1, prev);
+    InterlockedAdd(hits[0], 1u, prev);
 }
 "#;
+
+    /// [`WORKER_CS`] with its root signature.
+    fn worker(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+        let params = [crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)];
+        make_with(device, WORKER_CS, crate::host::root_signature(device, &params, "test worker")?)
+    }
 
     pub(crate) struct WarpHarness {
         pub(crate) device: ID3D12Device,
@@ -711,7 +759,7 @@ void main() {
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
                 let clamp = make_for(&device).expect("clamp shader must compile on WARP");
-                let worker = compile_cs(&device, WORKER_CS).expect("worker shader must compile");
+                let worker = worker(&device).expect("worker shader must compile");
                 Some(Self {
                     device,
                     queue,
@@ -850,7 +898,7 @@ void main() {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
         unsafe {
-            D3DCompile(
+            let compiled = D3DCompile(
                 source.as_ptr().cast(),
                 source.len(),
                 s!("worker"),
@@ -862,12 +910,20 @@ void main() {
                 0,
                 &mut code,
                 None,
-            )?;
-            let code = code.unwrap();
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
             );
+            let fallback: Vec<u8>;
+            let bytes: &[u8] = match (compiled, &code) {
+                (Ok(()), Some(code)) => std::slice::from_raw_parts(
+                    code.GetBufferPointer().cast::<u8>(),
+                    code.GetBufferSize(),
+                ),
+                (compiled, _) => {
+                    let e = compiled.err().unwrap_or_else(windows::core::Error::empty);
+                    tracing::info!(error = %e, "indirect worker: D3DCompile failed; trying DXC (cs_6_0)");
+                    fallback = crate::dxc::compile(source, "cs_6_0")?;
+                    &fallback
+                }
+            };
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -2672,7 +2728,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             return;
         };
         let _ = host.log_messages();
-        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let worker = worker(&host.device).expect("worker shader must compile");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 12;
         let signature = {
@@ -2861,7 +2917,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let worker = worker(&host.device).expect("worker shader must compile");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 12;
         const STEP: u32 = 32;
@@ -3225,7 +3281,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let worker = worker(&host.device).expect("worker shader must compile");
         let signature = one_argument(&host.device, 2, 12);
         let mut sources = Vec::new();
         for first in [1u32, 100] {
@@ -3291,7 +3347,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let worker = worker(&host.device).expect("worker shader must compile");
         let one = one_argument(&host.device, 2, 12);
         let joined = one_argument(&host.device, 2, batch::SLOT);
         let Some((source, ptr)) = host.shared_buffer(1024) else {

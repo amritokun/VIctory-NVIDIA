@@ -69,10 +69,17 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let code = compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
+        // The root signature is made here (not embedded under Wine): five
+        // constants at b0, root SRVs at t0 and t1, a root UAV at u0.
+        let params = [
+            crate::host::root_constants(0, 5),
+            crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ];
+        let root = crate::host::root_signature(&host.device, &params, "upload check").ok()?;
+        // SAFETY: the code lives through the calls.
         unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
             let pso: ID3D12PipelineState = host
                 .device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {

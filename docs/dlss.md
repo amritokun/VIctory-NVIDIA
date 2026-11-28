@@ -85,6 +85,7 @@ the logs and what to include.
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+| `VICTORY_STREAMLINE_FAKE_HWS` | `1` | off | Streamline is told GPU hardware scheduling is on (Wine's D3DKMT says it is off, and Streamline then refuses DLSS Frame Generation): `sl.common.dll`'s `D3DKMTQueryAdapterInfo` sets `HwSchSupported` and `HwSchEnabled`; nothing else sees it |
 
 ## How it works
 

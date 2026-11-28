@@ -9,13 +9,9 @@
 //! CPU to a buffer the card writes, words the card has written since the
 //! start of the frame (which are not what was last put there) stay.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-
 use super::*;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer C : register(b0) { uint words; uint call; };
 ByteAddressBuffer from : register(t0);
 RWByteAddressBuffer to : register(u0);
@@ -24,7 +20,6 @@ RWByteAddressBuffer base : register(u1);
 // another value, and of those the ones that were to get back what stood
 // there before the card wrote.
 RWByteAddressBuffer counts : register(u2);
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= words) return;
@@ -152,29 +147,26 @@ impl Player {
         if !on || self.merger.is_some() {
             return Ok(());
         }
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the blob's own
-        // bytes.
+        // D3DCompile, then DXC when it refuses; the root signature is made
+        // in code (the `[RootSignature]` it once had is not embedded under Wine):
+        // two constants at b0, a root SRV at t0, root UAVs at u0, u1 and u2.
+        let bytes = crate::host::compile(
+            SOURCE,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )?;
+        let bytes = &bytes[..];
+        // SAFETY: live objects and a blob that outlives the calls.
         let (root, pso) = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                None,
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-            let code = code.context("no merge shader")?;
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+            use crate::host::{root_constants, root_view};
+            let params = [
+                root_constants(0, 2),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            ];
+            let root = crate::host::root_signature(&self.device, &params, "merge")?;
             let pso =
                 self.device
                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
