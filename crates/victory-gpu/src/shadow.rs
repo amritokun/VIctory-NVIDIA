@@ -2750,7 +2750,7 @@ static SAMPLE_PHASE: AtomicUsize = AtomicUsize::new(0);
 /// memory, before the copy overwrites the CPU side. Sparse on purpose: the
 /// CPU side may be write-combined memory, which is slow to read. Only the
 /// runs `take` copies (not the ones `take_landed` does) are sampled.
-fn sample_rewrites(data: *const u8, start: usize, from: usize, to: usize) {
+fn sample_rewrites(data: *const u8, start: usize, from: usize, to: usize, written: bool) {
     if data.is_null() {
         return;
     }
@@ -2773,9 +2773,87 @@ fn sample_rewrites(data: *const u8, start: usize, from: usize, to: usize) {
             if probes_equal(&title, &held) {
                 REFRESH_SPLIT[6].fetch_add(1, Ordering::Relaxed);
             }
+            // One sampled page in 4 (1 in 256 of the run) is compared whole.
+            if WHOLE_PHASE.fetch_add(1, Ordering::Relaxed) % 4 == 0 {
+                compare_whole(data, start, p, written);
+            }
         }
         page += 64;
     }
+}
+
+/// Since the last line, of the pages [`compare_whole`] took: [0] pages of
+/// copies no shader write can make differ from their card side (no card
+/// side, or none declared), [1] their 4 KiB pieces equal to title memory;
+/// [2] and [3] the same for copies in the card's memory shaders write; [4] 64-byte lines of the pieces that differed, [5] lines of them
+/// that differed; [6] nanoseconds reading the CPU side, [7] its bytes read;
+/// [8] nanoseconds reading title memory, [9] its bytes read.
+pub(crate) static WHOLE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Counts [`sample_rewrites`]' pages, so [`compare_whole`] takes one in 4.
+static WHOLE_PHASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Stats only (`VICTORY_REFRESH_SPLIT=1`): compares the whole 64 KiB page
+/// at `p` of title memory with the copy's CPU side, before the copy
+/// overwrites it, 4 KiB at a time, and times both reads. Answers how much
+/// of what a refresh copies is the same bytes again (the probes only say
+/// it may be), split by whether a shader could have made the card's side
+/// differ, and whether reading the CPU side to compare costs more than
+/// copying would. Changes nothing.
+fn compare_whole(data: *const u8, start: usize, p: usize, written: bool) {
+    thread_local! {
+        /// The page of title memory and of the CPU side, as read.
+        static PAGES: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    PAGES.with_borrow_mut(|(title, held)| {
+        title.resize(PAGE, 0);
+        held.resize(PAGE, 0);
+        let t0 = std::time::Instant::now();
+        if !crate::host::read_into(p as *const u8, title) {
+            return;
+        }
+        let t1 = std::time::Instant::now();
+        // SAFETY: inside the mapping, as `sample_rewrites`' probes.
+        unsafe { std::ptr::copy_nonoverlapping(data.add(p - start), held.as_mut_ptr(), PAGE) };
+        let t2 = std::time::Instant::now();
+        let (pages, equal) = if written { (2, 3) } else { (0, 1) };
+        WHOLE[pages].fetch_add(1, Ordering::Relaxed);
+        let (mut same, mut lines, mut differ) = (0u64, 0u64, 0u64);
+        for (t, h) in title.chunks_exact(KERNEL_PAGE).zip(held.chunks_exact(KERNEL_PAGE)) {
+            if t == h {
+                same += 1;
+                continue;
+            }
+            lines += (KERNEL_PAGE / 64) as u64;
+            differ += t.chunks_exact(64).zip(h.chunks_exact(64)).filter(|(a, b)| a != b).count() as u64;
+        }
+        WHOLE[equal].fetch_add(same, Ordering::Relaxed);
+        WHOLE[4].fetch_add(lines, Ordering::Relaxed);
+        WHOLE[5].fetch_add(differ, Ordering::Relaxed);
+        WHOLE[6].fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+        WHOLE[7].fetch_add(PAGE as u64, Ordering::Relaxed);
+        WHOLE[8].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+        WHOLE[9].fetch_add(PAGE as u64, Ordering::Relaxed);
+    });
+}
+
+/// Logs and clears [`WHOLE`], per frame ([`refresh_split_line`]).
+fn whole_line(frames: f64) {
+    let c: [f64; 10] = std::array::from_fn(|i| WHOLE[i].swap(0, Ordering::Relaxed) as f64);
+    if c[0] + c[2] == 0.0 {
+        return;
+    }
+    let pieces = (PAGE / KERNEL_PAGE) as f64;
+    let pct = |eq: f64, pg: f64| if pg > 0.0 { 100.0 * eq / (pg * pieces) } else { 0.0 };
+    let (n0, e0, n2, e2) = (c[0], pct(c[1], c[0]), c[2], pct(c[3], c[2]));
+    let lines = if c[4] > 0.0 { 100.0 * c[5] / c[4] } else { 0.0 };
+    // GB/s = bytes / ns
+    let gbs = |ns: f64, b: f64| if ns > 0.0 { b / ns } else { 0.0 };
+    let (held_gbs, title_gbs) = (gbs(c[6], c[7]), gbs(c[8], c[9]));
+    let ms = (c[6] + c[8]) / 1e6 / frames.max(1.0);
+    tracing::info!(
+        "whole-page check of rewritten pages (VICTORY_REFRESH_SPLIT=1, 1 page in 256): {n0:.0} pages of copies whose card side no declared shader write touches, {e0:.1} % of their 4 KiB pieces equal to title memory; {n2:.0} pages of card copies shaders write, {e2:.1} % equal; in the pieces that differed {lines:.1} % of the 64-byte lines differed; reading the CPU side {held_gbs:.2} GB/s, title memory {title_gbs:.2} GB/s ({ms:.3} ms a frame for the check)"
+    );
 }
 
 /// Logs and clears [`REFRESH_SPLIT`], per frame; nothing if the switch is off
@@ -2784,6 +2862,7 @@ pub(crate) fn refresh_split_line(frames: f64) {
     if !refresh_split() {
         return;
     }
+    whole_line(frames);
     let c: [f64; 7] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed) as f64);
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -5122,7 +5201,9 @@ impl Shadow {
                 return self.take_landed(from, to);
             }
             if known && refresh_split() {
-                sample_rewrites(self.data as *const u8, self.start as usize, from, to);
+                // (Only a copy with a card side can hold there what a shader wrote and the CPU side does not.)
+                let written = self.card.is_some() && (self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed));
+                sample_rewrites(self.data as *const u8, self.start as usize, from, to, written);
             }
             return self.copy(from, to);
         };
