@@ -11266,10 +11266,10 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 fn swap_buffers_from(raw: Option<&str>) -> u32 {
     raw.and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(3, |n| n.clamp(2, 4))
+        .map_or(2, |n| n.clamp(2, 4))
 }
 
-/// Swap chain back buffer count (`VICTORY_SWAP_BUFFERS`, 2..=4; 3 by default).
+/// Swap chain back buffer count (`VICTORY_SWAP_BUFFERS`, 2..=4; 2 by default).
 /// Three buffers let a frame be prepared, rendered and presented in parallel
 /// when presents are sent ahead (`late_free_present`), avoiding stalls waiting
 /// for a back buffer to retire.
@@ -12396,10 +12396,10 @@ mod swap_buffers_tests {
     use super::swap_buffers_from;
 
     #[test]
-    fn defaults_to_triple_and_clamps_range() {
-        assert_eq!(swap_buffers_from(None), 3);
-        assert_eq!(swap_buffers_from(Some("")), 3);
-        assert_eq!(swap_buffers_from(Some("invalid")), 3);
+    fn defaults_to_double_and_clamps_range() {
+        assert_eq!(swap_buffers_from(None), 2);
+        assert_eq!(swap_buffers_from(Some("")), 2);
+        assert_eq!(swap_buffers_from(Some("invalid")), 2);
         assert_eq!(swap_buffers_from(Some("2")), 2);
         assert_eq!(swap_buffers_from(Some(" 3 ")), 3);
         assert_eq!(swap_buffers_from(Some("4")), 4);

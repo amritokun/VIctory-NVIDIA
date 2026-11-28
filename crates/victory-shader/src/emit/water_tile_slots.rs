@@ -21,7 +21,7 @@
 //! and the code after the appends keep their places.
 //!
 //! After xss3009's "Fix transmission tile allocation on wave32 hosts" (Victory-NVIDIA forks,
-//! 69e7e00), written again for this tree. `VICTORY_WATER_TILE_SLOTS=0`: the program as it is.
+//! 69e7e00), written again for this tree. `VICTORY_WATER_TILE_SLOTS=1` enables the rewrite.
 
 use crate::native::{HwStage, NativeProgram};
 
@@ -53,7 +53,7 @@ const BACK: Append = Append {
 };
 
 pub(super) fn on() -> bool {
-    std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_none_or(|v| v != "0")
+    std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_some_and(|v| v == "1")
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
