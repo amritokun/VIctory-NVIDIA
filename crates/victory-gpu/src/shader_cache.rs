@@ -63,6 +63,11 @@ fn build() -> [u8; 32] {
         // And whether waterfalls are proven by their shape: by its effect, not
         // its switch's text, since the default changed (on in VIctory-Neo, off
         // here) and a translation cached with it on must not be served without.
+        // And the programs left without shared memory's bounds, by the list in
+        // effect (its default changed here from upstream's face programs to none).
+        bytes.extend_from_slice(b"lds-exempt:");
+        bytes.extend_from_slice(victory_shader::emit::lds_bounds_exempt_list().join(",").as_bytes());
+        bytes.push(0);
         bytes.extend_from_slice(b"shape");
         bytes.push(b'0' + victory_shader::resource::waterfall_shape_mode());
         // So are the switches that pick the form of a wave64 program:

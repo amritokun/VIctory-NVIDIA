@@ -616,8 +616,12 @@ fn lds_bounds() -> bool {
 }
 
 /// Programs the bounds above are not applied to (`VICTORY_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]`,
-/// the BLAKE3 of the title's container as run logs name shaders; `0` or empty: none; unset: the
-/// face programs below). The face network's operations (`compute_graph_ops`: the matrix
+/// the BLAKE3 of the title's container as run logs name shaders; `faces`: the face programs below;
+/// `0`, empty or unset: none in this fork).
+///
+/// Exempt on an RTX 3070 Ti (32-lane waves), a policewoman's skin came out as coloured noise in a
+/// cutscene where the bounds drew it right (2026-11-28): what lies past the headers' size there is
+/// not what the console's shared memory held. Upstream's default (#938, RTX 5080) was the faces. The face network's operations (`compute_graph_ops`: the matrix
 /// products, dot products and reductions) and the two programs that rebuild the face's normals
 /// from its blend shapes use shared memory past the size their headers give; held to that size,
 /// their results were zeros and cutscene faces were not drawn but for the eyes and teeth (Series X,
@@ -648,16 +652,19 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn lds_bounds_exempt() -> bool {
+/// The programs [`lds_bounds_exempt`] names, as `VICTORY_LDS_BOUNDS_EXEMPT` gives them (part of
+/// the shader cache's key by this list, not the switch's text, since the default changed).
+pub fn lds_bounds_exempt_list() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
-        Err(_) => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
-        Ok(v) => v
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty() && h != "0")
-            .collect(),
-    });
+    LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").as_deref().map(str::trim) {
+        Ok("faces") => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty() && h != "0").collect(),
+        Err(_) => Vec::new(),
+    })
+}
+
+fn lds_bounds_exempt() -> bool {
+    let list = lds_bounds_exempt_list();
     !list.is_empty() && PROGRAM.with(|p| {
         let p = p.borrow();
         !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))

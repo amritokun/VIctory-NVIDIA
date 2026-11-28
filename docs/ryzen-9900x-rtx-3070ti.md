@@ -91,6 +91,13 @@ stutter and cut their sound).
   stripes. It was worth 3 to 5 frames a second on the boat. In compute
   programs alone (`VICTORY_WATERFALL_SHAPE=compute`) it broke another face
   and gained only in scenes of 2,000 to 3,500 draws.
+- Upstream's #938 (shared memory past the header's size for 25 face programs)
+  is off by default here (`VICTORY_LDS_BOUNDS_EXEMPT=faces` turns it on): on
+  this card it drew a policewoman's skin as coloured noise, and with the
+  bounds kept every face was right. Upstream's #81 (no pipeline library saved
+  mid-burst), #1179 (texture slots given back by the texture queue's line,
+  neutral stand-ins) and #949 (the water portal program on 32-lane waves) are
+  in.
 
 ## What did not work
 

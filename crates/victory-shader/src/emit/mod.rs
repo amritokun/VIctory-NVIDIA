@@ -93,6 +93,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+pub use lower::lds_bounds_exempt_list;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
