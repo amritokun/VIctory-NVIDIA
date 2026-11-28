@@ -165,18 +165,47 @@ pub(super) fn folded(result: u32) -> u32 {
 }
 
 /// The hash the compare on the card ([`CARD_COMPARE`]) makes of a piece
-/// that holds `bytes` (a multiple of 16 of them), as [`folded`].
+/// that holds `bytes` (a multiple of 16 of them), as [`folded`]. The card's
+/// 256-thread hash or its 64-thread one, as `VICTORY_CARD_HASH_WIDE` says
+/// ([`super::card_hash_wide`]): they must be the same or a fetched piece is
+/// not recognised.
 pub(super) fn hash(bytes: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the feature is there.
-        return unsafe { hash_avx2(bytes) };
+    hash_with(bytes, super::card_hash_wide())
+}
+
+/// [`hash`], for the scheme asked for.
+pub(super) fn hash_with(bytes: &[u8], wide: bool) -> u32 {
+    if !wide {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature is there.
+            return unsafe { hash_avx2(bytes) };
+        }
     }
-    hash_plain(bytes)
+    fold(parts_plain(bytes, wide))
+}
+
+/// The 16 bytes of the piece's hash, as the compare's shader writes them,
+/// for the scheme asked for (`wide`: 256 threads, 16 steps a thread, a tree
+/// over their hashes).
+#[cfg(test)]
+pub(super) fn parts_with(bytes: &[u8], wide: bool) -> [u32; 4] {
+    parts_plain(bytes, wide)
+}
+
+/// The hash folded to 31 bits (`torn`'s flag sits under it).
+fn fold(h: [u32; 4]) -> u32 {
+    let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
+    f & 0x7FFF_FFFF
 }
 
 const MUL: [u32; 4] = [0x0100_0193, 0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D];
 const SEED: [u32; 4] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2F];
+
+/// The threads of the 256-thread hash, and the 4 KiB of a piece each row
+/// has (16 bytes a thread).
+const WIDE_THREADS: usize = 256;
+const WIDE_ROW: usize = WIDE_THREADS * 16;
 
 fn step(h: &mut [u32; 4], with: [u32; 4]) {
     let x: [u32; 4] = std::array::from_fn(|i| (h[i] ^ with[i]).wrapping_mul(MUL[i]));
@@ -189,11 +218,14 @@ fn finish(parts: &[[u32; 4]; 64]) -> u32 {
     for part in &parts[1..] {
         step(&mut h, *part);
     }
-    let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
-    f & 0x7FFF_FFFF
+    fold(h)
 }
 
 fn seeds() -> [[u32; 4]; 64] {
+    std::array::from_fn(|thread| SEED.map(|s| s.wrapping_add(thread as u32)))
+}
+
+fn seeds_wide() -> [[u32; 4]; WIDE_THREADS] {
     std::array::from_fn(|thread| SEED.map(|s| s.wrapping_add(thread as u32)))
 }
 
@@ -204,12 +236,44 @@ fn tail(parts: &mut [[u32; 4]; 64], bytes: &[u8]) {
     }
 }
 
-fn hash_plain(bytes: &[u8]) -> u32 {
-    let mut parts = seeds();
-    for row in bytes.chunks(1024) {
-        tail(&mut parts, row);
+/// The same for the 256-thread hash: 16 bytes a thread a row, four rows of
+/// 4 KiB a piece.
+fn tail_wide(parts: &mut [[u32; 4]; WIDE_THREADS], bytes: &[u8]) {
+    for (thread, chunk) in bytes.chunks_exact(16).enumerate() {
+        let with = std::array::from_fn(|i| u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]));
+        step(&mut parts[thread], with);
     }
-    finish(&parts)
+}
+
+/// The shader's 16-byte hash of `bytes`, for the scheme asked for: the
+/// 64-thread chain, or 256 threads of 16 steps a piece and the tree over
+/// their hashes (`CARD_COMPARE`'s `#if WIDE`).
+fn parts_plain(bytes: &[u8], wide: bool) -> [u32; 4] {
+    if !wide {
+        let mut parts = seeds();
+        for row in bytes.chunks(1024) {
+            tail(&mut parts, row);
+        }
+        let mut h = parts[0];
+        for part in &parts[1..] {
+            step(&mut h, *part);
+        }
+        return h;
+    }
+    let mut parts = seeds_wide();
+    for row in bytes.chunks(WIDE_ROW) {
+        tail_wide(&mut parts, row);
+    }
+    // Pairs, then halves, down to one: the shader's tree.
+    let mut stride = WIDE_THREADS / 2;
+    while stride > 0 {
+        for i in 0..stride {
+            let with = parts[i + stride];
+            step(&mut parts[i], with);
+        }
+        stride >>= 1;
+    }
+    parts[0]
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -246,14 +310,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_wide_hash_is_the_plain_one() {
+    fn the_schemes_are_the_plain_ones() {
         let bytes: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         for n in [0usize, 16, 32, 1008, 1024, 1040, 5000 & !15, 65_536] {
-            assert_eq!(hash(&bytes[..n]), hash_plain(&bytes[..n]), "{n} bytes");
+            for wide in [false, true] {
+                assert_eq!(
+                    hash_with(&bytes[..n], wide),
+                    fold(parts_plain(&bytes[..n], wide)),
+                    "{n} bytes, wide {wide}"
+                );
+                assert_eq!(parts_with(&bytes[..n], wide), parts_plain(&bytes[..n], wide), "{n} bytes, wide {wide}");
+            }
+            assert_ne!(hash_with(&bytes[..n], false), hash_with(&bytes[..n], true), "{n} bytes");
         }
         let mut other = bytes.clone();
         other[40_000] ^= 1;
-        assert_ne!(hash(&bytes), hash(&other));
+        for wide in [false, true] {
+            assert_ne!(hash_with(&bytes, wide), hash_with(&other, wide), "wide {wide}");
+        }
+    }
+
+    /// The 256-thread tree and the 64-thread fold are both in the shader's
+    /// shape: bytes a thread a row, the rows in order, a partial last row
+    /// leaving the later threads at their seeds.
+    #[test]
+    fn the_rows_are_taken_as_the_shader_takes_them() {
+        let bytes: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(747_796_405) >> 11) as u8).collect();
+        // A piece of 4 KiB and one of 4 KiB + 16: the 17th step of thread 0
+        // and the short row's threads.
+        for n in [4096usize, 4112, 8192, 65_536] {
+            let mut a = parts_with(&bytes[..n], true);
+            let b = parts_with(&bytes[..n], true);
+            assert_eq!(a, b);
+            a[0] ^= 1;
+            assert_ne!(a, b);
+        }
     }
 
     /// A model of one piece. The card runs flights in order; each writes the

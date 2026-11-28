@@ -2560,6 +2560,20 @@ fn card_pipeline(
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
+    // (`WIDE`: the 256-thread hash, or the 64-thread one the source
+    // defaults to.)
+    let wide_defines = [
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+            Name: windows::core::PCSTR(b"WIDE\0".as_ptr()), Definition: windows::core::PCSTR(b"1\0".as_ptr()),
+        },
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+            Name: windows::core::PCSTR(std::ptr::null()), Definition: windows::core::PCSTR(std::ptr::null()),
+        },
+    ];
+    let narrow_defines = [windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+        Name: windows::core::PCSTR(std::ptr::null()), Definition: windows::core::PCSTR(std::ptr::null()),
+    }];
+    let defines = if card_hash_wide() { wide_defines.as_ptr() } else { narrow_defines.as_ptr() };
     // SAFETY: the source and names live through the call; the out pointer
     // is ours.
     unsafe {
@@ -2567,7 +2581,7 @@ fn card_pipeline(
             source.as_ptr().cast(),
             source.len(),
             if table { windows::core::s!("card compare a list") } else { windows::core::s!("card compare") },
-            None,
+            Some(defines),
             None,
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
@@ -2605,7 +2619,10 @@ fn card_pipeline(
 /// one of them hashes their 64 hashes: 64 steps after one another. One thread
 /// walked the piece before, 4,096 steps; the passes took 24.8 ms of a frame's
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
-/// those steps.
+/// those steps. With [`card_hash_wide`] (`VICTORY_CARD_HASH_WIDE`, on) 256
+/// threads walk it, 16 steps each, and their hashes are combined pairwise;
+/// the same 16 bytes are stored and the same 31 folded, so [`torn::hash`]
+/// follows the switch.
 ///
 /// A frame had ~550 passes of a piece or a few each: one per run of pieces
 /// (their number is not what the frame pays — [`card_pass_batch`]). Told
@@ -2615,6 +2632,16 @@ fn card_pipeline(
 /// ([`card_batch`]).
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), SRV(t1)"
+// `WIDE` (VICTORY_CARD_HASH_WIDE): 256 threads a piece, 16 steps a thread,
+// a tree over their hashes; else 64 threads, 64 steps, the serial fold.
+#ifndef WIDE
+#define WIDE 0
+#endif
+#if WIDE
+#define THREADS 256
+#else
+#define THREADS 64
+#endif
 cbuffer Span : register(b0) {
     uint first;    // a run's first piece; with `compare == 3`, its record's in `runs`
     uint skew;     // where the copy starts in its piece 0
@@ -2632,9 +2659,9 @@ RWByteAddressBuffer differs : register(u1);
 // the runs' pieces, its first piece, its pieces, its first dword in
 // `differs` in bytes, and its `compare`; the rest zero. In that order.
 ByteAddressBuffer runs : register(t1);
-groupshared uint4 parts[64];
+groupshared uint4 parts[THREADS];
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(THREADS, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint piece;
     uint at;
@@ -2668,6 +2695,28 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint byte = lo + thread * 16u;
+#if WIDE
+    // Sixteen steps a thread, one every 4 KiB of the piece: sixteen loads
+    // that wait for the one before, where the 64-thread chain has 64.
+    [loop]
+    for (; byte < hi; byte += THREADS * 16u) {
+        h = (h ^ now.Load4(byte)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    // The threads' hashes as one: pairs, then halves, down to one.
+    [loop]
+    for (uint stride = THREADS / 2u; stride > 0u; stride >>= 1u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < stride) {
+            uint4 p = (parts[thread] ^ parts[thread + stride]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = p.yzwx ^ (p >> 15);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+#else
     // Eight loads at once: one after the other, each waits for memory.
     [loop]
     for (; byte + 7168u < hi; byte += 8192u) {
@@ -2706,10 +2755,11 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (thread != 0u) return;
     h = parts[0];
     [loop]
-    for (uint i = 1u; i < 64u; ++i) {
+    for (uint i = 1u; i < THREADS; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#endif
     if (mode != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -2752,9 +2802,19 @@ RWByteAddressBuffer differs : register(u64);
 ByteAddressBuffer runs : register(t64);
 #define NOW now[NonUniformResourceIndex(more.y)]
 #define HASHES hashes[NonUniformResourceIndex(more.z)]
-groupshared uint4 parts[64];
+// (`WIDE` as in `CARD_COMPARE`: 256 threads a piece with a tree over their
+// hashes, or 64 with the serial fold.)
+#ifndef WIDE
+#define WIDE 0
+#endif
+#if WIDE
+#define THREADS 256
+#else
+#define THREADS 64
+#endif
+groupshared uint4 parts[THREADS];
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(THREADS, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     // The run this group's piece is of: the last record whose ordinal is
     // not above the piece's (a binary search, the same in every thread).
@@ -2789,6 +2849,26 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint byte = lo + thread * 16u;
+#if WIDE
+    // Sixteen steps a thread, one every 4 KiB of the piece.
+    [loop]
+    for (; byte < hi; byte += THREADS * 16u) {
+        h = (h ^ NOW.Load4(byte)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    [loop]
+    for (uint stride = THREADS / 2u; stride > 0u; stride >>= 1u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < stride) {
+            uint4 p = (parts[thread] ^ parts[thread + stride]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = p.yzwx ^ (p >> 15);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+#else
     // Eight loads at once: one after the other, each waits for memory.
     [loop]
     for (; byte + 7168u < hi; byte += 8192u) {
@@ -2827,10 +2907,11 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (thread != 0u) return;
     h = parts[0];
     [loop]
-    for (uint i = 1u; i < 64u; ++i) {
+    for (uint i = 1u; i < THREADS; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#endif
     if (mode != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -2844,10 +2925,17 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
-/// The hash [`CARD_COMPARE`] gives of a piece with its flag.
+/// The CPU's hash of a piece, for the scheme asked for ([`card_hash_wide`]
+/// picks the live one): the WARP tests hold the shader to it.
 #[cfg(test)]
-pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
-    torn::hash(bytes)
+pub(crate) fn hash_with(bytes: &[u8], wide: bool) -> u32 {
+    torn::hash_with(bytes, wide)
+}
+
+/// The 16 bytes of the CPU's hash of a piece, for the scheme asked for.
+#[cfg(test)]
+pub(crate) fn hash_parts_with(bytes: &[u8], wide: bool) -> [u32; 4] {
+    torn::parts_with(bytes, wide)
 }
 
 /// One pass of [`CARD_COMPARE`] over a span's pieces, into `differs` from
@@ -2879,6 +2967,16 @@ pub(crate) type CardRun = (crate::shadow::CardSpan, u32, u32);
 
 /// The bytes of one run's record in the run list of [`card_batch`].
 const CARD_RUN_BYTES: u64 = 32;
+
+/// Whether a piece is hashed by 256 threads in 16 steps and a tree over
+/// their hashes, not by 64 threads in 64 steps and a serial fold
+/// (`VICTORY_CARD_HASH_WIDE`; on, `=0` the 64-thread chain). The shaders
+/// and [`torn::hash`] follow it together: the CPU's hash of a fetched piece
+/// and the card's must be the same.
+pub(crate) fn card_hash_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_WIDE").is_none_or(|v| v != "0"))
+}
 
 /// How the passes over copies in the card's memory are dispatched
 /// (`VICTORY_CARD_PASS_BATCH`): 2, the default, has a list's copies bound as
@@ -10850,10 +10948,11 @@ impl Meter {
                     1 => "a copy each",
                     _ => "a list each",
                 };
+                let hash = if card_hash_wide() { "256 threads, 16 steps" } else { "64 threads, 64 steps" };
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}, VICTORY_CARD_REHASH_JOIN: {join}, \
-                     VICTORY_CARD_PASS_BATCH: {batch}), \
+                     VICTORY_CARD_PASS_BATCH: {batch}, VICTORY_CARD_HASH_WIDE: {hash}), \
                      {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
