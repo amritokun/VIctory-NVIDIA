@@ -4,10 +4,13 @@
 #   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which builds the layer the first time (a few minutes)
-# Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
+# Modes: 1 Series X 1440p + DLSS Quality + frame generation (default)
 #        2 same without frame generation
-#        3 Series S + DLSS Quality + frame generation 2x (faster, softer)
-#        4 Series X 1440p + DLSS Performance + frame generation 2x
+#        3 Series S + DLSS Quality + frame generation (faster, softer)
+#        4 Series X 1440p + DLSS Performance + frame generation
+#        5 and 6: extreme CPU tunings of 1 and 4. The frame-generation
+#        multiplier: the F1 menu's saved choice wins, else GTA6_FRAMEGEN_X,
+#        else 4x on an RTX 50 card, else 2x.
 param(
     [ValidateSet('1', '2', '3', '4', '5', '6')][string]$Mode = '1',
     [string]$GameDir = '',
@@ -122,12 +125,26 @@ if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhou
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
+# The F1 menu's saved multiplier wins over the auto-4x -- it did not, and a menu set to 2x loaded at 4x (#966).
+# GTA6_FRAMEGEN_X=2..6 overrides the menu. RTX 40 stays at 2x.
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
 if ($opts.FrameGen) {
+    $menuX = $null
+    foreach ($menuFile in @(
+        (Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'),
+        (Join-Path $repo 'victory-settings.txt')
+    )) {
+        if (Test-Path $menuFile) {
+            $hit = Get-Content $menuFile -ErrorAction SilentlyContinue | Where-Object { $_ -match '^VICTORY_MENU_FRAMEGEN=(\d)$' } | Select-Object -First 1
+            if ($hit) { $menuX = $Matches[1]; break }
+        }
+    }
     if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
+    elseif ($menuX -match '^[2-6]$') { $opts.FrameGenX = [int]$menuX }
+    elseif ($menuX -eq '0') { $opts.FrameGenX = 0 }
     elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
+    if ($menuX) { Write-Host ("F1 menu frame generation setting: {0} (wins over the auto-4x)" -f $menuX) }
     Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
 }
 if ($Mode -in @('5', '6')) {
