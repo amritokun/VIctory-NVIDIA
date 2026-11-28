@@ -2633,9 +2633,6 @@ impl CardPlan {
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
-    /// The upload/rehash sync list, prepended ahead of the submission's lists
-    /// when `flown && relay_copy()` to avoid a separate `ExecuteCommandLists`.
-    sync: Option<ID3D12CommandList>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -4820,17 +4817,12 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
-        let mut sync_list: Option<ID3D12CommandList> = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
-        // With `relay_copy()`, relay fetches run on the copy queue and never
-        // contend on `self.queue`, so prepend `sync` to the submission's own
-        // `ExecuteCommandLists` batch instead of issuing a separate kernel call.
-        let batch_sync = flown && relay_copy();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4841,7 +4833,7 @@ impl Host {
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
+                (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
@@ -4924,26 +4916,18 @@ impl Host {
                     }
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
-                    if !batch_sync {
-                        self.queue.ExecuteCommandLists(&[Some(cmd.clone())]);
-                    }
-                    Ok(cmd)
+                    self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                    Ok(())
                 })()
             };
-            match recorded {
-                Ok(cmd) => {
-                    if batch_sync {
-                        sync_list = Some(cmd);
-                    }
-                }
-                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
+            if let Err(e) = recorded {
+                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
         }
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
-            sync: sync_list,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -6254,10 +6238,6 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
-        }
-        if let Some(sync) = card.as_ref().and_then(|c| c.sync.clone()) {
-            lists.insert(0, Some(sync));
-            firsts.iter_mut().for_each(|first| *first += 1);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
