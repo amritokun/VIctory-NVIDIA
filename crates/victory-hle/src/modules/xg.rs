@@ -255,7 +255,8 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         samples: l.desc.samples,
         slice_depth: l.block[2],
         // Tail mips too: the tail sits inside one block of the surface's
-        // own mode, and `Layout::offset` addresses it with that pattern.
+        // own mode. A tail mip reports OffsetBytes 0 and its place inside
+        // the tail in `tail_position`, as the header requires.
         swizzle: l.desc.swizzle.0,
         ..MipOut::default()
     };
@@ -271,12 +272,13 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
+            // `t.offset` is a byte offset *inside* the tail block, not from
+            // the start of the mip chain. The header makes OffsetBytes zero
+            // for a tail mip and puts its position in the element fields.
+            out.tail_position = t.x | t.y << 11;
             if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
             } else {
-                out.offset = u64::from(t.offset);
                 out.slice_size = slice;
             }
             out.size = out.slice_size * depth;
@@ -712,7 +714,11 @@ mod tests {
         let p = &l.plane[0];
         assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
         assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
-        assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
+        assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (0, 1));
+        // With OffsetBytes 0 the title reads the mip's place in the tail
+        // from the element fields: x bits 0-10, y bits 11-21.
+        let tail = computer(c).texture.planes[0].layout.mips[1].tail.unwrap();
+        assert_eq!(p.mips[1].tail_position, tail.x | tail.y << 11);
         // Every mip, in the tail or not, reports the surface's mode.
         assert!(p.mips[..9].iter().all(|m| m.swizzle == 10));
 
