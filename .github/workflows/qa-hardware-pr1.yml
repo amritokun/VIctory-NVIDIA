@@ -1,0 +1,35 @@
+name: Hardware diagnostics checks
+on:
+  push:
+    branches: [qa-hardware-pr1]
+  pull_request:
+    paths:
+      - 'tools/qa/hardware_diagnostics.py'
+      - 'tools/qa/test_hardware_diagnostics.py'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/qa
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Check syntax
+        run: python -m py_compile hardware_diagnostics.py test_hardware_diagnostics.py
+      - name: Run standalone unit tests
+        run: |
+          python -m unittest test_hardware_diagnostics -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise Windows collector without publishing hardware data
+        run: |
+          python -c "import hardware_diagnostics as h; r=h.collect(); assert r['schema_version']==1; assert isinstance(r['nvidia_gpus'],list); assert r['gpu_status'] in ('ok','unavailable'); assert isinstance(r['ram_bytes'],int) and r['ram_bytes']>0; assert r['cpu']; assert r['windows_build']; print('Windows collector smoke test passed')"
