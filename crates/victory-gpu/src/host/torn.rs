@@ -256,6 +256,31 @@ mod tests {
         assert_ne!(hash(&bytes), hash(&other));
     }
 
+    #[test]
+    fn deterministic_card_cases_cover_unchanged_partial_and_modified_data() {
+        let original: Vec<u8> = (0..65_536u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let unchanged = original.clone();
+        assert_eq!(hash(&original), hash(&unchanged));
+
+        let mut partial = original.clone();
+        partial[12_288..20_480].fill(0xA5);
+        assert_ne!(hash(&original), hash(&partial));
+
+        let mut one_byte = original.clone();
+        one_byte[32_767] ^= 0x80;
+        assert_ne!(hash(&original), hash(&one_byte));
+    }
+
+    #[test]
+    fn concurrent_writes_require_each_observed_landing() {
+        let values: &[u32] = &[0, 7, 11, 19];
+        let flights = [values; 4];
+        let seen = [(1, 0), (2, 1), (3, 2), (3, 3)];
+        assert_eq!(landed(&flights, &seen, true), (19, 4));
+    }
+
     /// A model of one piece. The card runs flights in order; each writes the
     /// piece several times and its compare flags it if it ends otherwise
     /// than the flight before. Each landing fetches what is wanted, on a

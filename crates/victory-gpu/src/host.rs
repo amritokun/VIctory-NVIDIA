@@ -2522,7 +2522,10 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
+    // The reduction has a fixed trip count.  Keep its order unchanged: it
+    // must remain bit-for-bit compatible with `torn::finish`, so a tree
+    // reduction is not valid here.
+    [unroll]
     for (uint i = 1u; i < 64u; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
