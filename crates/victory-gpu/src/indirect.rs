@@ -876,15 +876,34 @@ void main() {
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+        compile_cs_wide(device, source, false)
+    }
+
+    /// As [`compile_cs`], with `WIDE` defined when `wide`: the shader's
+    /// 256-thread hash instead of its 64-thread one.
+    fn compile_cs_wide(device: &ID3D12Device, source: &str, wide: bool) -> windows::core::Result<Clamp> {
+        use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
+        let wide_defines = [
+            D3D_SHADER_MACRO {
+                Name: windows::core::PCSTR(b"WIDE\0".as_ptr()), Definition: windows::core::PCSTR(b"1\0".as_ptr()),
+            },
+            D3D_SHADER_MACRO {
+                Name: windows::core::PCSTR(std::ptr::null()), Definition: windows::core::PCSTR(std::ptr::null()),
+            },
+        ];
+        let narrow_defines = [D3D_SHADER_MACRO {
+            Name: windows::core::PCSTR(std::ptr::null()), Definition: windows::core::PCSTR(std::ptr::null()),
+        }];
+        let defines = if wide { wide_defines.as_ptr() } else { narrow_defines.as_ptr() };
         // SAFETY: source and entry names outlive `D3DCompile`.
         let made = unsafe {
             D3DCompile(
                 source.as_ptr().cast(),
                 source.len(),
                 s!("worker"),
-                None,
+                Some(defines),
                 None,
                 s!("main"),
                 s!("cs_5_1"),
@@ -975,7 +994,7 @@ void main() {
             for (piece, d) in found.iter().enumerate() {
                 // SAFETY: inside the mapping, which the card has read.
                 let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
-                assert_eq!(d >> 1, crate::host::piece_hash(bytes), "piece {piece}");
+                assert_eq!(d >> 1, crate::host::hash_with(bytes, false), "piece {piece}");
             }
             found.map(|d| d & 1)
         };
@@ -1001,6 +1020,68 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// The CPU mirror and the shader agree, 16 bytes for 16 bytes, over both
+    /// hashes and sizes that take the reduction through partial rows: the
+    /// 64-thread fold's 1 KiB rows and the 256-thread tree's 4 KiB ones.
+    #[test]
+    fn warp_card_hash_matches_the_cpu_mirror() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const PIECE: usize = 64 << 10;
+        let content: Vec<u8> = (0..PIECE).map(|i| (i * 31 + i / 251 + i * i) as u8).collect();
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(PIECE as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(16);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(16);
+        // SAFETY: the mapping holds the piece.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, PIECE) };
+        for wide in [false, true] {
+            let compare = compile_cs_wide(&warp.device, crate::host::CARD_COMPARE, wide)
+                .expect("the card compare must compile on WARP");
+            for size in [16usize, 1008, 1024, 4096, 4112, 5008, 65_536] {
+                // SAFETY: our open list, live buffers, the compare's own
+                // root signature; the mappings hold what is read and written.
+                unsafe {
+                    std::ptr::write_bytes(hashes_ptr, 0, 16);
+                    warp.list.SetComputeRootSignature(&compare.root);
+                    warp.list.SetPipelineState(&compare.pso);
+                    let constants = [0u32, 0, size as u32, 1, 0, 0];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    warp.list.Dispatch(1, 1, 1);
+                }
+                warp.submit_and_wait();
+                // SAFETY: the mappings, which the card has written.
+                let got = unsafe { std::slice::from_raw_parts(hashes_ptr, 16).to_vec() };
+                let want: Vec<u8> = crate::host::hash_parts_with(&content[..size], wide)
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                assert_eq!(got, want, "{size} bytes, wide {wide}");
+            }
+            // The 31 bits over the flag too, as a compare writes them.
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature.
+            unsafe {
+                std::ptr::write_bytes(hashes_ptr, 0, 16);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, PIECE as u32, 1, 0, 1];
+                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.Dispatch(1, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the mapping, which the card has written.
+            let d = unsafe { differs_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(d >> 1, crate::host::hash_with(&content, wide), "wide {wide}");
+        }
     }
 
     /// The batched branch of the compare (`crate::host::card_batch`,
@@ -1341,7 +1422,7 @@ void main() {
         let other = std::env::var("VICTORY_BENCH_CS").ok().map(|f| std::fs::read_to_string(f).unwrap());
         let source: &'static str = other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
         let walked_alone = source.contains("SV_DispatchThreadID");
-        let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
+        let compare = compile_cs_wide(&gpu.device, source, crate::host::card_hash_wide()).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
         let hashes = gpu.default_uav(64 << 10);
         let in_card = gpu.default_uav(64 << 10);
@@ -1398,7 +1479,7 @@ void main() {
         };
         let other = std::env::var("VICTORY_BENCH_CS").ok().map(|f| std::fs::read_to_string(f).unwrap());
         let source: &'static str = other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
-        let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
+        let compare = compile_cs_wide(&gpu.device, source, crate::host::card_hash_wide()).expect("the compare must compile");
         let copies: usize = std::env::var("VICTORY_BENCH_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
         let now: Vec<ID3D12Resource> = (0..copies).map(|_| gpu.default_uav(64 << 10)).collect();
         let hashes = gpu.default_uav(copies as u64 * 16);
