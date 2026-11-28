@@ -111,6 +111,7 @@ Conflicts were resolved by keeping both sides; the notable ones:
 | F1: HELPER THREADS (TEST): the refreshes' helper threads, live (AUTO / 6 / 8) | `shadow.rs` `wide_active` | `VICTORY_WIDE_THREADS` (AUTO: 3/8 of the processors) | 8 always made, the unused ones sleep; refreshes 22.6 -> 15.2 ms in heavy scenes with 8, below |
 | F1: GUARDS LOCK SPIN (TEST): the guards' lock spin, live (25 / 100 us / off) | `watch.rs` `guards_spin_us` | `VICTORY_GUARDS_SPIN_US` (25) | No measurable effect at 100 us; kept for comparisons |
 | Whole-page check of rewritten pages (stats only) | `shadow.rs` `compare_whole` | `VICTORY_REFRESH_SPLIT=1` | Measures how much of what a refresh copies is the same bytes again, and how fast both sides read |
+| F1: CONSTANTS AFTER COPIES (TEST): a constant whose bytes the list's latest placed copy produced is copied on the card, at its place, into a pooled 64 KiB buffer | `host/placed_constants.rs`, `draw.rs` | `VICTORY_PLACED_CONSTANTS=1` (off by default) | The submitting thread waited for ~8 such 32-byte constants a frame (4.7-7.3 ms); +1.5 %, below |
 
 Tested in our older round and **left off** because they made it slower on this CPU: batched resource
 retirement together with raised helper-thread priority (-12 %), list-held descriptors (-6 %), and
@@ -242,6 +243,37 @@ places in the same session, so whether it is the next limit is not known yet. A 
 changed nothing. The profile played here now has 8 helpers and the skip on
 (`config/victory-settings.example.txt`).
 
+### Constants that read a placed copy (28 Nov, night)
+
+A diagnostics build that only logged the refusals found the submitting thread waiting ~7.5 ms a
+frame for a handful of **32-byte constant buffers**: each read bytes that a copy placed earlier in
+the same list had just written on the card, so the old path waited for that copy to land and filled
+the constant from title memory. CONSTANTS AFTER COPIES copies those bytes card to card at the
+constant's place in the list instead, into a private buffer its shaders read; a CPU copy, a declared
+shader write or an unknown step between the two keeps the old fill. Ceiling estimated first: the
+~8 ms waited, ~15 % at most; 3-9 % expected.
+
+Measured standing still at one spot (Series X, DLSS Quality, frame generation 3X, DLSS 5) with
+diagnostics' `VICTORY_AB=45,VICTORY_PLACED_CONSTANTS`, which switches it every 45 s in one run
+(`scripts/compare-ab-phases.py`: medians of per-second samples, the first 8 s of each phase left out):
+
+| | Off | On | Frame rate |
+|---|---|---|---|
+| First version, a new buffer per copy | 65.5 ms | 64.35 ms | +1.8 % |
+| Buffers from a pool, back after the list's fence | 61.3 ms | 60.4 ms | **+1.5 %** |
+| Wait for those constants (pool run) | 4.7 ms | 0 ms | |
+| Making and recording the copies, all threads | | 10.7 -> 0.05 ms | |
+
+Every phase with it on was faster than the phases around it with it off, by 0.3-2.1 ms, but taking
+the 10.7 ms of buffer making away gained nothing more: it was not on the frame's path. No hang, crash
+or D3D12 error in either run, and none in a GPU test with the debug layer (two snapshots of one
+source, the source overwritten before either shader reads, a pooled buffer reused after the fence).
+
+The reason it is small is the card: in this profile it was **80-87 % busy** (about 9 ms a frame with
+nothing of ours queued) and the submitting thread already waited ~10.8 ms a frame for it. On 27 Nov,
+before DLSS 5 and frame generation 3X, it was ~31 %. CPU waits taken out now buy at most the card's
+idle time. It stays off by default and is in F1 to compare.
+
 ## Findings worth knowing on this hardware
 
 - **DLAA on Series S crashes at load**: the scene goes from 1280x720 to 1920x1080, the title's own
@@ -282,10 +314,13 @@ changed nothing. The profile played here now has 8 helpers and the skip on
 | `scripts/compare-logs.py` | Compares fixed-spot runs from the frame-rate lines, with standard errors |
 | `scripts/whole-page-check.py` | How much of what a refresh copies is the same bytes, from the game's log (`VICTORY_REFRESH_SPLIT=1`) |
 | `scripts/compare-switches.py` | Frame rate and the submitting thread's parts per F1 test-switch setting, at the same scene weight |
+| `scripts/compare-ab-phases.py` | Frame time per phase of a diagnostics `VICTORY_AB` run (one switch on/off every N seconds), from the game's log |
 | `config/victory-settings.example.txt` | The F1 choices played with (DLSS Quality; the screenshots were DLAA) |
 
 ## Tests
 
-`cargo test --release -p victory-gpu --lib`: **592 passed, 0 failed** on this branch (the two indirect
+`cargo test --release -p victory-gpu --lib`: **594 passed, 0 failed** on this branch (the two indirect
 budget tests that failed before were fixed upstream; five new: the 64-bit hash and its AVX2 path,
-only changed pieces copied and sent, only safe copies skipped, the live switches).
+only changed pieces copied and sent, only safe copies skipped, the live switches; two more for the
+constants after copies: what falls back, and the GPU test above, which needs a D3D12 device and
+checks the debug layer's messages with `VICTORY_D3D12_DEBUG=1` under `--features diagnostics`).
