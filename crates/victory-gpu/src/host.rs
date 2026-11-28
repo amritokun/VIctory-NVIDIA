@@ -2259,41 +2259,42 @@ fn scratch_pool() -> bool {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
+    /// In the order they were given back: a give appends, and a take or an
+    /// eviction removes without reordering the rest.
     kept: Vec<(T, u64)>,
     bytes: u64,
-    /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
-    /// while and never asked for (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
-    low: u64,
+    /// How many of `kept`, from the front, were already kept at the last
+    /// [`Spare::trim`]: kept all the while since and never asked for (memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// They are always a prefix, by `kept`'s order. Counted by thing, not by
+    /// bytes: a count of bytes could not tell such a thing from one given
+    /// back since, of a size that fits in it.
+    old: usize,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0, low: 0 }
+        Spare { kept: Vec::new(), bytes: 0, old: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
-        self.low = self.low.min(self.bytes);
+        if at < self.old {
+            self.old -= 1;
+        }
         Some(self.kept.remove(at).0)
     }
 
-    /// With [`allocator_trim`]: takes out the oldest things kept, up to the
-    /// fewest bytes kept since the last trim (none of those was asked for in
-    /// all that time), to be freed. The first trim knows no window yet and
-    /// takes nothing.
+    /// With [`allocator_trim`]: takes out the things kept since the last trim
+    /// and never asked for in all that time, to be freed. What was given back
+    /// since stays, whatever its size. The first trim knows no window yet
+    /// and takes nothing.
     fn trim(&mut self) -> Vec<(T, u64)> {
-        let mut out = Vec::new();
-        let mut left = self.low;
-        while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
-            let (thing, size) = self.kept.remove(at);
-            left -= size;
-            self.bytes -= size;
-            out.push((thing, size));
-        }
-        self.low = self.bytes;
+        let out: Vec<(T, u64)> = self.kept.drain(..self.old).collect();
+        self.bytes -= out.iter().map(|(_, size)| size).sum::<u64>();
+        self.old = self.kept.len();
         out
     }
 
@@ -2320,10 +2321,11 @@ impl<T> Spare<T> {
             }
             out.extend(self.kept.drain(..n));
             self.bytes -= freed;
+            // The oldest go first: those kept since the last trim before any
+            // given back after it.
+            self.old = self.old.saturating_sub(n);
         }
-        // What was kept all along the trim window is now at most what is left
-        // without `thing`: it was not there before.
-        self.low = self.low.min(self.bytes);
+        // (`thing` was not kept at the last trim: it goes after `old`.)
         self.bytes += size;
         self.kept.push((thing, size));
         out
@@ -2437,7 +2439,7 @@ fn trim_spare_chunks() {
             return;
         }
         spare.bytes = 0;
-        spare.low = 0;
+        spare.old = 0;
         std::mem::take(&mut spare.kept)
     };
     let count = freed.len() as u64;
@@ -11474,6 +11476,49 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    /// ANDREANIADS's case on #973: a small chunk kept at a trim, then a full
+    /// pool's worth of big ones given back, then a small one. Eviction took
+    /// the old small chunk and a big one, so nothing was kept all the window:
+    /// the next trim frees nothing, and the small chunk just given back is
+    /// there to take. A count of bytes (what the trim went by before) still
+    /// held one small chunk's worth, and the trim freed the new one.
+    #[test]
+    fn a_trim_never_frees_what_was_given_back_since_the_last() {
+        const KIB: u64 = 1 << 10;
+        let (small, big) = (256 * KIB, 4 << 20);
+        for (most, bigs) in [(1u64 << 30, 256u32), (128 << 20, 32)] {
+            for evict in [true, false] {
+                let mut spare: Spare<u32> = Spare::new();
+                assert!(spare.give(0, small, most, evict).is_empty());
+                assert!(spare.trim().is_empty());
+                for thing in 1..=bigs {
+                    drop(spare.give(thing, big, most, evict));
+                }
+                let last = bigs + 1;
+                drop(spare.give(last, small, most, evict));
+                let gone = things(spare.trim());
+                assert!(!gone.contains(&last), "most={most} evict={evict}: {gone:?}");
+                // Without eviction the old small chunk stayed, and it goes.
+                assert_eq!(gone, if evict { vec![] } else { vec![0] }, "most={most} evict={evict}");
+                assert_eq!(spare.take(small), Some(last), "most={most} evict={evict}");
+            }
+        }
+    }
+
+    /// The same without eviction: the old chunk taken, a new one of another
+    /// size given back in the window. A count of bytes kept all the while
+    /// (the new one's) would have freed the new one.
+    #[test]
+    fn a_trim_after_the_old_chunk_was_taken_keeps_the_new_one() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, 4, 100, false).is_empty());
+        assert!(spare.trim().is_empty());
+        assert!(spare.give(2, 1, 100, false).is_empty());
+        assert_eq!(spare.take(4), Some(1));
+        assert!(spare.trim().is_empty(), "nothing was kept all the window");
+        assert_eq!(spare.take(1), Some(2));
     }
 }
 
