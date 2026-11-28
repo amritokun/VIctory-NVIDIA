@@ -93,6 +93,69 @@ cargo test -p victory-shader wave_probe -- --ignored --nocapture
   inspects the cache (read-only), reconciles the effective environment and writes reports.
   No UI. See [docs/FORK-ARCHITECTURE.md](docs/FORK-ARCHITECTURE.md).
 
+## What changed after the fork (honest record)
+
+This section records what was **actually tested**, in the order it happened, with
+the numbers and the limits of each measurement. It is not a controlled benchmark:
+there were several runs, some with different binaries and configurations. When a
+comparison is not clean, we say so.
+
+**Machine:** one development machine with an NVIDIA card, Windows 11. The exact
+card model and driver are not recorded in this version of the README. Do not treat
+the numbers as reference values.
+
+### Measured timeline
+
+| # | Scenario | Measured result | What it means |
+| --- | --- | --- | --- |
+| 1 | Menu, 150 s, no pipeline cache | ~30 FPS, 13 draws/frame | Menu only. **Not comparable** to a scene. |
+| 2 | Scene, cold cache (first run) | median **1.5 FPS** (0.9–1.9); 450–760 pipelines compiled *during* play; 1,250–2,700 draws dropped per frame | The bottleneck was compiling pipelines during play. |
+| 3 | Same scene with the pipeline book (`VICTORY_PIPELINE_BOOK=1`) | median **7.9 FPS** (12 samples); 0 pipelines compiled during play | 1.5 → 7.9 FPS from the cache alone. It confirmed that the first-run drop was a cold cache, not the code. |
+| 4 | A/B of `VICTORY_LEAVE_OUT` (launcher default × empty) | **23.7** × **24.8** FPS | Within noise for these samples. Leaving out heat haze and decals did not change the measured FPS in this scene. |
+| 5 | Final diagnostic run (identity PASS, accounting PASS) | median **29.3 FPS** over 3,878 frames; warm cache (88,564 known pipelines) | Best recorded measurement, with a verified build. Force-closed after collection. |
+
+### What these measurements do **not** show
+
+- **Not console fidelity.** Rendering is still incomplete: telemetry shows dropped
+  draws, and part of them come from four wave64 pipelines the translator still refuses.
+- **The numbers do not share one configuration.** Runs 2 to 4 were taken at different
+  times, with binaries and variables that changed. Only runs 4 and 5 used the
+  diagnostic profile; run 5 used `VICTORY_LEAVE_OUT` **empty**, that is, without the
+  fidelity cut that the default launcher applies to gain FPS.
+- **FPS is the median of samples with ≥100 draws per frame.** Menus and loading
+  screens were excluded from the medians.
+- **One scene, one machine.** No second piece of hardware has been tested.
+
+### What was implemented in this fork (tested)
+
+- **Victory Diagnostics (BASIC):** per-session telemetry with build identity
+  (SHA-256), configuration hashes and draw accounting. It measures what the translator
+  decides; it is not a GPU profiler. Measured cost in a synthetic test: ~30 µs per frame.
+- **Headless Workbench:** prepares and reconciles runs, with no UI. Identity
+  reconciliation passed (`identity PASS`) in run 5.
+- **Tests:** launcher-core 68; wave64 25 (1 offline probe, ignored); gpu with
+  diagnostics 628 (44 ignored). All pass on this fork's tree.
+
+### What we tried and that does **not** work yet
+
+- **Four priority wave64 pipelines** are still refused. The translator already splits
+  a wave64 program into two wave32 with exchange between the halves, but the LDS
+  ordering proof fails when the group has more than 32 threads with writes inside
+  per-lane branches. **Current gap:** the synchronisation between the two wave32s
+  still needs a decision (group barrier *or* exchange-based ordering). No patch was
+  applied in this area; the patch is suspended.
+- **Ray tracing:** blocked. The BVH builder is experimental, and the translation of
+  the programs that walk the structures is incomplete. Off by default.
+
+### What we changed relative to upstream
+
+- We added Diagnostics and Workbench, bilingual documentation and the tests above.
+- We replaced the container identifier labels in the `walls census` diagnostic table
+  with neutral labels. **Effect:** that particular diagnostic no longer identifies
+  the cull classes; its counters stay at zero. It does not affect translation.
+- The original upstream README is preserved unchanged in `docs/upstream/`.
+- Upstream still contains container identifiers in other files and in the history
+  before this fork. They have not been removed yet (see `CONTRIBUTING.md`).
 ## Limitations
 
 - Windows only; only NVIDIA has been tested.

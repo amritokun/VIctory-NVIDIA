@@ -96,6 +96,70 @@ cargo test -p victory-shader wave_probe -- --ignored --nocapture
   inspeciona o cache (somente leitura), reconcilia o ambiente efetivo e gera
   relatórios. Sem interface. Veja [docs/FORK-ARCHITECTURE.md](docs/FORK-ARCHITECTURE.md).
 
+## O que mudou depois do fork (registro honesto)
+
+Esta seção conta o que foi **testado de verdade**, na ordem em que aconteceu, com
+os números e as limitações de cada medição. Não é um benchmark controlado: foram
+várias execuções, algumas com binários e configurações diferentes. Quando a
+comparação não é limpa, dizemos.
+
+**Máquina:** uma máquina de desenvolvimento com placa NVIDIA, Windows 11. O modelo
+exato da placa e o driver não estão registrados nesta versão do README. Não tratar
+os números como valores de referência.
+
+### Linha do tempo medida
+
+| # | Cenário | Resultado medido | O que isso significa |
+| --- | --- | --- | --- |
+| 1 | Menu, 150 s, sem cache de pipelines | ~30 FPS, 13 draws/frame | Só menu. **Não comparável** com cena. |
+| 2 | Cena, cache frio (primeira execução) | mediana **1,5 FPS** (0,9–1,9); 450–760 pipelines compilados *durante* o jogo; 1.250–2.700 draws descartados por frame | O gargalo era compilar pipelines em tempo de jogo. |
+| 3 | Mesma cena com livro de pipelines (`VICTORY_PIPELINE_BOOK=1`) | mediana **7,9 FPS** (12 amostras); 0 pipelines compilados em jogo | Ganho de 1,5 → 7,9 FPS vindo só do cache. Confirmou a hipótese de que a queda de FPS na primeira execução era cache frio, e não código. |
+| 4 | Teste A/B de `VICTORY_LEAVE_OUT` (padrão do launcher × vazio) | **23,7** × **24,8** FPS | Diferença dentro do ruído nessas amostras. Deixar de fora névoa de calor e decals não mudou o FPS medido nesta cena. |
+| 5 | Run final de diagnóstico (identidade PASS, contabilidade PASS) | mediana **29,3 FPS** sobre 3.878 frames; cache aquecido (88.564 pipelines conhecidos) | Melhor medição registrada, com build verificado. Encerrada à força após a coleta. |
+
+### O que essas medições **não** mostram
+
+- **Não é fidelidade de console.** O render continua incompleto: a telemetria
+  mostra draws descartados, e parte deles vem de quatro pipelines wave64 que o
+  tradutor ainda recusa.
+- **Os números não são de uma mesma configuração.** As execuções 2 a 4 foram feitas
+  em momentos diferentes, com binários e variáveis que mudaram. Só as execuções 4 e 5
+  usaram o perfil de diagnóstico; a 5 usou `VICTORY_LEAVE_OUT` **vazio**, ou seja,
+  sem o corte de fidelidade que o launcher padrão aplica para ganhar FPS.
+- **FPS é média de amostras com ≥100 draws por frame.** Menus e telas de carregamento
+  foram excluídos das medianas.
+- **Uma cena, uma máquina.** Não há mais de um hardware testado.
+
+### O que foi implementado neste fork (testado)
+
+- **Victory Diagnostics (BASIC):** telemetria por sessão com identidade do build
+  (SHA-256), hashes de configuração e contabilidade de draws. Mede o que o tradutor
+  decide; não é um perfilador de GPU. Custo medido em teste sintético: ~30 µs por frame.
+- **Workbench headless:** prepara e reconcilia runs, sem interface. A reconciliação
+  de identidade passou (`identity PASS`) na run 5.
+- **Testes:** launcher-core 68; wave64 25 (1 probe offline ignorado); gpu com
+  diagnostics 628 (44 ignorados). Todos passam na árvore deste fork.
+
+### O que tentamos e **não** funcionou (ainda)
+
+- **Quatro pipelines wave64 prioritários** continuam recusados. O tradutor já divide
+  um programa wave64 em duas wave32 com troca entre as metades, mas a prova de
+  ordenação de LDS falha quando o grupo tem mais de 32 threads com escritas em
+  branches por lane. **Lacuna atual:** falta decidir a sincronização entre as duas
+  wave32 (barreira de grupo *ou* ordenação por exchange). Nenhum patch foi aplicado
+  nessa frente; o patch foi suspenso.
+- **Ray tracing:** bloqueado. O builder de BVH é experimental, e a tradução dos
+  programas que percorrem as estruturas está incompleta. Desligado por padrão.
+
+### O que mudamos em relação ao upstream
+
+- Adicionamos Diagnostics e Workbench, documentação bilíngue e os testes acima.
+- Trocamos os rótulos de identificadores de container da tabela de diagnóstico
+  `walls census` por rótulos neutros. **Efeito:** esse diagnóstico específico deixou
+  de identificar as classes de cull; os contadores ficam zerados. Não afeta a tradução.
+- O README original do upstream foi preservado sem alteração em `docs/upstream/`.
+- O upstream tem identificadores de container em outros arquivos e no histórico
+  anterior a este fork. Ainda não foram removidos (ver `CONTRIBUTING.md`).
 ## Limitações
 
 - Só Windows, só NVIDIA testado.
