@@ -414,6 +414,23 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// As [`wait_budget`], for dispatches when [`compute_waits`]
+/// (`VICTORY_COMPUTE_WAIT_MS`, 10 s): long enough for a compute pipeline met
+/// for the first time (4.4 s in the prison corridor), and below the title's
+/// 30 s watchdog with the screen passes' budget beside it.
+fn compute_budget() -> Duration {
+    // Tests wait for workers that never finish: not for 10 s each.
+    #[cfg(test)]
+    return Duration::from_millis(50);
+    #[cfg(not(test))]
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    #[cfg(not(test))]
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        Duration::from_millis(millis)
+    })
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -452,19 +469,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() {
-            // Made here, or waited for while a worker makes it.
-            p.make();
-        } else {
-            wait(p, crate::frame::current());
-        }
+        wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
 }
 
-/// Whether a dispatch waits for its compute pipeline until it is made,
-/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
-/// the budget and is dropped while its pipeline is not there.
+/// Whether a dispatch waits for its compute pipeline with a budget of its
+/// own ([`compute_budget`], 10 s a frame) rather than the draws' half second
+/// ([`wait_budget`]); a draw still waits within that and is dropped while its
+/// pipeline is not there.
+///
+/// Within a budget, not until it is made: made on the waiting thread, one
+/// after another and with no limit, a fresh build's first start (most
+/// compute pipelines new) held a frame past the title's 30 s watchdog while
+/// it loaded and stopped it with a null write at +0x23cf683, every first
+/// start (#628, bisected to #243). Waited for, the workers make them side by
+/// side, and a frame never waits more than the budget.
 ///
 /// A dropped draw is drawn again in the next frame. A dropped dispatch may
 /// not be: the title runs some compute passes once, when a scene changes
@@ -521,14 +541,24 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    // A dispatch, with its own budget ([`compute_waits`]); a pass over the
+    // screen keeps the screen's.
+    let compute = !screen && p.graphics.is_none() && compute_waits();
+    let budget = if screen {
+        screen_budget()
+    } else if compute {
+        compute_budget()
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now); of the passes over the screen and of
+    // the dispatches too.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[if screen { 1 } else if compute { 2 } else { 0 }];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -562,6 +592,14 @@ fn wait(p: &Pending, frame: u64) {
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+        );
+    }
+    if compute && waited > Duration::from_millis(500) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "a dispatch was waited for (VICTORY_COMPUTE_WAIT_MS; VICTORY_PIPELINE_COMPUTE_WAIT=0: within half a second a frame)"
         );
     }
     {
@@ -988,14 +1026,10 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
+        // A compute pipeline is waited for within its own budget
+        // (`compute_budget`), not made on the asking thread: past the budget
+        // it is recorded for the next launch, as a draw's is.
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
