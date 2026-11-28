@@ -50,6 +50,17 @@ DXC foi medido em 100 amostras alternadas na RTX 3060; os hashes permaneceram
 iguais, mas as diferenças de tempo ficaram dentro da variação e não foram
 promovidas. Não há ganho comprovado de jogo ou Replay.
 
+## Binaries finais do checkpoint 85a0eb9
+
+- `target/release/victory.exe` — 11.503.104 bytes, 2026-11-28 11:06:30,
+  SHA-256 `0E7CAE1F5B3C88717D23860361A37958046DA8EE2AEDC234FDE8874962B620EF`.
+- `target/diag/victory.exe` — 16.114.688 bytes, 2026-11-28 11:07:38,
+  SHA-256 `333463E144B3F6A1A7125CC6E74C5131489F83550B8059D9D9B687B65A1A5DFD`.
+
+Comandos executados: `cargo build --locked --release -p victory` e
+`cargo build --locked --profile diag -p victory --features diagnostics`.
+Ambos concluíram com zero erros e apenas o warning de mensagens do linker.
+
 ## Rollback
 
 Reverter `22f4546` retorna ao estado de referência `b104c44`; a branch
