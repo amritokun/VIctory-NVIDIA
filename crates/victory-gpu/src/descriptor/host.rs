@@ -2182,6 +2182,16 @@ impl HostHeap {
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    // SAFETY: a slot of a sampler heap of ours.
+    unsafe { make_null_sampler(&host.device, at) };
+}
+
+/// [`null_sampler`] through `device`, where the device is not the process's
+/// ([`NullRun`]).
+///
+/// # Safety
+/// `at` is a descriptor slot of a sampler heap of `device`.
+unsafe fn make_null_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -2192,7 +2202,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ..Default::default()
     };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    unsafe { device.CreateSampler(&desc, at) };
 }
 
 /// The queue of textures picked by index, locked by place `site`
@@ -3604,6 +3614,94 @@ impl HostHeap {
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// What [`HostHeap::mirror`] does for slot `index` whose record is not a
+    /// view of ours, and which showed something until now (a slot that
+    /// showed nothing is left as it is): it is made to show nothing. Under
+    /// the slot's lock.
+    fn mirror_null(&self, index: u32) {
+        if self.made.get(index).unwrap_or(0) == 0 {
+            return;
+        }
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        self.make_null(index);
+        let _ = self.note_buffer(index, None, false);
+    }
+
+    /// Slots `[first, first + count)`, whose records are not views of ours,
+    /// are made to show nothing: the same as [`HostHeap::mirror`] does for
+    /// each ([`HostHeap::mirror_null`]), with the descriptors of all of them
+    /// copied from one prepared run of null descriptors instead of a
+    /// descriptor made and copied a slot (they are all the same, all 8,000 of
+    /// them a frame in this title). `VICTORY_SYNC_NULL_RUNS`
+    /// (`super::sync_heaps`).
+    ///
+    /// Every slot is taken under its own lock, and only those that showed
+    /// something are written; the locks are held until the copies are done,
+    /// so a thread making one of them meanwhile cannot have its view
+    /// overwritten here. (A slot's lock is its index modulo [`Made::LOCKS`]:
+    /// a chunk ends at a multiple of them, so every chunk takes its locks in
+    /// one order and two runs cannot wait for each other.)
+    pub(crate) fn make_null_run(&self, first: u32, count: u32) {
+        let end = first.saturating_add(count).min(self.count);
+        let Some(source) = null_run(self.sampler) else {
+            // No run to copy from (no device): each as `mirror` does it.
+            for index in first..end {
+                let _held = self.made.lock(index);
+                self.mirror_null(index);
+            }
+            return;
+        };
+        let kind = if self.sampler {
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        } else {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        };
+        let locks = Made::LOCKS as u32;
+        // Slots one batch of locks is held for: the copy of their descriptors
+        // is one call, and a title thread that wants one of them waits for
+        // this much of the work at most (the slot's lock is held until its
+        // descriptor is there).
+        const BATCH: u32 = 64;
+        let mut held: Vec<_> = Vec::new();
+        let mut nulled: Vec<u32> = Vec::new();
+        let mut at = first;
+        while at < end {
+            let stop = end.min(at + (locks - at % locks).min(BATCH));
+            held.clear();
+            nulled.clear();
+            for index in at..stop {
+                held.push(self.made.lock(index));
+                if self.made.get(index).unwrap_or(0) != 0 {
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                    self.clear_twin(index);
+                    nulled.push(index);
+                }
+            }
+            // (The descriptors, a stretch of consecutive slots a copy.)
+            let mut i = 0;
+            while i < nulled.len() {
+                let mut j = i + 1;
+                while j < nulled.len() && nulled[j] == nulled[j - 1] + 1 {
+                    j += 1;
+                }
+                if let Some(host) = host() {
+                    copy_null_run(&host.device, kind, source, self.cpu(nulled[i]), self.step, (j - i) as u32);
+                }
+                i = j;
+            }
+            // (The rest of `make_null`'s work, and what follows it in
+            // `mirror`, the descriptors being there.)
+            for &index in &nulled {
+                self.keep(index, None);
+                let _ = self.note_buffer(index, None, false);
+            }
+            drop(held.drain(..));
+            at = stop;
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -5667,6 +5765,17 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe { make_null_view(&host.device, at) };
+}
+
+/// [`null_view`] through `device`, where the device is not the process's:
+/// the descriptor every slot that is to read nothing gets, [`NullRun`]
+/// copies included.
+///
+/// # Safety
+/// `at` is a descriptor slot of a heap of `device`, of the CBV/SRV/UAV kind.
+unsafe fn make_null_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -5680,14 +5789,174 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+/// A run of null descriptors to copy from, for heaps of slots whose records
+/// are not views of ours: all of them are the same descriptor (a null view,
+/// or a plain point sampler), so a run of consecutive such slots is one
+/// `CopyDescriptorsSimple` instead of a descriptor made and copied a slot
+/// (`HostHeap::make_null_run`, `VICTORY_SYNC_NULL_RUNS`).
+struct NullRun {
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// How many nulls it holds: the most one copy takes.
+    len: u32,
+    _heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: descriptor heaps are free-threaded; this one is only read from.
+unsafe impl Send for NullRun {}
+// SAFETY: as above.
+unsafe impl Sync for NullRun {}
+
+/// The length of a [`NullRun`]: 4,096 nulls, four times the locks of a heap
+/// ([`Made::LOCKS`]), so one copy at most covers a chunk of a run.
+const NULL_RUN: u32 = 1 << 12;
+
+/// A run of `len` null descriptors of `kind` (`sampler`: plain point
+/// samplers, else null 2D views) in a heap the card does not see: one made,
+/// then doubled to fill, as [`HostHeap::fill_null`] fills a host heap.
+fn null_run_heap(device: &ID3D12Device, sampler: bool, len: u32) -> Option<NullRun> {
+    let kind = if sampler {
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+    } else {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+    };
+    // SAFETY: plain heap creation and copies inside a heap of ours.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: len,
+                ..Default::default()
+            })
+            .ok()?;
+        let at = heap.GetCPUDescriptorHandleForHeapStart();
+        let step = device.GetDescriptorHandleIncrementSize(kind);        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: at.ptr + i as usize * step as usize,
+        };
+        if sampler {
+            make_null_sampler(device, at);
+        } else {
+            make_null_view(device, at);
+        }
+        let mut filled = 1;
+        while filled < len {
+            let n = filled.min(len - filled);
+            device.CopyDescriptorsSimple(n, slot(filled), at, kind);
+            filled += n;
+        }
+        Some(NullRun { at, len, _heap: heap })
+    }
+}
+
+/// [`null_run_heap`], once for the process, for each kind: the descriptors
+/// name nothing of the title's, so one run serves every heap.
+fn null_run(sampler: bool) -> Option<&'static NullRun> {
+    static RUNS: [std::sync::OnceLock<Option<NullRun>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    RUNS[usize::from(sampler)]
+        .get_or_init(|| null_run_heap(&host()?.device, sampler, NULL_RUN))
+        .as_ref()
+}
+
+/// Copies `count` nulls of `source` over the slots of a heap from `dest` on,
+/// `step` bytes a slot, as many as one copy takes each time.
+fn copy_null_run(
+    device: &ID3D12Device,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    source: &NullRun,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: u32,
+    count: u32,
+) {
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(source.len);
+        // SAFETY: `n` slots of the heap `dest` lies in, and `n` nulls.
+        unsafe {
+            device.CopyDescriptorsSimple(
+                n,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: dest.ptr + done as usize * step as usize,
+                },
+                source.at,
+                kind,
+            )
+        };
+        done += n;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run of nulls copied over a heap is bit for bit what one made and
+    /// copied a slot writes (`HostHeap::make_null_run`), and it writes the
+    /// slots of the run and no others. On WARP, where a descriptor heap's
+    /// CPU memory can be read back.
+    #[test]
+    fn a_run_of_nulls_is_what_one_slot_at_a_time_writes() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+        // SAFETY: plain DXGI query and a device of this test's own.
+        let device: Option<ID3D12Device> = unsafe {
+            (|| {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                device
+            })()
+        };
+        let Some(device) = device else {
+            eprintln!("no WARP adapter here: the run of nulls is not looked at");
+            return;
+        };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: a heap and a run of nulls of this device, and copies inside
+        // the heap (D3D12 descriptor copies are done by the host: what they
+        // write can be read back).
+        unsafe {
+            let step = device.GetDescriptorHandleIncrementSize(kind);
+            let run = null_run_heap(&device, false, 16).expect("a run of nulls");
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 32,
+                    ..Default::default()
+                })
+                .expect("a heap to copy into");
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + i as usize * step as usize,
+            };
+            let bytes = |i: u32| std::slice::from_raw_parts(slot(i).ptr as *const u8, step as usize);
+            // Something in every slot first (a null unordered access view of
+            // a dimension of its own), so that a null is not what is there.
+            for i in 0..32u32 {
+                let desc = null_uav_desc(Some(if i % 2 == 0 { 2 } else { 8 }));
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    slot(i),
+                );
+            }
+            let before: Vec<Vec<u8>> = (0..32).map(|i| bytes(i).to_vec()).collect();
+            // One slot at a time: what `HostHeap::make_null` writes.
+            make_null_view(&device, slot(0));
+            // And a run of ten from slot 4: what `make_null_run` copies.
+            copy_null_run(&device, kind, &run, slot(4), step, 10);
+            for i in 4..14 {
+                assert_eq!(bytes(i), bytes(0), "slot {i} reads nothing, as slot 0 does");
+            }
+            for i in [1u32, 2, 3, 14, 15, 31] {
+                assert_eq!(bytes(i), before[i as usize].as_slice(), "slot {i} is as it was");
+            }
+        }
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

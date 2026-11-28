@@ -454,6 +454,8 @@ pub(crate) fn sync_heaps() {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
+    let null_runs_on = crate::toggled!("VICTORY_SYNC_NULL_RUNS");
+    let (mut null_in_runs, mut runs_made) = (0u64, 0u64);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -656,21 +658,49 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for one in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                let handle = start + u64::from(one.index) * step;
-                match one.words {
-                    // The record's words are the ones this pass read: title
-                    // memory is not read again for it.
-                    Some(words) => {
-                        host.mirror_words(one.index, handle, words, false);
-                    }
-                    None => {
-                        host.mirror(one.index, handle, false);
+        // The slots whose record is not a view of ours, in runs of
+        // consecutive ones: they are all made to show nothing, the same
+        // descriptor in each, and a run is copied in from one prepared run
+        // of nulls instead of a descriptor made and copied a slot
+        // (`VICTORY_SYNC_NULL_RUNS`; 8,414 of 12,117 mirrored records a
+        // frame were these, 4.21 ms of making).
+        let mut nulls: Vec<(u32, u32)> = Vec::new();
+        if null_runs_on {
+            null_runs(&mut make, &mut nulls);
+        }
+        // (A run gives the threads jobs of the size the changed records' own
+        // are: a run of thousands would be one job, and the whole round would
+        // wait for the one thread that took it.)
+        let mut null_jobs: Vec<(u32, u32)> = Vec::new();
+        for &(first, count) in &nulls {
+            for at in (0..count).step_by(records_a_job) {
+                null_jobs.push((first + at, (count - at).min(records_a_job as u32)));
+            }
+        }
+        null_in_runs += nulls.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
+        runs_made += nulls.len() as u64;
+        let jobs = null_jobs.len() + make.len().div_ceil(records_a_job);
+        if jobs > 0 {
+            crate::land::each_view(true, jobs, &|n| {
+                if let Some(&(first, count)) = null_jobs.get(n) {
+                    host.make_null_run(first, count);
+                    return;
+                }
+                for one in make.chunks(records_a_job).nth(n - null_jobs.len()).unwrap_or_default() {
+                    let handle = start + u64::from(one.index) * step;
+                    match one.words {
+                        // The record's words are the ones this pass read: title
+                        // memory is not read again for it.
+                        Some(words) => {
+                            host.mirror_words(one.index, handle, words, false);
+                        }
+                        None => {
+                            host.mirror(one.index, handle, false);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
@@ -683,6 +713,9 @@ pub(crate) fn sync_heaps() {
     }
     let [taking, reading, making] = spent;
     for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
+        count.fetch_add(n, Relaxed);
+    }
+    for (count, n) in SYNC_NULLS.iter().zip([null_in_runs, runs_made]) {
         count.fetch_add(n, Relaxed);
     }
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
@@ -822,6 +855,7 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let nulls = [0, 1].map(|i| SYNC_NULLS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(
@@ -850,6 +884,7 @@ pub(crate) fn sync_line(frames: f64) {
             ("VICTORY_SYNC_CAP", crate::toggled!("VICTORY_SYNC_CAP")),
             ("VICTORY_SYNC_WORDS", crate::toggled!("VICTORY_SYNC_WORDS")),
             ("VICTORY_SYNC_JOIN", crate::toggled!("VICTORY_SYNC_JOIN")),
+            ("VICTORY_SYNC_NULL_RUNS", crate::toggled!("VICTORY_SYNC_NULL_RUNS")),
         ] {
             if !on {
                 off.push_str(if off.is_empty() { " (off: " } else { ", " });
@@ -866,7 +901,9 @@ pub(crate) fn sync_line(frames: f64) {
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making{off}",
+         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making; {:.1} of \
+         the mirrored made to show nothing by copying a run of nulls, in {:.1} runs a frame (VICTORY_SYNC_NULL_RUNS=0: a slot \
+         at a time){off}",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -883,7 +920,9 @@ pub(crate) fn sync_line(frames: f64) {
         split[1] / (1 << 20) as f64 / frames,
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
-        split[4] / 1e6 / frames
+        split[4] / 1e6 / frames,
+        nulls[0],
+        nulls[1]
     );
 }
 
@@ -903,6 +942,134 @@ fn ask_end(start: u64, end: u64, step: u64, mirrored_count: u32) -> u64 {
     let last = start.saturating_add(u64::from(mirrored_count).saturating_mul(step));
     last.div_ceil(page).saturating_mul(page).min(end)
 }
+
+/// The slots of `make` whose record is not a view of ours, in runs of
+/// consecutive indices, taken out of `make` (which keeps the order of what
+/// is left) and put in `runs` as `(first, count)`: each run is made to show
+/// nothing with one copy of a run of null descriptors instead of a
+/// descriptor made and copied a slot (`VICTORY_SYNC_NULL_RUNS`).
+///
+/// A run is taken only when the record is one [`crate::descriptor::host::HostHeap::mirror`]
+/// would make a null of anyway (its first word is not [`VIEW_TAG`]; a
+/// record whose words this pass did not keep, `words: None`, is left to it,
+/// and breaks a run), and only when it is at least four slots long: shorter
+/// ones are cheaper made one at a time.
+#[cfg(windows)]
+fn null_runs(make: &mut Vec<MakeOne>, runs: &mut Vec<(u32, u32)>) {
+    /// The shortest run worth a copy of its own (a copy of two descriptors
+    /// is one call where making and copying them is four).
+    const LEAST: usize = 4;
+    let null = |one: &MakeOne| one.words.is_some_and(|w| w[0] != VIEW_TAG);
+    let mut keep = 0;
+    let mut i = 0;
+    while i < make.len() {
+        if null(&make[i]) {
+            let mut j = i + 1;
+            while j < make.len() && make[j].index == make[j - 1].index + 1 && null(&make[j]) {
+                j += 1;
+            }
+            if j - i >= LEAST {
+                runs.push((make[i].index, (j - i) as u32));
+                i = j;
+                continue;
+            }
+        }
+        // (Nothing read at or before `i` is written: `keep <= i`.)
+        make[keep] = make[i];
+        keep += 1;
+        i += 1;
+    }
+    make.truncate(keep);
+}
+
+#[cfg(all(test, windows))]
+mod null_runs_tests {
+    use super::{MakeOne, VIEW_TAG, null_runs};
+
+    fn one(index: u32, tag: u32) -> MakeOne {
+        MakeOne { index, words: Some([tag, index, 1]) }
+    }
+
+    fn unknown(index: u32) -> MakeOne {
+        MakeOne { index, words: None }
+    }
+
+    /// What is taken out is exactly the slots of the runs, in order, and
+    /// what is left is exactly the others, in order: no slot is lost, none
+    /// is in both.
+    #[test]
+    fn the_runs_and_what_is_left_are_a_partition_of_the_slots() {
+        let make_in: Vec<MakeOne> = vec![
+            unknown(0),
+            one(1, VIEW_TAG),   // a view: never a null
+            one(2, 7),          // a run of 6 nulls
+            one(3, 7),
+            one(4, 7),
+            one(5, 7),
+            one(6, 7),
+            one(7, 7),
+            one(9, 7),          // a gap at 8: a run of 3, too short, left alone
+            one(10, 7),
+            one(11, 7),
+            one(12, VIEW_TAG),
+            one(13, 7),         // a gap at 17: two runs of 4
+            one(14, 7),
+            one(15, 7),
+            one(16, 7),
+            one(18, 7),
+            one(19, 7),
+            one(20, 7),
+            one(21, 7),
+        ];
+        let mut make = make_in.clone();
+        let mut runs = Vec::new();
+        null_runs(&mut make, &mut runs);
+        assert_eq!(runs, [(2, 6), (13, 4), (18, 4)]);
+        let in_runs: Vec<u32> = runs.iter().flat_map(|&(first, n)| first..first + n).collect();
+        let mut all: Vec<u32> = in_runs.clone();
+        all.extend(make.iter().map(|one| one.index));
+        let mut expected: Vec<u32> = make_in.iter().map(|one| one.index).collect();
+        all.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(all, expected, "every slot once, and none invented");
+        // What is left keeps the order it had.
+        let mut sorted = make.iter().map(|one| one.index).collect::<Vec<_>>();
+        sorted.sort_unstable();
+        assert_eq!(sorted, make.iter().map(|one| one.index).collect::<Vec<_>>());
+        // And every one of them is exactly the same `MakeOne` as before.
+        for one in &make {
+            assert!(make_in.iter().any(|was| was.index == one.index && was.words == one.words));
+        }
+    }
+
+    /// A record whose words the pass did not keep is never made a null by
+    /// this, and breaks a run: what `mirror` would have read is left to it.
+    #[test]
+    fn a_record_with_no_words_is_left_to_mirror() {
+        let mut make = vec![one(0, 7), one(1, 7), unknown(2), one(3, 7), one(4, 7), one(5, 7), one(6, 7)];
+        let mut runs = Vec::new();
+        null_runs(&mut make, &mut runs);
+        assert_eq!(runs, [(3, 4)]);
+        assert_eq!(make.iter().map(|one| one.index).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    /// A view record in the middle of what would be a long run splits it,
+    /// and each half is a run of its own.
+    #[test]
+    fn a_view_splits_a_run() {
+        let mut make: Vec<MakeOne> = (0..9).map(|i| one(i, 7)).collect();
+        make[4] = one(4, VIEW_TAG);
+        let mut runs = Vec::new();
+        null_runs(&mut make, &mut runs);
+        assert_eq!(runs, [(0, 4), (5, 4)]);
+        assert_eq!(make.iter().map(|one| one.index).collect::<Vec<_>>(), [4]);
+    }
+}
+
+/// Since the last frame line: the slots made to show nothing by copying a
+/// run of nulls, and the runs (`VICTORY_SYNC_NULL_RUNS`).
+#[cfg(windows)]
+static SYNC_NULLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
 /// `range_end` is exclusive.
