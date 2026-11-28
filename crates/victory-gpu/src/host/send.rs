@@ -209,6 +209,7 @@ struct Copy {
 pub(super) struct Own {
     memory: Blocks,
     copies: Vec<Copy>,
+    used: u64,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -217,7 +218,7 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     take_with(host, dirty, |copies, at| {
-        if at > kept() && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v| v == "1") {
+        if at > kept() && !upq::wants(at) && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v| v == "1") {
             segmented(host, copies, at)
         } else {
             Some(Blocks::One(memory(host, at)?))
@@ -287,7 +288,7 @@ fn take_with(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, used: at })
 }
 
 /// Rebase each complete group (bulk copies and scatter pairs) to one block.
@@ -323,6 +324,11 @@ fn segmented_rebase_preserves_runs_and_scatter_alignment(){
     assign(&mut c,128,16,2);assert_eq!(c.runs,[(9,16,17),(100,48,256)]);assert_eq!(c.pairs,(304,3));assert_eq!(c.block,2);
 }
 impl Own {
+    /// Used extent, including the packed scatter pairs, for the copy queue.
+    pub(super) fn source(&self) -> Option<(&ID3D12Resource, u64)> {
+        match &self.memory { Blocks::One(m) => Some((&m.buffer, self.used)), Blocks::Many(_) => None }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -335,7 +341,9 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        from: Option<&ID3D12Resource>,
     ) {
+        let source = |block| from.unwrap_or_else(|| &self.memory.at(block).buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -343,7 +351,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.at(copy.block).buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source(copy.block), from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -372,7 +380,7 @@ impl Own {
                 list.SetPipelineState(&pass.pso);
                 let mut bound=None;
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    if bound!=Some(copy.block) { list.SetComputeRootShaderResourceView(1,self.memory.at(copy.block).buffer.GetGPUVirtualAddress()); bound=Some(copy.block); }
+                    if bound!=Some(copy.block) { list.SetComputeRootShaderResourceView(1,source(copy.block).GetGPUVirtualAddress()); bound=Some(copy.block); }
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
@@ -451,7 +459,9 @@ fn mixed_uploads_read_back_exactly_from_retired_and_new_blocks() {
         unsafe {
             std::ptr::write_bytes(init.data as *mut u8, 0xA7, N);
             for (shadow, _) in &dirty { list.list.CopyBufferRegion(&shadow.buffer, 0, &init.buffer, 0, N as u64); }
-            own.record(host, &list.list, &dirty, |_| true);
+            let slot = own.source().map(|(source, used)| upq::send(host, host.queue(), source, used).expect("copy queue"));
+            assert_eq!(slot.is_some(), !reuse);
+            own.record(host, &list.list, &dirty, |_| true, slot.as_ref().and_then(upq::Slot::bounce));
             for (k,(shadow,_)) in dirty.iter().enumerate() {
                 list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.list.CopyBufferRegion(&back, (k*N) as u64, &shadow.buffer, 0, N as u64);
@@ -461,6 +471,7 @@ fn mixed_uploads_read_back_exactly_from_retired_and_new_blocks() {
             host.queue().Signal(&fence, 1).unwrap();
             fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
             assert_eq!(fence.GetCompletedValue(), 1);
+            if let Some(slot) = slot { upq::give_back(slot); }
             let mut ptr = std::ptr::null_mut(); back.Map(0, None, Some(&mut ptr)).unwrap();
             let read = std::slice::from_raw_parts(ptr.cast::<u8>(), N*dirty.len());
             for (k,(_,ranges)) in dirty.iter().enumerate() {
