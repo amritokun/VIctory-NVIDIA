@@ -1338,7 +1338,24 @@ pub fn bink_movie_closed() {
 /// the async line. The answer travels with the present: the worker, the
 /// composer fallbacks, FSR and DLSS all use the same class for that frame.
 pub(crate) fn take_movie_plane(frame: u64) -> bool {
-    take_movie_plane_at(frame, crate::host::now_ms())
+    static GATE: OnceLock<bool> = OnceLock::new();
+    let gate = *GATE.get_or_init(|| {
+        let on = movie_gate_wanted(std::env::var_os("VICTORY_MOVIE_GATE").as_deref());
+        if !on {
+            tracing::info!("VICTORY_MOVIE_GATE=0: movies do not hold frame generation off");
+        }
+        on
+    });
+    gate && take_movie_plane_at(frame, crate::host::now_ms())
+}
+
+/// `VICTORY_MOVIE_GATE=0` turns the movie gate off: every present may be
+/// generated, movies included (their still letterbox edges can flicker). A
+/// title that keeps a Bink movie decoding all through gameplay (Americas' world:
+/// ~140 Bink calls a second with one handle open, so the 5 s lease is renewed
+/// forever) otherwise never has frame generation on outside its menus.
+fn movie_gate_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// The same decision with the clock passed in, so a test can expire the wall
@@ -2592,6 +2609,15 @@ mod tests {
         BINK_IDLE_UNTIL_FRAME.store(0, Relaxed);
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
+    }
+
+    #[test]
+    fn the_movie_gate_is_on_unless_set_to_zero() {
+        use std::ffi::OsStr;
+        assert!(movie_gate_wanted(None));
+        assert!(movie_gate_wanted(Some(OsStr::new("1"))));
+        assert!(movie_gate_wanted(Some(OsStr::new(""))));
+        assert!(!movie_gate_wanted(Some(OsStr::new("0"))));
     }
 
     #[test]
