@@ -124,6 +124,14 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Asks `hook` to be called with a switch's name and whether it is on now,
+/// whenever a `VICTORY_AB` phase turns it on or off (for switches that act
+/// outside this crate and must undo or redo what they did).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn on_switch_change(hook: fn(&str, bool)) {
+    ab::on_change(hook);
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

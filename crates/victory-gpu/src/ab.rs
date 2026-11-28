@@ -111,6 +111,26 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     BITS.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
+    drop(phase);
+    // Switches outside this crate that must act when they change (once the
+    // bits say the new phase).
+    let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (n, switch) in asked.switches.iter().enumerate() {
+        if (was ^ will) >> n & 1 != 0 {
+            for hook in &hooks {
+                hook(switch, will >> n & 1 != 0);
+            }
+        }
+    }
+}
+
+/// Called with a switch and whether it is on now, when a phase changes it.
+static HOOKS: Mutex<Vec<fn(&str, bool)>> = Mutex::new(Vec::new());
+
+/// Asks `hook` to be called with a switch's name and its new state whenever
+/// a phase turns a switch named in `VICTORY_AB` on or off.
+pub(crate) fn on_change(hook: fn(&str, bool)) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
 }
 
 #[cfg(test)]
