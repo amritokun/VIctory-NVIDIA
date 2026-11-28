@@ -225,7 +225,7 @@ pub(crate) fn tables_done(lists: &[This]) {
     let keep = *KEEP.get_or_init(|| {
         std::env::var_os("VICTORY_KEEP_SYNC_TABLES").is_some_and(|value| value == "1")
     });
-    for &this in lists {
+    for (position, &this) in lists.iter().enumerate() {
         if this.is_null() {
             continue;
         }
@@ -233,6 +233,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty()
             && list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(keep)
+            // Duplicate entries in this submission ran before either entry
+            // returned its slots. Only a later submission proves reuse.
+            && !lists[..position].contains(&this)
         {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
