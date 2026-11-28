@@ -2703,8 +2703,12 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 /// stripes with it in every stage, and in a run before that as nothing;
 /// without it the same shot drew the face right (2026-11-28). It saved some
 /// 3 ms of the card a frame on an RTX 3090 Ti (one compute program alone
-/// 3.5 ms), and 3 to 5 frames a second on the boat here: `compute` is for
-/// keeping that where no face is drawn.
+/// 3.5 ms), and 3 to 5 frames a second on the boat here. `compute` was for
+/// keeping that where no face is drawn, but it broke one too (a policewoman's
+/// skin as coloured noise in a cutscene, the same day): the skin is made in
+/// a compute pass before it is drawn. It gained 4 frames a second in scenes
+/// of 2,000 to 3,500 draws and nothing in heavier ones. Off is the only
+/// setting that draws every face right.
 pub fn waterfall_shape_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_WATERFALL_SHAPE").as_deref().map(str::trim) {

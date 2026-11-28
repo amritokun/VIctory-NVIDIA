@@ -78,7 +78,9 @@ stutter and cut their sound), frame generation (below).
   beside them (heavy scenes 16.5 frames a second with it, 22.6 without).
 - VIctory-Neo's proof of waterfalls by their shape is off
   (`VICTORY_WATERFALL_SHAPE=1` turns it on): it drew a face's skin as coloured
-  stripes. It was worth 3 to 5 frames a second on the boat.
+  stripes. It was worth 3 to 5 frames a second on the boat. In compute
+  programs alone (`VICTORY_WATERFALL_SHAPE=compute`) it broke another face
+  and gained only in scenes of 2,000 to 3,500 draws.
 
 ## What did not work
 
