@@ -217,16 +217,19 @@ fn mirror(handle: u64) {
 }
 
 /// The submission being prepared: a slot written now belongs to it
-/// (`VICTORY_SLOT_ORDER_CHECK`).
+/// (`VICTORY_SLOT_ORDER_CHECK`, a diagnostics build's switch).
+#[cfg(feature = "diagnostics")]
 static PREPARING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// The submission being prepared, for the slot stamps.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn preparing() -> u32 {
     PREPARING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A submission was published (or sent): what is prepared from now on
 /// belongs to the one after it.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn preparing_from(published: u32) {
     PREPARING.store(published.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
 }
