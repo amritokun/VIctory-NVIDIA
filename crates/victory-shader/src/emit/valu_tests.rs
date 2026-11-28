@@ -219,6 +219,7 @@ fn run_cases_on(
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for &(label, warp) in devices {
+        eprintln!("normalized: creating {label} host");
         let host = match Host::new(warp) {
             Ok(host) => host,
             Err(e) => {
@@ -226,9 +227,11 @@ fn run_cases_on(
                 continue;
             }
         };
+        eprintln!("normalized: {label} host ready; creating compute pipeline");
         let (root, pso) = host
             .compute_pipeline(shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        eprintln!("normalized: {label} pipeline ready; dispatches={}", cases.len());
         for (i, &inputs) in cases.iter().enumerate() {
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
@@ -237,6 +240,9 @@ fn run_cases_on(
                     (RootType::Table, 1) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
+            }
+            if i == 0 || i + 1 == cases.len() || i % 128 == 0 {
+                eprintln!("normalized: {label} dispatch {i}/{}", cases.len());
             }
             let out = host
                 .dispatch(
@@ -256,6 +262,68 @@ fn run_cases_on(
     }
     if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
         // A case for the hardware adapter alone, on a machine without one.
+        eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
+        return;
+    }
+    assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
+}
+
+/// The normalized-buffer case set uses one raw UAV and constant roots for
+/// every input. Keep the legacy per-dispatch runner available for comparison,
+/// but use one queue/list/fence for the full set so the test measures shader
+/// equivalence instead of 1,024 host submissions.
+fn run_normalized_cases_batch_on(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    devices: &[(&str, bool)],
+    mut check: impl FnMut(&str, usize, [u32; 4], u32),
+) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let views = [View::RawUav(1)];
+    let samplers = [];
+    let dispatches: Vec<Dispatch<'_>> = cases
+        .iter()
+        .map(|&inputs| {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => inputs[u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &views,
+                samplers: &samplers,
+                groups: [1, 1, 1],
+            }
+        })
+        .collect();
+    let mut ran = 0;
+    for &(label, warp) in devices {
+        eprintln!("normalized batch: creating {label} host");
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let (root, pso) = host
+            .compute_pipeline(shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        eprintln!("normalized batch: {label} pipeline ready; dispatches={}", dispatches.len());
+        let outputs = host
+            .dispatch_batch_raw_uav(&root, &pso, &dispatches)
+            .unwrap_or_else(|e| panic!("{label}: batch dispatch failed: {e}"));
+        assert_eq!(outputs.len(), cases.len(), "{label}: batch result count");
+        for (i, (&inputs, output)) in cases.iter().zip(outputs).enumerate() {
+            check(label, i, inputs, output[0][0]);
+        }
+        ran += 1;
+    }
+    if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
         eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
         return;
     }
@@ -415,6 +483,16 @@ fn normalized_buffer_formats_load_their_ends_exactly() {
     }
 }
 
+#[test]
+fn normalized_2_10_10_10_unorm_lowers_and_validates_without_dispatch() {
+    // Keep translation/pipeline validation independent from the intentionally
+    // expensive all-code GPU equivalence loop below. `build_valu_cs` also
+    // invokes the DXIL validator when it is available.
+    let shader = tbuffer_load_of_v1(0, 50);
+    assert!(!shader.dxil.is_empty());
+    assert!(shader.user_data_dwords() > 0);
+}
+
 /// Codes of the normalized formats sampled below: every 8-bit code; for
 /// 16 bits a stride, the RX 6700 XT's division misses (257, 261, ...) and
 /// the ends.
@@ -457,12 +535,19 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
 
 fn run_normalized_format((format, bits, signed): (u8, u32, bool)) {
     let x = 0;
+    eprintln!("normalized: format={format} bits={bits} signed={signed}; lowering");
     let shader = tbuffer_load_of_v1(x, format);
-    let cases: Vec<[u32; 4]> = normalized_codes(bits)
+    eprintln!("normalized: format={format}; lowering complete, dxil_bytes={}", shader.dxil.len());
+    let mut cases: Vec<[u32; 4]> = normalized_codes(bits)
         .iter()
         .map(|&a| [a, 0, 0, 0])
         .collect();
-    run_cases(&shader, &cases, |backend, _, [a, ..], got| {
+    if let Ok(limit) = std::env::var("VICTORY_NORMALIZED_CASE_LIMIT")
+        && let Ok(limit) = limit.parse::<usize>()
+    {
+        cases.truncate(limit.min(cases.len()));
+    }
+    let check = |backend: &str, _: usize, [a, ..]: [u32; 4], got: u32| {
         let want = if signed {
             let top = (1i32 << (bits - 1)) - 1;
             let s = ((a << (32 - bits)) as i32) >> (32 - bits);
@@ -472,7 +557,12 @@ fn run_normalized_format((format, bits, signed): (u8, u32, bool)) {
         };
         let sign = if signed { "signed" } else { "unsigned" };
         assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
-    });
+    };
+    if std::env::var("VICTORY_NORMALIZED_RUNNER").as_deref() == Ok("single") {
+        run_cases(&shader, &cases, check);
+    } else {
+        run_normalized_cases_batch_on(&shader, &cases, &[("hardware", false), ("warp", true)], check);
+    }
 }
 
 fn run_isolated_normalized_formats(test: &str, selector: &str, count: usize) {

@@ -1078,6 +1078,187 @@ impl Host {
             Ok(out)
         }
     }
+
+    /// Runs multiple equivalent raw-UAV dispatches in one command list.
+    ///
+    /// This is intentionally a narrow test harness path: it accepts only
+    /// zeroed `RawUav` views, constant root arguments and identical group
+    /// counts. Each dispatch still receives its own constants and its output
+    /// is copied to a distinct readback slice, so no input case or result is
+    /// dropped. The queue, allocator, command list and fence are reused for
+    /// the whole batch; the ordinary [`Host::dispatch`] path remains the
+    /// generic fallback for all other tests.
+    pub fn dispatch_batch_raw_uav(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        dispatches: &[Dispatch<'_>],
+    ) -> Result<Vec<Vec<Vec<u32>>>, String> {
+        let first = dispatches.first().ok_or("empty dispatch batch")?;
+        if first.samplers.len() != 0 || first.views.is_empty() {
+            return Err("batch runner supports raw UAV views without samplers".into());
+        }
+        let raw_counts: Vec<u32> = first
+            .views
+            .iter()
+            .map(|view| match view {
+                View::RawUav(n) if *n > 0 => Ok(*n),
+                _ => Err("batch runner requires non-zero RawUav views".to_string()),
+            })
+            .collect::<Result<_, _>>()?;
+        for d in dispatches {
+            if d.samplers.len() != 0
+                || d.views.len() != raw_counts.len()
+                || d.groups != first.groups
+                || d.roots.len() != first.roots.len()
+            {
+                return Err("dispatch batch layouts differ".into());
+            }
+            for (view, &n) in d.views.iter().zip(&raw_counts) {
+                if !matches!(view, View::RawUav(value) if *value == n) {
+                    return Err("dispatch batch UAV layouts differ".into());
+                }
+            }
+            for ((param, arg), (first_param, first_arg)) in d.roots.iter().zip(&first.roots) {
+                if *param != *first_param || !matches!(arg, Root::Constants(_)) || !matches!(first_arg, Root::Constants(_)) {
+                    return Err("batch runner requires matching constant roots".into());
+                }
+            }
+        }
+
+        let dev = &self.device;
+        // SAFETY: all descriptions and resource references remain alive until
+        // the single fence has completed.
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(err)?;
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
+                .map_err(err)?;
+            let buffer = |size: u64, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let make = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state| {
+                let mut resource: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    None,
+                    &mut resource,
+                )
+                .map_err(err)?;
+                resource.ok_or_else(|| "no resource".to_string())
+            };
+            let views: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: first.views.len() as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let stride = dev
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let mut uavs = Vec::with_capacity(raw_counts.len());
+            for (i, &n) in raw_counts.iter().enumerate() {
+                let bytes = u64::from(n) * 4;
+                let resource = make(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    D3D12_RESOURCE_STATE_COMMON,
+                )?;
+                let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr += i * stride;
+                dev.CreateUnorderedAccessView(
+                    &resource,
+                    None,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                NumElements: n,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    }),
+                    at,
+                );
+                let readback = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer(bytes * dispatches.len() as u64, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                uavs.push((resource, readback, bytes, n));
+            }
+
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(root);
+            for (index, d) in dispatches.iter().enumerate() {
+                for (param, arg) in &d.roots {
+                    let Root::Constants(data) = arg else {
+                        return Err("batch runner encountered a non-constant root".into());
+                    };
+                    list.SetComputeRoot32BitConstants(*param, data.len() as u32, data.as_ptr().cast(), 0);
+                }
+                let [x, y, z] = d.groups;
+                list.Dispatch(x, y, z);
+                for (resource, readback, bytes, _) in &uavs {
+                    list.ResourceBarrier(&[transition(
+                        resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(readback, index as u64 * *bytes, resource, 0, *bytes);
+                    list.ResourceBarrier(&[transition(
+                        resource,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+            }
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = dev.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {}", err(e)));
+                }
+                std::thread::yield_now();
+            }
+            let mut outputs = vec![Vec::with_capacity(uavs.len()); dispatches.len()];
+            for (_, readback, bytes, n) in &uavs {
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).map_err(err)?;
+                for index in 0..dispatches.len() {
+                    let at = mapped.cast::<u8>().add(index * *bytes as usize).cast::<u32>();
+                    outputs[index].push(std::slice::from_raw_parts(at, *n as usize).to_vec());
+                }
+                readback.Unmap(0, None);
+            }
+            Ok(outputs)
+        }
+    }
 }
 
 #[cfg(test)]
