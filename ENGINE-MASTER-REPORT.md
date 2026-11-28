@@ -38,6 +38,18 @@ permlane case, which was terminated by the operational timeout and is not
 counted as passed. The barycentric hardware+WARP and D3D12 intersection tests
 passed. `cargo test --workspace` was also interrupted without observable progress.
 
+## Checkpoint H/I/J atual
+
+Novos checkpoints validados: `88b3ca3` (compilador DXC host opt-in), `9b5de7e`
+(isolamento do permlane) e `da7979c` (benchmark Card Compare A/B/C). O DXC é
+selecionado somente por variáveis de ambiente e o tradutor original permanece
+como fallback.
+
+O laboratório sintético O0/O3 foi executado com validação DXIL. Card Compare
+DXC foi medido em 100 amostras alternadas na RTX 3060; os hashes permaneceram
+iguais, mas as diferenças de tempo ficaram dentro da variação e não foram
+promovidas. Não há ganho comprovado de jogo ou Replay.
+
 ## Rollback
 
 Reverter `22f4546` retorna ao estado de referência `b104c44`; a branch
