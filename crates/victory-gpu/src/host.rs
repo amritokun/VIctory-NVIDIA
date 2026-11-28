@@ -3868,6 +3868,35 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Whether a signal of `fence` to `value` or more stands behind flights in
+/// the air ([`late_signal`]): it is set when they land, and whatever is
+/// sent from now on runs on the card behind them
+/// (`VICTORY_FENCE_AHEAD=1`; off).
+///
+/// Why a queue's wait for it may then be passed now, as a wait for a memory
+/// value a flight writes is ([`late_met_known`]): every host submission goes
+/// to the one direct queue (`two_queues` is a plan only), in the order it is
+/// sent, and a signal is put in this line only once everything its queue was
+/// given before it has been sent. So the part behind the wait runs on the
+/// card after the work the signal is behind, which is all the wait asks of
+/// the card. What its preparation reads on the CPU of what those flights
+/// write is kept as for any part sent behind flights (`late_blocked`, the
+/// steps done on the card, the title bytes under their writes); the title
+/// itself still sees the fence reach the value when they land, never
+/// earlier. A signal taken out of the line to be landed is not seen here:
+/// the wait stands until it is set, as before.
+pub(crate) fn late_signalled(fence: usize, value: u64) -> bool {
+    if !crate::asked_for!("VICTORY_FENCE_AHEAD") || !late() {
+        return false;
+    }
+    signalled_in(&line().line, fence, value)
+}
+
+/// Whether `items` hold a signal of `fence` to `value` or more.
+fn signalled_in(items: &[Late], fence: usize, value: u64) -> bool {
+    items.iter().any(|item| matches!(*item, Late::Signal(f, v) if f == fence && v >= value))
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -4514,7 +4543,20 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{Late, continues, join_ranges, signalled_in, touches};
+
+    /// A wait is passed only for a signal of its own fence, of its value or
+    /// more, behind the flights; a write of the same place is no signal.
+    #[test]
+    fn a_wait_is_met_behind_flights_only_by_its_fences_signal() {
+        let (f, g) = (0x1000, 0x2000);
+        let items = [Late::Write(f, crate::queue::Written::Value(9), 8), Late::Signal(f, 3)];
+        assert!(signalled_in(&items, f, 3));
+        assert!(signalled_in(&items, f, 2));
+        assert!(!signalled_in(&items, f, 4), "a higher value than signalled");
+        assert!(!signalled_in(&items, g, 1), "another fence");
+        assert!(!signalled_in(&items[..1], f, 1), "a write is not a signal");
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.

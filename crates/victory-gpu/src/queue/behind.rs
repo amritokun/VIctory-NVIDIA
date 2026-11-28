@@ -613,7 +613,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => fence_met(fence, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -653,8 +653,11 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                if !signals.iter().any(|&(f, v)| f == fence && v >= value) && !fence_met(fence, value) {
                     return Err((next, Ended::Fence));
+                }
+                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    add(FENCES_AHEAD, 1);
                 }
             }
             Job::Signal(..) => {}
@@ -723,7 +726,12 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Lists(..) => {}
+            Job::Wait(fence, value) => {
+                if !forced && crate::fence::completed(fence as This) < value {
+                    add(FENCES_AHEAD, 1);
+                }
+            }
+            Job::Lists(..) => {}
             Job::Value(queue, wait) => {
                 if !forced {
                     crate::host::two_queues::value_passed(queue, &wait);
@@ -794,7 +802,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Since the last frame-rate line, by [`Ended`]: what ended each submission,
 /// or group of them, that was prepared.
@@ -857,13 +865,14 @@ mod phase {
         tracing::info!(
             "A/B phase of the submitting thread, on [{on}]: {:.0} presents; per frame: that thread worked {:.2} ms, \
              {:.2} submissions, {:.2} prepared separately, {:.2} joined to the one before; threads of the title \
-             waited {:.2} ms at presents; not joined for: {}",
+             waited {:.2} ms at presents; {:.2} fence waits passed behind flights; not joined for: {}",
             c[super::PRESENTS],
             c[super::BUSY] / 1000.0 / frames,
             c[super::RUNS] / frames,
             ended.iter().sum::<f64>() / frames,
             c[super::JOINED] / frames,
             c[super::AT_PRESENT] / 1000.0 / frames,
+            c[super::FENCES_AHEAD] / frames,
             split.join(", ")
         );
     }
@@ -889,6 +898,23 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+/// Fence waits passed because a signal that meets them stands behind the
+/// flights in the air ([`fence_met`]).
+const FENCES_AHEAD: usize = 12;
+
+/// Whether a queue's wait for `fence` to reach `value` is met: in memory, or,
+/// with `VICTORY_FENCE_AHEAD=1`, in the card's order, by a signal that stands
+/// behind flights already sent (`crate::host::late_signalled` says why that
+/// is enough).
+fn fence_met(fence: usize, value: u64) -> bool {
+    fence_met_by(fence, value, crate::host::late_signalled)
+}
+
+/// [`fence_met`], with `ahead` saying whether a signal behind flights meets
+/// it.
+fn fence_met_by(fence: usize, value: u64, ahead: impl Fn(usize, u64) -> bool) -> bool {
+    crate::fence::completed(fence as This) >= value || ahead(fence, value)
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1117,7 +1143,8 @@ pub(super) fn line(frames: f64) {
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
          line (under its lock); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); {:.2} fence waits passed behind the \
+         flights that signal them (VICTORY_FENCE_AHEAD)",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -1129,7 +1156,8 @@ pub(super) fn line(frames: f64) {
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
-        s[JOINED] / frames
+        s[JOINED] / frames,
+        s[FENCES_AHEAD] / frames
     );
     let ended: Vec<f64> = ENDED.iter().map(|e| e.swap(0, Relaxed) as f64).collect();
     let prepared: f64 = ended.iter().sum();
@@ -1176,7 +1204,7 @@ mod tests {
             }
         }
         fn met(ask: &(usize, u64)) -> bool {
-            crate::fence::completed(ask.0 as This) >= ask.1
+            fence_met_by(ask.0, ask.1, ahead)
         }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
@@ -1193,7 +1221,7 @@ mod tests {
                     names.extend(more);
                     Ok(true)
                 }
-                T::Wait(f, v) if crate::fence::completed(f as This) >= v || signals.contains(&(f, v)) => Ok(false),
+                T::Wait(f, v) if fence_met_by(f, v, ahead) || signals.contains(&(f, v)) => Ok(false),
                 T::Signal(f, v, _) => {
                     signals.push((f, v));
                     Ok(false)
@@ -1252,6 +1280,8 @@ mod tests {
 
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Signals that stand behind flights sent (`crate::host::late_signalled`).
+        static AHEAD: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// What ended each submission or group done, in order.
         static ENDED_HERE: std::cell::RefCell<Vec<Ended>> = const { std::cell::RefCell::new(Vec::new()) };
         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
@@ -1303,6 +1333,38 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    /// Whether a signal in [`AHEAD`] meets the wait.
+    fn ahead(fence: usize, value: u64) -> bool {
+        AHEAD.with(|a| a.borrow().iter().any(|&(f, v)| f == fence && v >= value))
+    }
+
+    /// With `VICTORY_FENCE_AHEAD`: a wait for a fence whose signal stands
+    /// behind flights already sent goes, and is taken along, without the
+    /// fence set; one for a higher value than that signal's, or for another
+    /// fence, still stands, alone or behind a part.
+    #[test]
+    fn a_fence_signalled_behind_flights_sent_is_passed_and_no_other() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        // The other queue's signal of f to 2 went behind its flights.
+        AHEAD.with(|a| a.borrow_mut().push((f, 2)));
+        lane.push(1, [T::Wait(f, 2), part("behind the wait")]);
+        lane.push(2, [part("a"), T::Wait(f, 1), part("b"), T::Wait(f, 3), part("held")]);
+        lane.push(3, [part("c"), T::Wait(g, 1), part("held too")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["behind the wait", "a+b", "c"]);
+        assert_eq!((value(f), value(g)), (0, 0), "the title is not told before the flights land");
+        assert_eq!(ENDED_HERE.take(), [Ended::Nothing, Ended::Fence, Ended::Fence]);
+        // Once it is set, the rest goes.
+        AHEAD.with(|a| a.borrow_mut().clear());
+        crate::fence::set(f as This, 3);
+        crate::fence::set(g as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["behind the wait", "a+b", "c", "held", "held too"]);
     }
 
     fn fence() -> usize {
