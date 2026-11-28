@@ -1,0 +1,463 @@
+
+running 299 tests
+..........................................i................i.....................i...
+running 1 test
+.. 87/299
+...............i...................test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.37s
+
+
+running 1 test
+..test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.37s
+
+
+running 1 test
+.test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.45s
+
+
+running 1 test
+....
+running 1 test
+.test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.65s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.17s
+
+
+running 1 test
+.
+running 1 test
+test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.65s
+
+
+running 1 test
+.test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.99s
+
+.
+running 1 test
+..test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.80s
+
+
+running 1 test
+test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.77s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.31s
+
+
+running 1 test
+test emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.88s
+
+.test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.14s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.37s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.32s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.35s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.64s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.61s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.49s
+
+
+running 1 test
+test emit::valu_tests::normalized_codes_truncate_back_to_themselves ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 28.98s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.45s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.73s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.56s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.32s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.34s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.22s
+
+
+running 1 test
+.test emit::permlane_tests::permlane_rows_and_inactive_sources has been running for over 60 seconds
+test emit::size_tests::a_picked_buffer_is_read_at_its_raw_twin has been running for over 60 seconds
+.test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.93s
+
+
+running 1 test
+test emit::valu_tests::bfe_signed_and_unsigned_match_rdna2 has been running for over 60 seconds
+test emit::valu_tests::cvt_16bit_int_from_f16_saturates_and_honors_modifiers has been running for over 60 seconds
+test emit::valu_tests::ds_min_max_f32_are_atomic_across_waves has been running for over 60 seconds
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.15s
+
+
+running 1 test
+test emit::valu_tests::ds_min_max_f32_order_floats_and_return_the_old_value has been running for over 60 seconds
+test emit::valu_tests::f16_max_and_min_order_negative_zero_below_positive_zero has been running for over 60 seconds
+.test emit::valu_tests::f16_omod_applies_before_clamp has been running for over 60 seconds
+test emit::valu_tests::max_and_min_order_negative_zero_below_positive_zero has been running for over 60 seconds
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 3.32s
+
+
+running 1 test
+test emit::valu_tests::normalized_codes_truncate_back_to_themselves ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 29.52s
+
+.test emit::valu_tests::normalized_buffer_formats_load_their_ends_exactly has been running for over 60 seconds
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.67s
+
+
+running 1 test
+test emit::valu_tests::packed_add_selects_halves_of_inline_constants has been running for over 60 seconds
+test emit::valu_tests::scalar_quad_masks_pack_nibbles_and_set_scc has been running for over 60 seconds
+test emit::valu_tests::signed_64_bit_operands_sign_extend_their_literal has been running for over 60 seconds
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.68s
+
+
+running 1 test
+test emit::valu_tests::tbuffer_d16_loads_pack_two_channels_per_dword has been running for over 60 seconds
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.69s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.85s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.62s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.55s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.71s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.59s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.65s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.68s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 2.40s
+
+.
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+.
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.05s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+.itest emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.05s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+
+running 1 test
+test emit::permlane_tests::permlane_rows_and_inactive_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 298 filtered out; finished in 0.04s
+
+..test emit::valu_tests::v_cmp_class_f16_matches_rdna2 has been running for over 60 seconds
+test emit::valu_tests::v_cmp_lg_is_false_for_nan has been running for over 60 seconds
+......test emit::valu_tests::v_cvt_f16_u16_and_i16_widen_the_integer_first has been running for over 60 seconds
+test emit::valu_tests::v_cvt_f32_f64_matches_ieee754 has been running for over 60 seconds
+test emit::valu_tests::v_cvt_norm_i16_and_u16_f16_round_the_exact_product has been running for over 60 seconds
+test emit::valu_tests::v_cvt_u16_and_i16_f16_saturate has been running for over 60 seconds
+............test emit::valu_tests::v_min3_max3_med3_integer_forms_match_rdna2 has been running for over 60 seconds
+.test emit::valu_tests::v_permlane16_and_x16_read_the_lanes_their_selectors_pick has been running for over 60 seconds
+......... 174/299
+....................................................................................... 261/299
+...............................test emit::valu_tests::v_sin_and_v_cos_f32_reduce_large_turns has been running for over 60 seconds
+.......
+test result: ok. 294 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 277.10s
+

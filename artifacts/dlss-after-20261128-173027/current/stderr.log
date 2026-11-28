@@ -1,0 +1,14 @@
+2026-11-28T20:30:31.750425Z  WARN streamline: [17-30-31][streamline][warn][tid:300][3s:117ms:483us]dlss_gEntry.cpp:143[updateEmbeddedJSON] Failed to obtain DLSS-G min spec requirements from NGX, using SL defaults
+2026-11-28T20:30:31.753129Z  WARN streamline: [17-30-31][streamline][warn][tid:300][3s:120ms:231us]dlss_gEntry.cpp:345[updateEmbeddedJSON] Disabling DLSS-G since it is not supported on current hardware
+2026-11-28T20:30:31.822642Z  WARN streamline: [17-30-31][streamline][warn][tid:300][3s:189ms:758us]pluginManager.cpp:1090[loadPlugins] Ignoring plugin 'sl.dlss_g' since it is not supported on this platform
+2026-11-28T20:30:31.823704Z  INFO victory_gpu::streamline: Streamline: DLSS Super Resolution is supported on this GPU requirements="OS 10.0.26300 (needs 10.0.0), driver 621.40.0 (needs 512.15.0)"
+2026-11-28T20:30:31.824836Z  WARN victory_gpu::streamline: Streamline: DLSS Frame Generation is not supported here: no supported adapter found (6) requirements="OS 10.0.26300 (needs 10.0.19041), driver 621.40.0 (needs 512.15.0), hardware GPU scheduling"
+2026-11-28T20:30:31.825132Z  INFO victory_gpu::streamline: Streamline loaded (manual hooking, no downloads) library=C:\Users\rilld\Downloads\Victory-NVIDIA-Teste\NVIDIA-SDK\bin\x64\sl.interposer.dll sdk="2.14.16" adapter="NVIDIA GeForce RTX 3060" dlss=true framegen=false mode="performance" preset=0
+2026-11-28T20:30:32.155080Z  INFO victory_gpu::host: host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another) adapter=NVIDIA GeForce RTX 3060 own_memory_mb=12113
+2026-11-28T20:30:32.155762Z  INFO victory_gpu::tdr: GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay) level=default delay=default ddi_delay=default
+2026-11-28T20:30:32.156142Z  INFO victory_gpu::pipeline::samplers: static samplers made in the order of the cache's list samplers=0
+2026-11-28T20:30:32.156357Z  INFO victory_gpu::host: host wave lanes min=32 max=32
+2026-11-28T20:30:32.157084Z  INFO victory_gpu::host: host shader model model=6.8 runtime=Some("C:\\WINDOWS\\SYSTEM32\\D3D12Core.dll")
+2026-11-28T20:30:35.463157Z  INFO victory_gpu::streamline: Streamline: DLSS Super Resolution loaded streamline=2.14.16 ngx=310.9.16
+2026-11-28T20:30:35.514252Z  INFO victory_gpu::host: host D3D12 device ready
+2026-11-28T20:30:35.522356Z  INFO victory_gpu::streamline: DLSS: requesting optimal settings mode="performance" mode_id=1 output=[2560, 1440]

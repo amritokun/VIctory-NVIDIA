@@ -1,0 +1,286 @@
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=0 backend=hardware wave64=false cross=false fi=false bc=false alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=1 backend=hardware wave64=false cross=false fi=false bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=2 backend=hardware wave64=false cross=false fi=false bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=3 backend=hardware wave64=false cross=false fi=false bc=true alias=true
+normalized: format=1 bits=8 signed=false; lowering
+normalized: format=1; lowering complete, dxil_bytes=2232
+normalized batch: creating hardware host
+normalized batch: hardware pipeline ready; dispatches=256
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=256
+normalized: format=7 bits=16 signed=false; lowering
+normalized: format=7; lowering complete, dxil_bytes=2232
+normalized batch: creating hardware host
+permlane: all row and EXEC cases passed on hardware
+normalized: creating hardware host
+normalized batch: hardware pipeline ready; dispatches=272
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=272
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=4 backend=hardware wave64=false cross=false fi=true bc=false alias=false
+normalized: format=2 bits=8 signed=true; lowering
+normalized: format=2; lowering complete, dxil_bytes=2352
+normalized batch: creating hardware host
+normalized: hardware host ready; creating compute pipeline
+normalized: hardware pipeline ready; dispatches=256
+normalized: hardware dispatch 0/256
+normalized batch: hardware pipeline ready; dispatches=256
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=256
+normalized: format=8 bits=16 signed=true; lowering
+normalized: format=8; lowering complete, dxil_bytes=2352
+normalized batch: creating hardware host
+normalized batch: hardware pipeline ready; dispatches=272
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=272
+normalized: format=50 bits=10 signed=false; lowering
+normalized: format=50; lowering complete, dxil_bytes=2272
+normalized batch: creating hardware host
+normalized batch: hardware pipeline ready; dispatches=1024
+permlane: all row and EXEC cases passed on hardware
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=1024
+normalized: format=51 bits=10 signed=true; lowering
+normalized: format=51; lowering complete, dxil_bytes=2376
+normalized batch: creating hardware host
+normalized batch: hardware pipeline ready; dispatches=1024
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=5 backend=hardware wave64=false cross=false fi=true bc=false alias=true
+normalized batch: creating warp host
+normalized batch: warp pipeline ready; dispatches=1024
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=6 backend=hardware wave64=false cross=false fi=true bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=7 backend=hardware wave64=false cross=false fi=true bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+normalized: hardware dispatch 128/256
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=8 backend=hardware wave64=false cross=true fi=false bc=false alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=9 backend=hardware wave64=false cross=true fi=false bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=10 backend=hardware wave64=false cross=true fi=false bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=11 backend=hardware wave64=false cross=true fi=false bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+normalized: hardware dispatch 255/256
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=12 backend=hardware wave64=false cross=true fi=true bc=false alias=false
+normalized: creating warp host
+normalized: warp host ready; creating compute pipeline
+normalized: warp pipeline ready; dispatches=256
+normalized: warp dispatch 0/256
+normalized: warp dispatch 128/256
+normalized: warp dispatch 255/256
+normalized: creating hardware host
+normalized: hardware host ready; creating compute pipeline
+normalized: hardware pipeline ready; dispatches=272
+normalized: hardware dispatch 0/272
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=13 backend=hardware wave64=false cross=true fi=true bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=14 backend=hardware wave64=false cross=true fi=true bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=15 backend=hardware wave64=false cross=true fi=true bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=16 backend=hardware wave64=true cross=false fi=false bc=false alias=false
+normalized: hardware dispatch 128/272
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=17 backend=hardware wave64=true cross=false fi=false bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=18 backend=hardware wave64=true cross=false fi=false bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=19 backend=hardware wave64=true cross=false fi=false bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=20 backend=hardware wave64=true cross=false fi=true bc=false alias=false
+normalized: hardware dispatch 256/272
+normalized: hardware dispatch 271/272
+permlane: all row and EXEC cases passed on hardware
+normalized: creating warp host
+normalized: warp host ready; creating compute pipeline
+normalized: warp pipeline ready; dispatches=272
+normalized: warp dispatch 0/272
+normalized: warp dispatch 128/272
+normalized: warp dispatch 256/272
+normalized: warp dispatch 271/272
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=21 backend=hardware wave64=true cross=false fi=true bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=22 backend=hardware wave64=true cross=false fi=true bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=23 backend=hardware wave64=true cross=false fi=true bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=24 backend=hardware wave64=true cross=true fi=false bc=false alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=25 backend=hardware wave64=true cross=true fi=false bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=26 backend=hardware wave64=true cross=true fi=false bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=27 backend=hardware wave64=true cross=true fi=false bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=28 backend=hardware wave64=true cross=true fi=true bc=false alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=29 backend=hardware wave64=true cross=true fi=true bc=false alias=true
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=30 backend=hardware wave64=true cross=true fi=true bc=true alias=false
+permlane: all row and EXEC cases passed on hardware
+hardware waves 32..32
+permlane: testing row and EXEC cases on hardware
+permlane: case=31 backend=hardware wave64=true cross=true fi=true bc=true alias=true
+permlane: all row and EXEC cases passed on hardware
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped
+WARP waves 4..4
+WARP cannot hold two 16-lane rows; GPU checks skipped
+no SM 6.6 device with 32-lane rows; GPU checks skipped

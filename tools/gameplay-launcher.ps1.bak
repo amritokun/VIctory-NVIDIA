@@ -1,0 +1,270 @@
+#requires -Version 5.1
+<#
+    Small GUI launcher for the first isolated gameplay comparison.
+
+    This file deliberately starts nothing when it is opened.  A process is
+    created only after the user selects a profile and presses Start.
+    All Victory caches/data/logs go to a new per-profile VICTORY_HOME under
+    LOCALAPPDATA; the selected game directory is never written to.
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$testRoot = Join-Path $env:LOCALAPPDATA 'Victory-GameplayTest-20261128'
+$expectedExperimentalSha256 = 'CA1938D03FAD11FDDD133AB91AEA375F88C37B25A0776E8BF6CF46AC3385BF6E'
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+function New-Label([string]$text, [int]$x, [int]$y, [int]$w = 150) {
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $text
+    $label.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @([int]$x, [int]$y)
+    $label.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @([int]$w, 24)
+    return $label
+}
+
+function New-TextBox([int]$x, [int]$y, [int]$w = 560) {
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @([int]$x, [int]$y)
+    $box.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @([int]$w, 24)
+    return $box
+}
+
+function Add-FilePicker($form, $box, [string]$title, [string]$filter) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = 'Browse...'
+    # In Windows PowerShell 5.1, `New-Object Type(a, $box.Top - 1)` can
+    # bind the parenthesized values as one Object[]. The subtraction then
+    # receives that array instead of an integer and raises op_Subtraction.
+    $buttonTop = [int]$box.Top - 1
+    $button.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(725, $buttonTop)
+    $button.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(82, 25)
+    $button.Add_Click({
+        $dialog = New-Object System.Windows.Forms.OpenFileDialog
+        $dialog.Title = $title
+        $dialog.Filter = $filter
+        $dialog.CheckFileExists = $true
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $box.Text = $dialog.FileName
+        }
+    })
+    $form.Controls.Add($button)
+}
+
+function Get-Sha256([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return '<missing>' }
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
+function Quote-Argument([string]$value) {
+    return '"' + ($value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Find-Streamline {
+    $candidates = @(
+        (Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'),
+        (Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\Streamline\bin\x64')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path (Join-Path $candidate 'sl.interposer.dll') -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Victory - isolated gameplay test (A/B)'
+$form.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(850, 690)
+$form.StartPosition = 'CenterScreen'
+$form.MinimumSize = New-Object -TypeName System.Drawing.Size -ArgumentList @(850, 690)
+
+$form.Controls.Add((New-Label 'Authorized game executable' 18 18 190))
+$gameBox = New-TextBox 210 16 510
+$form.Controls.Add($gameBox)
+Add-FilePicker $form $gameBox 'Select the authorized game executable' 'Executable (*.exe)|*.exe|All files (*.*)|*.*'
+
+$form.Controls.Add((New-Label 'V28 original runtime' 18 58 190))
+$originalBox = New-TextBox 210 56 510
+$form.Controls.Add($originalBox)
+Add-FilePicker $form $originalBox 'Select the original V28 runtime executable' 'Executable (*.exe)|*.exe|All files (*.*)|*.*'
+
+$form.Controls.Add((New-Label 'Experimental runtime' 18 98 190))
+$experimentalBox = New-TextBox 210 96 510
+$experimentalDefault = Join-Path $repo 'target\diag\victory.exe'
+if (Test-Path -LiteralPath $experimentalDefault) { $experimentalBox.Text = $experimentalDefault }
+$form.Controls.Add($experimentalBox)
+Add-FilePicker $form $experimentalBox 'Select the experimental runtime executable' 'Executable (*.exe)|*.exe|All files (*.*)|*.*'
+
+$form.Controls.Add((New-Label 'Profile to start' 18 140 190))
+$profileBox = New-Object System.Windows.Forms.ComboBox
+$profileBox.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(210, 138)
+$profileBox.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(300, 24)
+$profileBox.DropDownStyle = 'DropDownList'
+[void]$profileBox.Items.Add('A - V28 original')
+[void]$profileBox.Items.Add('B - experimental current')
+$profileBox.SelectedIndex = 1
+$form.Controls.Add($profileBox)
+
+$borderless = New-Object System.Windows.Forms.CheckBox
+$borderless.Text = 'Apply borderless fullscreen helper after launch'
+$borderless.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(530, 138)
+$borderless.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(280, 24)
+$borderless.Checked = $true
+$form.Controls.Add($borderless)
+
+$config = New-Object System.Windows.Forms.GroupBox
+$config.Text = 'Fixed, equivalent test configuration (only existing options)'
+$config.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(18, 178)
+$config.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(792, 116)
+$form.Controls.Add($config)
+$config.Controls.Add((New-Label 'Internal rendering' 16 25 150))
+$config.Controls.Add((New-Label '1280x720 via DLSS Performance' 175 25 250))
+$config.Controls.Add((New-Label 'Frame generation' 16 53 150))
+$config.Controls.Add((New-Label 'Off (--no-framegen-ready)' 175 53 250))
+$config.Controls.Add((New-Label 'Frame cap / panel' 440 25 120))
+$config.Controls.Add((New-Label '30 FPS / VICTORY_PANEL=1' 560 25 210))
+$config.Controls.Add((New-Label 'Preload / DXC' 440 53 120))
+$config.Controls.Add((New-Label 'Enabled / disabled' 560 53 210))
+$config.Controls.Add((New-Label 'Output / window' 16 81 150))
+$config.Controls.Add((New-Label '1440 profile; borderless helper optional' 175 81 300))
+
+$status = New-Object System.Windows.Forms.RichTextBox
+$status.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(18, 310)
+$status.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(792, 230)
+$status.ReadOnly = $true
+$status.Font = New-Object -TypeName System.Drawing.Font -ArgumentList @('Consolas', 9)
+$status.BackColor = [System.Drawing.Color]::White
+$form.Controls.Add($status)
+
+$start = New-Object System.Windows.Forms.Button
+$start.Text = 'Start selected profile'
+$start.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(18, 560)
+$start.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(190, 36)
+$form.Controls.Add($start)
+
+$refresh = New-Object System.Windows.Forms.Button
+$refresh.Text = 'Verify paths and hashes'
+$refresh.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(220, 560)
+$refresh.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(190, 36)
+$form.Controls.Add($refresh)
+
+$close = New-Object System.Windows.Forms.Button
+$close.Text = 'Close'
+$close.Location = New-Object -TypeName System.Drawing.Point -ArgumentList @(710, 560)
+$close.Size = New-Object -TypeName System.Drawing.Size -ArgumentList @(100, 36)
+$close.Add_Click({ $form.Close() })
+$form.Controls.Add($close)
+
+function Write-Status([string]$line) {
+    $status.AppendText("$line`r`n")
+    $status.ScrollToCaret()
+}
+
+function Verify-Inputs {
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @(@('game', $gameBox.Text), @('original', $originalBox.Text), @('experimental', $experimentalBox.Text))) {
+        if (-not (Test-Path -LiteralPath $item[1] -PathType Leaf)) { [void]$errors.Add("$($item[0]): file not found") }
+    }
+    if ($errors.Count -gt 0) { throw ($errors -join '; ') }
+    $game = (Resolve-Path -LiteralPath $gameBox.Text).Path
+    $original = (Resolve-Path -LiteralPath $originalBox.Text).Path
+    $experimental = (Resolve-Path -LiteralPath $experimentalBox.Text).Path
+    return [pscustomobject]@{
+        Game = $game
+        Original = $original
+        Experimental = $experimental
+        GameHash = Get-Sha256 $game
+        OriginalHash = Get-Sha256 $original
+        ExperimentalHash = Get-Sha256 $experimental
+    }
+}
+
+$refresh.Add_Click({
+    try {
+        $v = Verify-Inputs
+        $status.Clear()
+        Write-Status "Game:         $($v.Game)"
+        Write-Status "Game SHA-256: $($v.GameHash)"
+        Write-Status "Original:     $($v.Original)"
+        Write-Status "Original SHA: $($v.OriginalHash)"
+        Write-Status "Experimental: $($v.Experimental)"
+        Write-Status "Experimental: $($v.ExperimentalHash)"
+        if ($v.ExperimentalHash -eq $expectedExperimentalSha256) { Write-Status 'Experimental binary matches commit 4a40444 DIAG reference.' }
+        else { Write-Status 'WARNING: experimental binary differs from the recorded 4a40444 DIAG hash.' }
+        $sl = Find-Streamline
+        if ($sl) { Write-Status "DLSS files:   $sl" }
+        else { Write-Status 'WARNING: sl.interposer.dll was not found; DLSS may fall back/off.' }
+        Write-Status 'No process was started. This button only verifies files.'
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Validation error', 'OK', 'Error') | Out-Null }
+})
+
+$start.Add_Click({
+    try {
+        $v = Verify-Inputs
+        $isExperimental = $profileBox.SelectedIndex -eq 1
+        $profileName = if ($isExperimental) { 'B-experimental' } else { 'A-original' }
+        $runtime = if ($isExperimental) { $v.Experimental } else { $v.Original }
+        $profileDir = Join-Path $testRoot $profileName
+        $homeDir = Join-Path $profileDir 'victory-home'
+        $cacheDir = Join-Path $homeDir 'cache'
+        $dataDir = Join-Path $homeDir 'data'
+        New-Item -ItemType Directory -Force -Path $profileDir, $homeDir, $cacheDir, $dataDir | Out-Null
+        $manifest = Join-Path $profileDir 'launch-manifest.txt'
+        @(
+            "timestamp=$((Get-Date).ToString('o'))"
+            "profile=$profileName"
+            "commit=4a404448c15ee43e77794a1991828f8d6e57c543"
+            "game=$($v.Game)"
+            "game_sha256=$($v.GameHash)"
+            "runtime=$runtime"
+            "runtime_sha256=$(Get-Sha256 $runtime)"
+            'internal_rendering=1280x720 via --res 1440 --dlss performance'
+            'frame_generation=off via --no-framegen-ready'
+            'fps=30 via --fps 30'
+            'preload=on via --preload'
+            'panel=on via --set VICTORY_PANEL=1'
+            'dxc=off via VICTORY_INTERNAL_DXC=0 and cleared DXC variables'
+            "victory_home=$homeDir"
+            "cache_dir=$cacheDir"
+            "data_dir=$dataDir"
+            'game_files_modified=false'
+        ) | Set-Content -LiteralPath $manifest -Encoding UTF8
+        $stdout = Join-Path $profileDir 'stdout.log'
+        $stderr = Join-Path $profileDir 'stderr.log'
+        $saved = @{}
+        Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { $saved[$_.Name] = $_.Value; Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+        try {
+            $env:VICTORY_HOME = $homeDir
+            $env:VICTORY_CACHE_DIR = $cacheDir
+            $env:VICTORY_DATA_DIR = $dataDir
+            $env:VICTORY_GAME_DIR = Split-Path -Parent $v.Game
+            $env:VICTORY_PANEL = '1'
+            $env:VICTORY_INTERNAL_DXC = '0'
+            $sl = Find-Streamline
+            if ($sl) { $env:VICTORY_STREAMLINE_DIR = $sl }
+            $args = @('play', (Quote-Argument $v.Game), '--res', '1440', '--dlss', 'performance', '--no-framegen-ready', '--fps', '30', '--preload', '--set', 'VICTORY_PANEL=1')
+            $process = Start-Process -FilePath $runtime -ArgumentList $args -WorkingDirectory $profileDir -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        } finally {
+            Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+            foreach ($key in $saved.Keys) { Set-Item "Env:$key" $saved[$key] }
+        }
+        Write-Status "Started $profileName (PID $($process.Id))."
+        Write-Status "Manifest: $manifest"
+        Write-Status "Logs: $stdout / $stderr"
+        if ($borderless.Checked) {
+            $fullscreen = Join-Path $repo 'scripts\fullscreen.ps1'
+            if (Test-Path -LiteralPath $fullscreen) {
+                Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Argument $fullscreen)) -WindowStyle Hidden
+                Write-Status 'Borderless helper requested; it waits for the game window.'
+            }
+        }
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Launch error', 'OK', 'Error') | Out-Null }
+})
+
+Write-Status 'Ready. Select the authorized game executable and the original V28 runtime.'
+Write-Status 'Opening this launcher does not start the game.'
+Write-Status "Experimental default: $experimentalDefault"
+[void]$form.ShowDialog()

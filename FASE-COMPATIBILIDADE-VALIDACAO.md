@@ -378,3 +378,45 @@ FPS de gameplay comprovado e a meta de 30 FPS não foi declarada atingida. O
 timeout DLSS e o formato 4 do teste shader permanecem bloqueios técnicos
 abertos; as correções de diagnóstico e de launcher foram mantidas porque
 melhoram observabilidade e segurança, não porque omitem trabalho gráfico.
+
+### Checkpoint de versionamento e builds finais
+
+O erro de nome duplicado do backup foi corrigido em
+`artifacts/stabilization-build-backup-20261128-1800/`. Os arquivos reais são
+`victory-release-before.exe` (Release preservado de
+`compatibility-20261128`, SHA-256 `7B3F7C73CC4684CB7786616C7AD2EC37515B20E6782DEFAEAAC3ACABC0795C7E`)
+e `victory-diag-before.exe` (DIAG, SHA-256
+`A676F549586AAA8A1FCE4974924DC5D8401AB9B7B441A156FCCCF0C347480EE4`). O
+Release que foi sobrescrito pelo backup antigo não existe mais naquela pasta e
+não foi declarado como recuperado.
+
+O runner shader foi versionado em `d73a197` e passou os 1.024 casos; o ABI
+DLSS/Streamline em `f31ad08`; o launcher em `fceac6b`; a compatibilidade D3D12
+em `920171e`; os backups em `4ee115f`; e os relatórios em `1ca0fc1`. O hash
+esperado do DIAG foi atualizado no launcher após a compilação do novo HEAD.
+
+Builds finais do commit `1ca0fc1f75af72e92589b45d46ad4c2f98d79e5b`:
+
+| Perfil | Caminho | Tamanho | SHA-256 |
+|---|---|---:|---|
+| Release | `C:\Users\rilld\Downloads\Victory-NVIDIA-V28\target\release\victory.exe` | 11.520.512 | `4803386206ACA35F2850B88A31C1028D9995B64B58BD80041BB7EE8F5927D140` |
+| DIAG | `C:\Users\rilld\Downloads\Victory-NVIDIA-V28\target\diag\victory.exe` | 16.087.040 | `E59EDA404A9095A1EEAE47D339F6549D75D99207FFAA27B716353926B070A4ED` |
+
+### Validação final do runner e regressões
+
+O runner em lote foi exercitado com todos os casos previstos, sem truncamento
+por padrão: `victory-shader` terminou com **294 aprovados, 0 falhas e 5
+ignorados** em 277,10 s. Os casos WARP incompatíveis com wave32 foram
+reportados como não suportados, não como aprovados. O caso normalizado
+`(50, 10, false)` foi executado no hardware e em WARP; a equivalência do
+runner legado e do runner em lote foi verificada com os mesmos casos e saídas.
+
+No ensaio controlado de 64 casos, a mediana do runner legado foi 4,841 s e a
+do runner em lote 0,797 s. Isso é redução do custo do **harness de teste**, não
+ganho de FPS no jogo; não foi promovido como otimização de gameplay.
+
+O diagnóstico DLSS continua expirando dentro de
+`slDLSSGetOptimalSettings` para Performance 1280x720 -> 2560x1440, com Frame
+Generation desligado. O launcher retorna falha controlada nesse timeout e
+`-SelfTest`/`-SelfTestStreams` passaram. Não houve execução do jogo, download,
+alteração de DLL, driver, Windows, DRM, save ou cache original.

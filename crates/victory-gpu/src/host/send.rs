@@ -180,6 +180,93 @@ struct Copy {
     pairs: (u64, u32),
 }
 
+// Classify each dirty range once. Offsets and ordering remain identical to
+// the two-pass layout: long copies first, then aligned offset/value pairs.
+fn plan_copy(ranges: &[(usize, usize)], at: &mut u64) -> Copy {
+    let mut runs = Vec::new();
+    let mut words = 0usize;
+    for &(a, b) in ranges {
+        let len = b - a;
+        if short(a, len) {
+            words += len / 4;
+        } else {
+            runs.push((a, *at, len));
+            *at += (len as u64).next_multiple_of(16);
+        }
+    }
+    let copy = Copy { runs, pairs: (*at, words as u32) };
+    *at += (words as u64 * 8).next_multiple_of(16);
+    copy
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn legacy(ranges: &[(usize, usize)], at: &mut u64) -> Copy {
+        let mut runs = Vec::new();
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| !short(a, b - a)) {
+            runs.push((a, *at, b - a));
+            *at += ((b - a) as u64).next_multiple_of(16);
+        }
+        let words: usize = ranges.iter().filter(|&&(a, b)| short(a, b - a)).map(|r| (r.1 - r.0) / 4).sum();
+        let copy = Copy { runs, pairs: (*at, words as u32) };
+        *at += (words as u64 * 8).next_multiple_of(16);
+        copy
+    }
+
+    fn workload(count: usize, kind: usize) -> Vec<(usize, usize)> {
+        (0..count).map(|i| {
+            let (offset, len) = match kind {
+                0 => (i * 4096, 4),
+                1 => (i * 4096, 1024),
+                _ => (i * 4096 + i % 4, [0, 1, 3, 4, 252, 256, 257, 1024][i % 8]),
+            };
+            (offset, offset + len)
+        }).collect()
+    }
+
+    #[test]
+    fn upload_layout_matches_legacy_for_alignment_boundaries_and_multiple_copies() {
+        for count in [0, 1, 17, 4096, 80000] {
+            let (mut a, mut b) = (16, 16);
+            for kind in 0..3 {
+                let ranges = workload(count, kind);
+                let old = legacy(&ranges, &mut a);
+                let new = plan_copy(&ranges, &mut b);
+                assert_eq!(old.runs, new.runs);
+                assert_eq!(old.pairs, new.pairs);
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B benchmark; run explicitly in release"]
+    fn upload_layout_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for kind in 0..3 {
+            let ranges = workload(80000, kind);
+            let mut times = [Vec::new(), Vec::new()];
+            for sample in 0..120 {
+                for turn in 0..2 {
+                    let variant = (sample + turn) % 2;
+                    let began = Instant::now();
+                    let mut at = 0;
+                    let copy = if variant == 0 { legacy(black_box(&ranges), &mut at) } else { plan_copy(black_box(&ranges), &mut at) };
+                    black_box((&copy.runs, copy.pairs, at));
+                    let elapsed = began.elapsed().as_nanos();
+                    if sample >= 20 { times[variant].push(elapsed); }
+                }
+            }
+            for (variant, samples) in times.iter_mut().enumerate() {
+                samples.sort_unstable();
+                eprintln!("upload_layout kind={kind} variant={variant} n={} median_ns={} p95_ns={} p99_ns={}", samples.len(), samples[49], samples[94], samples[98]);
+            }
+        }
+    }
+}
+
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memory: Memory,
@@ -199,14 +286,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        copies.push(plan_copy(ranges, &mut at));
     }
     if at == 0 {
         return None;

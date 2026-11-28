@@ -5428,6 +5428,33 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    match step {
+        16 => changed_records_fixed::<16>(last, records, first, out),
+        32 => changed_records_fixed::<32>(last, records, first, out),
+        _ => changed_records_variable(last, records, step, first, out),
+    }
+}
+
+// Fixed record lengths let the compiler compare records without a variable
+// length memcmp for every slot of a dirty block. Keep the block-level skip.
+fn changed_records_fixed<const STEP: usize>(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    const AT_A_TIME: usize = 16;
+    for (b, (old, new)) in last.chunks_mut(AT_A_TIME * STEP).zip(records.chunks(AT_A_TIME * STEP)).enumerate() {
+        if old == new {
+            continue;
+        }
+        for (n, (old, new)) in old.chunks_exact_mut(STEP).zip(new.chunks_exact(STEP)).enumerate() {
+            let new: &[u8; STEP] = new.try_into().unwrap();
+            let old: &mut [u8; STEP] = old.try_into().unwrap();
+            if old != new {
+                old.copy_from_slice(new);
+                out.push(first + (b * AT_A_TIME + n) as u32);
+            }
+        }
+    }
+}
+
+fn changed_records_variable(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5445,7 +5472,101 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_variable};
+
+    #[test]
+    fn fixed_records_match_variable_records_with_tails_and_unaligned_inputs() {
+        for step in [1, 7, 16, 32, 48] {
+            for count in [0, 1, 15, 16, 17, 63, 128, 2048] {
+                for tail in [0, step - 1] {
+                    for offset in [0, 1, 7] {
+                        for every in [1, 2, 9, 17, usize::MAX] {
+                            let len = count * step + tail;
+                            let mut original = vec![0xa5; offset + len];
+                            let mut source = original.clone();
+                            for i in 0..count {
+                                if every != usize::MAX && i % every == 0 {
+                                    source[offset + i * step + i % step] ^= 0x5a;
+                                }
+                            }
+                            if tail != 0 {
+                                source[offset + len - 1] ^= 1;
+                            }
+                            let mut expected = original.clone();
+                            let (mut a, mut b) = (vec![42], vec![42]);
+                            changed_records_variable(&mut expected[offset..], &source[offset..], step, 1000, &mut a);
+                            changed_records(&mut original[offset..], &source[offset..], step, 1000, &mut b);
+                            assert_eq!(original, expected, "step={step} count={count} tail={tail} offset={offset} every={every}");
+                            assert_eq!(a, b);
+                            b.clear();
+                            changed_records(&mut original[offset..], &source[offset..], step, 1000, &mut b);
+                            assert!(b.is_empty(), "unchanged full records; partial tails stay untouched");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// CPU only: no host, adapter, heap or command queue is constructed.
+    /// Run in release with this exact filter and --ignored --nocapture.
+    #[test]
+    #[ignore = "CPU A/B benchmark, 128 paired samples per case"]
+    fn bench_changed_records_cpu_ab() {
+        use std::{hint::black_box, time::Instant};
+        type Compare = fn(&mut [u8], &[u8], usize, u32, &mut Vec<u32>);
+        const SAMPLES: usize = 128;
+        const ROUNDS: usize = 128;
+        for step in [16, 32] {
+            for count in [128, 2048] {
+                for (case, every) in [("unchanged", usize::MAX), ("sparse", 128), ("mixed", 9), ("dense", 1)] {
+                    let base = vec![0xa5; step * count + 1];
+                    let mut other = base.clone();
+                    for i in 0..count {
+                        if every != usize::MAX && i % every == 0 {
+                            other[1 + i * step + i % step] ^= 0x5a;
+                        }
+                    }
+                    let mut last = base.clone();
+                    let mut out = Vec::with_capacity(count);
+                    let mut measure = |f: Compare| {
+                        last.copy_from_slice(&base);
+                        let began = Instant::now();
+                        for round in 0..ROUNDS {
+                            out.clear();
+                            let source = if round % 2 == 0 { &other } else { &base };
+                            black_box(f)(black_box(&mut last[1..]), black_box(&source[1..]), black_box(step), 1000, &mut out);
+                            black_box(&out);
+                        }
+                        let ns = began.elapsed().as_nanos() as f64 / ROUNDS as f64;
+                        assert_eq!(last, base);
+                        ns
+                    };
+                    for _ in 0..8 {
+                        measure(changed_records_variable);
+                        measure(changed_records);
+                    }
+                    let (mut a, mut b, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
+                    for sample in 0..SAMPLES {
+                        let (old, new) = if sample % 2 == 0 {
+                            (measure(changed_records_variable), measure(changed_records))
+                        } else {
+                            let new = measure(changed_records);
+                            (measure(changed_records_variable), new)
+                        };
+                        a.push(old);
+                        b.push(new);
+                        ratios.push(old / new);
+                        println!("CPU_AB_SAMPLE step={step} records={count} case={case} sample={sample} baseline_ns={old:.3} candidate_ns={new:.3}");
+                    }
+                    a.sort_by(f64::total_cmp);
+                    b.sort_by(f64::total_cmp);
+                    ratios.sort_by(f64::total_cmp);
+                    println!("CPU_AB_SUMMARY step={step} records={count} case={case} samples={SAMPLES} rounds={ROUNDS} baseline_p50_ns={:.3} candidate_p50_ns={:.3} baseline_p95_ns={:.3} candidate_p95_ns={:.3} paired_speedup_p50={:.3}", a[SAMPLES / 2], b[SAMPLES / 2], a[SAMPLES * 95 / 100], b[SAMPLES * 95 / 100], ratios[SAMPLES / 2]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {

@@ -220,3 +220,24 @@ Os binários anteriores estão preservados em
 `artifacts/stabilization-build-backup-20261128-1800/`. O working tree possui
 alterações locais, portanto os hashes são de uma compilação não commitada e
 não de um novo commit.
+
+### Checkpoint final de estabilização — 2026-11-28
+
+O backup corrigido contém `victory-release-before.exe` (SHA-256
+`7B3F7C73CC4684CB7786616C7AD2EC37515B20E6782DEFAEAAC3ACABC0795C7E`) e
+`victory-diag-before.exe` (SHA-256
+`A676F549586AAA8A1FCE4974924DC5D8401AB9B7B441A156FCCCF0C347480EE4`). O
+Release que havia sido sobrescrito no nome antigo não está disponível e não foi
+declarado como recuperado.
+
+O runner shader em lote preservou os casos completos: a suíte terminou com
+294 aprovados, 0 falhas e 5 ignorados; os ignorados correspondem a limitações
+de wave32/WARP e foram registrados como não executados. O caso `(50, 10,
+false)` passou em hardware e WARP, e a comparação legado/lote usou as mesmas
+entradas e saídas. O ganho observado é somente do harness de validação (4,841 s
+para 0,797 s na mediana de 64 casos), sem evidência de ganho de gameplay.
+
+Commits desta etapa: `4ee115f`, `d73a197`, `f31ad08`, `fceac6b`, `920171e` e
+`1ca0fc1`. O timeout de `slDLSSGetOptimalSettings` permanece aberto; o
+launcher o classifica como falha/timeout, sem transformar ausência de retorno
+em sucesso.
