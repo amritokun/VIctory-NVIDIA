@@ -151,10 +151,16 @@ saved choices. [Frame generation and presentation timing](https://github.com/tru
 
 **Pop-in and flicker**
 
-The texture queue serves incomplete uploads and new textures before it
-rechecks already uploaded textures. Uploads also check at submission
+The texture pass interleaves incomplete uploads with new textures and
+checks for late writes. New textures can now reach the front of the pass
+even during a large retry backlog. The pass skips superseded work and keeps
+the same time and upload limits.
+
+The descriptor shown after an upload is tied to the view that upload used.
+If the game reuses the slot while the upload is in flight, the old upload
+cannot expose the replacement view. Uploads also check at submission
 whether the GPU has already supplied newer texture data.
-[Queue ordering](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/814)
+[Descriptor and queue work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/814)
 and [upload ordering](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/33).
 
 If objects disappear and the play log reports indirect records running

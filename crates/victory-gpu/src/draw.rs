@@ -2729,7 +2729,7 @@ impl State {
                     continue;
                 }
             }
-            let shown = host.texture_slot_made_from(index, handle);
+            let shown = host.texture_slot_made_from(index, key);
             let had_copy = crate::resource::made_copy(resource).is_some();
             let Some(texture) = crate::resource::host_resource(resource) else {
                 // The host refused it (its creation failed).
@@ -3240,7 +3240,7 @@ impl State {
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
-        use crate::descriptor::host::Told;
+        use crate::descriptor::host::{SlotRecord, Told};
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
@@ -3274,12 +3274,15 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            // What the queue knew of it when the slots due were taken, while
-            // its marks say it holds the write handed out still; else (or with
-            // `VICTORY_QUEUE_BATCH=0`) asked now.
-            let checked = match knew {
-                knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
-                _ => rest(0, || host.texture_slot_checked(index)),
+            // A rewritten or removed slot no longer belongs to this pass.
+            // Its new write has its own turn and recheck state.
+            let checked = match host.texture_slot_write(index) {
+                Some(current) if current != write => continue,
+                Some(_) if queue_batch() => knew,
+                _ => {
+                    let Some(checked) = rest(0, || host.texture_slot_checked(index, write)) else { continue };
+                    checked
+                }
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
@@ -3319,8 +3322,15 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            // Carry the same record through mapping, staging and publication.
+            let Some(handle) = heap.handle(index) else {
+                tells.tell(index, write, Told::Done(None));
+                continue;
+            };
+            let (record, held) = rest(1, || {
+                let record = SlotRecord::read(handle);
+                (record, record.view())
+            });
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3330,7 +3340,7 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
+                    rest(0, || host.texture_slot_gone(index, record));
                     tells.tell(index, write, Told::Later(frame, most));
                     continue;
                 }
@@ -3376,8 +3386,7 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                let has_its_texture = reupload_when_full() && rest(1, || host.texture_slot_made_from(index, record.key));
                 if !has_its_texture {
                     refused += 1;
                     outcome(slot_outcome::HELD);
@@ -3417,34 +3426,30 @@ impl State {
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && rest(1, || held.as_ref().is_some_and(|view| host.texture_slot_shows_other(index, record.key, view)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
                 && !baking
                 && !sync_bake
                 && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            let (view, bake_key) = timed(6, || {
+                && !rest(1, || host.texture_slot_made_from(index, record.key));
+            let view = timed(6, || {
                 if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
-                        Some((view, key)) => (Some(view), Some(key)),
-                        None => (None, None),
-                    }
+                    held.filter(|_| index < host.count() && host.slot_still_at(handle, record.key))
                 } else if shows_other || late {
-                    // The view read at the start of this slot's turn (read
-                    // again, the views' table was asked twice a slot).
-                    (held.clone(), None)
+                    held
                 } else {
-                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                    host.mirror_record(index, record)
                 }
             });
+            let bake_key = (sync_bake && view.is_some()).then_some(record.key);
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
-                if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if late || bake_key.is_some() {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
                     shown(0, || {
-                        let _ = host.mirror(index, handle, true);
+                        let _ = host.mirror_record(index, record);
                     });
                 }
             };
@@ -3490,22 +3495,20 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
-                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+                if let (Some(sync), Some(key)) = (sync.as_deref_mut(), bake_key) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
                     }
                     sync.publish.push((index, handle, key));
                 } else {
-                    if shows_other && let Some(handle) = heap.handle(index) {
+                    if shows_other {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            let _ = host.mirror_record(index, record);
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                        if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
-                        }
+                        shown(1, || host.texture_slot_show_after(list, index, record));
                     } else {
                         at_once(false);
                     }
@@ -3534,9 +3537,7 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
-                    }
+                    host.texture_slot_show_ahead(job, index, record);
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
                     }
@@ -3566,17 +3567,17 @@ impl State {
                 served = false;
                 break;
             }
-            if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+            if let (Some(sync), Some(key)) = (sync.as_deref_mut(), bake_key) {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+            if shows_other {
+                shown(2, || host.texture_slot_flip(list, index, record));
             }
-            if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+            if late {
+                shown(1, || host.texture_slot_show_after(list, index, record));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
