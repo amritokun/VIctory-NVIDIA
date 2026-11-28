@@ -343,14 +343,24 @@ pub fn run(
                 let size = image.info().size_of_image as usize;
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
+                if done.iter().all(|&result| result == Patched::Done) {
+                    println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({} reads patched; it asks for {} us at 60 Hz)",
+                        done.len(),
+                        title_interval_us(rate, false)
+                    );
+                } else {
+                    victory_hle::decline_coupled_interval();
+                    eprintln!("frame rate: ignoring VICTORY_FRAME_INTERVAL_MS={ms} because the title's rates could not all be patched");
+                }
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None if asked.as_deref().is_some_and(|spec| spec.trim() == "off") => {
+                println!("frame rate: our clock {ms} ms; the title's own rate left as it is");
+            }
+            None => {
+                victory_hle::decline_coupled_interval();
+                eprintln!("frame rate: ignoring VICTORY_FRAME_INTERVAL_MS={ms} because VICTORY_TITLE_FPS is invalid");
+            }
         }
     }
     if !execute {
