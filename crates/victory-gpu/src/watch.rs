@@ -1181,6 +1181,12 @@ fn settle(g: &mut Guards) {
     if TO_SETTLE.load(SeqCst) == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _t = {
+        struct T(std::time::Instant);
+        impl Drop for T { fn drop(&mut self) { GDIAG_SETTLE.fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); } }
+        T(std::time::Instant::now())
+    };
     let opened = {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         TO_SETTLE.store(0, SeqCst);
@@ -1444,6 +1450,14 @@ fn published(start: usize, end: usize) -> bool {
     light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
 }
 
+/// Entry-time dry-run (diagnostics): whether `[start, end)` is wholly published
+/// (lock-free bits only) — the read-only test a defer_refresh prefilter would
+/// use. Does not skip anything; the caller only counts it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn published_pages(start: usize, end: usize) -> bool {
+    start < end && published(start, end)
+}
+
 /// Since the last frame line: what asking about title memory was. Kernel
 /// askings and the KiB they walked; view ranges answered by their bits, by
 /// the guards whole clean, and block by block; blocks made read-only; blocks
@@ -1477,6 +1491,9 @@ pub(crate) static GDIAG_PROT: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// including its lock acquisitions and any `is_view` page-table walks.
 #[cfg(feature = "diagnostics")]
 pub(crate) static GDIAG_GUARD_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Nanoseconds in `settle()` (the OPENED replay under the GUARDS lock), all threads.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG_SETTLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 // [0]=acquires [1]=wouldblock(contended) [2]=max acquire ns [3]=sum acquire ns
 // [4]=hist <10us [5]=10us..100us [6]=100us..1ms [7]>=1ms
 
@@ -2040,6 +2057,30 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // GUARD_FASTPATH (Group B): a whole range the lock-free bits already call
+    // clean can return without taking GUARDS at all. Byte-identical result to
+    // the in-lock whole-clean early-out at 2063, only hoisted above the lock.
+    // Sound only with ALL FOUR bits, PUBLISHED read before BESIDE (a concurrent
+    // open sets BESIDE then clears PUBLISHED), and !OPENING/!TOLD to close the
+    // OPENING-before-BESIDE window. Dry-run counts always (diag); the early
+    // return needs VICTORY_GUARD_FASTPATH=1.
+    let whole_clean_bits = light()
+        && PUBLISHED.all(first, last)
+        && !BESIDE.any(first, last)
+        && !OPENING.any(first, last)
+        && !TOLD.any(first, last);
+    #[cfg(feature = "diagnostics")]
+    if start < end {
+        if whole_clean_bits {
+            crate::copystat::add(crate::copystat::C::GuardFastHit, 1);
+            crate::copystat::add(crate::copystat::C::GuardFastHitBytes, (end - start) as u64);
+        }
+        crate::copystat::add(crate::copystat::C::GuardCalls, 1);
+    }
+    if whole_clean_bits && guard_fastpath() {
+        install();
+        return Some(Vec::new());
+    }
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
@@ -2238,6 +2279,14 @@ fn view_guard() -> bool {
 fn guard_summary() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_SUMMARY").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`guard`] returns early (without taking GUARDS) for a whole range the
+/// lock-free bits call clean (`VICTORY_GUARD_FASTPATH=1`; off unless given — the
+/// dry-run counters `GuardFastHit`/`GuardCalls` measure the hit rate first).
+fn guard_fastpath() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_FASTPATH").is_some_and(|v| v == "1"))
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks

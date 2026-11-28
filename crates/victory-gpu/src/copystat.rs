@@ -137,8 +137,20 @@ pub(crate) enum C {
     RefreshSkippable,
     RefreshLookUs,
     RefreshCopyUs,
+    /// Entry-time (defer_refresh) dry-run: refresh call attempts, how many the
+    /// per-list HashSet dedup already dropped, and how many would be skippable
+    /// if prefiltered at ENTRY by `published(range)` (read-only test; does not
+    /// skip anything).
+    RefreshAttempts,
+    RefreshDedupHits,
+    RefreshEntrySkip,
+    /// GUARD_FASTPATH dry-run: guard() calls, of them whole-clean by the
+    /// lock-free bits (a fast-path hit), and the bytes those ranges cover.
+    GuardCalls,
+    GuardFastHit,
+    GuardFastHitBytes,
 }
-const COUNTERS: usize = 84;
+const COUNTERS: usize = 90;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1227,11 +1239,20 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::RefreshLookUs as usize]),
         ms(c[C::RefreshCopyUs as usize]),
     );
+    tracing::info!(
+        "refresh entry dry-run per frame: {:.0} attempts, {:.0} dedup-dropped, {:.0} would-skip-at-entry \
+         ({:.1}%) [published at enqueue; does not skip]",
+        c[C::RefreshAttempts as usize],
+        c[C::RefreshDedupHits as usize],
+        c[C::RefreshEntrySkip as usize],
+        100.0 * c[C::RefreshEntrySkip as usize] / c[C::RefreshAttempts as usize].max(1.0),
+    );
     {
         use std::sync::atomic::Ordering::Relaxed;
         let g: Vec<u64> = (0..8).map(|i| crate::watch::GDIAG[i].swap(0, Relaxed)).collect();
         let prot_ns = crate::watch::GDIAG_PROT.swap(0, Relaxed);
         let guard_ns = crate::watch::GDIAG_GUARD_TOTAL.swap(0, Relaxed);
+        let settle_ns = crate::watch::GDIAG_SETTLE.swap(0, Relaxed);
         let acq = g[0].max(1);
         tracing::info!(
             "GUARDS lock per frame: {:.0} acquires, {:.0} contended ({:.1}%), avg acquire {:.1} us, \
@@ -1249,7 +1270,16 @@ pub(crate) fn log(frames: f64) {
             prot_ns as f64 / 1e6 / frames,
             guard_ns as f64 / 1e6 / frames,
         );
+        tracing::info!("GUARDS settle per frame: {:.2} ms (OPENED replay under the lock, all threads)", settle_ns as f64 / 1e6 / frames);
     }
+    tracing::info!(
+        "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
+         {:.1} MB; [VICTORY_GUARD_FASTPATH=1 to actually return early]",
+        c[C::GuardCalls as usize],
+        c[C::GuardFastHit as usize],
+        100.0 * c[C::GuardFastHit as usize] / c[C::GuardCalls as usize].max(1.0),
+        mb(c[C::GuardFastHitBytes as usize]),
+    );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

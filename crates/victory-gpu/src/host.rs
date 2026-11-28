@@ -7613,10 +7613,28 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{add, C};
+            add(C::RefreshAttempts, 1);
+        }
         if deferred.refreshed.insert(key) {
+            #[cfg(feature = "diagnostics")]
+            {
+                // Entry-time dry-run: would a read-only `published(range)` test
+                // have let us skip this enqueue entirely? (Does not skip; only
+                // counts. Compares to the flush-time nothing_new ceiling.)
+                use crate::copystat::{add, C};
+                if shadow.asked_ahead() && crate::watch::published_pages(address, address + len) {
+                    add(C::RefreshEntrySkip, 1);
+                }
+            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RefreshDedupHits, 1);
         }
     }
 
