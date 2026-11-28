@@ -71,6 +71,12 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# The layer's cost is CPU, spread over ten crates: the submitting thread calls into
+# victory-gpu, which calls into victory-shader and victory-formats on the same frame.
+# With the default 16 codegen units and no LTO those calls cannot be inlined across
+# crate boundaries. One unit and fat LTO cost build time, not run time.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
