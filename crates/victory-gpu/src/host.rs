@@ -10978,6 +10978,12 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let builder_left_out = crate::draw::take_builder_left_out() as f64 / frames;
+        let (zero_work_saved, topo_saved, ia_saved, root_saved) = crate::draw::take_calls_saved();
+        let zero_work_saved = zero_work_saved as f64 / frames;
+        let topo_saved = topo_saved as f64 / frames;
+        let ia_saved = ia_saved as f64 / frames;
+        let root_saved = root_saved as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11353,7 +11359,8 @@ impl Meter {
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                 dropped {dropped:.0} without a host pipeline ({making} being made), \
+                 {builder_left_out:.0} RT builder left out, and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -11392,6 +11399,11 @@ impl Meter {
                     lds_reads = victory_shader::emit::defrag_lds_sites().0,
                     lds_writes = victory_shader::emit::defrag_lds_sites().1,
                     "CS_DefragHeap_ComputeRelocations since start"
+                );
+            }
+            if zero_work_saved > 0.0 || topo_saved > 0.0 || ia_saved > 0.0 || root_saved > 0.0 {
+                tracing::info!(
+                    "calls elided per frame: {zero_work_saved:.1} zero-work draws/dispatches, {topo_saved:.1} IASetPrimitiveTopology, {ia_saved:.1} IASetVertex/IndexBuffers, {root_saved:.1} SetRootArg"
                 );
             }
             #[cfg(feature = "diagnostics")]
