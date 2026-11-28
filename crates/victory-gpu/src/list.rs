@@ -2571,19 +2571,19 @@ fn classify_barrier_groups(count: u32, groups: *const u8, enabled: bool) -> Barr
                     else {
                         continue;
                     };
+                    plan.sync = true;
                     if b.resource.is_null() {
-                        plan.sync = true;
                         push_global(&mut plan.globals, (sb, sa, ab, aa));
                     } else if ab == ACCESS_COMMON || (ab & ACCESS_UAV) != 0 {
-                        plan.sync = true;
                         let item = (b.resource as usize, sb, sa, ab, aa);
                         if !plan.textures.contains(&item) {
                             plan.textures.push(item);
                         }
-                    } else {
-                        // Host textures track non-UAV writes (RT/DSV/CopyDest) via `ensure_state`,
-                        // except sync-only edges that still require ordering.
-                        plan.sync = true;
+                    } else if ab == aa && b.layout_before == b.layout_after && b.flags == 0 {
+                        // A host state transition cannot order writes that
+                        // stay in the same state. Preserve their cache and
+                        // execution scopes without changing texture layout.
+                        push_global(&mut plan.globals, (sb, sa, ab, aa));
                     }
                 }
             }
@@ -2983,6 +2983,47 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_layout_texture_writes_keep_their_copy_dependency() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        };
+        let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+        let dest = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+        let layout = D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32;
+        let same = TextureBarrier {
+            sync_before: copy,
+            sync_after: copy,
+            access_before: dest,
+            access_after: dest,
+            layout_before: layout,
+            layout_after: layout,
+            resource: 0x1000usize as This,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let classify = |items: &[TextureBarrier]| {
+            let group = BarrierGroup { kind: 1, count: items.len() as u32, barriers: items.as_ptr().cast() };
+            classify_barrier_groups(1, std::ptr::from_ref(&group).cast(), true)
+        };
+        let plan = classify(&[same, same]);
+        assert!(plan.sync && !plan.legacy && plan.textures.is_empty());
+        assert_eq!(plan.globals, [(copy, copy, dest, dest)]);
+
+        let transition = TextureBarrier {
+            sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+            layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+            ..same
+        };
+        let discard = TextureBarrier { flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32, ..same };
+        assert!(classify(&[transition, discard]).globals.is_empty());
     }
 
     #[test]
