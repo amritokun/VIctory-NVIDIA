@@ -102,6 +102,22 @@
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
 
+**Ultrawide on Series X**
+
+In F1, select **SERIES X PICTURE**, pick your resolution and use **SAVE AND
+RESTART NOW**. The 21:9 presets are 2560×1080, 3440×1440, 3840×1600 and
+5120×2160. The 32:9 presets are 3840×1080, 5120×1440 and 7680×2160.
+These modes give the scene and HUD an ultrawide layout. The HUD keeps
+the same horizontal and vertical scale, with the edges of its canvas
+at the edges of the picture. Borderless fullscreen keeps that aspect
+on displays with different proportions.
+
+The presets use the supported retail Xbox Series build v1.0.2.1.
+The command-line launcher also accepts a preset as `--res 3440x1440`,
+or `-Res 3440x1440` with the PowerShell launcher. Saved F1 settings take
+precedence. The UI settings patch builds on [Remorc-e's native UI scaling
+work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/541).
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the

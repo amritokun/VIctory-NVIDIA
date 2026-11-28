@@ -139,7 +139,9 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+fn resolutions() -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(victory_hle::console::SERIES_X_PICTURES.iter().map(|&(key, _)| key))
+}
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
@@ -156,8 +158,8 @@ pub(crate) struct Play {
     #[arg(long)]
     series_s: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    /// upscaled by the title; 4k: stock output. A wide preset also widens the HUD.
+    #[arg(long, default_value = "1440", value_parser = resolutions())]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
@@ -290,7 +292,9 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+    let res = saved("VICTORY_MENU_RES")
+        .filter(|r| victory_hle::console::SERIES_X_PICTURES.iter().any(|(key, _)| key == r))
+        .unwrap_or(&o.res);
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
@@ -325,6 +329,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
+            wide if victory_hle::console::ultrawide_size(wide).is_some() => set("VICTORY_DISPLAY_WIDE", wide),
             _ => {}
         }
     }
@@ -1039,6 +1044,30 @@ mod tests {
             restart_args(&plain, exe),
             r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
+    }
+
+    #[test]
+    fn a_wide_resolution_is_saved_and_restored() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+
+        let o = Line::parse_from(["victory", "--res", "3440x1440"]).play;
+        let (direct, series_s) = settings(&o, &[], None);
+        assert!(!series_s);
+        assert_eq!(direct["VICTORY_DISPLAY_WIDE"], "3440x1440");
+        let menu = parse_menu("VICTORY_MENU_RES=5120x1440\r\n");
+        let (saved, _) = settings(&o, &menu, None);
+        assert_eq!(saved["VICTORY_DISPLAY_WIDE"], "5120x1440");
+        assert!(!saved.contains_key("VICTORY_NATIVE_1440P"));
+
+        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_RES=5120x1440\r\n");
+        let (saved, series_s) = settings(&o, &menu, None);
+        assert!(series_s);
+        assert!(!saved.contains_key("VICTORY_DISPLAY_WIDE"));
     }
 
     #[test]

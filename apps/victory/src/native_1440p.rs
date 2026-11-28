@@ -1,4 +1,4 @@
-//! A 2560x1440 SDR display for the supported Series X retail image (the game,
+//! Native 1440p and ultrawide SDR output for the supported Series X retail image (the game,
 //! 1.0.2.1): the title presents at 3840x2160 on Series X, its scene drawn at
 //! 2560x1440 and scaled up by its own temporal pass. With 1440p asked for
 //! (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a 1920x1080
@@ -6,6 +6,10 @@
 //! reservation, the temporal scene scale and the Settings viewport load are
 //! patched before it is mapped: the title then makes a 1440p output, and no
 //! 4K pass runs.
+//!
+//! Ultrawide profiles instead set separate output and interface dimensions
+//! in the title's video settings. This lets the game place HUD elements at
+//! the wider bounds at the same scale in both directions.
 //!
 //! Ported from DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
@@ -28,9 +32,107 @@ pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
-const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+const UI_POOL_SIZE: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
+
+fn surface_bytes([width, height]: [u32; 2]) -> Result<u64> {
+    let texture = Texture::new(&TextureDesc {
+        dimension: Dimension::Tex2d,
+        width,
+        height,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_D_X,
+    })
+    .map_err(|error| anyhow::anyhow!("display surface {width}x{height}: {error:?}"))?;
+    Ok(texture.size.next_multiple_of(64 * 1024))
+}
+
+/// The title lays out its interface in 2160-line coordinates. Give that canvas
+/// the output's aspect so horizontal and vertical UI pixels scale equally.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ultrawide {
+    pub output: [u32; 2],
+    pub layout: [u32; 2],
+}
+
+impl Ultrawide {
+    pub fn from_setting(value: &str) -> Result<Self> {
+        const UI_HEIGHT: u32 = 2160;
+        let [width, height] = victory_hle::console::ultrawide_size(value)
+            .with_context(|| format!("unknown Series X ultrawide resolution {value}"))?;
+        Ok(Self { output: [width, height], layout: [width * UI_HEIGHT / height, UI_HEIGHT] })
+    }
+
+    /// Two tiled RGBA8 legacy surfaces and two output targets. The title's
+    /// allocator checks that the unused space is less than 2 MiB.
+    fn ui_pool(self) -> Result<u32> {
+        let pair = surface_bytes(self.layout)? + surface_bytes(self.output)?;
+        Ok(u32::try_from((2 * pair).next_multiple_of(2 << 20))?)
+    }
+
+    /// Adapted from Remorc-e's settings-copy fix (upstream PR 541). The SDR
+    /// mode and reported TV match the logical canvas. The video settings
+    /// carry the actual scanout size independently, as on a Series S.
+    pub fn prepare(self, image: &mut PreparedImage) -> Result<()> {
+        ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "ultrawide needs the supported retail 1.0.2.1 image");
+        ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+        ensure!(*field::<5>(image, UI_POOL_SIZE)? == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool");
+        ensure!(*field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected temporal scene scale");
+        ensure!(same(&field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?[..], STOCK_SETTINGS_COPY), "unexpected video settings copy");
+        ensure!(field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?.iter().all(|&b| b == 0xcc), "video settings padding in use");
+
+        let pool = self.ui_pool()?;
+        let (body, site) = self.settings_code();
+        let mode = field::<16>(image, SDR_MODE)?;
+        mode[..4].copy_from_slice(&self.layout[0].to_le_bytes());
+        mode[4..8].copy_from_slice(&self.layout[1].to_le_bytes());
+        field::<5>(image, UI_POOL_SIZE)?[1..].copy_from_slice(&pool.to_le_bytes());
+        *field::<4>(image, TEMPORAL_SCALE)? = 1.0f32.to_le_bytes();
+        field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..body.len()].copy_from_slice(&body);
+        *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = site;
+        Ok(())
+    }
+
+    /// Replace the last video settings store with the equivalent store and
+    /// the five UI/output fields. Restore RSI before returning, preserving
+    /// every original register, the flags and the stack.
+    fn settings_code(self) -> ([u8; SETTINGS_BODY_LEN], [u8; SETTINGS_COPY_LEN]) {
+        let mut body = [0_u8; SETTINGS_BODY_LEN];
+        body[..14].copy_from_slice(&[
+            0x48, 0x8d, 0xb6, 0x38, 0x06, 0, 0, // lea rsi, [rsi+0x638]
+            0xc5, 0xfe, 0x7f, 0x06,              // vmovdqu [rsi], ymm0 (original store)
+            0xc6, 0x06, 1,                       // legacy UI flag
+        ]);
+        let fields = [(4, self.layout[0]), (8, self.layout[1]), (28, self.output[0]), (32, self.output[1])];
+        for (store, (offset, value)) in body[14..42].as_chunks_mut::<7>().0.iter_mut().zip(fields) {
+            store[..3].copy_from_slice(&[0xc7, 0x46, offset]); // mov dword [rsi+offset], value
+            store[3..].copy_from_slice(&value.to_le_bytes());
+        }
+        body[42..53].copy_from_slice(&[
+            0x48, 0x8d, 0xb6, 0xc8, 0xf9, 0xff, 0xff, // lea rsi, [rsi-0x638]
+            0xc5, 0xf8, 0x77,                         // vzeroupper (original epilogue)
+            0xe9,                                     // jmp to next original instruction
+        ]);
+        let mut site = [0x90; SETTINGS_COPY_LEN];
+        site[0] = 0xe9;
+        site[1..5].copy_from_slice(&(SETTINGS_CAVE as i32 - (SETTINGS_COPY as i32 + 5)).to_le_bytes());
+        let resume = (SETTINGS_COPY as i32 + site.len() as i32) - (SETTINGS_CAVE as i32 + body.len() as i32);
+        body[53..].copy_from_slice(&resume.to_le_bytes());
+        (body, site)
+    }
+}
+
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+const SETTINGS_BODY_LEN: usize = 57;
+const _: () = assert!(SETTINGS_BODY_LEN <= SETTINGS_CAVE_LEN);
 
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
@@ -47,20 +149,8 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
     // rounded to 2 MiB, matching the title's allocation check.
-    let texture = Texture::new(&TextureDesc {
-        dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
-        depth_or_array: 1,
-        mips: 1,
-        format: 28,
-        samples: 1,
-        swizzle: Swizzle::SW_64KB_D_X,
-    })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
-    let pool_size =
-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
-    let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
+    let pool_size = u32::try_from((surface_bytes([WIDTH, HEIGHT])? * 2).next_multiple_of(2 << 20))?;
+    let reservation = field::<5>(image, UI_POOL_SIZE)?;
     ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
     reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
 
@@ -158,6 +248,39 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultrawide_canvas_keeps_square_pixels() {
+        for &(preset, _) in victory_hle::console::SERIES_X_PICTURES {
+            let Some([width, height]) = victory_hle::console::ultrawide_size(preset) else {
+                continue;
+            };
+            let mode = Ultrawide::from_setting(preset).unwrap();
+            assert_eq!(mode.output, [width, height]);
+            assert_eq!(mode.layout[0] * height, width * mode.layout[1]);
+            assert!(mode.layout[0] <= 7680);
+            let used = 2 * (surface_bytes(mode.layout).unwrap() + surface_bytes(mode.output).unwrap());
+            let reserved = u64::from(mode.ui_pool().unwrap());
+            assert!((used..used + (2 << 20)).contains(&reserved));
+        }
+        assert!(Ultrawide::from_setting("1440").is_err());
+    }
+
+    #[test]
+    fn ultrawide_settings_store_uses_both_sizes() {
+        let mode = Ultrawide::from_setting("3440x1440").unwrap();
+        let (body, site) = mode.settings_code();
+        assert_eq!(&body[11..14], &[0xc6, 0x06, 1]);
+        let fields = [(4, 5160_u32), (8, 2160), (28, 3440), (32, 1440)];
+        for (instruction, (offset, value)) in body[14..42].as_chunks::<7>().0.iter().zip(fields) {
+            assert_eq!(&instruction[..3], &[0xc7, 0x46, offset]);
+            assert_eq!(instruction[3..], value.to_le_bytes());
+        }
+        let to = i32::from_le_bytes(site[1..5].try_into().unwrap());
+        assert_eq!((SETTINGS_COPY + 5).wrapping_add_signed(to), SETTINGS_CAVE);
+        let back = i32::from_le_bytes(body[53..].try_into().unwrap());
+        assert_eq!((SETTINGS_CAVE + body.len() as u32).wrapping_add_signed(back), SETTINGS_COPY + site.len() as u32);
+    }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p

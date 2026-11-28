@@ -111,16 +111,47 @@ fn fullscreen(hwnd: HWND) {
     }
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
-        let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
-            .ok().as_deref().and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        let limit = std::env::var("VICTORY_FULLSCREEN_RES").ok().as_deref().and_then(parse_window_limit);
+        let (left, top, width, height) = match (limit, ultrawide_output()) {
+            (Some((w, h)), _) => (0, 0, w, h),
+            (None, Some(output)) => fullscreen_on_monitor(hwnd, output),
+            (None, None) => (0, 0, wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)),
+        };
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
         wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), left, top, width, height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
     }
+}
+
+fn ultrawide_output() -> Option<[u32; 2]> {
+    static OUTPUT: std::sync::OnceLock<Option<[u32; 2]>> = std::sync::OnceLock::new();
+    *OUTPUT.get_or_init(|| victory_gpu::console::ultrawide_size(&std::env::var("VICTORY_DISPLAY_WIDE").ok()?))
+}
+
+fn fullscreen_on_monitor(hwnd: HWND, output: [u32; 2]) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: the caller owns the window and the monitor information is written to this buffer.
+    let area = unsafe {
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+            info.rcMonitor
+        } else {
+            RECT { right: wm::GetSystemMetrics(wm::SM_CXSCREEN), bottom: wm::GetSystemMetrics(wm::SM_CYSCREEN), ..Default::default() }
+        }
+    };
+    fit_fullscreen(&area, output)
+}
+
+fn fit_fullscreen(area: &RECT, [width, height]: [u32; 2]) -> (i32, i32, i32, i32) {
+    let aw = i64::from((area.right - area.left).max(1));
+    let ah = i64::from((area.bottom - area.top).max(1));
+    let (w, h) = (i64::from(width), i64::from(height));
+    let (w, h) = if aw * h > ah * w { (ah * w / h, ah) } else { (aw, aw * h / w) };
+    let (w, h) = (w.max(1) as i32, h.max(1) as i32);
+    (area.left + (aw as i32 - w) / 2, area.top + (ah as i32 - h) / 2, w, h)
 }
 
 fn english_input() {
@@ -266,6 +297,14 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if ultrawide_output().is_some() {
+        use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        static DPI: std::sync::Once = std::sync::Once::new();
+        DPI.call_once(|| {
+            // SAFETY: a process setting requested before creating the title's first window.
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        });
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -597,6 +636,15 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn ultrawide_fullscreen_uses_the_selected_aspect() {
+        let area = RECT { left: -5120, top: 0, right: 0, bottom: 1440 };
+        assert_eq!(fit_fullscreen(&area, [5120, 1440]), (-5120, 0, 5120, 1440));
+        assert_eq!(fit_fullscreen(&area, [3440, 1440]), (-4280, 0, 3440, 1440));
+        let area = RECT { left: 0, top: 0, right: 3440, bottom: 1440 };
+        assert_eq!(fit_fullscreen(&area, [1720, 720]), (0, 0, 3440, 1440));
     }
 
     #[test]
