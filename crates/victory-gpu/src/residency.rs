@@ -194,10 +194,22 @@ pub(crate) fn critical_commit() -> bool {
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+/// `vram_full`: the card's texture room line has been reached
+/// ([`crate::resource::room_lately`]). The console has no page file and
+/// treats its budget as a hard limit; a discrete card that has reached its
+/// budget moves memory into the PC's and stalls. Speculative uploads there
+/// are work thrown away, so stop making them until room comes back.
+pub(crate) fn prefetch_limit(
+    bytes: u64,
+    pressure: bool,
+    critical: bool,
+    limited: bool,
+    staging: u64,
+    vram_full: bool,
+) -> u64 {
     if critical {
         bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
+    } else if pressure || vram_full || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
         bytes
@@ -235,14 +247,17 @@ mod tests {
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, false), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1, false), 512 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB, false), 512 << 20);
+        assert_eq!(prefetch_limit(0, true, true, false, 0, false), 0);
+        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0, false), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, false), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, false), 16 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0, false), 192 << 20);
+        // A full card stops speculative uploads even with plenty of RAM.
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 0, true), 64 << 20);
+        assert_eq!(prefetch_limit(8 << 20, false, false, false, 0, true), 8 << 20);
     }
 
     #[test]

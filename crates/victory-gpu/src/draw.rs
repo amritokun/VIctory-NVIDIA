@@ -3586,6 +3586,7 @@ impl State {
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
+                !crate::resource::room_lately(),
             )
         };
 

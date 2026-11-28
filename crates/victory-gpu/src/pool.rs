@@ -84,7 +84,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(budget),
         _ => SPARE,
     }
 }
@@ -97,6 +97,25 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
+/// Empty blocks kept while the card has room. `SPARE_KEPT` (4 GiB) is right
+/// for a large card; on a small one it is memory held for nothing while
+/// textures wait. Keep no more than a fifth of the card's budget in empty
+/// blocks, never fewer than `SPARE`, and never more than `SPARE_KEPT`:
+/// 25 blocks (1.6 GiB) on an 8 GiB card instead of 64 (4 GiB). Releasing an
+/// empty block does not change the room test: [`texture_room`] loses the same
+/// bytes the system's `used` does. `VICTORY_POOL_SPARES` (0 to 64) overrides.
+fn spare_kept(budget: u64) -> usize {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(n) = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_POOL_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.min(SPARE_KEPT))
+    }) {
+        return n;
+    }
+    ((budget / 5 / BLOCK) as usize).clamp(SPARE, SPARE_KEPT)
+}
 
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
@@ -1447,10 +1466,14 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([24 * GIB, 21 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+        // A small card does not hold four GiB of empty blocks.
+        assert_eq!(spare_kept(8 * GIB), 25);
+        assert_eq!(spares(Some([8 * GIB, 4 * GIB, 0, 0]), true), 25);
     }
 
     #[test]
