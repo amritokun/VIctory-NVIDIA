@@ -315,7 +315,10 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::host::with_slot_retire_batch(|| recording.run());
+                }));
+                if translated.is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -563,8 +566,72 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+fn encode_barrier_plan(plan: &super::BarrierPlan) -> Vec<u64> {
+    let mut words = Vec::with_capacity(2 + plan.globals.len() * 2 + plan.textures.len() * 3);
+    words.push(plan.globals.len() as u64);
+    words.push(plan.textures.len() as u64);
+    for &(sb, sa, ab, aa) in &plan.globals {
+        words.push(u64::from(sb) | (u64::from(sa) << 32));
+        words.push(u64::from(ab) | (u64::from(aa) << 32));
+    }
+    for &(res, sb, sa, ab, aa) in &plan.textures {
+        words.push(res as u64);
+        words.push(u64::from(sb) | (u64::from(sa) << 32));
+        words.push(u64::from(ab) | (u64::from(aa) << 32));
+    }
+    words
+}
+
+fn decode_barrier_plan(w: &[u64]) -> (Vec<(u32, u32, u32, u32)>, Vec<(usize, u32, u32, u32, u32)>) {
+    if w.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let ng = w[0] as usize;
+    let nt = w[1] as usize;
+    let mut globals = Vec::with_capacity(ng.min(w.len() / 2));
+    let mut at = 2;
+    for _ in 0..ng {
+        if at + 1 >= w.len() {
+            break;
+        }
+        globals.push((
+            w[at] as u32,
+            (w[at] >> 32) as u32,
+            w[at + 1] as u32,
+            (w[at + 1] >> 32) as u32,
+        ));
+        at += 2;
+    }
+    let mut textures = Vec::with_capacity(nt.min(w.len() / 3));
+    for _ in 0..nt {
+        if at + 2 >= w.len() {
+            break;
+        }
+        textures.push((
+            w[at] as usize,
+            w[at + 1] as u32,
+            (w[at + 1] >> 32) as u32,
+            w[at + 2] as u32,
+            (w[at + 2] >> 32) as u32,
+        ));
+        at += 3;
+    }
+    (globals, textures)
+}
+
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    if !super::barrier_groups_enabled() {
+        front(this).put(BARRIER_GROUPS, &[1, 0, 1 | (1u64 << 32), 0]);
+        return;
+    }
+    let plan = super::classify_barrier_groups(count, groups);
+    if !plan.sync {
+        return;
+    }
+    front(this).put(BARRIER_GROUPS, &encode_barrier_plan(&plan));
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -744,7 +811,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let (globals, textures) = decode_barrier_plan(w);
+                super::emit_barrier_plan(list, &globals, &textures);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -973,5 +1043,26 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn barrier_plan_roundtrips_through_thin_stream() {
+        let plan = super::BarrierPlan {
+            sync: true,
+            globals: vec![(0x4, 0x1, 0x10, 0x40), (0x1, 0x2, 0x8, 0x20)],
+            textures: vec![(0xdead_beef, 0x4, 0x1, 0x10, 0x40)],
+        };
+        let encoded = encode_barrier_plan(&plan);
+        let (globals, textures) = decode_barrier_plan(&encoded);
+        assert_eq!(globals, plan.globals);
+        assert_eq!(textures, plan.textures);
+
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(BARRIER_GROUPS, &encoded);
+        let words = std::mem::take(&mut f.words);
+        assert_eq!((words[0] & 0xffff, (words[0] >> 16) as usize), (BARRIER_GROUPS, encoded.len()));
+        assert_eq!(translate(std::ptr::null(), &words, || false), (1, false));
+        f.recording = None;
     }
 }

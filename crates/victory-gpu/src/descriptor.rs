@@ -216,6 +216,54 @@ fn mirror(handle: u64) {
     }
 }
 
+/// The submission being prepared: a slot written now belongs to it
+/// (`VICTORY_SLOT_ORDER_CHECK`).
+static PREPARING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The submission being prepared, for the slot stamps.
+pub(crate) fn preparing() -> u32 {
+    PREPARING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A submission was published (or sent): what is prepared from now on
+/// belongs to the one after it.
+pub(crate) fn preparing_from(published: u32) {
+    PREPARING.store(published.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many of `ops`' slots were written for a submission later than
+/// `published` (`VICTORY_SLOT_ORDER_CHECK`): a card step's fill for
+/// `published` would land after that later submission's record.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slots_written_after(ops: &[(usize, u32, u64, u32)], published: u32) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut n = 0;
+    for &(heap, index, ..) in ops {
+        let host = match last {
+            Some((h, host)) if h == heap => host,
+            _ => {
+                let host = heaps.iter().find(|&&(_, _, h)| h == heap).and_then(|&(_, _, h)| {
+                    // SAFETY: registered heaps are live while the lock is held.
+                    let heap = unsafe { &*(h as *const Heap) };
+                    match heap.host.get() {
+                        Some(Some(host)) => Some(host),
+                        _ => None,
+                    }
+                });
+                last = Some((heap, host));
+                host
+            }
+        };
+        if let Some(host) = host
+            && host.stamp_of(index) > published
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {
@@ -878,6 +926,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn constant_slot(
     heap: usize,
     index: u32,
@@ -890,6 +939,34 @@ pub(crate) fn constant_slot(
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
+        host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// [`constant_slot`] over many `(heap, index, gpu, size)` updates of the same
+/// `buffer`, holding `SHADER_HEAPS` once and reusing the last resolved host heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: impl Iterator<Item = (usize, u32, u64, u32)>,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: Option<(usize, &host::HostHeap)> = None;
+    for (heap, index, gpu, size) in slots {
+        let host = match last {
+            Some((h, host)) if h == heap => host,
+            _ => {
+                if heaps.iter().any(|&(_, _, h)| h == heap)
+                    // SAFETY: registered heaps are live (removed when dropped).
+                    && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+                {
+                    last = Some((heap, host));
+                    host
+                } else {
+                    continue;
+                }
+            }
+        };
         host.constant_at(index, buffer, gpu, size);
     }
 }
@@ -1231,7 +1308,7 @@ fn shape_census(shape: &Shape, count: usize) {
             set.insert(w);
         }
     }
-    if count == 1000 || (count > 0 && count % 50_000 == 0) {
+    if count == 1000 || (count > 0 && count.is_multiple_of(50_000)) {
         let distinct: Vec<String> = seen.iter().map(|s| s.len().to_string()).collect();
         let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
         tracing::info!(

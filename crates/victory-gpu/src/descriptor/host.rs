@@ -132,6 +132,7 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -148,6 +149,11 @@ pub(crate) struct HostHeap {
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
     written: Vec<std::sync::atomic::AtomicU32>,
+    /// With `VICTORY_SLOT_ORDER_CHECK`: the submission being prepared when
+    /// each slot was last written (`crate::descriptor::preparing`), for
+    /// finding a card step's fill landing after a later submission's record.
+    #[cfg(feature = "diagnostics")]
+    stamp: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
     /// The same for a slot whose descriptor is made and stays (else 0): what
@@ -2073,6 +2079,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -2081,6 +2088,10 @@ impl HostHeap {
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            #[cfg(feature = "diagnostics")]
+            stamp: (0..if sampler { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
@@ -3588,6 +3599,10 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::host::slot_order_check() {
+            self.note_stamp(to);
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -3650,7 +3665,7 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            crate::host::retire_slot_resource(old);
         }
     }
 
@@ -3774,10 +3789,8 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
 
@@ -3839,10 +3852,31 @@ impl HostHeap {
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
+    /// Notes that slot `index` was written for the submission now being
+    /// prepared (`VICTORY_SLOT_ORDER_CHECK`; the callers ask the switch first,
+    /// so a run without it pays nothing).
+    #[cfg(feature = "diagnostics")]
+    fn note_stamp(&self, index: u32) {
+        if let Some(stamp) = self.stamp.get(index as usize) {
+            stamp.store(crate::descriptor::preparing(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The submission a slot was last written for
+    /// (`VICTORY_SLOT_ORDER_CHECK`; 0: not known).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn stamp_of(&self, index: u32) -> u32 {
+        self.stamp.get(index as usize).map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
         self.copy_to(index, 0);
+        #[cfg(feature = "diagnostics")]
+        if crate::host::slot_order_check() {
+            self.note_stamp(index);
+        }
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.

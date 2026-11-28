@@ -333,8 +333,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         add(4);
         return false;
     }
-    // SAFETY: a guarded block's, which can be read.
-    if let Some((same, flags)) = unsafe { store.same(context) } {
+    if let Some((same, flags)) = store.same(context) {
         learn(rip, same, store.can_look(&code));
         if same && crate::watch::nothing_put(store.at / BLOCK) {
             context.EFlags = flags;

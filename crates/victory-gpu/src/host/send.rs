@@ -115,10 +115,23 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        HELD[0].fetch_sub(1, Ordering::Relaxed);
+        HELD[1].fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+/// Send memory alive (number, bytes), the bytes of it in [`SPARE`], and the
+/// most alive bytes since the last frame-rate line.
+pub(super) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// (Run r2-spare: all send memory alive is ~128 MB, 11 pieces, so the cap is
+/// never reached; a 128 MB cap measured +0.37 ms, noise.)
 fn kept() -> u64 {
     if on_card() { 256 << 20 } else { 768 << 20 }
 }
@@ -140,7 +153,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let taken = spare.swap_remove(i);
+            HELD[2].fetch_sub(taken.size, Ordering::Relaxed);
+            return Some(taken);
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -152,6 +167,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    HELD[0].fetch_add(1, Ordering::Relaxed);
+    let alive = HELD[1].fetch_add(size, Ordering::Relaxed) + size;
+    HELD[3].fetch_max(alive, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
@@ -167,6 +185,7 @@ pub(super) fn give_back(memory: Memory) {
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
     }
+    HELD[2].store(spare.iter().map(|m| m.size).sum(), Ordering::Relaxed);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -186,8 +205,9 @@ pub(super) struct Own {
     copies: Vec<Copy>,
 }
 
-/// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+/// Ranges per worker chunk when splitting large scatter batches across threads.
+const RUNS_AT_A_TIME: usize = 512;
+const WIDE_WORDS_MIN: usize = 1024;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -195,16 +215,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
+    let mut total_words = 0usize;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0usize;
+        for &(a, b) in ranges {
+            let len = b - a;
+            if short(a, len) {
+                words += len / 4;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        total_words += words;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -214,15 +241,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let chunk = if total_words >= WIDE_WORDS_MIN { RUNS_AT_A_TIME } else { usize::MAX };
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.pairs.1 == 0 {
+            continue;
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        for chunk_ranges in ranges.chunks(chunk) {
+            let words: usize = if chunk == usize::MAX {
+                copy.pairs.1 as usize
+            } else {
+                chunk_ranges.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum()
+            };
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, chunk_ranges, to));
                 to += words * 8;
             }
         }
@@ -230,7 +265,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &(a, b) in ranges.iter().filter(|r| is_short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these

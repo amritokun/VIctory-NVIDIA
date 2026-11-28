@@ -61,6 +61,32 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Official `winnt.h` / Xbox GDK GPU page-protection bits in `XMemVirtualAlloc`'s
+/// `protect` argument. Any region carrying a read-only GPU protection bit
+/// (`READONLY`, `EXECUTE`, `EXECUTE_READ`) and neither writable bit
+/// (`READWRITE`, `EXECUTE_READWRITE`) cannot be written by shaders on console
+/// hardware. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is intentionally excluded
+/// because titles pass `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty
+/// `MEM_RESERVE_PLACEHOLDER` reservations before replacing sub-ranges.)
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 =
+    PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -119,6 +145,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            // Still record console GPU page-protection bits (e.g.
+            // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
+            // sub-regions of a shared placed buffer).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -187,6 +219,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if !at.is_null() {
+        // Fresh reservation: clear any stale GPU-read-only records in case a
+        // previously split reservation was released with len == 0. A fixed
+        // address may be reused just as an OS-chosen one can, and a new
+        // protection without GPU bits must not inherit the old memory's.
+        victory_gpu::title_memory_gpu_writable(at as usize, size);
+        note_gpu_protection(at as usize, size, asked);
     }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -263,6 +303,7 @@ pub extern "system" fn XMemVirtualQuery(
 // `XMemAlloc` attributes: alignment as log2 (5 bits at 24, 4 bytes and up
 // from 2), then the memory type, then bit 33: a 32-bit address.
 const ALIGNMENT_SHIFT: u64 = 24;
+const GRAPHICS_MEMTYPE_MASK: u64 = 0xf << 29;
 const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
 /// pointer handed out.
@@ -334,12 +375,15 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
-    if attributes & ALLOC_32BIT != 0 {
+    if attributes & (ALLOC_32BIT | GRAPHICS_MEMTYPE_MASK) != 0 {
+        let flags = GRAPHICS | if attributes & ALLOC_32BIT != 0 { ADDRESS_32BIT } else { 0 };
+        let align_log2 = (attributes >> ALIGNMENT_SHIFT) & 0x1f;
+        let kind = MEM_RESERVE | MEM_COMMIT | if align_log2 > 16 { PAGES_2M } else { 0 };
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
-            size,
-            MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | ADDRESS_32BIT,
+            size.max(1),
+            kind,
+            flags,
             PAGE_READWRITE,
         );
     }
@@ -375,7 +419,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
+        if attributes & (ALLOC_32BIT | GRAPHICS_MEMTYPE_MASK) != 0 {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -528,6 +573,34 @@ struct Physical {
 }
 
 impl Physical {
+    /// What a change of `wanted` (`(at, len)` each) takes away for its moment:
+    /// each range, grown to every view that reaches into it ([`unmap`] takes
+    /// a view away whole and maps what stays of it again). For
+    /// `victory_gpu::title_memory_remapping_of` ([`remapping_and_views`]).
+    fn touched(&self, wanted: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        wanted
+            .iter()
+            .map(|&(at, len)| {
+                let end = at.saturating_add(len.max(1));
+                let first = self
+                    .views
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(base, (size, _))| *base + size > at)
+                    .map(|(base, (size, _))| (*base, *base + size));
+                let (mut lo, mut hi) = (at, end);
+                if let Some((b, e)) = first {
+                    lo = lo.min(b);
+                    hi = hi.max(e);
+                }
+                if let Some((b, (size, _))) = self.views.range(at.saturating_add(1)..end).next_back() {
+                    hi = hi.max(b + size);
+                }
+                (lo, hi - lo)
+            })
+            .collect()
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -668,6 +741,36 @@ fn physical() -> Held {
     let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     HOLDING.set(true);
     Held(guard)
+}
+
+/// The change of mapping (`victory_gpu::title_memory_remapping`) for a
+/// change of `wanted` (`(at, len)` each), then [`PHYSICAL`]: in that order,
+/// as everywhere (a reader that holds the first may fault into a lazy view
+/// and need the second, [`materialize`]).
+///
+/// With `VICTORY_RANGE_LOCK=1` the change holds only the pages it takes
+/// away for its moment ([`Physical::touched`]), which only the views can
+/// tell: they are looked at first, the change taken for what they say, the
+/// views taken and looked at again; if the change has to reach further now
+/// (the views changed in between), both go and it is taken again for all.
+/// Without the switch: the whole of title memory, as before.
+fn remapping_and_views(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
+    if !victory_gpu::title_memory_by_range() {
+        let changing = victory_gpu::title_memory_remapping();
+        return (changing, physical());
+    }
+    let mut ranges = physical().touched(wanted);
+    loop {
+        let changing = victory_gpu::title_memory_remapping_of(&ranges);
+        let held = physical();
+        let now = held.touched(wanted);
+        if now.iter().all(|&(at, len)| ranges.iter().any(|&(a, l)| a <= at && at + len <= a + l)) {
+            return (changing, held);
+        }
+        drop(held);
+        drop(changing);
+        ranges.extend(now);
+    }
 }
 
 thread_local! {
@@ -1325,8 +1428,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1426,8 +1528,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(to, len)]);
     unmap(&mut physical, to, len);
     if from == 0 {
         return true;
@@ -1597,8 +1698,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        // (The group's pages are among the next `GROUP`.)
+        let next: Vec<(usize, usize)> = pages[at..].iter().take(GROUP).map(|p| (p.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1627,8 +1729,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        // (The group's pages are among the next `GROUP`.)
+        let next: Vec<(usize, usize)> = wanted[at..].iter().take(GROUP).map(|w| (w.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -2820,10 +2923,56 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     materialize_for(address as usize, size, Touch::TitleCall);
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    // The console's GPU bits are no host CPU protection: forward the CPU part
+    // only (the host refuses a raw GPU value, and then the GPU change was
+    // never seen). A change with GPU bits alone leaves the CPU's as it is.
+    let cpu = protect & HOST_PROTECTION;
+    let ok = if cpu != 0 {
+        // SAFETY: the title's own arguments, cleaned of console bits.
+        unsafe { VirtualProtect(address, size, cpu, old) }
+    } else {
+        if !old.is_null() {
+            // SAFETY: plain data the query fills in.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: our own process and a sized structure.
+            if unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
+                // SAFETY: checked non-null; the protection it had stays.
+                unsafe { *old = info.Protect };
+            }
+        }
+        1
+    };
+    // The GPU part stands whether or not the CPU's changed: the console reads
+    // the bits as the memory's GPU protection.
+    note_gpu_protection(address as usize, size, protect);
+    note_virtual_protection(protect, size);
+    ok
+}
+
+/// Says the distinct GPU protections the title's own `VirtualProtect` asks
+/// for (the path that changes GPU protection after allocation), once and at
+/// powers of two: whether it uses them at all decides if the GPU-read-only
+/// clip can act where the allocation's own protection said nothing.
+fn note_virtual_protection(protect: u32, size: usize) {
+    if protect & 0xff000 == 0 {
+        return;
+    }
+    type Seen = std::collections::HashMap<u32, (u64, u64)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let (n, bytes) = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.get_or_insert_with(Default::default).entry(protect).or_default();
+        *e = (e.0 + 1, e.1 + size as u64);
+        *e
+    };
+    if n.is_power_of_two() {
+        tracing::info!(
+            "the title's VirtualProtect with GPU bits {protect:#x}: {n} times, {} MB",
+            bytes >> 20
+        );
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2884,6 +3033,30 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+
+        // Non-zero graphics MemoryType (e.g. cacheable GPU resource attributes
+        // 0x7080_4000) must also stay below 2^40 and be write-watched instead
+        // of falling onto the >40-bit host heap.
+        const RESOURCE_CACHEABLE: u64 = 0x7080_4000;
+        let g = XMemAllocDefault(819_200, RESOURCE_CACHEABLE);
+        assert!(!g.is_null());
+        assert!((g as usize) >= 1 << 32 && (g as usize) < 1 << 40, "{g:p}");
+        assert_eq!((g as usize) % (64 << 10), 0);
+        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+        // SAFETY: room for `count` addresses on an active write-watched block.
+        let watched = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(
+                0,
+                g,
+                819_200,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        assert_eq!(watched, 0);
+        XMemFreeDefault(g, RESOURCE_CACHEABLE);
+        assert_eq!(query(g).flags, 0);
     }
 
     #[test]
@@ -3441,6 +3614,69 @@ mod tests {
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// `VICTORY_RANGE_LOCK`: a read in place of one view never waits for
+    /// the remapping of another, and a read of the view being remapped
+    /// never meets its gap.
+    #[test]
+    fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        victory_gpu::set_range_lock(true);
+        let mut pages = [0usize; 6];
+        let mut n = 6;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let (x, y) = (a as usize, a as usize + 3 * PAGE);
+        // Two views: one call each.
+        assert_eq!(XMemMapPhysicalPages(x as *mut c_void, 3, pages.as_ptr()) as usize, x);
+        assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+        // SAFETY: both mapped read-write.
+        unsafe {
+            (x as *mut u8).write(1);
+            ((y + PAGE + 5) as *mut u8).write(2);
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let refused = std::sync::Arc::new(AtomicU64::new(0));
+        let apart = {
+            let (stop, refused) = (stop.clone(), refused.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let Some(_reading) = victory_gpu::title_memory_reading_of_now(x, 3 * PAGE) else {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    // SAFETY: the view is never changed.
+                    assert_eq!(unsafe { (x as *const u8).read_volatile() }, 1);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let meeting = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let _reading = victory_gpu::title_memory_reading_of(y + PAGE + 5, 1);
+                    // SAFETY: mapped whenever no change of it is under way.
+                    assert_eq!(unsafe { ((y + PAGE + 5) as *const u8).read_volatile() }, 2);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..2000 {
+            assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(apart.join().expect("the reader apart never faulted") > 0);
+        assert!(meeting.join().expect("the reader of the remapped view never faulted") > 0);
+        assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        assert_eq!(XMemMapPhysicalPages(a, 6, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other

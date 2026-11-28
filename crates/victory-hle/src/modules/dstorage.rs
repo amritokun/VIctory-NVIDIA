@@ -823,8 +823,28 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// Whether the streaming summary is said at info (`VICTORY_DSTORAGE_STATS=1`;
+/// otherwise at debug): every 5 s of streaming, its requests, MB/s, the
+/// workers busy and reading, staging waits and BCPack volume, for telling
+/// whether a scene's streaming waits on the CPU.
+fn streaming_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_STATS").is_some_and(|v| v != "0"))
+}
+
+/// [`tracing::debug!`] or, with [`streaming_stats`], [`tracing::info!`].
+macro_rules! stream_summary {
+    ($($field:tt)*) => {
+        if streaming_stats() {
+            tracing::info!($($field)*)
+        } else {
+            tracing::debug!($($field)*)
+        }
+    };
+}
+
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s a line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
@@ -839,7 +859,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            stream_summary!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -925,7 +945,8 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Keep the staging vector's capacity for the next enqueue burst.
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -970,10 +991,13 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            // The common success case leaves the map untouched. Only
+            // consume failures belonging to this status interval.
+            let mut first = None;
+            while self.failures.first_key_value().is_some_and(|(&at, _)| at < seq) {
+                let (_, result) = self.failures.pop_first().expect("first failure exists");
+                first.get_or_insert(result);
+            }
             if stream_log::on() {
                 let at = stream_log::now();
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
@@ -2318,13 +2342,14 @@ mod tests {
         }
         l.submit(0, false);
         let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
-        // The last read and the first finish; the second then fails.
-        l.finish(&jobs[2], Ok(()));
-        l.finish(&jobs[0], Ok(()));
+        // Later reads fail first, including one beyond the first status.
+        // Each status must report its own first failure in queue order.
+        l.finish(&jobs[2], Err(END_OF_FILE));
+        l.finish(&jobs[1], Err(E_OUTOFMEMORY));
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         assert_eq!(results(), (E_PENDING, E_PENDING));
-        l.finish(&jobs[1], Err(INVALID_DATA));
-        assert_eq!(results(), (INVALID_DATA, S_OK));
+        l.finish(&jobs[0], Err(INVALID_DATA));
+        assert_eq!(results(), (INVALID_DATA, END_OF_FILE));
     }
 
     #[test]

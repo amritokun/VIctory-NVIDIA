@@ -363,6 +363,16 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
+    let mut out = translation_environment_fingerprint();
+    for value in host_settings() {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// The build and launch settings part of the translation fingerprint.
+/// Host facts are appended separately because capability probing can update them.
+pub fn translation_environment_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
@@ -370,15 +380,14 @@ pub fn translation_fingerprint() -> Vec<u8> {
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
+        let value = std::env::var_os(name);
+        // Some switches distinguish absence from an explicitly empty value.
+        out.push(u8::from(value.is_some()));
+        if let Some(value) = value {
             out.extend_from_slice(value.as_encoded_bytes());
         }
         out.push(0);
     }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -516,6 +525,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
+/// If still unsupported for a console wave64 compute program on a 32-lane host, tries the paired
+/// lowering ([`paired`]; `VICTORY_WAVE_PAIRS=0` turns it off; after Project Neptune VI 1.0.2, GPL-3.0).
 pub fn emit(
     c: &Container,
     native: &NativeProgram,
@@ -525,21 +536,102 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
-    if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
-        return first;
-    }
-    LOOPS_OFF.with(|off| off.set(true));
-    let again = emit_once(c, native, p, st, io, res);
-    LOOPS_OFF.with(|off| off.set(false));
-    match again {
-        Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-                eprintln!("WAVE-LOOPS left out: the program translates without them");
+    let best = if matches!(first, Err(ShaderError::Unsupported { .. })) && loops_wave(native) {
+        LOOPS_OFF.with(|off| off.set(true));
+        let again = emit_once(c, native, p, st, io, res);
+        LOOPS_OFF.with(|off| off.set(false));
+        match again {
+            Ok(shader) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE-LOOPS left out: the program translates without them");
+                }
+                return Ok(shader);
             }
-            Ok(shader)
+            Err(_) => first,
         }
-        Err(_) => first,
+    } else {
+        first
+    };
+    if matches!(best, Err(ShaderError::Unsupported { .. }))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && pairs_on()
+    {
+        let again = paired(c, native, p, io, res);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY paired lanes: {e}"),
+            }
+        }
+        if let Ok((shader, _)) = again {
+            return Ok(shader);
+        }
     }
+    best
+}
+
+/// Whether console wave64 compute programs may take the paired form ([`paired`]):
+/// `VICTORY_WAVE_PAIRS=0` turns it off (a test can choose for its own thread).
+fn pairs_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRS.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_WAVE_PAIRS").is_none_or(|v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pairs_on`], for its thread only.
+    pub(crate) static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form
+/// ([`lower::with_paired_lanes`]): each console wave run by one host wave of 32 lanes, each
+/// thread two of its lanes, with every per-lane branch taken by the whole wave as the console
+/// takes it ([`structure::structure_wide`]), so that a host wave's threads go the same way and
+/// EXEC stays each lane's guard. The program's barriers are reached by whole host waves where
+/// the console's waves reach them; the only barriers added are on entry, before the program,
+/// where a group of several console waves numbers its waves (`Lower::wave_base`). A thread
+/// group whose console waves are not full is refused.
+/// (After Project Neptune VI 1.0.2, GPL-3.0.)
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes outside compute",
+        });
+    };
+    if cs.threads.iter().product::<u32>() % 64 != 0 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group that does not fill its console waves",
+        });
+    }
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    lower::with_paired_lanes(|| emit_program_plain(c, native, p, &st, io, res))
 }
 
 thread_local! {
@@ -566,7 +658,9 @@ fn emit_once(
     // body from being a block every lane runs.
     let stuck = match &original {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LDS_OVER_32K
+        }
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
@@ -709,10 +803,18 @@ fn emit_once(
                         return again.map(|(shader, _)| shader);
                     }
                 }
+                // Safe forward-only widening for single-console-wave (64-thread) LDS kernels:
+                // only when there are no early-outs and loop-aware control-dependence checking
+                // shows zero back-edges or loop-enclosed barriers.
+                let forward_lds_64 = wide_option.as_ref().is_none_or(|v| v != "0")
+                    && !wide_on
+                    && !driver_loop
+                    && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+                    && ir::without_early_outs(p).is_none();
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if wide_on || driver_loop || forward_lds_64 {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -720,7 +822,7 @@ fn emit_once(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
+                        let again = widen(c, native, base, why, driver_loop, wide_on, forward_lds_64);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -782,7 +884,7 @@ fn emit_once(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -832,6 +934,7 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     groups: bool,
+    forward_only: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -841,7 +944,7 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
+        crate::native::StageIo::Cs(cs) if !forward_only && groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -854,6 +957,22 @@ fn widen(
     let pairs = native.wave64
         && lower::host_max_wave() == 32
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+    let rpo = if forward_only || why {
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![0usize; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            rpo[b] = i;
+        }
+        rpo
+    } else {
+        Vec::new()
+    };
+    let is_back = |b: usize| {
+        matches!(
+            p.blocks[b].exit,
+            ir::Exit::Branch { taken, not_taken } if rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b]
+        )
+    };
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
@@ -873,17 +992,12 @@ fn widen(
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
             if why {
-                let order = ir::reverse_postorder(&p.blocks);
-                let mut rpo = vec![0usize; p.blocks.len()];
-                for (i, &b) in order.iter().enumerate() {
-                    rpo[b] = i;
-                }
                 let mut sorted: Vec<usize> = wide.iter().copied().collect();
                 sorted.sort_unstable();
                 let desc: Vec<String> = sorted
                     .iter()
                     .map(|&b| {
-                        let back = matches!(p.blocks[b].exit, ir::Exit::Branch { taken, not_taken } if rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b]);
+                        let back = is_back(b);
                         let nm = p.blocks[b].insts.last().map_or("?", |i| i.name());
                         format!("B{b}({nm}{})", if back { ",BACK" } else { "" })
                     })
@@ -892,7 +1006,7 @@ fn widen(
             }
             return r;
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || lower::branches_around_checked(&st, &needs, forward_only || pairs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
@@ -901,6 +1015,12 @@ fn widen(
         if more.is_empty() {
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
+            }
+            return r;
+        }
+        if forward_only && more.iter().any(|&b| is_back(b)) {
+            if why {
+                eprintln!("WAVE64-WIDE stopped in forward-only mode: loop branch encloses barrier");
             }
             return r;
         }

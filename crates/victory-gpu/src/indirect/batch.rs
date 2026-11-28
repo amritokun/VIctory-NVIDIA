@@ -268,19 +268,23 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    wait_on: &[&ID3D12Resource],
 ) {
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let mut pre = if wait_on.is_empty() {
+        vec![uav_barrier()]
+    } else {
+        crate::host::pass_uav_barriers(wait_on.iter().copied())
+    };
+    pre.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&pre);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

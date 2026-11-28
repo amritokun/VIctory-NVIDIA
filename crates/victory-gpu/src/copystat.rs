@@ -354,11 +354,11 @@ const BIG: usize = 32 << 20;
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
+    if made && size >= 1 << 20 && size >= name_from() {
+        name_big(size);
+    }
     if size < BIG {
         return;
-    }
-    if made && size >= 64 << 20 {
-        name_big(size);
     }
     for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
         if made {
@@ -374,21 +374,48 @@ fn big(at: *mut u8, size: usize, made: bool) {
     }
 }
 
+/// The size from which [`name_big`] names a block: 64 MB, or
+/// `VICTORY_NAME_BLOCKS_MB=<1..63>` to find the owners of the many blocks
+/// of a few MB that the census counts as "larger" (run g4: 1439 MB in 145
+/// blocks over 1 MiB, of them only four of 32 MB and more). Read once,
+/// outside any allocation of its own.
+static NAME_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn name_from() -> usize {
+    let from = NAME_FROM.load(Relaxed);
+    if from != usize::MAX {
+        return from;
+    }
+    // Reading the variable allocates: not again from within it.
+    if NAMING_BIG.try_with(|n| n.replace(true)).unwrap_or(true) {
+        return 64 << 20;
+    }
+    let mb = std::env::var("VICTORY_NAME_BLOCKS_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|m| (1..64).contains(m))
+        .unwrap_or(64);
+    let _ = NAMING_BIG.try_with(|n| n.set(false));
+    NAME_FROM.store(mb << 20, Relaxed);
+    mb << 20
+}
+
 thread_local! {
     /// Set while [`name_big`] logs: what it allocates is not named again.
     static NAMING_BIG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Logs where a block of ours of 64 MB or more is made, for the first 24:
+/// Logs where a block of ours of 64 MB or more ([`name_from`]) is made, for
+/// the first 48:
 /// the memory census lists their sizes alone (one of 401 MB in run leak3).
 fn name_big(size: usize) {
     if NAMING_BIG.with(|n| n.replace(true)) {
         return;
     }
     static NAMED: AtomicU64 = AtomicU64::new(0);
-    if NAMED.fetch_add(1, Relaxed) < 24 {
+    if NAMED.fetch_add(1, Relaxed) < 48 {
         let trace = std::backtrace::Backtrace::force_capture();
-        tracing::info!(mb = size >> 20, "a block of ours of 64 MB or more made:
+        tracing::info!(mb = size >> 20, "a block of ours of 64 MB or more (VICTORY_NAME_BLOCKS_MB: from that size) made:
 {trace}");
     }
     NAMING_BIG.with(|n| n.set(false));
@@ -690,6 +717,52 @@ fn log_memory_map() {
     if !asked.is_empty() {
         in_memory(&mut asked, &mut stands, &mut present);
     }
+    // Which files the host's mappings are of: the "files and other
+    // mappings" kind, by the file Windows names for each allocation (the
+    // driver's shader cache, the pipeline library, the title's packages; an
+    // allocation with no file is a section backed by the pagefile).
+    let mut files: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut committed_of: HashMap<usize, u64> = HashMap::new();
+    let mut here: HashMap<usize, u64> = HashMap::new();
+    let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
+    let mut bases: Vec<usize> = Vec::with_capacity(4096);
+    for r in regions.iter().filter(|r| r.3 && kind(r) == 8) {
+        *committed_of.entry(r.0).or_default() += r.2 as u64;
+        let mut offset = 0;
+        while offset < r.2 {
+            asked.push([r.1 + offset, 0]);
+            stands.push((0, STEP.min(r.2 - offset) as u64));
+            bases.push(r.0);
+            if asked.len() == 4096 {
+                in_memory_of_files(&mut asked, &mut stands, &mut bases, &mut here);
+            }
+            offset += STEP;
+        }
+    }
+    if !asked.is_empty() {
+        in_memory_of_files(&mut asked, &mut stands, &mut bases, &mut here);
+    }
+    for (&base, &bytes) in &committed_of {
+        let group = files.entry(short_name(&mapped_file_name(base))).or_default();
+        group.0 += bytes;
+        group.1 += here.get(&base).copied().unwrap_or(0);
+    }
+    let mut files: Vec<(String, u64, u64)> = files.into_iter().map(|(name, (c, p))| (name, c, p)).collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    let names: Vec<String> = files
+        .iter()
+        .take(12)
+        .map(|(name, committed, present)| format!("{name}: {} MB ({} MB in memory)", committed >> 20, present >> 20))
+        .collect();
+    if !names.is_empty() {
+        tracing::info!(
+            "memory map, the host's mapped files by file, the {} biggest of {}: {}",
+            names.len(),
+            files.len(),
+            names.join("; ")
+        );
+    }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
@@ -738,6 +811,81 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+}
+
+/// [`in_memory`] for the host's mapped files: adds the bytes of the pages in
+/// memory to their allocation's entry in `here`.
+fn in_memory_of_files(
+    asked: &mut Vec<[usize; 2]>,
+    stands: &mut Vec<(usize, u64)>,
+    bases: &mut Vec<usize>,
+    here: &mut HashMap<usize, u64>,
+) {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: our own process; `asked` holds that many entries of two words
+    // each, as the call fills them in.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
+    } != 0;
+    if ok {
+        for (i, a) in asked.iter().enumerate() {
+            // Bit 0 of the answer: the page is in the process's memory.
+            if a[1] & 1 != 0 {
+                *here.entry(bases[i]).or_default() += stands[i].1;
+            }
+        }
+    }
+    asked.clear();
+    stands.clear();
+    bases.clear();
+}
+
+/// The file a mapping at `at` is of, as Windows names it (a device path), or
+/// empty when it is no file (a section backed by the pagefile).
+fn mapped_file_name(at: usize) -> String {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // A device path is well under this.
+    let mut buf = [0u16; 512];
+    // SAFETY: our own process; `at` lies in a mapping the walk found; the
+    // call writes at most `buf.len()` UTF-16 units.
+    let n = unsafe {
+        K32GetMappedFileNameW(GetCurrentProcess(), at as *const _, buf.as_mut_ptr(), buf.len() as u32)
+    };
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// [`mapped_file_name`] shortened to the last three parts of its path (a
+/// device path is long, and the file says what it is); a mapping with no
+/// file is named as what it is.
+fn short_name(path: &str) -> String {
+    if path.is_empty() {
+        return "a section backed by the pagefile".into();
+    }
+    let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
+    let start = parts.len().saturating_sub(3);
+    parts[start..].join("\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_name;
+
+    #[test]
+    fn a_mapped_file_is_named_by_its_last_parts() {
+        assert_eq!(
+            short_name(r"\Device\HarddiskVolume3\Windows\System32\driverstore\FileRepository\nv_dispig.inf_amd64\dxil.dll"),
+            r"FileRepository\nv_dispig.inf_amd64\dxil.dll"
+        );
+        assert_eq!(short_name(r"\Device\HarddiskVolume3\game\pak0.pak"), r"HarddiskVolume3\game\pak0.pak");
+        assert_eq!(short_name("dxil.dll"), "dxil.dll");
+    }
+
+    #[test]
+    fn a_mapping_without_a_file_is_named_as_one() {
+        assert_eq!(short_name(""), "a section backed by the pagefile");
+    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -847,7 +995,7 @@ fn log_memory() {
          outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
          textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
          {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
-         {:.0} MB, {} card buffers {:.0} MB",
+         {:.0} MB, {} card buffers {:.0} MB; references of copies in mapped card memory          (VICTORY_WC_BAR_DIFF): {} alive {:.0} MB; since the start {} of them {:.0} MB were declared written by shaders",
         mb(private),
         mb(working),
         mb(free),
@@ -870,6 +1018,10 @@ fn log_memory() {
         mb(made[3]),
         made[4],
         mb(made[5]),
+        crate::shadow::BAR_REFS[0].load(std::sync::atomic::Ordering::Relaxed),
+        mb(crate::shadow::BAR_REFS[1].load(std::sync::atomic::Ordering::Relaxed)),
+        crate::shadow::BAR_REFS[2].load(std::sync::atomic::Ordering::Relaxed),
+        mb(crate::shadow::BAR_REFS[3].load(std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
@@ -953,6 +1105,16 @@ fn log_memory() {
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+    );
+    tracing::info!(
+        "memory, host lists' room: their deferred steps and sets keep {:.1} MB between recordings \
+         (estimated, as of each one's last reset); resets that gave room back: {} of {:.1} MB since \
+         the start (VICTORY_LIST_SHRINK=0: none); buffers cut from blocks since the start          (VICTORY_BUFFER_POOL=0: none): {} upload, {} shared",
+        mb(crate::host::LIST_KEPT.load(Relaxed)),
+        crate::host::LIST_SHRUNK[0].load(Relaxed),
+        mb(crate::host::LIST_SHRUNK[1].load(Relaxed)),
+        crate::pool::CUT_BUFFERS[0].load(Relaxed),
+        crate::pool::CUT_BUFFERS[1].load(Relaxed),
     );
 }
 

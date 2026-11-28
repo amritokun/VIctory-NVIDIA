@@ -1053,3 +1053,321 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+#[test]
+fn lds_atomic_alloc_and_single_thread_region_at_full_32kib_lower_to_wave32() {
+    // 1D wave64 compute program of 128 threads filling all 32 KiB (64 * 512 B) of LDS:
+    // - Entry single-thread region `if (tid == 0)` reads+writes LDS[0] before a barrier.
+    // - Active-lane wave allocation idiom reserves space via `ds_add_rtn_u32` (LDS atomic).
+    // Requires Wave32 lowering support for LDS return-atomics in wave_local,
+    // single-thread LDS regions in lds_meetings, unordered LDS phases under local waves,
+    // and avoiding extra halves/exchange LDS dwords when title LDS already hits 32 KiB.
+    let words = vec![
+        // Single-thread region: if (tid == 0) { lds[0] = lds[0] + 1; } barrier();
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE96_046A, // s_mov_b64 s[22:23], vcc
+        0xBE8C_2416, // s_and_saveexec_b64 s[12:13], s[22:23]
+        0xBF88_0006, // s_cbranch_execz +6 -> s_mov_b64 exec, s[12:13]
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0x4A06_0781, // v_add_nc_u32 v3, 1, v3
+        0xD834_0000,
+        0x0000_0301, // ds_write_b32 v1, v3
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        // Active-lane allocation idiom using ds_add_rtn_u32 (LDS atomic):
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xBE90_147E, // s_ff1_i32_b64 s16, exec
+        0xD765_0004,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v4, -1, 0
+        0xD766_0004,
+        0x0002_08C1, // v_mbcnt_hi_u32_b32 v4, -1, v4
+        0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+        0xD765_0005,
+        0x0001_0012, // v_mbcnt_lo_u32_b32 v5, s18, 0
+        0xD766_0005,
+        0x0002_0A13, // v_mbcnt_hi_u32_b32 v5, s19, v5
+        0xBE94_1012, // s_bcnt1_i32_b64 s20, s[18:19]
+        0x7D24_0810, // v_cmpx_eq_i32 exec, s16, v4
+        0x7E0C_0214, // v_mov_b32 v6, s20
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD880_0004,
+        0x0700_0601, // ds_add_rtn_u32 v7, v1, v6 offset0:4
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0x7E2A_0507, // v_readfirstlane_b32 s21, v7
+        0x4A0A_0A15, // v_add_nc_u32 v5, s21, v5
+        0x7E00_0305, // v_mov_b32 v0, v5
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 64 << 15; // 64 * 512 B = 32768 B (8192 dwords = full 32 KiB LDS)
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    lower::wave_local(&p, &st).expect("ds_add_rtn_u32 should satisfy exact wave_local idiom");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let container = crate::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let translated = super::emit(&container, &native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(was);
+    let mut shader = translated.expect("32 KiB LDS single-thread + ds_add_rtn wave64 should lower to wave32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn forward_lds_64_lowers_if_region_and_refuses_loop_backedge() {
+    let forward_words = vec![
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE96_046A, // s_mov_b64 s[22:23], vcc
+        0xBE8C_2416, // s_and_saveexec_b64 s[12:13], s[22:23]
+        0xBF88_0006, // s_cbranch_execz +6 -> restore
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0x4A06_0781, // v_add_nc_u32 v3, 1, v3
+        0xD834_0000,
+        0x0000_0301, // ds_write_b32 v1, v3
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        0x7E00_0303, // v_mov_b32 v0, v3
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    let run = |words: &[u32]| {
+        let mut native = native_of(words, true, 64);
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= 1 << 15; // 512 B LDS
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let container = crate::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let r = super::emit(&container, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        r
+    };
+
+    let mut shader = run(&forward_words).expect("64-thread forward LDS region should lower to wave32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil).expect("DXIL validation failed");
+    }
+
+    // Back-edge loop containing an LDS read+write+barrier inside its body must be refused
+    // by forward-only widening when VICTORY_WAVE_WIDE is unset.
+    let loop_words = vec![
+        // loop head (PC = 0):
+        0x7E02_0280, // +0: v_mov_b32 v1, 0
+        0xD8D8_0000, // +1: ds_read_b32
+        0x0300_0001, // +2
+        0x4A06_0781, // +3: v_add_nc_u32 v3, 1, v3
+        0xD834_0000, // +4: ds_write_b32
+        0x0000_0301, // +5
+        0xBF8A_0000, // +6: s_barrier
+        0x4A00_0181, // +7: v_add_nc_u32 v0, 1, v0
+        0x7D88_0084, // +8: v_cmp_gt_u32 vcc, 4, v0
+        0xBF85_FFF6, // +9: s_cbranch_vccnz -10 (back to +0: 10 + (-10) = 0)
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16,
+    ];
+    let old_pairs = super::TEST_PAIRS.replace(Some(false));
+    let res = run(&loop_words);
+    super::TEST_PAIRS.set(old_pairs);
+    assert!(
+        matches!(res, Err(crate::ShaderError::Unsupported { .. })),
+        "64-thread LDS barrier in per-lane loop should be refused in forward-only mode: got {res:?}"
+    );
+}
+
+#[test]
+fn paired_lanes_lower_loop_barrier_and_cross_half_ops_and_validate_dxil() {
+    const VCC: u32 = 106;
+    const EXEC: u32 = 126;
+    const LIT: u32 = 255;
+    const fn v(n: u32) -> u32 { 256 + n }
+    const fn k(n: u32) -> u32 { 128 + n }
+    const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 { 0xBE80_0000 | sdst << 16 | op << 8 | src0 }
+    const fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 { 0x8000_0000 | op << 23 | sdst << 16 | src1 << 8 | src0 }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 { 0x7E00_0000 | vdst << 17 | op << 9 | src0 }
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 { op << 25 | vdst << 17 | vsrc1 << 9 | src0 }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 { 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0 }
+    const fn vop3(op: u32, dst: u32, src0: u32, src1: u32) -> [u32; 2] { [0xD400_0000 | op << 16 | dst, src0 | src1 << 9] }
+    const fn ds(op: u32, vdst: u32, addr: u32, data: u32, offset: u32) -> [u32; 2] { [0xD800_0000 | op << 18 | offset, vdst << 24 | data << 8 | addr] }
+    const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] { [0xE070_1000 | offset, 0x8002_0000 | data << 8 | addr] }
+
+    let mut w = vec![
+        vop2(0x1A, 1, k(2), 0),  // v_lshlrev_b32 v1, 2, v0
+        vop2(0x26, 5, k(63), 0), // v_sub_nc_u32 v5, 63, v0
+        vop2(0x1A, 5, k(2), 5),  // v_lshlrev_b32 v5, 2, v5
+        vop2(0x1B, 3, k(1), 0),  // v_and_b32 v3, 1, v0
+        vopc(0xC2, k(0), 3),     // v_cmp_eq_u32 vcc, 0, v3
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0002,             // s_cbranch_execz +2
+    ];
+    w.extend(ds(0x0D, 0, 1, 0, 0)); // ds_write_b32 v1, v0
+    w.extend([
+        sop2(0x15, EXEC, 12, EXEC), // s_andn2_b64 exec, s[12:13], exec
+        0xBF88_0002,                // s_cbranch_execz +2
+    ]);
+    w.extend(ds(0x0D, 0, 1, 0, 0)); // ds_write_b32 v1, v0
+    w.extend([sop1(0x04, EXEC, 12)]); // s_mov_b64 exec, s[12:13]
+    w.extend(ds(0x36, 6, 5, 0, 0)); // ds_read_b32 v6, v5
+    w.extend(ds(0xB3, 8, 5, 6, 0)); // ds_bpermute_b32 v8, v5, v6
+    w.extend(vop3(0x360, 14, v(6), k(5))); // v_readlane_b32 s14, v6, 5
+    w.extend(vop3(0x360, 15, v(6), k(40))); // v_readlane_b32 s15, v6, 40
+    w.extend([
+        sop2(0x00, 14, 14, 15), // s_add_u32 s14, s14, s15
+        vopc(0xC1, LIT, 6),     // v_cmp_lt_u32 vcc, 30, v6
+        30,
+        sop1(0x10, 16, VCC),    // s_bcnt1_i32_b64 s16, vcc
+    ]);
+    w.extend(vop3(0x365, 7, VCC, k(0)));      // v_mbcnt_lo_u32_b32 v7, vcc_lo, 0
+    w.extend(vop3(0x366, 7, VCC + 1, v(7)));  // v_mbcnt_hi_u32_b32 v7, vcc_hi, v7
+    w.extend([
+        vop1(0x01, 9, 14),  // v_mov_b32 v9, s14
+        vop1(0x01, 10, 16), // v_mov_b32 v10, s16
+        vop2(0x25, 0, v(8), 7),  // v_add_nc_u32 v0, v8, v7
+        vop2(0x25, 0, v(9), 0),  // v_add_nc_u32 v0, v9, v0
+        vop2(0x25, 0, v(10), 0), // v_add_nc_u32 v0, v10, v0
+        vop2(0x1A, 15, k(4), 0), // v_lshlrev_b32 v15, 4, v0
+    ]);
+    w.extend(store(0, 15, 0));
+
+    for threads in [64u32, 128u32] {
+        let mut native = native_of(&w, true, threads);
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= 1 << 15; // 512 B LDS
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let container = crate::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let r = super::emit(&container, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let mut shader = r.unwrap_or_else(|e| panic!("threads={threads} should translate via paired: {e}"));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil).expect("DXIL validation failed");
+        }
+    }
+}
+
+#[test]
+fn wave_scalar_joins_and_lds_flag_regions_lower_on_wave32_and_validate_dxil() {
+    const VCC: u32 = 106;
+    const EXEC: u32 = 126;
+    const LIT: u32 = 255;
+    const fn k(n: u32) -> u32 { 128 + n }
+    const fn v(n: u32) -> u32 { 256 + n }
+    const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 { 0xBE80_0000 | sdst << 16 | op << 8 | src0 }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 { 0x7E00_0000 | vdst << 17 | op << 9 | src0 }
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 { op << 25 | vdst << 17 | vsrc1 << 9 | src0 }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 { 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0 }
+    const fn ds(op: u32, vdst: u32, addr: u32, data: u32, offset: u32) -> [u32; 2] { [0xD800_0000 | op << 18 | offset, vdst << 24 | data << 8 | addr] }
+    const fn store0(data: u32) -> [u32; 2] { [0xE070_0000, 0x8002_0000 | data << 8] }
+
+    let try_emit_w32 = |words: &[u32], threads: u32, lds: bool| -> Result<HostShader, ShaderError> {
+        let mut native = native_of(words, true, threads);
+        if lds && let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= 1 << 15;
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let container = crate::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let off = super::TEST_PAIRS.replace(Some(false));
+        let r = super::emit(&container, &native, &p, &st, &io, &res);
+        super::TEST_PAIRS.set(off);
+        lower::TEST_HOST_WAVE.set(was);
+        let mut shader = r?;
+        if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            val.validate(&mut shader.dxil).expect("DXIL validation failed");
+        }
+        Ok(shader)
+    };
+
+    // 1. Scalar readfirstlane inside a per-lane branch joined past EXEC restore.
+    let mut w_scalar = vec![
+        sop1(0x03, 7, LIT),     // s_mov_b32 s7, 0x77
+        0x77,
+        vopc(0xC4, 0, 0),       // v_cmp_gt_u32 vcc, s0, v0
+        sop1(0x24, 12, VCC),    // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0002,            // s_cbranch_execz +2
+        vop2(0x25, 1, k(1), 0), // v_add_nc_u32 v1, 1, v0
+        vop1(0x02, 7, v(1)),    // v_readfirstlane_b32 s7, v1
+        sop1(0x04, EXEC, 12),   // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 2, 7),       // v_mov_b32 v2, s7
+    ];
+    w_scalar.extend(store0(2));
+    let was_sj = lower::TEST_SCALAR_JOINS.replace(Some(true));
+    let s1_on = try_emit_w32(&w_scalar, 64, false).expect("wave_scalar_joins ON");
+    lower::TEST_SCALAR_JOINS.set(Some(false));
+    let s1_off = try_emit_w32(&w_scalar, 64, false).expect("wave_scalar_joins OFF");
+    lower::TEST_SCALAR_JOINS.set(was_sj);
+    assert!(s1_on.dxil != s1_off.dxil, "wave_scalar_joins must rewrite the scalar phi");
+
+    // 2. Flag-only LDS region (constant address read + same-constant write, result unused outside),
+    // followed by a group barrier + read in a 128-thread workgroup so two host waves must meet.
+    let mut w_flag = vec![
+        vop1(0x01, 2, k(0)), // v_mov_b32 v2, 0
+        vop1(0x01, 4, k(1)), // v_mov_b32 v4, 1
+        vopc(0xC4, 0, 0),    // v_cmp_gt_u32 vcc, s0, v0
+        sop1(0x24, 12, VCC), // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004,         // s_cbranch_execz +4
+    ];
+    w_flag.extend(ds(0x36, 3, 2, 0, 0)); // ds_read_b32 v3, v2
+    w_flag.extend(ds(0x0D, 0, 2, 4, 0)); // ds_write_b32 v2, v4
+    w_flag.push(sop1(0x04, EXEC, 12));   // s_mov_b64 exec, s[12:13]
+    w_flag.push(0xBF8A_0000);            // s_barrier
+    w_flag.extend(ds(0x36, 5, 2, 0, 0)); // ds_read_b32 v5, v2
+    w_flag.extend(store0(5));
+    let mut native_flag = native_of(&w_flag, true, 64);
+    if let StageIo::Cs(cs) = &mut native_flag.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p_flag = ir::build(&native_flag.code, native_flag.wave64, native_flag.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_flags = lower::TEST_LDS_FLAGS.replace(Some(false));
+    let (w_off, _) = lowered_with_wave(&native_flag, &p_flag, &HashSet::new());
+    lower::TEST_LDS_FLAGS.set(Some(true));
+    let (w_on, mut flag_shader) = lowered_with_wave(&native_flag, &p_flag, &HashSet::new());
+    lower::TEST_LDS_FLAGS.set(was_flags);
+    lower::TEST_HOST_WAVE.set(was_wave);
+    assert_eq!(w_off, Some(64), "without VICTORY_LDS_FLAGS, rw LDS region asks for 64-lane waves");
+    assert_eq!(w_on, Some(32), "with VICTORY_LDS_FLAGS, flag-only LDS region lowers to wave32");
+    if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        val.validate(&mut flag_shader.dxil).expect("DXIL validation failed");
+    }
+}

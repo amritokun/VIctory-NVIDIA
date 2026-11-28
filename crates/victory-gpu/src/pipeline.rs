@@ -560,6 +560,17 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     if code.code.is_null() || code.size == 0 {
         return None;
     }
+    // Diagnostics: the first bytes of the first shader containers, beside
+    // those of the unknown pipeline methods' pairs (`crate::device`).
+    #[cfg(feature = "diagnostics")]
+    {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+            // SAFETY: the title passes `size` bytes of shader code.
+            let head = unsafe { std::slice::from_raw_parts(code.code, code.size.min(32)) };
+            tracing::warn!(stage, size = format_args!("{:#x}", code.size), bytes = format_args!("{head:02x?}"), "a shader container's first bytes");
+        }
+    }
     // SAFETY: the title passes `size` bytes of shader code.
     Some(shader(stage, unsafe {
         std::slice::from_raw_parts(code.code, code.size)

@@ -58,6 +58,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
+    // A thread of its own sends prepared submissions, the card steps' slots written there (public PR #1066,
+    // OpenCode's port 67626b41): -0.6..-1.0 ms a frame (runs s1, s2, t3b); 0 slot-order inversions in 3.19M (t3).
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_WIDE_BACK", "1"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
@@ -78,6 +82,15 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    // Write-combined title buffers and windows outside buffers in card
+    // memory the CPU maps (a resizable BAR; ignored where the card or system
+    // offers none). The buffers keep a reference in the PC's memory and take
+    // only the dwords the title changed (VICTORY_WC_BAR_DIFF): whole pages
+    // took back what shaders wrote and every frame flashed. Gameplay on an
+    // RTX 5080 with DLSS Balanced, same start: 45.6 -> 42.3 ms a frame
+    // (median), 51.1 -> 44.6 ms (p90), the submitting thread 37.8 -> 31.1 ms.
+    ("VICTORY_WC_BAR", "1"),
+    ("VICTORY_WINDOWS_BAR_MB", "2048"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
@@ -1065,6 +1078,8 @@ mod tests {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_WC_BAR"), Some("1"));
+        assert_eq!(get("VICTORY_WINDOWS_BAR_MB"), Some("2048"));
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
@@ -1081,6 +1096,15 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn mapped_vram_can_be_switched_off() {
+        let mut o = options();
+        o.more = vec!["VICTORY_WC_BAR=0".to_owned(), "VICTORY_WINDOWS_BAR_MB=0".to_owned()];
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s.get("VICTORY_WC_BAR").map(String::as_str), Some("0"));
+        assert_eq!(s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str), Some("0"));
     }
 
     #[test]

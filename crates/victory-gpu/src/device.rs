@@ -388,6 +388,30 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        // Diagnostics: the first bytes of each (address, size) pair the
+        // description holds, beside those of shader containers the
+        // implemented methods receive (`crate::pipeline::copy`), to tell which
+        // pairs are shader code.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(w) = &description {
+            for k in (1..w.len() - 1).step_by(2) {
+                let (at, size) = (w[k] as usize, w[k + 1] as usize);
+                if at == 0 || size == 0 || size > 1 << 20 {
+                    continue;
+                }
+                let mut bytes = [0u8; 32];
+                if crate::host::read_into(at as *const u8, &mut bytes) {
+                    tracing::warn!(
+                        slot = format_args!("{:#x}", SLOT),
+                        calls,
+                        word = k,
+                        size = format_args!("{size:#x}"),
+                        bytes = format_args!("{bytes:02x?}"),
+                        "an unknown pipeline description's (address, size) pair"
+                    );
+                }
+            }
+        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,

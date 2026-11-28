@@ -414,15 +414,15 @@ impl Store {
     /// then; `None` for those of which that is not asked (locked ones,
     /// exchanges).
     ///
-    /// # Safety
-    /// [`Store::size`] bytes can be read at `at`.
-    pub(super) unsafe fn same(&self, c: &CONTEXT) -> Option<(bool, u32)> {
+    /// Returns no comparison if the destination is no longer readable.
+    pub(super) fn same(&self, c: &CONTEXT) -> Option<(bool, u32)> {
         if self.locked {
             return None;
         }
         let mut there = [0u8; 32];
-        // SAFETY: by the caller (32 bytes at the most).
-        unsafe { std::ptr::copy_nonoverlapping(self.at as *const u8, there.as_mut_ptr(), self.size) };
+        if !crate::host::read_mapped_into(self.at as *const u8, &mut there[..self.size]) {
+            return None;
+        }
         match self.op {
             Op::Put(bytes) => Some((there[..self.size] == bytes[..self.size], c.EFlags)),
             Op::Alu { alu, with, keeps } => {
@@ -530,6 +530,20 @@ mod tests {
         let mut padded = code.to_vec();
         padded.resize(15, 0xcc);
         store(&padded, &c).map(|s| (s.at, s.size, s.len))
+    }
+
+    #[test]
+    fn equality_check_handles_an_unreadable_destination() {
+        let mut c = context();
+        let value = 0x1234u64;
+        let code = [0x48, 0x89, 0x13]; // mov [rbx], rdx
+        c.Rdx = value;
+        c.Rbx = std::ptr::from_ref(&value) as u64;
+        assert_eq!(store(&code, &c).unwrap().same(&c), Some((true, c.EFlags)));
+        c.Rdx += 1;
+        assert_eq!(store(&code, &c).unwrap().same(&c), Some((false, c.EFlags)));
+        c.Rbx = 0;
+        assert!(store(&code, &c).unwrap().same(&c).is_none());
     }
 
     #[test]

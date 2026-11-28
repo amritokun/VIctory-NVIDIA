@@ -729,21 +729,17 @@ pub(crate) fn thread_edges(
 /// only when no lane of the wave is left; scalar code has no effects. The
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
+/// A program too long for the branch to reach its end has the other form of the
+/// same early-out: `s_cbranch_execnz` over a far jump to that end, which is left
+/// out as well (after Project Neptune VI 1.0.2, GPL-3.0).
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for block in &mut blocks {
-        let Exit::Branch { taken, not_taken } = block.exit else {
-            continue;
-        };
-        if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+    for (b, block) in blocks.iter_mut().enumerate() {
+        if let Some(next) = early_out_continuation(p, b) {
             block.insts.pop();
-            block.exit = Exit::Jump(not_taken);
+            block.exit = Exit::Jump(next);
             any = true;
         }
     }
@@ -756,6 +752,41 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// Whether block `b` only ends the program.
+fn ends_program(p: &Program, b: usize) -> bool {
+    p.blocks[b].exit == Exit::End
+        && p.blocks[b]
+            .insts
+            .iter()
+            .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+}
+
+/// Whether block `b` is the far jump of a console branch whose target is too far for
+/// the branch's 16-bit offset (`s_getpc_b64`, an address added to it, `s_setpc_b64`)
+/// to a block that only ends the program. Code with other work stays as is.
+fn far_jump_to_end(p: &Program, b: usize) -> bool {
+    let block = &p.blocks[b];
+    matches!(block.exit, Exit::Jump(target) if ends_program(p, target))
+        && block
+            .insts
+            .iter()
+            .all(|i| matches!(i.name(), "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64"))
+}
+
+/// Where the remaining lanes go when block `b` ends in an early-out: `s_cbranch_execz`
+/// to a block that only ends the program, or `s_cbranch_execnz` whose other way is a
+/// far jump to such a block.
+fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return None;
+    };
+    match p.blocks[b].insts.last()?.name() {
+        "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
+        "s_cbranch_execnz" if far_jump_to_end(p, not_taken) => Some(taken),
+        _ => None,
+    }
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -779,10 +810,6 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -1058,12 +1085,13 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
-            continue;
-        }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        let next = early_out_continuation(p, b).or_else(|| {
+            let skip = p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
+            (skip && skipped(b, taken, not_taken).is_some()).then_some(not_taken)
+        });
+        if let Some(next) = next {
             blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(not_taken);
+            blocks[b].exit = Exit::Jump(next);
             any = true;
         }
     }
@@ -1147,12 +1175,27 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     post
 }
 
-/// Recomputes every block's predecessors from the exits.
+/// Recomputes every reachable block's predecessors from exits and clears unreachable blocks so
+/// `rename` does not leave stale values or dead incoming edges behind.
 fn link(blocks: &mut [Block]) {
-    for block in blocks.iter_mut() {
+    let mut reachable = vec![false; blocks.len()];
+    if !blocks.is_empty() {
+        for b in reverse_postorder(blocks) {
+            reachable[b] = true;
+        }
+    }
+    for (b, block) in blocks.iter_mut().enumerate() {
         block.preds.clear();
+        if !reachable[b] {
+            block.phis.clear();
+            block.insts.clear();
+            block.exit = Exit::End;
+        }
     }
     for b in 0..blocks.len() {
+        if !reachable[b] {
+            continue;
+        }
         for s in blocks[b].exit.successors() {
             blocks[s].preds.push(b);
         }
@@ -2328,5 +2371,35 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    #[test]
+    fn far_jump_early_out_is_left_out() {
+        let p = build_words(
+            &[
+                0xBF89_0005, // s_cbranch_execnz -> 0x18 (taken)
+                0xBE88_1F00, // s_getpc_b64 s[8:9] -> 0x08
+                0x8008_FF08,
+                20,          // s_add_u32 s8, s8, 20 -> 0x1c
+                0x8209_8009, // s_addc_u32 s9, s9, 0
+                0xBE80_2008, // s_setpc_b64 s[8:9]
+                0x7E00_0280, // 0x18: v_mov_b32 v0, 0
+                S_ENDPGM,    // 0x1c: s_endpgm
+            ],
+            true,
+        );
+        let stripped = without_early_outs(&p).expect("far-jump early-out should be stripped");
+        assert!(
+            !stripped.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_execnz")),
+            "s_cbranch_execnz should be removed"
+        );
+        assert!(
+            stripped.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "v_mov_b32")),
+            "body block should remain reachable"
+        );
+        assert!(
+            without_skips(&p, false).is_some(),
+            "without_skips should also strip far-jump early-out"
+        );
     }
 }

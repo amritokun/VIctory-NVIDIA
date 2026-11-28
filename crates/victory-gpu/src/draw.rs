@@ -1788,6 +1788,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        let mut stage = crate::timeline::span("prepare: vertex and index buffers");
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1830,6 +1831,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        stage.next("prepare: targets and depth");
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1866,8 +1868,11 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // Diagnostics: where a binding's CPU time goes (timeline).
+        let mut part = crate::timeline::span("bind: early textures");
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        part.next("bind: heaps, root, pipeline");
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1904,18 +1909,21 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n_heaps = 0;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[n_heaps] = Some(h);
+                n_heaps += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[n_heaps] = Some(h);
+                n_heaps += 1;
             }
-            if !heaps.is_empty() {
+            if n_heaps > 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -1956,7 +1964,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            part.next("bind: tables");
             let made = self.tables(list, &t.tables, compute);
+            part.next("bind: memory, user data");
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2026,6 +2036,7 @@ impl State {
                     }
                 }
             }
+            part.next("bind: root views");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2123,6 +2134,7 @@ impl State {
                     }
                 }
             }
+            part.next("bind: root UAVs");
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
@@ -2151,6 +2163,7 @@ impl State {
                 }
             }
         }
+        part.next("bind: twins written");
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
@@ -2198,9 +2211,7 @@ impl State {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len, self.pipeline);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3457,6 +3468,9 @@ impl State {
                     continue;
                 }
             };
+            // A view over a texture the host copied into takes its levels
+            // from it first (`crate::texture::seed_later`).
+            crate::texture::seed_pending(list, resource);
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::residency::upload_refused() {
                 served = false;
@@ -4495,6 +4509,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        // Diagnostics: where a table's CPU time goes (timeline).
+        let mut part = crate::timeline::span("tables: which are fresh");
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4511,6 +4527,7 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        part.next("tables: direct entries");
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -4560,6 +4577,7 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            part.next("tables: fresh, hashed");
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -4573,6 +4591,7 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                part.next("tables: fresh, known");
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4623,6 +4642,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            part.next("tables: fresh, made");
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
@@ -4652,16 +4672,41 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            #[cfg(feature = "diagnostics")]
+            let made_began = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            {
+                MADE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                MADE_STATS[1].fetch_add(u64::from(n), Ordering::Relaxed);
+                if group.has_cbv {
+                    MADE_STATS[7].fetch_add(1, Ordering::Relaxed);
+                    MADE_STATS[8].fetch_add(u64::from(n), Ordering::Relaxed);
+                }
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                #[cfg(feature = "diagnostics")]
+                let entry_began = std::time::Instant::now();
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                #[cfg(feature = "diagnostics")]
+                let mut lap = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                let mut split = |i: usize| {
+                    let now = std::time::Instant::now();
+                    LISTED_SPLIT[i].fetch_add((now - lap).as_nanos() as u64, Ordering::Relaxed);
+                    lap = now;
+                };
+                let words = if list_views { crate::descriptor::record_at(table + u64::from(k) * 32) } else { None };
+                #[cfg(feature = "diagnostics")]
+                split(0);
+                if let Some(words) = words
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    split(1);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4684,6 +4729,8 @@ impl State {
                             }
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    split(2);
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                     // holds again since: written after its first read.)
@@ -4700,8 +4747,24 @@ impl State {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    split(3);
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        split(4);
+                        let n = MADE_STATS[2].load(Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() && n >= 1 << 22 {
+                            let ns: Vec<f64> = LISTED_SPLIT.iter().map(|c| c.load(Ordering::Relaxed) as f64 / n as f64).collect();
+                            tracing::info!(
+                                "a listed table entry, ns each: record read {:.0}, make_listed {:.0}, kind and readable {:.0}, tabled {:.0}, note {:.0}",
+                                ns[0], ns[1], ns[2], ns[3], ns[4]
+                            );
+                        }
+                        MADE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                        MADE_STATS[3].fetch_add(entry_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -4744,6 +4807,41 @@ impl State {
                             once!(slot, "a table entry without a view");
                         }
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    MADE_STATS[4].fetch_add(1, Ordering::Relaxed);
+                    MADE_STATS[5].fetch_add(entry_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let all = MADE_STATS[6].fetch_add(made_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let tables = MADE_STATS[0].load(Ordering::Relaxed);
+                if tables.is_power_of_two() && tables >= 1024 {
+                    let st: Vec<u64> = MADE_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+                    let _ = all;
+                    tracing::info!(
+                        "fresh tables made so far: {} tables, {:.1} entries each; listed views copied {} in {:.1} ms                          ({:.2} us each); views made {} in {:.1} ms ({:.2} us each); all of the loops {:.1} ms ({:.1} us a table)",
+                        st[0],
+                        st[1] as f64 / st[0] as f64,
+                        st[2],
+                        st[3] as f64 / 1e6,
+                        st[3] as f64 / 1e3 / st[2].max(1) as f64,
+                        st[4],
+                        st[5] as f64 / 1e6,
+                        st[5] as f64 / 1e3 / st[4].max(1) as f64,
+                        st[6] as f64 / 1e6,
+                        st[6] as f64 / 1e3 / st[0] as f64,
+                    );
+                    tracing::info!(
+                        "fresh tables made so far with a constant buffer: {} of {} tables ({:.0}%), {} of {} entries",
+                        st[7],
+                        st[0],
+                        st[7] as f64 * 100.0 / st[0] as f64,
+                        st[8],
+                        st[1]
+                    );
                 }
             }
             made.push((slot, first * 32));
@@ -5187,6 +5285,8 @@ impl State {
             ));
             return false;
         }
+        // Diagnostics: where an indirect execution's CPU time goes (timeline).
+        let mut stage = crate::timeline::span("indirect: find");
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -5214,6 +5314,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
+        stage.next("indirect: batch");
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
@@ -5272,10 +5373,12 @@ impl State {
                     }
                     _ => (stride, max),
                 };
+                stage.next("indirect: refresh");
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
+                stage.next("indirect: bound");
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0. What is held back runs before it.
@@ -5309,6 +5412,7 @@ impl State {
         };
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
+        stage.next("indirect: merge");
         use crate::indirect::merge;
         let call = merge::Call {
             calls: list.title_calls(),
@@ -5356,6 +5460,7 @@ impl State {
         };
         merge::count(verdict, joined);
         if !joined {
+            stage.next("indirect: prepare");
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
@@ -5379,6 +5484,7 @@ impl State {
                 ));
                 list.hold_indirect();
             } else {
+                stage.next("indirect: host call");
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
@@ -5404,6 +5510,7 @@ impl State {
                 }
             }
         }
+        stage.next("indirect: after");
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
@@ -5448,6 +5555,16 @@ fn unsettle_indirect(list: &HostList) {
         run.settled = false;
     }
 }
+
+/// Diagnostics: fresh tables made (`State::tables`): tables, entries,
+/// listed views copied and their ns, views made and their ns, ns of the
+/// whole loops.
+#[cfg(feature = "diagnostics")]
+static MADE_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Diagnostics: a listed table entry's nanoseconds by step (`State::tables`).
+#[cfg(feature = "diagnostics")]
+static LISTED_SPLIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
 /// "use thread dimensions"; DexNom/VIctory bc3cd4b0). Taken for groups, a
@@ -5653,9 +5770,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5670,6 +5785,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
+            crate::texture::seed_pending(list, *resource as This);
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
