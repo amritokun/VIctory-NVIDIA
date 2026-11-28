@@ -89,7 +89,10 @@ $menuFile = Join-Path $menuDir 'victory-settings.txt'
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
+        # -cmatch: case-insensitive matching follows the system's culture, and on Turkish Windows a
+        # capital I is not in [A-Z] that way: every setting with an I after VICTORY_ (WATER_LIGHT,
+        # FPS_LINE, AMBIENT) was skipped without a word.
+        if ($line -cmatch '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }
 $fpsWanted = $Fps
