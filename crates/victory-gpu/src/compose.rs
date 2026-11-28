@@ -2,8 +2,6 @@
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! The game presents so on Series S.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
@@ -22,20 +20,17 @@ fn shadow_lift() -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
 cbuffer Settings : register(b0) { float shadow_lift; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
-[RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
     V v;
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
-[RootSignature(RS)]
 // Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
 // plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
 float clean1(float x) {
@@ -78,27 +73,21 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean()));
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
-    unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("compose"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
+/// Logs a failed step of making the composer, with its HRESULT, and passes
+/// the error on (the caller logs it again as "not made").
+fn step<T>(what: &str, r: windows::core::Result<T>) -> windows::core::Result<T> {
+    if let Err(e) = &r {
+        tracing::warn!(step = what, hresult = format_args!("{:#010x}", e.code().0), error = %e, "composer step failed");
     }
-    code.ok_or_else(windows::core::Error::empty)
+    r
+}
+
+/// `entry` of the composer's source for `target`: D3DCompile first, DXC
+/// (shader model 6) when it refuses; the compiler's own text is logged by
+/// `host::compile`.
+fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+    let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean()));
+    crate::host::compile(&source, entry, target)
 }
 
 impl Composer {
@@ -111,19 +100,44 @@ impl Composer {
         format: DXGI_FORMAT,
         shadow_lift: f32,
     ) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
-        );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        let vs = step("compile vs", compile(s!("vs"), s!("vs_5_1")))?;
+        let ps = step("compile ps", compile(s!("ps"), s!("ps_5_1")))?;
+        // SAFETY: plain descriptions alive through the calls.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+            // What the shader's `RS` once said: the two views as one table for
+            // the pixel stage, the shadow lift as one constant at b0 for the
+            // pixel stage, and one linear clamping sampler. Made here, as
+            // Wine's compiler does not embed a `[RootSignature]`.
+            let range = crate::host::root_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 2, 0);
+            let params = [
+                crate::host::root_table(&range, D3D12_SHADER_VISIBILITY_PIXEL),
+                D3D12_ROOT_PARAMETER1 {
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                    ..crate::host::root_constants(0, 1)
+                },
+            ];
+            let sampler = D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 16,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             };
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
+            let root = step(
+                "root signature",
+                crate::host::root_signature_with_samplers(device, &params, &[sampler], "composer"),
+            )?;
+            let code = |b: &Vec<u8>| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.as_ptr().cast(),
+                BytecodeLength: b.len(),
             };
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -146,7 +160,7 @@ impl Composer {
             desc.RTVFormats[0] = format;
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
+            let pso = step("pipeline state", device.CreateGraphicsPipelineState(&desc))?;
             Ok(Composer {
                 root,
                 pso,

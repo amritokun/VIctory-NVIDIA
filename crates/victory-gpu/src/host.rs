@@ -1744,6 +1744,16 @@ pub(crate) fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     what: &str,
 ) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature_with_samplers(device, params, &[], what)
+}
+
+/// As `root_signature`, with static samplers.
+pub(crate) fn root_signature_with_samplers(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    what: &str,
+) -> windows::core::Result<ID3D12RootSignature> {
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -1751,8 +1761,8 @@ pub(crate) fn root_signature(
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                 NumParameters: params.len() as u32,
                 pParameters: params.as_ptr(),
-                NumStaticSamplers: 0,
-                pStaticSamplers: std::ptr::null(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: if samplers.is_empty() { std::ptr::null() } else { samplers.as_ptr() },
                 Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
             },
         },
@@ -1814,6 +1824,49 @@ pub(crate) fn root_view(kind: D3D12_ROOT_PARAMETER_TYPE, register: u32) -> D3D12
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// A range of `count` descriptors of `kind` (SRV or UAV) from `t<register>`
+/// or `u<register>` in `space`, with what a root signature string's range
+/// gets by default in version 1.1 (an SRV's data static while set, a UAV's
+/// volatile), and its descriptors volatile, as a title's tables are.
+pub(crate) fn root_range(
+    kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+    register: u32,
+    count: u32,
+    space: u32,
+) -> D3D12_DESCRIPTOR_RANGE1 {
+    let data = if kind == D3D12_DESCRIPTOR_RANGE_TYPE_UAV {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+    } else {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    };
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: register,
+        RegisterSpace: space,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    }
+}
+
+/// A root descriptor table of the one `range`, seen by `visibility`. The
+/// parameter points at `range`, which must outlive the serialization.
+pub(crate) fn root_table(
+    range: &D3D12_DESCRIPTOR_RANGE1,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
+            },
+        },
+        ShaderVisibility: visibility,
     }
 }
 
