@@ -5101,13 +5101,10 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
-    /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity
-    /// ±65504, so one bad pixel does not stay in a history the title blends into each frame.
-    /// `strict` (float targets): every NaN. Otherwise only quiet GPU NaNs (`0x7FC0_0000`,
-    /// either sign) and infinities: typed stores may carry integer bits.
+    /// Keep non-finite float pixel colour exports out of temporal history.
+    /// Typed UAV stores may carry integer bits even when the DXIL overload is f32.
     /// (After Project Neptune VI 1.0.2, GPL-3.0 / PastiiJay 60ab1641.)
-    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+    fn nan_guard(&mut self, f: V) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
             return f;
@@ -5117,12 +5114,7 @@ impl<'a> Lower<'a> {
         let mag = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mag);
         let inf_bits = self.s.m.i32(0x7F80_0000);
-        let nan = if strict {
-            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
-        } else {
-            let quiet = self.s.m.i32(0x7FC0_0000);
-            self.s.m.cmp(c, pred::EQ, abs, quiet)
-        };
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
         let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
         let sign_bit = self.s.m.i32(0x8000_0000);
         let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
@@ -12853,7 +12845,6 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13899,8 +13890,7 @@ impl<'a> Lower<'a> {
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
-                    let f = self.as_float(x);
-                    args.push(self.nan_guard(f, false));
+                    args.push(self.as_float(x));
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -14274,7 +14264,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target { self.nan_guard(x) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

@@ -2276,6 +2276,56 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
     }
 }
 
+/// The f32 DXIL store overload is also used for integer UAVs. Keep
+/// the bit patterns of quiet NaN and both infinities in those views.
+#[test]
+#[ignore = "requires D3D12 SM 6.6"]
+fn typed_table_uav_store_preserves_nan_shaped_integer_bits() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_UINT;
+
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let expected = [0x7FC0_0000u32, 0x7F80_0000, 0xFF80_0000, 0x1234_5678];
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+    for (i, value) in expected.into_iter().enumerate() {
+        // v_mov_b32 v[2+i], literal
+        body.extend([0x7E00_02FF | ((i as u32 + 2) << 17), value]);
+    }
+    body.extend_from_slice(&mubuf_idxen(0x07, 2, 0, 8)); // buffer_store_format_xyzw
+    let shader = build_table_typed_cs(
+        &body,
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+    );
+
+    let host = Host::new(false).expect("D3D12 SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("typed store pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                views: &[View::TypedUav {
+                    data: &[0; 16],
+                    format: DXGI_FORMAT_R32G32B32A32_UINT,
+                    elem_bytes: 16,
+                }],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("typed store dispatch");
+    assert_eq!(out[0], expected.repeat(4));
+}
+
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
 /// `CS_BlendshapeTranslationsHSSGraphOutputExtract` (reading `HSSGraphOut`
 /// `R16_UINT`) and `CS_PedStandardSkinning_*` (reading bone indices). Verify
