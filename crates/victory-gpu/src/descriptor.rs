@@ -2050,6 +2050,20 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// [`view`] for a caller that read the record's words already
+/// ([`record_at`], [`record_key`]): the title's memory is not read a second
+/// time for it.
+pub(crate) fn view_of([tag, i, generation]: [u32; 3]) -> Option<View> {
+    (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+}
+
+/// The key of the record `words`: which view of the heap it names, as the
+/// queue's notes and the slots' made-from keys hold it (0: not a view). For
+/// a caller that read the record's words already.
+pub(crate) fn key_of([tag, i, generation]: [u32; 3]) -> u64 {
+    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -2522,6 +2536,17 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A record's key is its view's entry and generation, and 0 for a record
+    /// that is not a view: the queue's notes and the slots' made-from keys
+    /// are read from the words of the record, not the title's memory again.
+    #[test]
+    fn a_record_key_names_its_view_or_nothing() {
+        use super::{key_of, VIEW_TAG};
+        assert_eq!(key_of([VIEW_TAG, 3, 7]), 7 << 32 | 3);
+        assert_eq!(key_of([0, 3, 7]), 0);
+        assert_eq!(key_of([VIEW_TAG, 0, 0]), 0);
     }
 
     /// Two placed views alike but for the words their kind does not use

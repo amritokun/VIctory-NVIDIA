@@ -1460,6 +1460,13 @@ pub(crate) fn want_level(this: This, first: u32) {
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// How the host copies of title textures were had since the last 5-second
+/// line, asked of [`hosted`] by a use that makes one: found made already, and
+/// made now - with the nanoseconds making them took (the device resource, its
+/// state, its twin) - so that a copy made and let go again shows.
+pub(crate) static HOSTED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
 #[cfg(windows)]
@@ -1705,10 +1712,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut making_at = None;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        making_at = Some(std::time::Instant::now());
         let clear = r
             .host
             .clear
@@ -1806,6 +1815,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        HOSTED[1].fetch_add(1, Relaxed);
+        if let Some(at) = making_at {
+            HOSTED[2].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -1824,6 +1837,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
+    }
+    if make && making_at.is_none() {
+        HOSTED[0].fetch_add(1, Relaxed);
     }
     made.clone()
 }

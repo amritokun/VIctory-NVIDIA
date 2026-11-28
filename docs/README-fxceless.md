@@ -112,7 +112,12 @@ use):
 - The slots due are taken from the queue's order by due frame
   (`VICTORY_DUE_ORDERED=0` = a walk of every slot, as before): taking them
   walked 9,000 to 40,000 slots to find the 120 to 250 due and held the queue's
-  lock for 196 ms of a 5 s stretch (264 takes).
+  lock for 196 ms of a 5 s stretch (264 takes). A take brings only what a pass
+  serves, twice what the last one served, between 256 and 4,096
+  (`VICTORY_TEXSPK_DUE_TAKE=0` = up to 4,096, as before: 4,096 taken and 318
+  served, 154 times in 5 s of 2026-11-28 20:08, 216 ms), and a slot's record is
+  read from the title's memory once a slot instead of at each of the four or
+  five places that ask for it (`VICTORY_TEXSPK_ONE_RECORD=0` = as before).
 
 Tools and diagnostics:
 - `victory translate <shader file> --warm all --jobs N` translates every

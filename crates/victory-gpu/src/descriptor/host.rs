@@ -578,8 +578,7 @@ pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::syn
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+    crate::descriptor::key_of(unsafe { (handle as *const [u32; 3]).read_unaligned() })
 }
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
@@ -2770,13 +2769,14 @@ impl HostHeap {
     /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
-        if index >= self.count {
-            return false;
-        }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let key = u64::from(generation) << 32 | u64::from(i);
-        if tag != VIEW_TAG {
+        self.texture_slot_made_from_key(index, record_key(handle))
+    }
+
+    /// [`HostHeap::texture_slot_made_from`] for a caller that read the
+    /// record's words already (`crate::descriptor::record_key`): the title's
+    /// memory is not read a second time for it.
+    pub(crate) fn texture_slot_made_from_key(&self, index: u32, key: u64) -> bool {
+        if index >= self.count || key == 0 {
             return false;
         }
         // And the slot holds a host resource: a slot is also noted as made
@@ -2784,7 +2784,7 @@ impl HostHeap {
         // slot is null and keeps nothing). The host copy of such a
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full.
-        if key == 0 || self.made.get(index) != Some(key) {
+        if self.made.get(index) != Some(key) {
             return false;
         }
         let _made = self.made.lock(index);
@@ -2941,7 +2941,12 @@ impl HostHeap {
     /// Whether host slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
-        let key = record_key(handle);
+        self.texture_slot_shows_other_key(index, record_key(handle))
+    }
+
+    /// [`HostHeap::texture_slot_shows_other`] for a caller that read the
+    /// record's words already (`crate::descriptor::record_key`).
+    pub(crate) fn texture_slot_shows_other_key(&self, index: u32, key: u64) -> bool {
         let Some(shown) = self.made.get(index) else {
             return false;
         };
@@ -4287,6 +4292,7 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
         {
+            MIRROR[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(view);
         }
         let held = self.made.lock(index);
@@ -4335,6 +4341,7 @@ impl HostHeap {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    MIRROR[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -4399,7 +4406,10 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let made_at = std::time::Instant::now();
             let kept = if later { None } else { self.make_slot(index, key, &view) };
+            MIRROR[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MIRROR[3].fetch_add(made_at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
@@ -5480,6 +5490,16 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
 /// Writes of a slot with another view of the placed texture it showed,
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How the slots' views were had since the last 5-second line, as
+/// [`HostHeap::mirror_words`] answered (the draws, the sync of records copied
+/// in as bytes, and the pass all ask there): from the slot's quick key (it
+/// was made from that record and nothing changed it), kept as the old view of
+/// the same placed texture (a title streaming more levels in rewrites the
+/// view, and the slot goes on showing what it showed), and made (a
+/// descriptor), with the nanoseconds making them took.
+pub(crate) static MIRROR: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
