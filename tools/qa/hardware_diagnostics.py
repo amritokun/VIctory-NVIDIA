@@ -2,6 +2,7 @@
 import csv
 import json
 import platform
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -22,7 +23,9 @@ def parse_gpu(raw):
         if len(row) != 3:
             continue
         name, memory, driver = (v.strip() for v in row)
-        if name and memory.isdecimal() and driver and all(c in '0123456789.' for c in driver):
+        if (name and len(name) <= 256 and name.isprintable()
+                and re.fullmatch(r'[0-9]{1,9}', memory)
+                and re.fullmatch(r'[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}', driver)):
             result.append({'name': name, 'vram_mib': int(memory), 'driver': driver})
     return result
 
@@ -39,11 +42,22 @@ def collect():
         data = {}
     if not isinstance(data, dict):
         data = {}
+    cpu = data.get('cpu')
+    if isinstance(cpu, list):
+        cpu = [v for v in cpu if isinstance(v, str) and len(v) <= 256 and v.isprintable()][:64]
+    elif not isinstance(cpu, str) or len(cpu) > 256 or not cpu.isprintable():
+        cpu = None
+    ram = data.get('ram_bytes')
+    if type(ram) is not int or not 0 < ram <= 2**60:
+        ram = None
+    build = data.get('windows_build')
+    if not isinstance(build, str) or not re.fullmatch(r'[0-9]{1,10}', build):
+        build = None
     smi = root / 'System32/nvidia-smi.exe'
     if not smi.is_file():
         smi = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'NVIDIA Corporation/NVSMI/nvidia-smi.exe'
     gpu = parse_gpu(run([smi, '--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'])) if smi.is_file() else []
-    return {'schema_version': 1, 'cpu': data.get('cpu'), 'ram_bytes': data.get('ram_bytes'), 'windows_build': data.get('windows_build'), 'nvidia_gpus': gpu, 'gpu_status': 'ok' if gpu else 'unavailable'}
+    return {'schema_version': 1, 'cpu': cpu, 'ram_bytes': ram, 'windows_build': build, 'nvidia_gpus': gpu, 'gpu_status': 'ok' if gpu else 'unavailable'}
 
 
 if __name__ == '__main__':
