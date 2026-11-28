@@ -80,6 +80,12 @@ impl ImportResolver for HleResolver {
 
 // The registry is code-only, so the "Missing" outcome can be checked on any
 // host; host pass-through itself needs Windows.
+/// The log's line of which build this is and with which switches
+/// (`victory run` says it first thing).
+pub fn log_build(commit: &str, switches: &str) {
+    tracing::info!(commit, switches, "victory build and switches");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,10 +168,4 @@ mod tests {
         // A call we do not implement is not passed to the host either.
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
-}
-
-/// The log's line of which build this is and with which switches
-/// (`victory run` says it first thing).
-pub fn log_build(commit: &str, switches: &str) {
-    tracing::info!(commit, switches, "victory build and switches");
 }

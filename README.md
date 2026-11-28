@@ -368,6 +368,12 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
+- **[VIctory-Neo](https://github.com/KyleS98/VIctory-Neo)** by KyleS98,
+  merged on 2026-11-28 (GPL-3.0-or-later, from the same base, `63b902f`):
+  translated shaders that wait less, the layer's threads on the die the
+  title does not use (`VICTORY_OWN_CPUS`), write faults without the write
+  watch's lock, no loop that keeps the card awake, the reflections' hold
+  indoors and its speed measurements (docs/speed-methods.md).
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its

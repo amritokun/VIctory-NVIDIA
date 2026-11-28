@@ -1759,10 +1759,44 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => waited(3, guards_awake),
     };
     settle(&mut g);
     g
+}
+
+/// The guards' lock, held by another thread: waited for awake at first
+/// (`VICTORY_GUARDS_SPIN=<microseconds>` at most, 0: not at all, asleep at
+/// once as before), then asleep.
+///
+/// The lock is held a few microseconds at a time (some bits, or one change
+/// of a run of blocks' protection) and taken thousands of times a frame by
+/// the thread that prepares submissions and the six that share its
+/// refreshes, all at once, and by the title's threads in their write
+/// faults. Asleep, a thread is woken in 50 microseconds and more: a profile
+/// of the prologue's cell (RTX 3090 Ti, Series S profile, 31 frames a
+/// second) had the preparing thread 2.2 ms of a 32 ms frame in this wait
+/// alone, and each of the six helpers as long.
+fn guards_awake() -> std::sync::MutexGuard<'static, Guards> {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_GUARDS_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if most > 0 {
+        let began = std::time::Instant::now();
+        loop {
+            for _ in 0..24 {
+                std::hint::spin_loop();
+            }
+            match GUARDS.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if began.elapsed().as_micros() as u64 >= most {
+                break;
+            }
+        }
+    }
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -3185,11 +3219,45 @@ pub(crate) fn install() {
     });
 }
 
+/// The protection of the one page `at` lies in, where the system has that
+/// page in memory (`None`: it has not, or would not say).
+///
+/// `VirtualQuery` answers for the whole run of pages around an address that
+/// are alike, and walks to the end of it to say how long it is: for a view of
+/// hundreds of megabytes whose blocks are all read-only, hundreds of
+/// microseconds with the address space held against every change of
+/// protection. A write fault of the title's on a block that another of its
+/// threads is opening asked so ([`writable`]): 91 such questions a frame of
+/// 245 microseconds each, 22 ms a frame of the title's threads' time, and the
+/// openings themselves (a change of protection each) 235 microseconds behind
+/// them; 3.2 ms of every frame's chain (a timeline of the prologue's cell at
+/// 38 frames a second, RTX 3090 Ti, Ryzen 9 9950X3D). This asks about one
+/// page and walks nothing. `VICTORY_PAGE_ASK=0`: the region, as before.
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !crate::toggled!("VICTORY_PAGE_ASK") {
+        return None;
+    }
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of that size.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; bits 4 to 14: its protection then.
+    (ok && flags & 1 != 0).then(|| ((flags >> 4) & 0x7ff) as u32)
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    if let Some(protection) = page_protection(at) {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.

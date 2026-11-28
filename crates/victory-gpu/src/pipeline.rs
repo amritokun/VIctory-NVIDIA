@@ -516,7 +516,30 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && (skipped_shader(pipeline(this)).is_some() || skipped_in_turn(pipeline(this)))
+}
+
+/// `VICTORY_SKIP_A` to `VICTORY_SKIP_D` (shader hashes, as
+/// `VICTORY_SKIP_PIPELINES` takes them): skipped only while the group's
+/// switch (`VICTORY_SKIP_A_ON` and so on) is on, and `VICTORY_AB` flips
+/// those while the title runs: one view with and without a pass.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_in_turn(p: &Pipeline) -> bool {
+    static GROUPS: OnceLock<[Vec<String>; 4]> = OnceLock::new();
+    let groups = GROUPS.get_or_init(|| {
+        ["VICTORY_SKIP_A", "VICTORY_SKIP_B", "VICTORY_SKIP_C", "VICTORY_SKIP_D"]
+            .map(|name| parse_skip_hashes(&std::env::var(name).unwrap_or_default()))
+    });
+    if groups.iter().all(Vec::is_empty) {
+        return false;
+    }
+    let on = [
+        crate::asked_for!("VICTORY_SKIP_A_ON"),
+        crate::asked_for!("VICTORY_SKIP_B_ON"),
+        crate::asked_for!("VICTORY_SKIP_C_ON"),
+        crate::asked_for!("VICTORY_SKIP_D_ON"),
+    ];
+    groups.iter().zip(on).any(|(hashes, on)| on && p.shaders.iter().any(|shader| hashes.contains(&shader.hash)))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
