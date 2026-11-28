@@ -12101,7 +12101,11 @@ impl<'a> Lower<'a> {
                 // shows the wrong mip.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
+                    // The explicit fallback LOD still obeys the instruction's
+                    // minimum level (`SampleLevel` lacks a separate clamp).
+                    let level = self.s.m.f32(0);
+                    let level = if has_cl { self.binary(35, level, clamp) } else { level };
+                    args.push(level);
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
@@ -12146,8 +12150,8 @@ impl<'a> Lower<'a> {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
                     } else {
-                        // As above: the bias is the level.
-                        args.push(bias);
+                        let level = if has_cl { self.binary(35, bias, clamp) } else { bias };
+                        args.push(level);
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
@@ -12168,9 +12172,10 @@ impl<'a> Lower<'a> {
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
-                        *slot = self.unary(24, sum); // square root
+                        *slot = sum;
                     }
-                    let longer = self.binary(35, len[0], len[1]); // maximum
+                    let longer_sq = self.binary(35, len[0], len[1]);
+                    let longer = self.unary(24, longer_sq); // square root of the larger footprint
                     let i32t = self.s.t.i32;
                     let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = self.s.m.i32(0);

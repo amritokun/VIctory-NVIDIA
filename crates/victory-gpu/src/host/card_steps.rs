@@ -465,16 +465,19 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut depends_on = |k: usize| {
             let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+            if at >= level
+                && let Some((jr, jw)) = reads_writes(&does[j])
+                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+            {
                 level = at + 1;
             }
+        };
+        if writes {
+            (0..out.len()).for_each(&mut depends_on);
+        } else {
+            copies.iter().copied().for_each(&mut depends_on);
         }
         if writes {
             copies.push(out.len());
@@ -859,7 +862,18 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
+                    // Descriptor records must be current when the CPU
+                    // mirrors the heaps for this submission.
+                    if crate::descriptor::in_shader_heap(dst, len) {
+                        return Err("a title copy writes descriptor records");
+                    }
                     let to = holder(&writers, dst, dst + len)?;
+                    // A title copy has CPU-visible semantics. A copy that
+                    // keeps shader writes on the card would leave title
+                    // memory stale, even after this submission landed.
+                    if to.keeps_gpu_writes_on_card() {
+                        return Err("a title copy needs a destination with copy-back");
+                    }
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }

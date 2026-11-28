@@ -68,20 +68,15 @@ const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-/// The addresses XMem `flags` allow, first and last: the low 4 GiB for
-/// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
-/// title's big pools would otherwise crowd out) up to 46 down to 40 bits
-/// from the field at bit 12, or 40 bits without one: the console keeps
-/// title memory there, and its ray-tracing structures must be (
-/// the title's BVH builder refuses one above; the title asks for its GPU heap
-/// with no field). Decision 0001.
+/// The addresses XMem can choose, first and last. The low 4 GiB are
+/// reserved for 32-bit requests. The console's 64-bit requests allow
+/// at least 40 bits, but translated shaders' page directory is smaller.
 fn address_range(flags: u64) -> (usize, usize) {
-    let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
-        (0, 0) => 40,
-        (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
-    };
-    (1 << 32, (1 << bits) - 1)
+    if flags & ADDRESS_32BIT != 0 {
+        (0, u32::MAX as usize)
+    } else {
+        (1 << 32, victory_gpu::TITLE_SHADER_ADDRESS_END - 1)
+    }
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -2860,6 +2855,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_alloc_limits_pool_placement_to_shader_addressable_pages() {
+        let limit = victory_gpu::TITLE_SHADER_ADDRESS_END;
+        assert_eq!(limit, (128usize << 30) - (64 << 10));
+        for width in 0..=7 {
+            assert_eq!(address_range(width << 12), (1 << 32, limit - 1));
+            assert_eq!(address_range((width << 12) | ADDRESS_32BIT), (0, u32::MAX as usize));
+        }
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

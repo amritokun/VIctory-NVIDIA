@@ -689,10 +689,10 @@ pub(crate) struct Spans {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Rule {
     /// When it starts where the older one starts: at the same address
-    /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own). No two textures share the
-    /// block of their smallest levels. A view that only reaches into the
-    /// address range of an older texture's larger levels says nothing.
+    /// with another length, or within the smaller of the older one's
+    /// size and [`HEAD`] bytes (or the older within its own). Short
+    /// textures can share a block. Overlap with only the larger levels
+    /// of another texture is allowed.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -754,11 +754,13 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => {
+                let head_end = end.min(start.saturating_add(HEAD));
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..head_end)
+                    .filter_map(|(&at, (old_end, _))| (*old_end > start).then_some(at))
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -812,10 +814,13 @@ impl Spans {
         self.by_start.get(&start)?.1.iter().filter_map(|slot| self.first.get(slot)).map(|&(first, _)| first).min()
     }
 
-    /// The first span that starts inside `[start, end)` past the first
-    /// [`HEAD`] bytes of it.
+    /// The first other texture that starts inside the requested span.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        use std::ops::Bound::Excluded;
+        if end <= start {
+            return None;
+        }
+        self.by_start.range((Excluded(start), Excluded(end))).next().map(|(&at, _)| at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -6415,6 +6420,22 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    #[test]
+    fn packed_palettes_survive_neighbour_writes_in_both_directions() {
+        let mut spans = Spans::default();
+        let at = 0x8_0000_0000;
+        for (slot, offset, len) in [(2, 0x200, 0x200), (1, 0, 0x200), (3, 0x400, 0x400), (4, 0x800, 0x800)] {
+            assert!(spans.note(slot, at + offset, at + offset + len, true).is_empty());
+        }
+        assert_eq!(spans.slots_holding(at + 0x200, at + 0x400), [2]);
+        assert_eq!(spans.next_start(at, at + 0x400), Some(at + 0x200));
+        assert_eq!(spans.next_start(at, at + 0x200), None);
+        assert_eq!(spans.next_start(at, at), None);
+        assert_eq!(spans.note(5, at + 0x300, at + 0x600, true), [2, 3]);
+        assert_eq!(spans.slots_at(at), [1]);
+        assert_eq!(spans.slots_at(at + 0x800), [4]);
     }
 
     /// A texture written where another starts replaces it: at the same

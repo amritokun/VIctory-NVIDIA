@@ -135,6 +135,10 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
+
+/// Exclusive limit of title addresses that shaders can look up. The
+/// directory's last page is reserved for addresses outside its range.
+pub const TITLE_SHADER_ADDRESS_END: usize = (victory_shader::emit::MEMORY_PAGES as usize - 1) << 16;
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,

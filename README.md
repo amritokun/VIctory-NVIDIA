@@ -168,6 +168,15 @@ empty for want of their list's budget, try **EXTENDED INDIRECT LIMIT** in
 F1 and restart. It allows heavier lists to finish and can increase GPU time.
 [Indirect draw budget](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/72).
 
+**Green or purple materials**
+
+GPU copies of title buffers require a destination that supports copy-back.
+This keeps material records current for later readers. Packed tint palettes
+keep their own texture slots, and translated compute samples apply the
+instruction's minimum mip level. Virtual pools chosen by XMem fit within
+the shader page directory.
+[Vehicle material investigation](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/218).
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the
