@@ -12,7 +12,10 @@ Tests:
 
     python -m unittest test_hardware_diagnostics -v
 
-The same collector and four mocked tests were included in the successful 43-test Windows CI run on the development branch:
+An earlier version of the collector and four mocked tests were included in the successful 43-test Windows CI run on the development branch:
 https://github.com/Eduralonso/VIctory-NVIDIA/actions/runs/46169853801
 
-Real NVIDIA hardware validation is pending. This is not a compatibility certification, benchmark, or security guarantee. The collector assumes a trusted local Windows environment; environment-derived executable paths are not signature-verified.
+The initial standalone Windows CI run also passed:
+https://github.com/Eduralonso/VIctory-NVIDIA/actions/runs/46170766657
+
+Additional field validation and regression tests were added during draft preparation; rerun CI before marking ready. Real NVIDIA hardware validation is pending. This is not a compatibility certification, benchmark, or security guarantee. The collector assumes a trusted local Windows environment; environment-derived executable paths are not signature-verified.
