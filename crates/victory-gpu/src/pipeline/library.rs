@@ -627,14 +627,56 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
+    let _stores = if store_later_on() {
+        match library.saving.try_read() {
+            Ok(stores) => stores,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                LATER.lock().unwrap_or_else(|e| e.into_inner()).push(Later(wide, pso.clone()));
+                STORED_LATER.fetch_add(1, Ordering::Relaxed);
+                return Ok(pso);
+            }
+        }
+    } else {
+        library.saving.read().unwrap_or_else(|e| e.into_inner())
+    };
+    store(library, &wide, &pso);
+    store_later(library);
+    Ok(pso)
+}
+
+/// `VICTORY_LIBRARY_STORE_LATER=1`: a pipeline made while a save holds the
+/// library (the serialise takes seconds once the library is some hundred
+/// MB) is kept for the next store or save, and the worker goes on to the
+/// next pipeline instead of waiting for the save. Off by default: the
+/// worker waits, as before.
+fn store_later_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_some_and(|v| v == "1"))
+}
+
+/// Pipelines made while a save held the library, for the next store.
+struct Later(HSTRING, ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Later {}
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+static STORED_LATER: AtomicU64 = AtomicU64::new(0);
+
+fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+}
+
+/// Stores the pipelines a save held up; the caller holds `saving` to read.
+fn store_later(library: &Library) {
+    let later = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for Later(name, pso) in &later {
+        store(library, name, pso);
+    }
 }
 
 /// As [`save`], from a worker while more pipelines are still queued.
@@ -696,6 +738,10 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    {
+        let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+        store_later(library);
+    }
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -753,6 +799,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            stored_later = STORED_LATER.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
