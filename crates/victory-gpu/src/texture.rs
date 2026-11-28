@@ -19,6 +19,7 @@ pub(crate) mod ahead;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -832,9 +833,6 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        set.remove(&resource);
-    }
     if let Some(seeds) = SEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         seeds.retain(|&view, source| view != resource && *source != resource);
     }
@@ -1052,7 +1050,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize });
+        list.defer_prelude_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+            resource: resource as usize,
+            write_submitted: upload_guard().then(|| crate::resource::upload_write_state(resource)),
+        });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1167,6 +1171,7 @@ pub(crate) struct PreludeUpload {
     on_demand: Option<crate::resource::OnDemand>,
     /// The title texture (for [`upload_guard`]).
     resource: usize,
+    write_submitted: Option<Arc<AtomicBool>>,
 }
 
 impl PreludeUpload {
@@ -1185,7 +1190,7 @@ impl PreludeUpload {
         // A host write of the texture was submitted before this list: its
         // upload from title memory would lay over what the card wrote
         // ([`upload_guard`]). Decided here, at the submission, in order.
-        if write_submitted(self.resource) {
+        if self.write_submitted.as_ref().is_some_and(|written| written.load(Ordering::Acquire)) {
             over_write(self.resource, true);
             return None;
         }
@@ -1339,10 +1344,6 @@ fn record_upload(
     }
 }
 
-/// Textures a host copy or resolve wrote, by a list already submitted
-/// ([`host_write_listed`]).
-static WRITE_SUBMITTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-
 /// Uploads from title memory found, at their list's submission, to come
 /// after a host write of the same texture submitted before them: [found,
 /// skipped].
@@ -1354,15 +1355,10 @@ pub(crate) static UPLOADS_OVER_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// thread recorded a moment before may hold an upload of the texture and
 /// still be submitted after this one.)
 pub(crate) fn host_write_listed(list: &HostList, resource: This) {
-    let r = resource as usize;
-    list.defer_host(move || {
-        WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(r);
-    });
-}
-
-fn write_submitted(resource: usize) -> bool {
-    upload_guard()
-        && WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+    if upload_guard() {
+        let written = crate::resource::upload_write_state(resource);
+        list.defer_host(move || written.store(true, Ordering::Release));
+    }
 }
 
 /// An upload of `resource` from title memory was found to come after a
@@ -1430,6 +1426,7 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
     }
     let Some(p) = predicates() else { return false };
     let r = resource as usize;
+    let written = crate::resource::upload_write_state(resource);
     let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
     let value = p.at + slot as usize * 8;
     // SAFETY: a slot of the mapped buffer; the GPU reads it only when the
@@ -1439,7 +1436,7 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
     // PREDICATION).
     unsafe { list.list.SetPredication(&p.buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
     list.defer_host(move || {
-        if write_submitted(r) {
+        if written.load(Ordering::Acquire) {
             // SAFETY: as above; the list is being submitted, not run yet.
             unsafe { (value as *mut u64).write_volatile(1) };
             over_write(r, true);
