@@ -871,6 +871,50 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pass over the textures picked by index, with no room on the
+/// card, refuses a slot that holds no host texture of its own before the
+/// look the refusal would throw away: the fingerprint of its memory (48 KiB),
+/// the walk of what of it is mapped, and the view the slot holds
+/// (`VICTORY_TEXSPK_SKIP_WHEN_FULL=0`: after them, as before).
+///
+/// What is skipped loses nothing: such a slot could only be refused there
+/// (`texture_slot_made_from` is false for it, so `VICTORY_REUPLOAD_WHEN_FULL`
+/// does not apply), and a refusal holds it back for about four seconds or
+/// until the card has room, exactly as the refusal below does. The slots it
+/// would have unmade (`texture_slot_gone`) are the ones with a host texture:
+/// those are looked at still, and a slot whose memory the runtime gives back
+/// is made due again by name (`texture_slots_remapped`), so the card's room
+/// comes back the way it did.
+fn skip_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXSPK_SKIP_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Whether a slot the pass found due is refused at once, before its look:
+/// with no room on the card (`room`) and [`skip_when_full`], a slot that
+/// does not hold a host texture of its own (asked by `made`, and only then)
+/// could be neither uploaded nor unmade (see the pass's loop).
+fn refused_at_once(room: bool, skip: bool, made: impl FnOnce() -> bool) -> bool {
+    !room && skip && !made()
+}
+
+/// How many slots refused for want of room are told to the queue in one take
+/// of its lock ([`State::heap_textures`]' `holding`): the tells of a full
+/// card's pass were a lock take each, most of what such a pass did, and a
+/// batch this long leaves a slot a pass on another thread serves meanwhile
+/// held no longer than that pass would have taken to tell of it ([`Tells`]
+/// batches 16).
+const HELD_A_TELL: usize = 256;
+
+/// Tells the queue that the slots in `holding` were held back until frame
+/// `due`, and empties it ([`HELD_A_TELL`]).
+fn tell_held(host: &crate::descriptor::host::HostHeap, holding: &mut Vec<(u32, u64)>, due: u64) {
+    if !holding.is_empty() {
+        host.texture_slots_held(holding, due);
+        holding.clear();
+    }
+}
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3234,6 +3278,10 @@ impl State {
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        // Slots refused for want of room before their look, told to the
+        // queue [`HELD_A_TELL`] at a time ([`tell_held`]) instead of a lock
+        // take each ([`Tells`]).
+        let mut holding: Vec<(u32, u64)> = Vec::new();
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
@@ -3243,6 +3291,39 @@ impl State {
                 break;
             }
             outcome(slot_outcome::TAKEN);
+            // No room on the card, and this slot holds no host texture for
+            // what it views: nothing below could be uploaded - the look at
+            // its memory (a fingerprint of 48 KiB), the walk of what of it
+            // is mapped and the view the slot holds all end at the refusal
+            // further down. Refused here, as refused there, and held back
+            // as told there (`Told::Held`, and `texture_slots_room` makes
+            // it due the moment the card has room again, which is what the
+            // slots refused there rely on too). A slot that does hold one
+            // is looked at: it is brought up to date with no room needed
+            // (`VICTORY_REUPLOAD_WHEN_FULL`), and one whose memory went is
+            // unmade there, which is what lets its host copy go and makes
+            // room (`texture_slot_gone`).
+            let made = || rest(1, || host.texture_slot_made(index));
+            if refused_at_once(room, skip_when_full(), made) {
+                refused += 1;
+                outcome(slot_outcome::HELD);
+                if full_card_pass() {
+                    // Held back for the frames of about four seconds
+                    // (`most`), or until the card has room; the pass goes on
+                    // to the slots behind it, within a count that bounds one
+                    // pass.
+                    holding.push((index, write));
+                    if holding.len() >= HELD_A_TELL {
+                        rest(0, || tell_held(host, &mut holding, frame + most));
+                    }
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
+            }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -3648,6 +3729,9 @@ impl State {
             });
         }
         // Told before anything after the loop looks at the queue.
+        if !holding.is_empty() {
+            rest(0, || tell_held(host, &mut holding, frame + most));
+        }
         tells.flush();
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -6024,6 +6108,25 @@ mod tests {
         constants[0x7c / 4] = 3 + 256;
         assert_eq!(bake_record_range(&constants), Some((3, 259)));
         assert_eq!(bake_record_range(&constants[..0x78 / 4 + 1]), None);
+    }
+
+    /// With no room on the card, a slot that holds no host texture of its
+    /// own is refused before its look: nothing of that look could be
+    /// uploaded, and the refusal holds it back as the one after the look
+    /// does. A slot that holds one is looked at (it needs no room to be
+    /// brought up to date, and its memory may have gone, which is what lets
+    /// its host copy go), and with room every due slot is looked at, its
+    /// host texture not asked after at all.
+    #[test]
+    fn a_full_card_refuses_a_slot_with_no_host_texture_before_its_look() {
+        use super::refused_at_once;
+        assert!(refused_at_once(false, true, || false));
+        assert!(!refused_at_once(false, true, || true));
+        assert!(!refused_at_once(true, true, || false));
+        assert!(!refused_at_once(true, true, || panic!("host texture asked after with room")));
+        // `VICTORY_TEXSPK_SKIP_WHEN_FULL=0`: after its look, as before.
+        assert!(!refused_at_once(false, false, || false));
+        assert!(!refused_at_once(false, false, || true));
     }
 
     /// Slot numbers among a bake's words: each once in the order they come,

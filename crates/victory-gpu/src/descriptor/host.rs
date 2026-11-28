@@ -2471,6 +2471,21 @@ impl HostHeap {
         self.queue(super::queue_site::TELL).hold(index, write, due);
     }
 
+    /// See [`TextureQueue::hold`], for many slots under one take of the lock:
+    /// a slot whose write is not the one handed out any more is dropped as
+    /// there. The pass over textures picked by index on a full card refuses
+    /// a thousand at a time, and a take of the lock for each was most of what
+    /// such a pass did.
+    pub(crate) fn texture_slots_held(&self, held: &[(u32, u64)], due: u64) {
+        if held.is_empty() {
+            return;
+        }
+        let mut textures = self.queue(super::queue_site::TELL);
+        for &(index, write) in held {
+            textures.hold(index, write, due);
+        }
+    }
+
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         self.queue(super::queue_site::MADE_DUE).room(frame)
@@ -2626,6 +2641,17 @@ impl HostHeap {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
         }
         [held, slots.len(), slots.len()]
+    }
+
+    /// Whether host slot `index` holds a host texture now (it was made from
+    /// some record: not unmade since, and not noted as made from a view the
+    /// host could not make). A slot that holds one can be brought up to date
+    /// with no room on the card for a new host copy, and one whose title
+    /// memory went can be unmade so that its copy may be let go
+    /// ([`HostHeap::texture_slot_gone`]); a slot that holds none can only be
+    /// refused while the card has no room.
+    pub(crate) fn texture_slot_made(&self, index: u32) -> bool {
+        self.made.get(index).is_some_and(|key| key != 0)
     }
 
     /// Whether host slot `index` is made from the very record the title
@@ -7043,6 +7069,51 @@ mod tests {
             assert_eq!(a.texture_slot_mapped(i), b.texture_slot_mapped(i));
             assert_eq!(a.texture_slot_write(i).map(|w| w != 0), b.texture_slot_write(i).map(|w| w != 0));
         }
+    }
+
+    /// The slots the pass over textures picked by index refused for want of
+    /// room on the card, told under one take of the lock, end held as those
+    /// told one at a time: not handed out before their frame, a slot written
+    /// again since left as it is, and all of them back at once when the card
+    /// has room (`TextureQueue::room`).
+    #[test]
+    fn slots_held_together_end_as_held_one_at_a_time() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 8), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        for heap in [&a, &b] {
+            for i in 0..6 {
+                heap.queue_texture(i, true, false, 10);
+            }
+        }
+        let due = |heap: &HostHeap, at: u64| heap.texture_slots_due(at, 8).0;
+        let handed = due(&a, u64::MAX);
+        assert_eq!(handed, due(&b, u64::MAX));
+        let w = |i: u32| handed.iter().find(|d| d.0 == i).unwrap().1;
+        // The card full: slots 1 to 3 held back until frame 30, one of them
+        // under a write the queue does not hold any more, and slot 5 too.
+        let held = [(1, w(1)), (2, w(2)), (3, 0), (3, w(3)), (5, w(5))];
+        a.texture_slots_held(&held, 30);
+        for &(index, write) in &held {
+            b.texture_slot_held(index, write, 30);
+        }
+        // Slot 4 was not refused: due as it was.
+        for at in [10, 29, 30, u64::MAX] {
+            assert_eq!(due(&a, at), due(&b, at), "due at {at}");
+        }
+        assert!(due(&a, 10).iter().any(|d| d.0 == 4));
+        assert!(!due(&a, 29).iter().any(|d| [1, 2, 3, 5].contains(&d.0)));
+        // Room again at frame 20, ten frames before their frame: the held
+        // ones are due at once, as if they had never been held, and once.
+        assert_eq!(a.texture_slots_room(20), 4);
+        assert_eq!(b.texture_slots_room(20), 4);
+        for at in [20, 21, 29, u64::MAX] {
+            assert_eq!(due(&a, at), due(&b, at), "due at {at}");
+        }
+        for slot in [1, 2, 3, 5] {
+            assert!(due(&a, 20).iter().any(|d| d.0 == slot), "slot {slot} after room");
+        }
+        assert_eq!(a.texture_slots_room(21), 0);
     }
 
     /// The queue's marks say which slots it holds, by the write of each
