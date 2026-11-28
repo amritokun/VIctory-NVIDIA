@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{MESH_OUT_HEADER, MeshOutLayout, SLOT_MESH_OUT, Shader, flags};
+use super::shader::{MeshOutLayout, SLOT_MESH_OUT, Shader, USER_MESH_FIRST_GROUP, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -1582,8 +1582,8 @@ pub(super) fn half_meets() -> bool {
 /// mesh shaders: the same thread group and code, the outputs stored into
 /// the [`SLOT_MESH_OUT`] buffer by the layout the container's
 /// [`MeshOutLayout`] part names instead of exported (the shader's
-/// `shader::MESH_OUT_PART`), the group numbered from the buffer's first
-/// dword on. Lane n writes vertex n and primitive n, as in the mesh shader,
+/// `shader::MESH_OUT_PART`), the group numbered from the user-data word
+/// [`USER_MESH_FIRST_GROUP`] on. Lane n writes vertex n and primitive n, as in the mesh shader,
 /// and every primitive of the group starts culled (indices 0, no area).
 pub(crate) fn with_mesh_as_compute<R>(f: impl FnOnce() -> R) -> R {
     MESH_AS_COMPUTE.with(|on| on.set(true));
@@ -1604,7 +1604,7 @@ struct MeshOut {
     handle: V,
     /// The byte offset of the group's record.
     record: V,
-    /// The number of the dispatch's first group (the buffer's dword 0).
+    /// The number of the title's group the dispatch's group 0 stands for.
     first_group: V,
 }
 
@@ -5969,25 +5969,13 @@ impl<'a> Lower<'a> {
         };
         let e = self.s.entry;
         let handle = self.s.root_uav_handle(SLOT_MESH_OUT);
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
-        let (zero, iu, one, align) = (self.s.m.i32(0), self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
-        let header = self.s.op(
-            e,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            res,
-            139,
-            &[handle, zero, iu, one, align],
-        );
-        let first = self.s.m.extract(e, header, 0);
-        let first_group = self.s.m.cast(e, Cast::Bitcast, first, i32t);
+        let zero = self.s.m.i32(0);
+        let first_group = self.host_word(RootType::Other(USER_MESH_FIRST_GROUP), 0, 0);
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
             unreachable!()
         };
         let bytes = self.s.m.i32(layout.group_bytes());
         let record = self.s.m.bin(e, Bin::Mul, group, bytes);
-        let header_bytes = self.s.m.i32(MESH_OUT_HEADER);
-        let record = self.s.m.bin(e, Bin::Add, record, header_bytes);
         let primitives = layout.primitives;
         self.mesh_out = Some(MeshOut {
             layout,

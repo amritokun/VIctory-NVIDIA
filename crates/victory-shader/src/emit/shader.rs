@@ -118,15 +118,17 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// `t<SLOT_MESH_OUT>` of the vertex shader that draws what it wrote
 /// (`crate::emit::mesh_fallback_vs`), both in [`ROOT_CBV_SPACE`].
 ///
-/// The buffer begins with [`MESH_OUT_HEADER`] bytes, dword 0 the number of
-/// the dispatch's first group (the host writes it; the program sees its
-/// group as that plus its own), then one record per group of
+/// The buffer holds one record per group of the dispatch, of
 /// `MeshOutLayout::group_bytes`: first each vertex's outputs, then each
 /// primitive's three vertex indices and its own outputs, every output
-/// channel a dword, in signature order.
+/// channel a dword, in signature order. The program sees its group as
+/// its own number plus the user-data word [`USER_MESH_FIRST_GROUP`].
 pub const SLOT_MESH_OUT: u8 = 251;
-/// Bytes before the first group's record in the [`SLOT_MESH_OUT`] buffer.
-pub const MESH_OUT_HEADER: u32 = 16;
+/// `RootType::Other` code of a user-data dword the host sets at a mesh
+/// dispatch run as a compute shader ([`SLOT_MESH_OUT`]): the number of the
+/// title's group that the dispatch's group 0 stands for (0 unless the host
+/// splits the title's dispatch).
+pub const USER_MESH_FIRST_GROUP: u32 = 0x120;
 /// The container part that carries a mesh-as-compute shader's
 /// [`MeshOutLayout`]: private data, which the runtime does not read.
 pub(crate) const MESH_OUT_PART: &[u8; 4] = b"PRIV";

@@ -131,7 +131,7 @@ pub use mesh_fallback::{mesh_fallback_vs, translate_mesh_as_compute};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_MESH_OUT, MESH_OUT_HEADER, MeshOutLayout, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP, MeshOutLayout, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -2550,6 +2550,10 @@ mod tests {
             assert_eq!(layout.vertex_dwords(), 4);
             assert_eq!(layout.primitive_dwords(), 3);
             assert!(cs.root_uavs.contains(&SLOT_MESH_OUT));
+            assert!(
+                cs.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_FIRST_GROUP)),
+                "the first group is a host word"
+            );
             let c = Container::parse(&cs.dxil).unwrap();
             let dxil = c.part(FourCC::DXIL).unwrap().data;
             assert_eq!(crate::dxbc::u32_at(dxil, 0).unwrap() >> 16, 5, "a compute program");
@@ -2603,10 +2607,9 @@ mod tests {
                 let pso = host
                     .pipeline_with(&root, &vs.dxil, &ps)
                     .unwrap_or_else(|e| panic!("{label}: fallback pipeline: {e}"));
-                let bytes = u64::from(MESH_OUT_HEADER + layout.group_bytes());
+                let bytes = u64::from(layout.group_bytes());
                 let mut out: Option<ID3D12Resource> = None;
-                // SAFETY: a buffer description that outlives the call. A
-                // committed buffer starts zeroed: the first group is 0.
+                // SAFETY: a buffer description that outlives the call.
                 unsafe {
                     host.device.CreateCommittedResource(
                         &D3D12_HEAP_PROPERTIES {
@@ -2640,8 +2643,8 @@ mod tests {
                     unsafe {
                         list.SetComputeRootSignature(&cs_root);
                         list.SetPipelineState(&cs_pso);
-                        let zero = [0u32];
-                        list.SetComputeRoot32BitConstants(0, 1, zero.as_ptr().cast(), 0);
+                        let zero = vec![0u32; cs.user_data_dwords().max(1) as usize];
+                        list.SetComputeRoot32BitConstants(0, zero.len() as u32, zero.as_ptr().cast(), 0);
                         list.SetComputeRootUnorderedAccessView(1, va);
                         list.Dispatch(1, 1, 1);
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {

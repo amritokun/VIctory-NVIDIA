@@ -20,7 +20,7 @@
 
 use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::container::SigElement;
-use super::shader::{MESH_OUT_HEADER, MeshOutLayout, SLOT_MESH_OUT, Shader};
+use super::shader::{MeshOutLayout, SLOT_MESH_OUT, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
 use crate::native::HwStage;
@@ -187,7 +187,7 @@ fn build(layout: &MeshOutLayout, ps_inputs: &[SigElement]) -> Result<Vec<u8>, Sh
     let handle = s.root_srv_handle(SLOT_MESH_OUT);
 
     // Corner `vertex % 3` of primitive slot `vertex / 3`: slot `p` of group
-    // `g`, the record of the group from the buffer's header on.
+    // `g`, whose record is the buffer's `g`-th.
     let three = k(&mut s, 3);
     let slot = s.m.bin(b, Bin::UDiv, vertex, three);
     let corner = s.m.bin(b, Bin::URem, vertex, three);
@@ -196,8 +196,8 @@ fn build(layout: &MeshOutLayout, ps_inputs: &[SigElement]) -> Result<Vec<u8>, Sh
     let prim = s.m.bin(b, Bin::URem, slot, per_group);
     let bytes = k(&mut s, layout.group_bytes());
     let record = s.m.bin(b, Bin::Mul, group, bytes);
-    let header = k(&mut s, MESH_OUT_HEADER + layout.primitives_at());
-    let prims = s.m.bin(b, Bin::Add, record, header);
+    let start = k(&mut s, layout.primitives_at());
+    let prims = s.m.bin(b, Bin::Add, record, start);
     let prim_bytes = k(&mut s, 4 * layout.primitive_dwords());
     let at = s.m.bin(b, Bin::Mul, prim, prim_bytes);
     let primitive = s.m.bin(b, Bin::Add, prims, at);
@@ -206,11 +206,9 @@ fn build(layout: &MeshOutLayout, ps_inputs: &[SigElement]) -> Result<Vec<u8>, Sh
     let at = s.m.bin(b, Bin::Add, primitive, at);
     let index = load(&mut s, handle, at);
     let index = s.m.cast(b, Cast::Bitcast, index, i32t);
-    let header = k(&mut s, MESH_OUT_HEADER);
-    let vertices = s.m.bin(b, Bin::Add, record, header);
     let vertex_bytes = k(&mut s, 4 * layout.vertex_dwords());
     let at = s.m.bin(b, Bin::Mul, index, vertex_bytes);
-    let vertex = s.m.bin(b, Bin::Add, vertices, at);
+    let vertex = s.m.bin(b, Bin::Add, record, at);
 
     for (id, (e, source)) in outs.iter().enumerate() {
         let float = e.comp == 9;
