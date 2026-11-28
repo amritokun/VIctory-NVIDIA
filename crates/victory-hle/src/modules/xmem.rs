@@ -117,6 +117,18 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M { 2 * MIB } else { 0 };
+    virtual_alloc(base, size, kind, flags, protect, alignment)
+}
+
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    alignment: usize,
+) -> *mut c_void {
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -125,11 +137,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: alignment,
     };
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
@@ -378,13 +386,16 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if attributes & (ALLOC_32BIT | GRAPHICS_MEMTYPE_MASK) != 0 {
         let flags = GRAPHICS | if attributes & ALLOC_32BIT != 0 { ADDRESS_32BIT } else { 0 };
         let align_log2 = (attributes >> ALIGNMENT_SHIFT) & 0x1f;
-        let kind = MEM_RESERVE | MEM_COMMIT | if align_log2 > 16 { PAGES_2M } else { 0 };
-        return XMemVirtualAlloc(
+        // Windows already aligns reservations to 64 KiB. Above that,
+        // request the exact power of two encoded in the attributes.
+        let alignment = if align_log2 > 16 { 1usize << align_log2 } else { 0 };
+        return virtual_alloc(
             std::ptr::null_mut(),
             size.max(1),
-            kind,
+            MEM_RESERVE | MEM_COMMIT,
             flags,
             PAGE_READWRITE,
+            alignment,
         );
     }
     let Some(layout) = layout(size, attributes) else {
@@ -3057,6 +3068,47 @@ mod tests {
         assert_eq!(watched, 0);
         XMemFreeDefault(g, RESOURCE_CACHEABLE);
         assert_eq!(query(g).flags, 0);
+    }
+
+    #[test]
+    fn graphics_allocations_preserve_large_alignments_and_write_watch() {
+        const GRAPHICS_TYPE: u64 = 1 << 29;
+        const BYTES: usize = 64 << 10;
+        for (attributes, align_log2, address_limit) in [(GRAPHICS_TYPE, 27, 1usize << 40), (GRAPHICS_TYPE, 31, 1usize << 40), (ALLOC_32BIT, 23, 1usize << 32)] {
+            let attributes = attributes | ((align_log2 as u64) << ALIGNMENT_SHIFT);
+            // Keep distinct reservations live: the first address alone
+            // might happen to satisfy a stronger alignment.
+            let blocks: Vec<_> = (0..4).map(|_| XMemAllocDefault(BYTES, attributes)).collect();
+            let observations: Vec<_> = blocks.iter().map(|&at| {
+                if at.is_null() {
+                    return None;
+                }
+                let mut addresses = [std::ptr::null_mut(); 1];
+                let mut count = addresses.len();
+                let mut granularity = 0;
+                // SAFETY: this test owns the allocation and the answer array.
+                let result = unsafe {
+                    at.cast::<u8>().write_volatile(1);
+                    windows_sys::Win32::System::Memory::GetWriteWatch(
+                        0, at, BYTES, addresses.as_mut_ptr(), &mut count, &mut granularity,
+                    )
+                };
+                Some((at as usize, result, count, addresses[0] as usize))
+            }).collect();
+            for &at in &blocks {
+                XMemFreeDefault(at, attributes);
+            }
+            for observation in observations {
+                let (at, watch_result, n, first) = observation.expect("constrained allocation");
+                assert_eq!(at % (1usize << align_log2), 0, "allocated at {at:#x}");
+                assert!(at + BYTES <= address_limit);
+                if address_limit > 1usize << 32 {
+                    assert!(at >= 1usize << 32);
+                }
+                assert_eq!((watch_result, n, first), (0, 1, at));
+                assert_eq!(query(at as *const c_void).flags, 0);
+            }
+        }
     }
 
     #[test]
