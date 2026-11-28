@@ -129,8 +129,16 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// REFRESH_ON_USE dry-run: of the refreshes the flush loop looked at,
+    /// how many `nothing_new` found nothing to copy (skippable), how many
+    /// needed a copy, and the wall microseconds the two took (the flush is
+    /// on threads, so these are wall, not sum).
+    RefreshLooked,
+    RefreshSkippable,
+    RefreshLookUs,
+    RefreshCopyUs,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 84;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1210,6 +1218,38 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexChanged as usize]),
         c[C::TexHot as usize],
     );
+    tracing::info!(
+        "refresh dry-run per frame: {:.0} looked, {:.0} skippable ({:.1}%), nothing_new {:.2} ms, \
+         copy {:.1} ms (wall, all refresh threads)",
+        c[C::RefreshLooked as usize],
+        c[C::RefreshSkippable as usize],
+        100.0 * c[C::RefreshSkippable as usize] / c[C::RefreshLooked as usize].max(1.0),
+        ms(c[C::RefreshLookUs as usize]),
+        ms(c[C::RefreshCopyUs as usize]),
+    );
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let g: Vec<u64> = (0..8).map(|i| crate::watch::GDIAG[i].swap(0, Relaxed)).collect();
+        let prot_ns = crate::watch::GDIAG_PROT.swap(0, Relaxed);
+        let guard_ns = crate::watch::GDIAG_GUARD_TOTAL.swap(0, Relaxed);
+        let acq = g[0].max(1);
+        tracing::info!(
+            "GUARDS lock per frame: {:.0} acquires, {:.0} contended ({:.1}%), avg acquire {:.1} us, \
+             max {:.1} us; wait hist <10us={:.0} 10-100us={:.0} 100us-1ms={:.0} >=1ms={:.0}; \
+             VirtualProtect in lock {:.2} ms; guard() total {:.1} ms",
+            acq as f64 / frames,
+            g[1] as f64 / frames,
+            100.0 * g[1] as f64 / acq as f64,
+            g[3] as f64 / acq as f64 / 1e3,
+            g[2] as f64 / 1e3,
+            g[4] as f64 / frames,
+            g[5] as f64 / frames,
+            g[6] as f64 / frames,
+            g[7] as f64 / frames,
+            prot_ns as f64 / 1e6 / frames,
+            guard_ns as f64 / 1e6 / frames,
+        );
+    }
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

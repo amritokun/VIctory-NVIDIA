@@ -1465,13 +1465,35 @@ pub(crate) fn asks() -> [u64; 13] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// GUARDS-lock diagnostics (item 4): total acquisitions, wait-vs-got split,
+/// the longest wait and acquire, and a coarse histogram of the time a guard
+/// hold blocked a would-be acquirer (`try_lock` WouldBlock). Nanoseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Nanoseconds in VirtualProtect inside the GUARDS critical section (item 4).
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG_PROT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Total nanoseconds spent inside `guard()` (item 4): the whole guarded-range scan,
+/// including its lock acquisitions and any `is_view` page-table walks.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG_GUARD_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// [0]=acquires [1]=wouldblock(contended) [2]=max acquire ns [3]=sum acquire ns
+// [4]=hist <10us [5]=10us..100us [6]=100us..1ms [7]>=1ms
+
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
     #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = started.elapsed().as_nanos() as u64;
+        tally(7, ns);
+        GDIAG[0].fetch_add(1, Relaxed);
+        GDIAG[3].fetch_add(ns, Relaxed);
+        GDIAG[2].fetch_max(ns, Relaxed);
+    }
     g
 }
 
@@ -1495,6 +1517,26 @@ impl Blocks {
 
     fn contains(&self, block: usize) -> bool {
         self.word(block / 64) >> (block % 64) & 1 != 0
+    }
+
+    /// Whether every block of `[first, last)` is set. O(words), early-out on
+    /// the first word with a missing bit — unlike `range(..).count()`, which
+    /// visits every set block. (GUARD_SUMMARY, item 4/5.)
+    fn all(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            if self.word(word) & mask != mask {
+                return false;
+            }
+            block = until;
+        }
+        true
     }
 
     /// Whether it was not there.
@@ -1759,7 +1801,21 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(feature = "diagnostics")]
+            let blocked = std::time::Instant::now();
+            let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                // How long a hold blocked us = a proxy for the holder's hold time.
+                let ns = blocked.elapsed().as_nanos() as u64;
+                GDIAG[1].fetch_add(1, Relaxed);
+                let b = if ns < 10_000 { 4 } else if ns < 100_000 { 5 } else if ns < 1_000_000 { 6 } else { 7 };
+                GDIAG[b].fetch_add(1, Relaxed);
+            }
+            g
+        }
     };
     settle(&mut g);
     g
@@ -1967,6 +2023,14 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    #[cfg(feature = "diagnostics")]
+    let _t_guard = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    struct GuardTotal(std::time::Instant);
+    #[cfg(feature = "diagnostics")]
+    impl Drop for GuardTotal { fn drop(&mut self) { GDIAG_GUARD_TOTAL.fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); } }
+    #[cfg(feature = "diagnostics")]
+    let _tot = GuardTotal(_t_guard);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -1991,7 +2055,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        // GUARD_SUMMARY (VICTORY_GUARD_SUMMARY, on by default): test the range
+        // whole with `clean.all` (O(words), early-out on the first clean block
+        // missing) instead of `clean.range(..).count() == last - first` (which
+        // iterates every set bit, ~150k for the 174 MB heap, under the lock —
+        // the bulk of guard()'s 57 ms a frame at world load, item 4/5).
+        // `VICTORY_GUARD_SUMMARY=0` restores the counting walk.
+        let whole_clean = if guard_summary() { g.clean.all(first, last) } else { g.clean.range(first..last).count() == last - first };
+        if whole_clean && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -2137,7 +2208,17 @@ fn is_view(start: usize, end: usize) -> bool {
 fn protect(g: &mut Guards, from: usize, to: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     protect_here(g, from, to);
+    #[cfg(feature = "diagnostics")]
+    {
+        // VirtualProtect time inside the GUARDS critical section (item 4).
+        static PROT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ns = started.elapsed().as_nanos() as u64;
+        PROT_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        GDIAG_PROT.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
     cover(g, from, to);
 }
 
@@ -2149,6 +2230,14 @@ pub(crate) const MANY_VIEWS: usize = 64;
 fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`guard`] tests a range whole with [`Blocks::all`] (O(words)) rather
+/// than counting its set bits (O(blocks)), for the "nothing written" early-out
+/// (`VICTORY_GUARD_SUMMARY`; on unless `0`).
+fn guard_summary() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_SUMMARY").is_none_or(|v| v != "0"))
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks

@@ -8994,10 +8994,30 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
+            #[cfg(feature = "diagnostics")]
+            let dt0 = std::time::Instant::now();
             if many && shadow.nothing_new(*from, *to - *from) {
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{add, C};
+                    add(C::RefreshLooked, 1);
+                    add(C::RefreshSkippable, 1);
+                    add(C::RefreshLookUs, dt0.elapsed().as_micros() as u64);
+                }
                 return;
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{add, C};
+                add(C::RefreshLooked, 1);
+                add(C::RefreshLookUs, dt0.elapsed().as_micros() as u64);
+                let dt1 = std::time::Instant::now();
+                Self::update(shadow, *from, *to);
+                add(C::RefreshCopyUs, dt1.elapsed().as_micros() as u64);
+                return;
+            }
+            #[cfg(not(feature = "diagnostics"))]
             Self::update(shadow, *from, *to);
         });
         if ahead {
@@ -9151,10 +9171,30 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
+                    #[cfg(feature = "diagnostics")]
+                    let t0 = std::time::Instant::now();
                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{add, C};
+                            add(C::RefreshLooked, 1);
+                            add(C::RefreshSkippable, 1);
+                            add(C::RefreshLookUs, t0.elapsed().as_micros() as u64);
+                        }
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{add, C};
+                        add(C::RefreshLooked, 1);
+                        add(C::RefreshLookUs, t0.elapsed().as_micros() as u64);
+                        let t1 = std::time::Instant::now();
+                        Self::update(shadow, *from, *to);
+                        add(C::RefreshCopyUs, t1.elapsed().as_micros() as u64);
+                        return;
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
                     Self::update(shadow, *from, *to);
                 });
             } else {
