@@ -1291,7 +1291,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, &plan::MODES) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -1353,7 +1353,14 @@ struct Recorded {
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+fn record(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    modes: &[u32],
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1374,6 +1381,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         }
         let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
         let mut settings = abi::DlssOptimalSettings::default();
+        tracing::info!(mode = plan::sl_mode_name(mode), mode_id = mode, output = ?output, "DLSS: requesting optimal settings");
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
         let size = (code == 0 && settings.optimal_render_width > 0)
@@ -1381,9 +1389,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         calls.optimal.push((output, mode, size));
         size
     };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().copied().map(|m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
+    let mode = plan::pick_mode_from(camera.render, output, modes, optimal_of_mode)
         .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
@@ -2044,6 +2052,10 @@ pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     lines
 }
 
+fn diagnostic_framegen_requested(asked: bool, present_hook: bool) -> bool {
+    asked && !present_hook
+}
+
 /// The host device was made for [`check`].
 static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 
@@ -2079,8 +2091,10 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
-    // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    // `VICTORY_FRAMEGEN=0` must remain authoritative. The present hook is
+    // still useful for a diagnostic explicitly asking for frame generation,
+    // but it must not turn an opted-out DLSS-only check back on.
+    asked.framegen = diagnostic_framegen_requested(asked.framegen, asked.present_hook);
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -2108,6 +2122,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_READY.load(Acquire));
     lines.push(format!("device handed over: DLSS ready {dlss}, frame generation ready {framegen} (queue through Streamline's device proxy)"));
     let render = asked.mode.render_size(output);
+    let requested_modes = [asked.mode.sl_mode()];
+    lines.push(format!("DLSS diagnostic request: mode={} render={render:?} output={output:?}", asked.mode.name()));
     let camera = plan::Camera {
         jitter: [0.0, 0.0],
         motion_scale: [render[0] as f32, render[1] as f32],
@@ -2170,7 +2186,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id, &requested_modes);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2336,7 +2352,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod failing_tests {
-    use super::dlss_failing;
+    use super::{diagnostic_framegen_requested, dlss_failing};
 
     #[test]
     fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {
@@ -2347,5 +2363,13 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+
+    #[test]
+    fn diagnostic_does_not_reenable_frame_generation() {
+        assert!(!diagnostic_framegen_requested(false, false));
+        assert!(!diagnostic_framegen_requested(false, true));
+        assert!(diagnostic_framegen_requested(true, false));
+        assert!(!diagnostic_framegen_requested(true, true));
     }
 }

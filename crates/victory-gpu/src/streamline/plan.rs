@@ -123,12 +123,27 @@ pub const MODES: [u32; 6] = [
 /// library) holds `render` (DLSS makes its feature for that size and takes
 /// smaller ones as a sub-rectangle), the one with the smallest.
 pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
+    pick_mode_from(render, output, &MODES, optimal)
+}
+
+/// Select a mode from an explicitly bounded set of candidates.
+///
+/// The normal title path uses [`MODES`]. Diagnostics that ask Streamline for a
+/// single mode can pass only that mode, avoiding calls into SDK modes which the
+/// installed model/driver does not expose for the requested output size.
+pub fn pick_mode_from(
+    render: [u32; 2],
+    output: [u32; 2],
+    modes: &[u32],
+    optimal: impl Fn(u32) -> Option<[u32; 2]>,
+) -> Option<u32> {
     if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
         return None;
     }
-    MODES
+    modes
         .iter()
-        .filter_map(|&mode| optimal(mode).map(|size| (mode, size)))
+        .copied()
+        .filter_map(|mode| optimal(mode).map(|size| (mode, size)))
         .filter(|&(_, size)| size[0] >= render[0] && size[1] >= render[1] && size[0] <= output[0] && size[1] <= output[1])
         .min_by_key(|&(_, size)| u64::from(size[0]) * u64::from(size[1]))
         .map(|(mode, _)| mode)
@@ -383,6 +398,15 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+    }
+
+    #[test]
+    fn pick_mode_from_limits_sdk_candidates() {
+        let output = [2560, 1440];
+        let performance = abi::DLSS_MAX_PERFORMANCE;
+        let optimal = |mode| (mode == performance).then_some([1280, 720]);
+        assert_eq!(pick_mode_from([1280, 720], output, &[performance], optimal), Some(performance));
+        assert_eq!(pick_mode_from([1280, 720], output, &[], optimal), None);
     }
 
     #[test]

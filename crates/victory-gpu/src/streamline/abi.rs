@@ -651,7 +651,15 @@ mod tests {
         assert_eq!(offset_of!(DlssOptions, dlaa_preset), 60);
         assert_eq!(offset_of!(DlssOptions, use_auto_exposure), 84);
         assert_eq!(size_of::<DlssOptions>(), 88);
+        assert_eq!(offset_of!(DlssOptions, mode), 32);
+        assert_eq!(offset_of!(DlssOptions, output_width), 36);
+        assert_eq!(offset_of!(DlssOptions, pre_exposure), 48);
+        assert_eq!(offset_of!(DlssOptions, alpha_upscaling_enabled), 85);
+        assert_eq!(offset_of!(DlssOptimalSettings, optimal_render_width), 32);
+        assert_eq!(offset_of!(DlssOptimalSettings, optimal_render_height), 36);
+        assert_eq!(offset_of!(DlssOptimalSettings, optimal_sharpness), 40);
         assert_eq!(offset_of!(DlssOptimalSettings, render_height_max), 56);
+        assert_eq!(size_of::<DlssOptimalSettings>(), 64);
         assert_eq!(offset_of!(DlssgOptions, on_error_callback), 96);
         assert_eq!(offset_of!(DlssgOptions, queue_parallelism_mode), 108);
         assert_eq!(offset_of!(DlssgOptions, dynamic_target_frame_rate), 116);
