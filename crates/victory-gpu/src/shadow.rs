@@ -818,17 +818,32 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
-/// Runs of pieces to hash again (`Host::card_before`), those that overlap
-/// or touch as one, in order: every piece of `runs` is in the result once
-/// and no other piece is. Ranges sent up lie close together (514 a frame
-/// for 87 MB in run 102), and each had a pass of its own over its pieces,
-/// so a piece that held several ranges was hashed once for each.
-pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+/// Runs of pieces to hash again (`Host::card_before`), in order: every piece
+/// of `runs` is in the result once, and no other. Those that overlap or
+/// touch are always one; those whose nearest pieces lie no more than `gap`
+/// pieces apart are one too, and the pieces between them are hashed as well
+/// (`VICTORY_CARD_REHASH_JOIN`, `VICTORY_CARD_REHASH_GAP`).
+///
+/// Ranges sent up lie close together (514 a frame for 87 MB in run 102), and
+/// each had a pass of its own over its pieces, so a piece that held several
+/// ranges was hashed once for each. With the join one pass takes every run
+/// of a copy whose dirty pieces are near one another: a pass is as slow as
+/// one piece however few pieces it has (the shader hashes a piece with 64
+/// threads, its 64 steps one after the other: `CARD_COMPARE`), while a piece
+/// hashed in a pass that has others running beside it costs only its bytes
+/// (64 KiB, ~0.22 us at 300 GB/s against ~1 us and more for the pass). So a
+/// gap of a few pieces is cheaper than the pass it saves; a gap of hundreds
+/// is not, which is why `gap` is asked for and not the copy's whole span.
+///
+/// A piece hashed that need not be, or one not hashed that should be, costs
+/// a fetch that finds nothing and loses no shader write (`rehash_runs` in
+/// `host`), so the pieces between runs are only bytes.
+pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>, gap: u32) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
         match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
+            Some(last) if run.first <= last.first + last.pieces + gap => {
                 last.pieces = last.pieces.max(run.first + run.pieces - last.first);
                 last.to = last.to.max(run.to);
             }
@@ -897,12 +912,45 @@ mod card_tests {
         let mut wanted: Vec<u32> = runs.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        let joined = joined_piece_runs(runs);
+        let joined = joined_piece_runs(runs, 0);
         let got: Vec<u32> = joined.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
         assert_eq!(got, wanted);
         assert_eq!(joined.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 5), (9, 1), (40, 3), (100, 1)]);
         assert!(joined.iter().all(|r| r.skew == 7));
-        assert!(joined_piece_runs(Vec::new()).is_empty());
+        assert!(joined_piece_runs(Vec::new(), 0).is_empty());
+        assert!(joined_piece_runs(Vec::new(), 16).is_empty());
+    }
+
+    /// A gap joins the runs whose pieces lie at most that many apart, and the
+    /// pieces between them are hashed as well: every dirty piece is in the
+    /// result, and the piece after the gap is in it only if the gap reaches.
+    #[test]
+    fn a_gap_joins_only_what_it_reaches() {
+        let run = |first: u32, pieces: u32| CardSpan {
+            from: first * 65536,
+            to: (first + pieces) * 65536,
+            first,
+            pieces,
+            skew: 0,
+        };
+        // Pieces 3 and 6: two apart, so `gap` 2 joins them (3..=6), 1 does not.
+        let mut two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 2);
+        assert_eq!(two.len(), 1);
+        assert_eq!((two[0].first, two[0].pieces), (3, 4));
+        two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 1);
+        assert_eq!(two.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 1), (6, 1)]);
+        // A wide gap joins the whole copy in one pass, and holds its pieces once.
+        let all = joined_piece_runs(vec![run(0, 2), run(70, 3), run(200, 1)], 1024);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].first, all[0].pieces), (0, 201));
+        assert_eq!(all[0].to, 201 * 65536);
+        // Nothing outside the copy is named: the pieces of the hull cover the
+        // runs and only what lies between them.
+        let mut pieces: Vec<u32> = all.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        assert_eq!(pieces.len() as u32, all[0].pieces);
+        assert_eq!((pieces[0], pieces[pieces.len() - 1]), (0, 200));
     }
 
     /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`

@@ -2204,8 +2204,8 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// A chunk of upload memory (write-back memory with [`fill_back`]) for
+/// lists' scratch data: the buffer, its mapping.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
@@ -2254,6 +2254,33 @@ const SPARE_KEPT: u64 = 1 << 30;
 fn scratch_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Whether the chunks of a list's scratch lie in write-back memory
+/// (`VICTORY_FILL_BACK=1`; off by default), not in an upload heap.
+///
+/// A fill is title memory read by the kernel into the scratch chunk the
+/// list's descriptor slot or argument block points at (`Host::upload`'s
+/// brother, [`take_chunk`]): `rep movsb` with a write-combined destination,
+/// where every line but a whole one is a read of it first, and the fills are
+/// some 500 bytes each. Write-back memory takes those stores into cache
+/// lines as ordinary memory does. The card only reads scratch (a constant
+/// buffer, a raw view, an argument block; nothing shaders write goes there),
+/// and a write-back `L0` buffer is readable by shaders just the same: the
+/// CPU's sides of the card copies and the title memory [`crate::inplace`]
+/// places are made of it, and so is the buffer a card fill is read from when
+/// [`card_steps`] is at stage 2. What it costs is the same memory:
+/// on a card of its own, an upload heap and an `L0` write-back heap are both
+/// system memory, so neither the card's budget nor the texture queue's line
+/// changes; and the chunks are the same sizes, kept in the same [`SPARE`]
+/// pool, so no mixing (the switch is read once).
+///
+/// Not measured: the fill path the card does not take (`FillTo::None`), with
+/// `VICTORY_CARD_STEPS=2`, is the rest of the frame's fills, and the log
+/// prints their time only together with the title's copies (`SPLIT[7]`).
+fn fill_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_BACK").is_some_and(|v| v == "1"))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -2322,7 +2349,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = if fill_back() {
+        // A fill writes these, and the card only reads them (`fill_back`): the
+        // writes stay in cache lines instead of going through write combining.
+        host.shared_buffer(size)?
+    } else {
+        host.upload_buffer(size)?
+    };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -2581,6 +2614,46 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the runs of pieces hashed again after ranges were sent up are
+/// joined across small gaps, not only where they touch
+/// (`VICTORY_CARD_REHASH_JOIN`; on, `=0` for only those that touch).
+///
+/// `VICTORY_CARD_REHASH_RUNS=1` leaves one pass for each stretch of pieces
+/// that touch and no other: the run of 2026-11-28 (gameplay) says **223 hash
+/// passes over 443 pieces** a frame, 2.0 pieces a pass, because the pieces a
+/// submission changes come in small groups scattered over a copy. A pass
+/// costs the time of one piece however few its pieces are (the shader hashes
+/// a piece with 64 threads, 64 steps one after the other: `CARD_COMPARE`),
+/// while a piece hashed beside others costs only its 64 KiB. Joining two runs
+/// across `gap` pieces therefore trades `gap` pieces of hashing (~0.22 us each
+/// at 300 GB/s) for one pass (~1 us and up), and is a win while the gap stays
+/// under a handful of pieces. It is not the copy's whole span: a 174 MB copy
+/// changed at both ends would hash 174 MB to save one pass.
+///
+/// The pieces between the runs need no hashing of their own (nothing changed
+/// there), and hashing one that need not be costs only bytes: the compare
+/// after the lists finds its hash as it was, so no fetch and no lost write
+/// (`rehash_runs`).
+fn rehash_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_JOIN").is_none_or(|v| v != "0"))
+}
+
+/// How many 64 KiB pieces apart two runs may be and still be hashed in one
+/// pass with [`rehash_join`] (`VICTORY_CARD_REHASH_GAP`; 16 by default, at
+/// most 4096). 0 joins only the runs that touch, as before; the copy's whole
+/// span is the copy's own number of pieces (`VICTORY_CARD_REHASH_GAP=4096`
+/// joins every run of a copy up to 256 MB).
+fn rehash_gap() -> u32 {
+    static GAP: OnceLock<u32> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_REHASH_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(16, |g| g.min(4096))
+    })
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -4889,23 +4962,17 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
+                        let joins = rehash_runs() || rehash_join() || own.is_some();
+                        let gap = if rehash_join() { rehash_gap() } else { 0 };
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            runs
+                            // (Any order: `joined_piece_runs` sorts them.)
+                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // The same pieces in fewer passes (`rehash_runs`,
+                        // `rehash_join`).
+                        let runs = if joins { crate::shadow::joined_piece_runs(runs, gap) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -7728,7 +7795,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = if fill_back() { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -9826,9 +9893,11 @@ impl Meter {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + wc_left > 0.0 {
+                let join = if rehash_join() { format!("on, across {} pieces", rehash_gap()) } else { "off".to_owned() };
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}, VICTORY_CARD_REHASH_JOIN: {join}), \
+                     {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
