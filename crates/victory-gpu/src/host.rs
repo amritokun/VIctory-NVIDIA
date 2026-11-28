@@ -10435,6 +10435,13 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
+                let [reduced_now, reduced, regrown, kept] = crate::resource::reduced_line();
+                tracing::info!(
+                    "textures made without their largest levels for want of room (VICTORY_PRESSURE_LEVELS={}): {reduced_now} now, \
+                     {reduced} since the start, {regrown} given their levels back with room, {kept} times a view asked for them \
+                     while the card had none",
+                    crate::resource::pressure_levels()
+                );
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);

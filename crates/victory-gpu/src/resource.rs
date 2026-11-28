@@ -1323,6 +1323,9 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// How many of its largest levels its host copy is made without, for
+    /// want of room ([`reduce_levels`]; 0: all of them).
+    reduced: std::sync::atomic::AtomicU32,
     /// Encoded pool block `((small_pool as u32) << 31) | block_idx` for O(1)
     /// block-aware idle eviction (`u32::MAX` when unpooled or evicted).
     pool_block: std::sync::atomic::AtomicU32,
@@ -1456,6 +1459,18 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // A copy made without its largest levels for want of room
+    // ([`reduce_levels`]) gets them back only once the card has room again:
+    // until then it stays as it is, blurry, rather than going back to
+    // waiting (black) behind a copy the card has no room for.
+    if reduced_levels(r) > 0 {
+        if !LAST_ROOM.load(Relaxed) {
+            REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        }
+        clear_reduced(r);
+        REDUCED_COUNTS[1].fetch_add(1, Relaxed);
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1464,6 +1479,81 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// How many of a texture's largest levels a first upload may leave out when
+/// the card has no room for it whole (`VICTORY_PRESSURE_LEVELS`, 2 by
+/// default, 0 to 4; 0: none, the slot waits as before). Leaving out the
+/// largest level takes about three quarters of a texture's bytes away: the
+/// slot shows the texture a little blurry at once instead of black until
+/// the card has room, and [`want_level`] brings the levels back then.
+#[cfg(windows)]
+pub(crate) fn pressure_levels() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_LEVELS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(2)
+            .min(4)
+    })
+}
+
+/// How many textures are now to be made without some of their largest
+/// levels ([`reduce_levels`]; each says how many in `Hosted::reduced`).
+#[cfg(windows)]
+static REDUCED_ANY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What [`room`] said last: whether the card has room for new textures.
+#[cfg(windows)]
+static LAST_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Since the start: first uploads made without their largest levels for
+/// want of room, copies given their levels back once the card had room,
+/// and times a view asked for the levels while the card still had none.
+#[cfg(windows)]
+pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The texture placed at `address` with the description `desc` is to be
+/// made without its `levels` largest levels (the card has no room for it
+/// whole). A word on the texture itself: [`want_level`] asks it at every
+/// view of every slot, and one table under one lock for them all cost the
+/// submitting thread 5 ms a frame (150,000 asks in a drive).
+#[cfg(windows)]
+pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(this) = texture_at(address, desc) else { return };
+    if resource(this).host.reduced.swap(levels, Relaxed) == 0 {
+        REDUCED_ANY.fetch_add(1, Relaxed);
+    }
+    REDUCED_COUNTS[0].fetch_add(1, Relaxed);
+}
+
+/// How many largest levels `r`'s host copy is made without (0: all).
+#[cfg(windows)]
+fn reduced_levels(r: &Resource) -> u32 {
+    r.host.reduced.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn clear_reduced(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if r.host.reduced.swap(0, Relaxed) != 0 {
+        REDUCED_ANY.fetch_sub(1, Relaxed);
+    }
+}
+
+/// For the frame-rate line: textures now made without their largest
+/// levels, and [`REDUCED_COUNTS`].
+#[cfg(windows)]
+pub(crate) fn reduced_line() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        REDUCED_ANY.load(Relaxed) as u64,
+        REDUCED_COUNTS[0].load(Relaxed),
+        REDUCED_COUNTS[1].load(Relaxed),
+        REDUCED_COUNTS[2].load(Relaxed),
+    ]
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1838,7 +1928,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                // Without its largest levels while the card has no room
+                // for them ([`reduce_levels`]).
+                base = base_level(&r.desc, first.saturating_add(reduced_levels(r)));
             }
         }
         let texture = match texture {
@@ -1957,6 +2049,14 @@ fn texture_budget_limit() -> Option<u64> {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    let room = room_now(memory);
+    // (For copies made without their largest levels: `want_level`.)
+    LAST_ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
+    room
+}
+
+#[cfg(windows)]
+fn room_now(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let limit = texture_budget_limit();
@@ -3734,6 +3834,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            reduced: std::sync::atomic::AtomicU32::new(0),
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
         },
     });
@@ -5824,6 +5925,43 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB, 0, 20_000), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0, 0, 20_000), 256 * MIB);
+    }
+
+    /// A texture whose first upload had no room for it whole is made
+    /// without its largest levels, keeps that copy while the card has no
+    /// room, and is given its levels back once it has.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_made_without_its_largest_levels_gets_them_back_with_room() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        reduce_levels(at as u64, &desc, 2);
+        want_level(texture, 0);
+        let copy = host_copy(texture).unwrap();
+        // SAFETY: a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        assert_eq!((copy.base, d.Width, d.MipLevels), (2, 64, 7));
+        // No room: a view from level 0 leaves it as it is.
+        LAST_ROOM.store(false, Relaxed);
+        want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        // Room again: it is made whole.
+        LAST_ROOM.store(true, Relaxed);
+        want_level(texture, 0);
+        let whole_copy = host_copy(texture).unwrap();
+        // SAFETY: as above.
+        let d = unsafe { whole_copy.texture.GetDesc() };
+        assert_eq!((whole_copy.base, d.Width, d.MipLevels), (0, 256, 9));
+        assert_eq!(reduced_levels(resource(texture)), 0);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

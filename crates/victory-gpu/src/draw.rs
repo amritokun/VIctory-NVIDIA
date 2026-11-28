@@ -3720,13 +3720,54 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
+                    // The card has no room: a first upload is made without
+                    // its largest level (or two) first. It takes a quarter
+                    // (or a sixteenth) of the bytes, so the window of first
+                    // uploads below, shared by every slot of the pass, shows
+                    // four times as many textures a little blurry at once
+                    // instead of the first ones sharp and the rest black
+                    // until the card has room (`VICTORY_PRESSURE_LEVELS`,
+                    // `resource::reduce_levels`; the levels come back with
+                    // room: `resource::want_level`). Tried whole first, a
+                    // few large ones spent the window: 112 made smaller in
+                    // a drive while 20,000 to 36,000 slots waited each 5 s.
+                    // (Of a texture shown as a plain 2D texture: the views
+                    // `descriptor::host::from_base` moves to a copy's level.)
+                    const TEXTURE_2D_VIEW: u32 = 4;
+                    if crate::resource::held_only()
+                        && let Some(View::Placed(false, resource, desc)) = &held
+                        && desc[1] == TEXTURE_2D_VIEW
+                    {
+                        let first = crate::resource::first_mip(desc);
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        for levels in 1..=crate::resource::pressure_levels() {
+                            let Some(smaller) = crate::resource::placed_bytes_from(resource, first + levels) else {
+                                break;
+                            };
+                            if smaller >= reserve {
+                                // (No smaller level to begin at: its smallest
+                                // levels share one block.)
+                                break;
+                            }
+                            if rest(6, || crate::resource::room_for_first_upload(memory, smaller))
+                                && first_upload_reserve(smaller, memory, smaller)
+                            {
+                                crate::resource::reduce_levels(address, resource, levels);
+                                first_upload = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Whole: a texture with no smaller level to begin at.
+                    if !first_upload {
+                        first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
+                            // Both checks use the bytes this upload actually
+                            // takes. The old 64 MiB floor let only two small
+                            // faces through per window and could refuse a
+                            // face while hundreds of MiB were still under the
+                            // hard ceiling. The window bounds the total per 5 s.
+                            && first_upload_reserve(reserve, memory, reserve);
+                    }
                     if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
