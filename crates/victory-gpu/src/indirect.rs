@@ -1344,7 +1344,11 @@ void main() {
         let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
         let hashes = gpu.default_uav(64 << 10);
-        let differs = gpu.default_uav(64 << 10);
+        let in_card = gpu.default_uav(64 << 10);
+        let (_in_pc, _ptr, pc) = gpu.shared_buffer(64 << 10);
+        // SAFETY: a live buffer.
+        let in_card = unsafe { in_card.GetGPUVirtualAddress() };
+        for (where_, differs) in [("results in the card's memory", in_card), ("results in PC memory", pc)] {
         for (rounds, passes, pieces) in [(80u32, 5u32, 1u32), (80, 5, 5), (80, 5, 64), (80, 5, 500), (1, 1, 4000)] {
             let mut best = f64::MAX;
             for _ in 0..6 {
@@ -1355,7 +1359,7 @@ void main() {
                     gpu.list.SetPipelineState(&compare.pso);
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
-                    gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(3, differs);
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
@@ -1379,8 +1383,50 @@ void main() {
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
             let mb = f64::from(rounds * passes * pieces) / 16.0;
-            println!("{rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)", mb / best / 1.024);
+            println!("{where_}: {rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)", mb / best / 1.024);
         }
+        }
+    }
+
+    /// As [`card_compare_costs`], but a pass reads a copy of its own, as a
+    /// frame's do: `VICTORY_BENCH_COLD` copies of 64 KiB, touched once.
+    #[test]
+    #[ignore]
+    fn card_compare_costs_cold() {
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            return;
+        };
+        let other = std::env::var("VICTORY_BENCH_CS").ok().map(|f| std::fs::read_to_string(f).unwrap());
+        let source: &'static str = other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
+        let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
+        let copies: usize = std::env::var("VICTORY_BENCH_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let now: Vec<ID3D12Resource> = (0..copies).map(|_| gpu.default_uav(64 << 10)).collect();
+        let hashes = gpu.default_uav(copies as u64 * 16);
+        let differs = gpu.default_uav(64 << 10);
+        let mut best = f64::MAX;
+        for _ in 0..4 {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the pieces lie in the buffers.
+            unsafe {
+                gpu.list.SetComputeRootSignature(&compare.root);
+                gpu.list.SetPipelineState(&compare.pso);
+                gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                for (i, buffer) in now.iter().enumerate() {
+                    gpu.list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress() + (i * 16) as u64);
+                    let constants = [0u32, 0, 64 << 10, 1, 0, 1];
+                    gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    gpu.list.Dispatch(1, 1, 1);
+                }
+            }
+            let t = std::time::Instant::now();
+            gpu.submit_and_wait();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "a pass a copy, {copies} copies of 64 KiB: {best:.2} ms, {:.2} us a pass",
+            best * 1e3 / copies as f64
+        );
     }
 
     /// What raw loads through views that are not raw give past the view's

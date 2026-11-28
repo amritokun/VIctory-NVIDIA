@@ -60,6 +60,7 @@ with the presented one.
 | `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
 | `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
 | `--batch-card-passes` | the hash and compare passes over copies in the card's memory batched, as `VICTORY_CARD_PASS_BATCH` does: a list's copies in one dispatch, from descriptor tables |
+| `--inline-card-passes` | a submission's compare list moved to the end of its own last list, as a layer that recorded it there would (the hash lists are submissions of their own and stay) |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |

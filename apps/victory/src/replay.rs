@@ -64,6 +64,11 @@ pub(crate) struct Replay {
     /// does: a copy's runs in one dispatch.
     #[arg(long)]
     batch_card_passes: bool,
+    /// Those passes in the submissions' own lists, as a layer that recorded
+    /// them there would: a hash list before its first list, a compare list
+    /// after its last.
+    #[arg(long)]
+    inline_card_passes: bool,
     /// Where buffers lie.
     #[arg(long, value_enum, default_value_t = Buffers::AsRecorded)]
     buffers: Buffers,
@@ -288,6 +293,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
         batch_card_passes: r.batch_card_passes,
+        inline_card_passes: r.inline_card_passes,
         one_submit: r.one_submit,
         merge: !r.no_merge,
         wait_all: r.wait_all,
