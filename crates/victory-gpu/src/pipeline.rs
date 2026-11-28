@@ -148,7 +148,8 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let as_compute = self.stage == "mesh" && crate::host::mesh_fallback();
+                let done = translate(&self.container, as_compute);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -197,7 +198,35 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+impl Shader {
+    /// A shader of ours, not the title's, already translated: the vertex
+    /// shader that draws a mesh program's output on hosts without mesh
+    /// shaders. It reads no title resource.
+    pub(crate) fn ours(stage: &'static str, host: victory_shader::emit::HostShader) -> Arc<Shader> {
+        let full = blake3::hash(&host.dxil);
+        let tables = crate::draw::TablePlan::new(&[], &host.root_indexed_views);
+        Arc::new(Shader {
+            stage,
+            hash: full.to_hex()[..16].to_owned(),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::from(Some(Translated {
+                host,
+                threads: None,
+                used: Vec::new(),
+                tables,
+                stores: false,
+                stores_by_address: false,
+                picks: Default::default(),
+            })),
+        })
+    }
+}
+
+/// `as_compute`: a mesh program as the compute shader of the mesh fallback
+/// (`crate::host::mesh_fallback`).
+#[cfg(windows)]
+fn translate(container: &[u8], as_compute: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -206,7 +235,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if as_compute {
+        crate::shader_cache::host_shader_mesh_as_compute(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),

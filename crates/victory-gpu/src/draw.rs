@@ -642,6 +642,13 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// While the mesh fallback binds its compute half: the title's graphics
+    /// root arguments (the mesh stage's) are what it binds
+    /// ([`State::mesh_fallback`]).
+    mesh_compute: bool,
+    /// The mesh fallback's output buffer, while it binds: what the root
+    /// views of [`victory_shader::emit::SLOT_MESH_OUT`] name (0: none).
+    mesh_out: u64,
 }
 
 impl Drop for State {
@@ -1949,6 +1956,10 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // The mesh fallback sets it per part (`mesh_fallback`).
+        if kind == victory_shader::emit::USER_MESH_FIRST_GROUP {
+            return 0;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2328,6 +2339,23 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_MESH_OUT {
+                        // Ours: the records the mesh fallback's compute half
+                        // wrote, which its vertex shader draws.
+                        if self.mesh_out == 0 {
+                            once!("a mesh fallback draw without its records is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; the list keeps the buffer.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, self.mesh_out);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, self.mesh_out);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -2431,6 +2459,23 @@ impl State {
                             if compute {
                                 l.SetComputeRootUnorderedAccessView(param, gpu);
                             }
+                        }
+                    }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_MESH_OUT {
+                    // Ours: where the mesh fallback's compute half writes
+                    // its records.
+                    if self.mesh_out == 0 {
+                        once!("a mesh fallback dispatch without its buffer is dropped");
+                        return false;
+                    }
+                    // SAFETY: an open list; the list keeps the buffer.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, self.mesh_out);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, self.mesh_out);
                         }
                     }
                     continue;
@@ -4795,6 +4840,24 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.fallback.is_some()
+        {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x} (fallback)"), false));
+            if x > 65_535 {
+                once!(x, "a mesh dispatch of more groups than the host takes: cut");
+            }
+            let ran = mesh_test() != 1 && mesh_kept(self.pipeline) && self.mesh_fallback(list, p, x.min(65_535));
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4826,6 +4889,181 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh dispatch of `x` groups on a host without mesh shaders
+    /// (`crate::host::mesh_fallback`): the mesh program runs as `p`'s
+    /// compute half, bound with the mesh stage's root arguments, and writes
+    /// one record per group into the list's output buffer; `p` then draws
+    /// three vertices per primitive slot of each record. Dispatches of more
+    /// groups than the buffer holds go in parts, each told its first group.
+    /// False if nothing could be drawn.
+    fn mesh_fallback(&mut self, list: &HostList, p: &HostPipeline, x: u32) -> bool {
+        let Some(fb) = &p.fallback else {
+            return false;
+        };
+        if x == 0 {
+            return true;
+        }
+        let group_bytes = u64::from(fb.group_bytes.max(4));
+        let per_part = (crate::host::MESH_OUT_BYTES / group_bytes).clamp(1, 65_535) as u32;
+        let Some(buffer) = list.mesh_out(u64::from(per_part.min(x)) * group_bytes) else {
+            once!("no mesh fallback buffer: the mesh dispatch is dropped");
+            return false;
+        };
+        // SAFETY: a live buffer.
+        let out = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut first = 0;
+        let mut drew = false;
+        while first < x {
+            let n = per_part.min(x - first);
+            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            self.mesh_out = out;
+            self.mesh_compute = true;
+            let bound = self.bind(list, &fb.compute, true);
+            self.mesh_compute = false;
+            if !bound {
+                break;
+            }
+            if let Some((param, word)) =
+                compute_word(&fb.compute, victory_shader::emit::USER_MESH_FIRST_GROUP)
+            {
+                // SAFETY: an open list; the root signature has the word.
+                unsafe { list.list.SetComputeRoot32BitConstant(param, first, word) };
+            }
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(n, 1, 1) };
+            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if !self.prepare_for(list, false, true) {
+                break;
+            }
+            self.mesh_scissor(list, true);
+            // SAFETY: an open list with everything set.
+            unsafe {
+                list.list
+                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.DrawInstanced(n * 3 * fb.primitives, 1, 0, 0);
+            }
+            self.mesh_scissor(list, false);
+            drew = true;
+            first += n;
+        }
+        self.mesh_out = 0;
+        // The title's own topology again for its next draws.
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(Some(p));
+        drew
+    }
+
+    /// An indirect mesh dispatch on a host without mesh shaders: `max`
+    /// records `stride` bytes apart at title address `arguments`, their
+    /// count at `count` if the title gives one. The records are clamped as
+    /// every indirect execution's are, then turned into a dispatch of the
+    /// mesh program's compute half and a draw of its records each
+    /// (`crate::indirect::mesh_fallback_args`), at most as many groups as
+    /// the output buffer holds. False if nothing could be recorded.
+    fn indirect_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (stride, max): (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        const DRAW: u32 = 0;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        let Some(fb) = &p.fallback else {
+            return false;
+        };
+        let len = u64::from(stride) * u64::from(max.max(1));
+        let Some(args) = crate::shadow::find_any(arguments, len) else {
+            return false;
+        };
+        let counter = match count {
+            Some(at) => match crate::shadow::find_any(at, 4) {
+                Some(s) => Some((s, at)),
+                None => return false,
+            },
+            None => None,
+        };
+        args.refresh(list, arguments, len);
+        if let Some((s, at)) = &counter {
+            s.refresh(list, *at, 4);
+        }
+        // What is held back runs first; nothing joins what is recorded here.
+        unsettle_indirect(list);
+        {
+            let mut run = list.indirect_run();
+            list.record_held(&mut run);
+            *run = None;
+        }
+        self.window = None;
+        self.batch = None;
+        let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+        let Some(bounded) =
+            crate::indirect::bound(list, (&args.buffer, args.offset(arguments)), count_arg, (MESH, stride, max))
+        else {
+            return false;
+        };
+        let group_bytes = u64::from(fb.group_bytes.max(4));
+        let most = (crate::host::MESH_OUT_BYTES / group_bytes).clamp(1, 65_535) as u32;
+        let made = crate::indirect::mesh_fallback_args(list, &bounded, (stride, max), count_arg, most, 3 * fb.primitives);
+        // (The clamp and the argument pass bound pipelines of their own.)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let Some(records) = made else {
+            return false;
+        };
+        let Some(buffer) = list.mesh_out(u64::from(most) * group_bytes) else {
+            return false;
+        };
+        let (Some(dispatch), Some(draw)) = (host_signature(DISPATCH, 16), host_signature(DRAW, 16)) else {
+            return false;
+        };
+        // SAFETY: a live buffer.
+        let out = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut drew = false;
+        for r in 0..max {
+            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            self.mesh_out = out;
+            self.mesh_compute = true;
+            let bound = self.bind(list, &fb.compute, true);
+            self.mesh_compute = false;
+            if !bound {
+                break;
+            }
+            if let Some((param, word)) =
+                compute_word(&fb.compute, victory_shader::emit::USER_MESH_FIRST_GROUP)
+            {
+                // SAFETY: an open list; the root signature has the word.
+                unsafe { list.list.SetComputeRoot32BitConstant(param, 0, word) };
+            }
+            // SAFETY: an open list with everything set; the list keeps the
+            // argument buffer, which is readable as indirect arguments.
+            unsafe { list.list.ExecuteIndirect(&dispatch, 1, &records, u64::from(r) * 32, None, 0) };
+            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if !self.prepare_for(list, false, true) {
+                break;
+            }
+            self.mesh_scissor(list, true);
+            // SAFETY: as above.
+            unsafe {
+                list.list
+                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.ExecuteIndirect(&draw, 1, &records, u64::from(r) * 32 + 16, None, 0);
+            }
+            self.mesh_scissor(list, false);
+            drew = true;
+        }
+        self.mesh_out = 0;
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(Some(p));
+        drew
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -4897,7 +5135,7 @@ impl State {
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        if compute && !self.mesh_compute {
             &self.compute
         } else {
             &self.graphics
@@ -5624,6 +5862,17 @@ impl State {
             && !p.inputs.iter().any(|e| !e.per_instance);
         if made_rects {
             once!("indirect rectangles without vertex inputs drawn as their first triangle");
+        }
+        if kind == MESH && p.fallback.is_some() {
+            if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+                why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+                return false;
+            }
+            let ran = self.indirect_mesh_fallback(list, p, (stride, max), arguments, count);
+            if !ran {
+                why("mesh fallback not recorded");
+            }
+            return ran;
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {

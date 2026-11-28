@@ -550,6 +550,113 @@ fn record_clamp_as(
     true
 }
 
+/// The mesh fallback's arguments (`crate::draw` `indirect_mesh_fallback`):
+/// for each clamped mesh record, the dispatch that runs its groups as the
+/// mesh program's compute half (at most `most`, the groups the output
+/// buffer holds), then the draw of three vertices per primitive slot of
+/// each of those groups. Record `r`'s dispatch is at byte `32 r`, its draw
+/// at `32 r + 16`; past the count, both run nothing.
+const MESH_ARGS_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Spec : register(b0) {
+    uint stride;
+    uint records;
+    uint most;
+    uint vertices;
+    uint has_count;
+    uint count_at;
+};
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer count_buf : register(t1);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint r = id.x;
+    if (r >= records) {
+        return;
+    }
+    uint n = records;
+    if ((has_count & 1) != 0) {
+        n = min(n, count_buf.Load(count_at));
+    }
+    uint x = r < n ? min(src.Load(r * stride), most) : 0;
+    dst.Store4(r * 32, uint4(x, 1, 1, 0));
+    dst.Store4(r * 32 + 16, uint4(x * vertices, 1, 0, 0));
+}
+"#;
+
+fn mesh_args_pipeline() -> Option<&'static Clamp> {
+    static MADE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let made = host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|h| make_from(&h.device, MESH_ARGS_SOURCE));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "no mesh fallback arguments: indirect mesh draws dropped");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Records [`MESH_ARGS_SOURCE`] for the `records` mesh records `stride`
+/// bytes apart at the start of `src` (a clamp's scratch buffer, readable as
+/// indirect arguments, and left so), their count at `count` if the title
+/// gives one: the list's argument buffer, readable as indirect arguments.
+pub(crate) fn mesh_fallback_args(
+    list: &HostList,
+    src: &ID3D12Resource,
+    (stride, records): (u32, u32),
+    count: Option<(&ID3D12Resource, u64)>,
+    most: u32,
+    vertices: u32,
+) -> Option<ID3D12Resource> {
+    let c = mesh_args_pipeline()?;
+    let dst = list.mesh_args(u64::from(records.max(1)) * 32)?;
+    // SAFETY: live buffers.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    let (count_gpu, has_count) = match count {
+        // SAFETY: a live buffer.
+        Some((buffer, at)) => (unsafe { buffer.GetGPUVirtualAddress() } + at, 1u32),
+        None => (src_gpu, 0),
+    };
+    if !count_gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
+        return None;
+    }
+    let constants = [stride, records, most, vertices, has_count, 0];
+    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // SAFETY: an open list; our root signature and pipeline; the clamp's
+    // scratch buffer goes from indirect arguments to shader reads and back;
+    // the count buffer is read through implicit buffer promotion, as the
+    // clamp reads it.
+    unsafe {
+        let l = &list.list;
+        l.ResourceBarrier(&[transition(
+            src,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.Dispatch(records.div_ceil(64).max(1), 1, 1);
+        l.ResourceBarrier(&[transition(
+            src,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        )]);
+    }
+    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    Some(dst)
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
