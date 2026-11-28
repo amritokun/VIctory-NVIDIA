@@ -23,10 +23,7 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -49,6 +46,167 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Bandwidth-class bits in XMem flags. The class is the memory a title asks
+/// for: GPU-optimal (fast) or standard. `XMEM_GRAPHICS` without an explicit
+/// class is GPU-optimal-preferred; other memory is standard-preferred.
+const BANDWIDTH: u64 = 0x380;
+const GPU_OPTIMAL: u64 = 0x200;
+
+/// 0: standard, 1: GPU-optimal.
+fn bandwidth_class(flags: u64) -> usize {
+    match flags & BANDWIDTH {
+        0 => usize::from(flags & GRAPHICS == GRAPHICS),
+        class => usize::from(class & GPU_OPTIMAL != 0),
+    }
+}
+
+/// Committed bytes and bytes mapped from physical pages, by class. These are
+/// the title's own allocations, not the process's commit: the layer's copies
+/// and caches are not the title's memory and must not appear in what the
+/// title is told it has used.
+static COMMITTED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static MAPPED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+#[derive(Clone, Copy)]
+struct Region {
+    start: usize,
+    end: usize,
+    class: usize,
+    committed: usize,
+    mapped: usize,
+}
+
+static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+
+fn regions() -> MutexGuard<'static, Vec<Region>> {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `XMEM_CPU` alone: CPU memory, not reachable by the GPU.
+const CPU: u64 = 0x1;
+
+/// What a title-region's pages say they are when queried: standard memory
+/// is CPU memory, GPU-optimal memory is graphics memory. Memory we did not
+/// allocate through XMem (the heap behind `XMemAlloc`) stays graphics, as
+/// before.
+fn region_flags(at: usize) -> u64 {
+    let all = regions();
+    all.iter()
+        .find(|r| r.start == at)
+        .or_else(|| all.iter().find(|r| r.start <= at && at < r.end))
+        .map_or(GRAPHICS, |r| if r.class == 1 { GRAPHICS } else { CPU })
+}
+
+/// A reservation keeps its class so that pages mapped into it later can be
+/// counted in the same class.
+fn reserve_region(all: &mut Vec<Region>, at: usize, size: usize, class: usize) {
+    if size != 0 {
+        all.push(Region { start: at, end: at.saturating_add(size), class, committed: 0, mapped: 0 });
+    }
+}
+
+fn note_reserve(at: usize, size: usize, class: usize) {
+    reserve_region(&mut regions(), at, size, class);
+}
+
+/// Bytes the title committed, either in one call or in part of a reservation.
+/// Returns the bytes to add to the class counter.
+fn commit_region(all: &mut Vec<Region>, at: usize, size: usize, class: usize) -> usize {
+    if size == 0 {
+        return 0;
+    }
+    if let Some(r) = all.iter_mut().find(|r| r.start == at && r.committed == 0) {
+        r.committed = size;
+        r.class = class;
+    } else {
+        all.push(Region { start: at, end: at.saturating_add(size), class, committed: size, mapped: 0 });
+    }
+    size
+}
+
+fn note_commit(at: usize, size: usize, class: usize) {
+    let size = commit_region(&mut regions(), at, size, class);
+    if size != 0 {
+        COMMITTED[class].fetch_add(size, Ordering::Relaxed);
+    }
+}
+
+/// Pages mapped into (or out of) a reservation. `PAGE` bytes each. Returns
+/// the class and the bytes to add to or take from its counter.
+fn pages_region(all: &mut Vec<Region>, at: usize, n: usize, on: bool) -> Option<(usize, usize)> {
+    let size = n.saturating_mul(PAGE);
+    if size == 0 {
+        return None;
+    }
+    let end = at.saturating_add(size);
+    all.iter_mut().find(|r| r.start <= at && r.end >= end).map(|r| {
+        if on {
+            r.mapped = r.mapped.saturating_add(size);
+            (r.class, size)
+        } else {
+            let gone = r.mapped.min(size);
+            r.mapped -= gone;
+            (r.class, gone)
+        }
+    })
+}
+
+fn note_pages(at: usize, n: usize, on: bool) {
+    if let Some((class, size)) = pages_region(&mut regions(), at, n, on) {
+        if on {
+            MAPPED[class].fetch_add(size, Ordering::Relaxed);
+        } else {
+            MAPPED[class].fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A release or decommit gives back the bytes of every region it covers.
+/// Returns the bytes each class gives back.
+fn free_region(all: &mut Vec<Region>, at: usize, size: usize) -> ([usize; 2], [usize; 2]) {
+    let mut committed_taken: [usize; 2] = [0; 2];
+    let mut mapped_taken: [usize; 2] = [0; 2];
+    let end = if size == 0 { usize::MAX } else { at.saturating_add(size) };
+    let mut kept = Vec::with_capacity(all.len());
+    for r in all.drain(..) {
+        if r.end <= at || r.start >= end {
+            kept.push(r);
+            continue;
+        }
+        let from = r.start.max(at);
+        let to = r.end.min(end);
+        let span = to.saturating_sub(from);
+        committed_taken[r.class] = committed_taken[r.class].saturating_add(r.committed.min(span));
+        mapped_taken[r.class] = mapped_taken[r.class].saturating_add(r.mapped.min(span));
+        let left = r.committed.saturating_sub(span);
+        let mapped_left = r.mapped.saturating_sub(span);
+        if r.start < at {
+            kept.push(Region { start: r.start, end: at, class: r.class, committed: left, mapped: mapped_left });
+        }
+        if r.end > end {
+            kept.push(Region { start: end, end: r.end, class: r.class, committed: left, mapped: mapped_left });
+        }
+    }
+    *all = kept;
+    (committed_taken, mapped_taken)
+}
+
+fn note_free(at: usize, size: usize) {
+    let (committed, mapped) = free_region(&mut regions(), at, size);
+    for class in 0..2 {
+        COMMITTED[class].fetch_sub(committed[class], Ordering::Relaxed);
+        MAPPED[class].fetch_sub(mapped[class], Ordering::Relaxed);
+    }
+}
+
+/// The title's own committed and mapped memory, by class, for its working-set
+/// query.
+pub(crate) fn title_used() -> [usize; 2] {
+    std::array::from_fn(|class| {
+        COMMITTED[class].load(Ordering::Relaxed).saturating_add(MAPPED[class].load(Ordering::Relaxed))
+    })
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -181,6 +339,14 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if !at.is_null() {
+        let class = bandwidth_class(flags);
+        if placeholder || kind & MEM_COMMIT == 0 {
+            note_reserve(at as usize, size, class);
+        } else {
+            note_commit(at as usize, size, class);
+        }
+    }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
@@ -230,10 +396,8 @@ pub struct BasicInformation {
     tag: [u8; 4],
 }
 
-// shortcut: every committed page reports graphics memory and no tag, since
-// all of it is GPU-reachable here (the title's BVH builder, the
-// only caller, wants graphics memory); remember the flags of
-// `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
+// No tag: the title does not tag its allocations. The flags say whether a
+// committed page is standard (CPU) or GPU-optimal (graphics) memory.
 pub extern "system" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
@@ -250,7 +414,7 @@ pub extern "system" fn XMemVirtualQuery(
         }
         let info = &mut *out;
         info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS
+            region_flags(address as usize)
         } else {
             0
         };
@@ -1331,6 +1495,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
     unmap(&mut physical, base, n * PAGE);
+    note_pages(base, n, false);
     let Some(pages) = pages else {
         return address;
     };
@@ -1359,6 +1524,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         }
         i += run;
     }
+    note_pages(base, n, true);
     address
 }
 
@@ -2726,36 +2892,23 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// The title's budget and its own live allocations. No tools memory: a
+/// retail console. What the title committed and mapped from physical pages
+/// is counted by bandwidth class; the layer's copies and caches are not the
+/// title's memory and are not counted here.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let used = title_used();
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: used[0].saturating_add(used[1]),
         gpu_optimal_limit: gpu_optimal,
+        gpu_optimal_used: used[1],
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -2764,6 +2917,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            gpu_used_mb = stats.gpu_optimal_used >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -2803,6 +2957,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        const MEM_DECOMMIT: u32 = 0x4000;
+        if kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
+            note_free(address as usize, size);
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -2939,7 +3097,6 @@ mod tests {
     fn transfers_shrink_the_title_budget() {
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
         let standard = victory_gpu::console::current().title_memory().1;
@@ -2947,6 +3104,84 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn virtual_query_says_standard_memory_is_cpu_memory() {
+        // 0x180: standard-preferred, not the `GRAPHICS` default.
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            64 << 10,
+            MEM_RESERVE | MEM_COMMIT,
+            0x180,
+            PAGE_READWRITE,
+        );
+        assert!(!p.is_null());
+        assert_eq!(query(p).flags, CPU);
+        // SAFETY: our own reservation.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn bandwidth_class_comes_from_the_xmem_flags() {
+        // The class bits are the same whatever the page size or address
+        // width: `XMEM_GRAPHICS` alone is GPU-optimal-preferred.
+        for flags in [0, 0x80, 0x180, GRAPHICS, GRAPHICS | ADDRESS_32BIT] {
+            assert_eq!(bandwidth_class(flags), usize::from(flags & GRAPHICS == GRAPHICS), "{flags:#x}");
+        }
+        for flags in [0x280, 0x380, GRAPHICS | 0x280, GRAPHICS | 0x380] {
+            assert_eq!(bandwidth_class(flags), 1, "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn the_working_set_counts_the_titles_own_allocations() {
+        // The bookkeeping is pure: test it on its own list so other tests'
+        // allocations cannot change the numbers being checked.
+        let standard = 0x1_0000_0000usize;
+        let fast = 0x2_0000_0000usize;
+        let mut all = Vec::new();
+        assert_eq!(commit_region(&mut all, standard, 4 * MIB, 0), 4 * MIB);
+        assert_eq!(commit_region(&mut all, fast, 8 * MIB, 1), 8 * MIB);
+        assert_eq!(all.len(), 2);
+        let (committed, mapped) = free_region(&mut all, standard, 4 * MIB);
+        assert_eq!((committed, mapped), ([4 * MIB, 0], [0, 0]));
+        let (committed, mapped) = free_region(&mut all, fast, 8 * MIB);
+        assert_eq!((committed, mapped), ([0, 8 * MIB], [0, 0]));
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn physical_pages_are_counted_in_their_reservations_class() {
+        let at = 0x3_0000_0000usize;
+        let mut all = Vec::new();
+        reserve_region(&mut all, at, 4 * PAGE, 1);
+        assert_eq!(pages_region(&mut all, at, 4, true), Some((1, 4 * PAGE)));
+        assert_eq!(pages_region(&mut all, at, 4, false), Some((1, 4 * PAGE)));
+        // Mapping again over the same range replaces, not adds.
+        assert_eq!(pages_region(&mut all, at, 2, true), Some((1, 2 * PAGE)));
+        assert_eq!(pages_region(&mut all, at, 2, false), Some((1, 2 * PAGE)));
+        let (committed, mapped) = free_region(&mut all, at, 0); // whole reservation
+        assert_eq!((committed, mapped), ([0, 0], [0, 0]));
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn statistics_report_the_accounted_use() {
+        // Other tests allocate memory in this process; compare against a
+        // snapshot taken immediately around the query.
+        for _ in 0..16 {
+            let before = title_used();
+            let mut stats = WorkingSet::default();
+            assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut stats), 1);
+            let after = title_used();
+            if before == after {
+                assert_eq!(stats.title_used, before[0] + before[1]);
+                assert_eq!(stats.gpu_optimal_used, before[1]);
+                return;
+            }
+        }
+        panic!("other tests kept changing the title's memory");
     }
 
     #[test]
