@@ -133,6 +133,12 @@ const ABOUT_GUARDS_SPIN: [&str; 3] = [
     "WRITE GUARDS BEFORE IT SLEEPS (25 US AS IT WAS). NOTHING",
     "DRAWN CHANGES. CHANGES AT ONCE: COMPARE STANDING STILL.",
 ];
+const PLACED_CONSTANTS: &str = "VICTORY_PLACED_CONSTANTS";
+const ABOUT_PLACED_CONSTANTS: [&str; 3] = [
+    "TEST: CONSTANTS THAT READ A COPY STAY ON THE CARD,",
+    "CAPTURED AT THEIR PLACE IN THE LIST. CHANGES AT ONCE.",
+    "IF SOMETHING BREAKS, TURN OFF. COMPARE STANDING STILL.",
+];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
@@ -220,6 +226,7 @@ const ITEMS: &[Item] = &[
     Item { var: PAGE_SKIP, label: "SKIP SAME PAGES (TEST)", values: &[("", "OFF"), ("1", "ON")], live: true },
     Item { var: WIDE, label: "HELPER THREADS (TEST)", values: &[("", "AUTO"), ("6", "6"), ("8", "8")], live: true },
     Item { var: GUARDS_SPIN, label: "GUARDS LOCK SPIN (TEST)", values: &[("", "25 US"), ("100", "100 US"), ("0", "OFF")], live: true },
+    Item { var: PLACED_CONSTANTS, label: "CONSTANTS AFTER COPIES (TEST)", values: UNSET_ON, live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
@@ -690,6 +697,8 @@ impl Menu {
             ABOUT_WIDE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == GUARDS_SPIN) {
             ABOUT_GUARDS_SPIN
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == PLACED_CONSTANTS) {
+            ABOUT_PLACED_CONSTANTS
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
@@ -826,6 +835,7 @@ impl Menu {
             PAGE_SKIP => crate::shadow::set_page_skip(value),
             WIDE => crate::shadow::set_wide_active(value),
             GUARDS_SPIN => crate::watch::set_guards_spin(value),
+            PLACED_CONSTANTS => super::placed_constants::set(value),
             _ => {}
         }
     }
@@ -1316,6 +1326,8 @@ mod tests {
                     assert_eq!(about, ABOUT_WIDE);
                 } else if at < ITEMS.len() && ITEMS[at].var == GUARDS_SPIN {
                     assert_eq!(about, ABOUT_GUARDS_SPIN);
+                } else if at < ITEMS.len() && ITEMS[at].var == PLACED_CONSTANTS {
+                    assert_eq!(about, ABOUT_PLACED_CONSTANTS);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
                 } else {
@@ -1347,13 +1359,13 @@ mod tests {
         assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         assert_eq!(ITEMS.iter().filter(|i| i.var == NEURAL).count(), 1);
-        for line in ABOUT_NEURAL.iter().chain(&ABOUT_PAGE_SKIP).chain(&ABOUT_WIDE).chain(&ABOUT_GUARDS_SPIN) {
+        for line in ABOUT_NEURAL.iter().chain(&ABOUT_PAGE_SKIP).chain(&ABOUT_WIDE).chain(&ABOUT_GUARDS_SPIN).chain(&ABOUT_PLACED_CONSTANTS) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
         // The page skip: one row, live, every label drawable.
         // The live tests (page skip, helpers, guards' spin): one row each, live, every label drawable.
-        for var in [PAGE_SKIP, WIDE, GUARDS_SPIN] {
+        for var in [PAGE_SKIP, WIDE, GUARDS_SPIN, PLACED_CONSTANTS] {
             let rows = ITEMS.iter().filter(|i| i.var == var).collect::<Vec<_>>();
             assert_eq!(rows.len(), 1, "{var}");
             assert!(rows[0].live, "{var}");

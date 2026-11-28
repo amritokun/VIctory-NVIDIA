@@ -2727,6 +2727,13 @@ impl Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Last copy recorded at its place, for constants that read its result.
+    last_placed: Option<usize>,
+    /// Private constant buffers made in this recording (bounded).
+    placed_constants: u32,
+    /// Private GPU constants; returned only at reset/drop, after this
+    /// list's last submission has finished.
+    constant_buffers: Vec<ID3D12Resource>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -2797,6 +2804,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        placed_constants::give(std::mem::take(&mut self.constant_buffers));
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -4273,6 +4281,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    placed_constants::log(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4300,6 +4309,7 @@ mod lean;
 mod menu;
 mod panel;
 mod place;
+mod placed_constants;
 mod send;
 mod send_thread;
 pub(crate) mod sets;
