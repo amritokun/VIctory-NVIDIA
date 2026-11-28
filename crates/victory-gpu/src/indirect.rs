@@ -3433,6 +3433,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 /// The benchmark of the clamp and its barriers (ignored by default).
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod card_compare_bench;
 
 /// What one small draw costs this card, bare and with one thing changed
 /// between every two draws: a measurement, not a check (it asserts only
