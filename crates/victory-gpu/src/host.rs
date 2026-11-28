@@ -8795,6 +8795,10 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: the refreshes known to copy nothing by
+/// the quick look ([`crate::shadow::clean_check`]), of `FLUSHES[2]`.
+static CLEANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -8859,6 +8863,7 @@ impl Split {
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let cleans = CLEANS.swap(0, Ordering::Relaxed) as f64 / frames;
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -8867,7 +8872,8 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({cleans:.0} by the quick look, VICTORY_CLEAN_CHECK), \
+         {:.0} on several threads, {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
@@ -9058,6 +9064,9 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// A copy of the ranges the standing asking holds, for the quick look
+    /// ([`crate::shadow::clean_check`]).
+    ahead_now: crate::watch::Ahead,
 }
 
 thread_local! {
@@ -9373,6 +9382,23 @@ impl Batch {
         }
     }
 
+    /// The quick look ([`crate::shadow::clean_check`]) at `refreshes`, here
+    /// on the submitting thread, once each, before anything else is looked
+    /// at or any thread woken: those known to copy nothing are left out, and
+    /// counted. How many there were.
+    fn told_clean(ahead: &mut crate::watch::Ahead, refreshes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
+        if refreshes.is_empty() || !crate::shadow::clean_check() {
+            return 0;
+        }
+        ahead.update();
+        let all = refreshes.len();
+        refreshes.retain(|(shadow, from, to)| !shadow.clean(*from, *to - *from, ahead));
+        let told = (all - refreshes.len()) as u64;
+        FLUSHES[2].fetch_add(told, Ordering::Relaxed);
+        CLEANS.fetch_add(told, Ordering::Relaxed);
+        all
+    }
+
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
@@ -9390,7 +9416,14 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let clean = crate::shadow::clean_check() && {
+            self.ahead_now.update();
+            shadow.clean(from, to - from, &self.ahead_now)
+        };
+        if clean {
+            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            CLEANS.fetch_add(1, Ordering::Relaxed);
+        } else if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -9472,6 +9505,7 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
+        Self::told_clean(&mut self.ahead_now, &mut spans);
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
@@ -9537,6 +9571,8 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        let mut due = due;
+        Self::told_clean(&mut self.ahead_now, &mut due);
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
@@ -9616,6 +9652,13 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let told = std::time::Instant::now();
+        if Self::told_clean(&mut self.ahead_now, &mut self.refreshes) > 0 {
+            PREPARING[0].fetch_add(told.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if self.refreshes.is_empty() {
+            return;
+        }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
@@ -12954,6 +12997,197 @@ mod refresh_tests {
         assert_eq!(look(region, 2 * PAGE), Err(NotNew::Writing));
     }
 
+    /// The quick look ([`crate::shadow::clean_check`]) at a copy, under the
+    /// submission's asking (taken again if a submission of another test
+    /// ended it), and the copy's refresh after it if `refresh`.
+    fn quick_look(copy: &Shadow, asked: (usize, usize), at: usize, len: usize, refresh: bool) -> bool {
+        let _one = one_submission();
+        let mut ahead = crate::watch::Ahead::default();
+        crate::watch::ask_once(&[asked]);
+        ahead.update();
+        let clean = copy.clean(at, len, &ahead);
+        if refresh {
+            copy.update(at, len);
+        }
+        crate::watch::ask_once_end();
+        clean
+    }
+
+    /// A copy whose range nothing wrote since its refresh is known clean by
+    /// the quick look, of both kinds of memory; one the title wrote is not,
+    /// until it is refreshed again. Every writer that makes the copy differ
+    /// from title memory, or may, has it forget: shader writes declared,
+    /// and until a refresh after they landed; a landing beside a guard. And
+    /// once the asking stands no more, nothing of write-watched memory is
+    /// known.
+    #[test]
+    fn the_quick_look_knows_clean_copies_and_every_writer_has_it_forget() {
+        for view in [false, true] {
+            let region = title(4 * PAGE, view);
+            // SAFETY (all of them): the test's own memory.
+            unsafe { std::ptr::write_bytes(region as *mut u8, 1, 4 * PAGE) };
+            let copy = Shadow::unbacked(region as u64, memory(4 * PAGE), (4 * PAGE) as u64, false);
+            let asked = (region, region + 4 * PAGE);
+            let (at, len) = (region + 100, 3 * PAGE);
+            let look = |refresh: bool| quick_look(&copy, asked, at, len, refresh);
+            assert!(!look(true), "view {view}: never taken");
+            assert!(look(false), "view {view}: taken, nothing written");
+            assert!(look(false), "view {view}: still");
+            // Inside the range noted only.
+            let mut ahead = crate::watch::Ahead::default();
+            ahead.update();
+            assert!(!copy.clean(region, 4 * PAGE, &ahead), "view {view}: beyond the range taken");
+            unsafe { ((region + PAGE + 8) as *mut u8).write_volatile(2) };
+            assert!(!look(true), "view {view}: written");
+            assert!(look(false), "view {view}: taken again");
+            // Shader writes declared: not until they land and a refresh looks.
+            copy.writing(at, 64);
+            assert!(!look(false), "view {view}: shader writes declared");
+            {
+                // Beside the declared range: told it copies nothing, but not
+                // noted while shader writes are declared.
+                let _one = one_submission();
+                crate::watch::ask_once(&[asked]);
+                let told = copy.nothing_new(region + 2 * PAGE, PAGE);
+                let mut ahead = crate::watch::Ahead::default();
+                ahead.update();
+                assert!(!(told && copy.clean(region + 2 * PAGE, PAGE, &ahead)), "view {view}: noted while declared");
+                crate::watch::ask_once_end();
+            }
+            copy.copy_back_done(&[(at, at + 64)]);
+            assert!(!look(true), "view {view}: shader writes landed");
+            assert!(look(false), "view {view}: refreshed since");
+            // A landing beside a guard.
+            copy.landed(region / PAGE + 1, 0, 0);
+            assert!(!look(false), "view {view}: landed beside");
+            // Told it copies nothing: noted again.
+            {
+                let _one = one_submission();
+                let mut told = false;
+                for _ in 0..100 {
+                    crate::watch::ask_once(&[asked]);
+                    told = copy.nothing_new(at, len);
+                    crate::watch::ask_once_end();
+                    if told {
+                        break;
+                    }
+                }
+                assert!(told, "view {view}: nothing new");
+            }
+            assert!(look(false), "view {view}: noted by nothing_new");
+            if !view {
+                // Not covered once the asking stands no more.
+                crate::watch::ask_once_end();
+                let mut ahead = crate::watch::Ahead::default();
+                ahead.update();
+                assert!(!copy.clean(at, len, &ahead), "the asking ended");
+            }
+        }
+        // Memory that is not watched is never known.
+        let plain = memory(2 * PAGE);
+        let copy = Shadow::unbacked(plain as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        copy.update(plain as usize, 2 * PAGE);
+        assert!(copy.unwatched());
+        assert!(!quick_look(&copy, (plain as usize, plain as usize + 2 * PAGE), plain as usize, PAGE, false), "not watched");
+    }
+
+    /// Whatever the title writes before a submission's asking is in every
+    /// copy that submission refreshes, whichever way each refresh goes (the
+    /// quick look, `nothing_new`, a copy): four threads write rising numbers
+    /// into the copies' ranges all the while, the submissions refresh them in
+    /// flushes, and after each, every number in a copy is at least what title
+    /// memory held before its asking.
+    #[test]
+    fn a_range_written_before_the_asking_is_always_refreshed_under_racing_writes() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const COPIES: usize = 48;
+        const VIEWS: usize = 16;
+        const SLOTS: usize = 4;
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 2_000;
+        crate::switch::set_for_test("VICTORY_CLEAN_CHECK", Some(true));
+        let plain = title((COPIES - VIEWS) * PAGE, false);
+        let views = title(VIEWS * PAGE, true);
+        let mut random = Random(0xC0FF_EE12_3456_789B);
+        // (Copy, its bytes, the range refreshed, its slots' title addresses.)
+        let mut copies = Vec::new();
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        for i in 0..COPIES {
+            let page = if i < COPIES - VIEWS { plain + i * PAGE } else { views + (i - (COPIES - VIEWS)) * PAGE };
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(page as *mut u8, 0, PAGE) };
+            let data = memory(PAGE);
+            let (from, to) = (page + 8 * random.below(64), page + PAGE - 8 * random.below(64));
+            for _ in 0..SLOTS {
+                slots.push((i, from + 8 * random.below((to - from) / 8)));
+            }
+            copies.push((Shadow::unbacked(page as u64, data, PAGE as u64, false), data as usize, page, from, to));
+        }
+        let asked: Vec<(usize, usize)> = copies.iter().map(|c| (c.3, c.4)).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicU64::new(0));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let mine: Vec<usize> = slots.iter().skip(w).step_by(WRITERS).map(|s| s.1).collect();
+                let (stop, written) = (stop.clone(), written.clone());
+                std::thread::spawn(move || {
+                    let mut random = Random(0x1234_5678 + w as u64);
+                    let mut numbers = vec![0u64; mine.len()];
+                    while !stop.load(Ordering::Relaxed) {
+                        // Bursts of writes, then rest: most copies are as
+                        // they were at each submission, and some are being
+                        // written while it looks.
+                        for _ in 0..1 + random.below(8) {
+                            let k = random.below(mine.len());
+                            numbers[k] += 1;
+                            // SAFETY: the test's own memory; each slot is
+                            // one writer's.
+                            unsafe { (mine[k] as *mut u64).write_volatile(numbers[k]) };
+                            written.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // (Not a sleep: a sleep is a millisecond or more.)
+                        let rest = std::time::Instant::now();
+                        let long = std::time::Duration::from_micros(20 + random.below(200) as u64);
+                        while rest.elapsed() < long {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let quick = super::CLEANS.load(Ordering::Relaxed);
+        for round in 0..ROUNDS {
+            // What title memory holds now, before the asking.
+            let before: Vec<u64> = slots.iter().map(|s| unsafe { (s.1 as *const u64).read_volatile() }).collect();
+            {
+                let _one = one_submission();
+                crate::watch::ask_once(&asked);
+                let mut batch = Batch::reused();
+                for part in 0..3 {
+                    for (k, c) in copies.iter().enumerate() {
+                        if (k + round + part) % 3 != 0 || random.below(4) == 0 {
+                            batch.add(&c.0, c.3, c.4 - c.3);
+                        }
+                    }
+                    batch.flush();
+                }
+                crate::watch::ask_once_end();
+                batch.give_back();
+            }
+            for (k, &(i, at)) in slots.iter().enumerate() {
+                let c = &copies[i];
+                // SAFETY: inside the copy's bytes.
+                let held = unsafe { ((c.1 + at - c.2) as *const u64).read_volatile() };
+                assert!(held >= before[k], "round {round}: copy {i} holds {held} at {at:#x}, title memory held {} before", before[k]);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        crate::switch::set_for_test("VICTORY_CLEAN_CHECK", None);
+        assert!(written.load(Ordering::Relaxed) > 100, "the writers wrote");
+        assert!(super::CLEANS.load(Ordering::Relaxed) > quick, "the quick look was taken");
+    }
+
     /// Of a copy in the card's memory only the dwords title memory changed go
     /// up, and none beside them, not even between two in 64 bytes; a page
     /// never taken goes up whole.
@@ -13219,7 +13453,10 @@ mod refresh_tests {
         framed.set(0);
         // Per setting (off, on): each frame's milliseconds.
         let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut told = [[0u64; 4]; 2];
+        // Per setting: the flushes' counts ([`super::FLUSHES`]) and the quick
+        // look's ([`super::CLEANS`]); each turn's median.
+        let mut told = [[0u64; 5]; 2];
+        let mut turns: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         for run in 0..runs.max(1) {
             // Off first in one turn, on first in the next.
             for k in [run % 2, 1 - run % 2] {
@@ -13229,15 +13466,18 @@ mod refresh_tests {
                 set(Some(k == 1));
                 // A frame to settle into the setting.
                 frame(&mut random);
-                for n in &super::FLUSHES {
-                    n.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let counts = || -> [u64; 5] {
+                    let f = super::FLUSHES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+                    [f[0], f[1], f[2], f[3], super::CLEANS.swap(0, std::sync::atomic::Ordering::Relaxed)]
+                };
+                counts();
+                let mut turn: Vec<f64> = (0..frames).map(|_| frame(&mut random)).collect();
+                for (t, n) in told[k].iter_mut().zip(counts()) {
+                    *t += n;
                 }
-                for _ in 0..frames {
-                    times[k].push(frame(&mut random));
-                }
-                for (t, n) in told[k].iter_mut().zip(&super::FLUSHES) {
-                    *t += n.swap(0, std::sync::atomic::Ordering::Relaxed);
-                }
+                times[k].extend_from_slice(&turn);
+                turn.sort_by(f64::total_cmp);
+                turns[k].push(turn[turn.len() / 2]);
             }
         }
         set(None);
@@ -13260,9 +13500,13 @@ mod refresh_tests {
             let t = told[k].map(|v| v as f64 / n as f64);
             let (median, p95) = (quantile(&mut times[k], 0.5), quantile(&mut times[k], 0.95));
             println!(
-                "bench: {what}: {n} frames, flushes {median:.2} ms in the median, {p95:.2} at the 95th percentile; per frame {:.0} \
-                 refreshes, {:.0} known to copy nothing, {:.0} on several threads",
-                t[1], t[2], t[3]
+                "bench: {what}: {n} frames, flushes {median:.2} ms in the median, {p95:.2} at the 95th percentile (turns' medians \
+                 {:?}); per frame {:.0} refreshes, {:.0} known to copy nothing ({:.0} by the quick look), {:.0} on several threads",
+                turns[k].iter().map(|m| (m * 100.0).round() / 100.0).collect::<Vec<_>>(),
+                t[1],
+                t[2],
+                t[4],
+                t[3]
             );
         }
         let frames_all = framed.get() as f64;
