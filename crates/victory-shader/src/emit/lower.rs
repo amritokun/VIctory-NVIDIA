@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{MESH_OUT_HEADER, MeshOutLayout, SLOT_MESH_OUT, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -356,6 +356,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as compute: the buffer its outputs go to.
+    mesh_out: Option<MeshOut>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1559,6 +1561,8 @@ thread_local! {
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_half_meets`].
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_as_compute`].
+    static MESH_AS_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` while a group of two console waves orders its halves with a per-wave meet
@@ -1572,6 +1576,36 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn half_meets() -> bool {
     HALF_MEETS.get()
+}
+
+/// Runs `f` with mesh programs lowered as compute shaders, for hosts without
+/// mesh shaders: the same thread group and code, the outputs stored into
+/// the [`SLOT_MESH_OUT`] buffer by the layout the container's
+/// [`MeshOutLayout`] part names instead of exported (the shader's
+/// `shader::MESH_OUT_PART`), the group numbered from the buffer's first
+/// dword on. Lane n writes vertex n and primitive n, as in the mesh shader,
+/// and every primitive of the group starts culled (indices 0, no area).
+pub(crate) fn with_mesh_as_compute<R>(f: impl FnOnce() -> R) -> R {
+    MESH_AS_COMPUTE.with(|on| on.set(true));
+    let r = f();
+    MESH_AS_COMPUTE.with(|on| on.set(false));
+    r
+}
+
+fn mesh_as_compute() -> bool {
+    MESH_AS_COMPUTE.with(std::cell::Cell::get)
+}
+
+/// A mesh program lowered as a compute shader ([`with_mesh_as_compute`]):
+/// its output buffer and where its group's record begins in it.
+struct MeshOut {
+    layout: MeshOutLayout,
+    /// The [`SLOT_MESH_OUT`] handle.
+    handle: V,
+    /// The byte offset of the group's record.
+    record: V,
+    /// The number of the dispatch's first group (the buffer's dword 0).
+    first_group: V,
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
@@ -2406,6 +2440,7 @@ impl<'a> Lower<'a> {
             pair_waves,
             pair_base: None,
             flat: None,
+            mesh_out: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -3180,6 +3215,17 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        if self.mesh_out.take().is_some() {
+            // A compute shader from here on: the outputs are the layout's,
+            // in its own part, and no signature of the container.
+            let mesh = self.s.mesh.take().expect("mesh as compute");
+            self.s.mesh_out = Some(MeshOutLayout {
+                vertices: mesh.max_vertices,
+                primitives: mesh.max_primitives,
+                outputs: std::mem::take(&mut self.s.outputs),
+                prims: std::mem::take(&mut self.s.prims),
+            });
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3320,9 +3366,13 @@ impl<'a> Lower<'a> {
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                let Val::I32(mut g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                if let Some(mo) = &self.mesh_out {
+                    let first = mo.first_group;
+                    g = self.s.m.bin(self.s.entry, Bin::Add, g, first);
+                }
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -5838,6 +5888,9 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if mesh_as_compute() {
+            return self.mesh_out_prologue(mesh, threads);
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -5896,6 +5949,119 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh as compute ([`with_mesh_as_compute`]): the output buffer, the
+    /// group's record in it, and every primitive of the group culled. The
+    /// counts are the declared maxima, capped at the lanes: lane n writes
+    /// only vertex n and primitive n, and the mesh shader's primitives past
+    /// the lanes are culled ones (`mesh_prologue`), as are those that name
+    /// a vertex no lane writes (`emit_indices`).
+    fn mesh_out_prologue(&mut self, mut mesh: super::shader::Mesh, threads: u32) -> Result<(), Why> {
+        mesh.max_vertices = mesh.max_vertices.min(threads);
+        mesh.max_primitives = mesh.max_primitives.min(threads);
+        self.s.mesh = Some(mesh);
+        let layout = MeshOutLayout {
+            vertices: mesh.max_vertices,
+            primitives: mesh.max_primitives,
+            outputs: self.s.outputs.clone(),
+            prims: self.s.prims.clone(),
+        };
+        let e = self.s.entry;
+        let handle = self.s.root_uav_handle(SLOT_MESH_OUT);
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (zero, iu, one, align) = (self.s.m.i32(0), self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let header = self.s.op(
+            e,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[handle, zero, iu, one, align],
+        );
+        let first = self.s.m.extract(e, header, 0);
+        let first_group = self.s.m.cast(e, Cast::Bitcast, first, i32t);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let bytes = self.s.m.i32(layout.group_bytes());
+        let record = self.s.m.bin(e, Bin::Mul, group, bytes);
+        let header_bytes = self.s.m.i32(MESH_OUT_HEADER);
+        let record = self.s.m.bin(e, Bin::Add, record, header_bytes);
+        let primitives = layout.primitives;
+        self.mesh_out = Some(MeshOut {
+            layout,
+            handle,
+            record,
+            first_group,
+        });
+        let flat = self.mesh_thread();
+        let guard = (threads > primitives).then(|| {
+            let p = self.s.m.i32(primitives);
+            self.s.m.cmp(e, pred::IULT, flat, p)
+        });
+        let at = self.begin_guarded(guard);
+        self.mesh_out_indices([zero; 3]);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Mesh as compute: the byte offset of dword `dword` of the lane's
+    /// vertex (`prim` false) or of the lane's primitive (`prim` true, its
+    /// indices first).
+    fn mesh_out_at(&mut self, prim: bool, dword: u32) -> V {
+        let mo = self.mesh_out.as_ref().expect("mesh as compute");
+        let (stride, start) = if prim {
+            (mo.layout.primitive_dwords(), mo.layout.primitives_at())
+        } else {
+            (mo.layout.vertex_dwords(), 0)
+        };
+        let record = mo.record;
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let stride = self.s.m.i32(4 * stride);
+        let at = self.s.m.bin(c, Bin::Mul, flat, stride);
+        let fixed = self.s.m.i32(start + 4 * dword);
+        let at = self.s.m.bin(c, Bin::Add, at, fixed);
+        self.s.m.bin(c, Bin::Add, at, record)
+    }
+
+    /// Mesh as compute: up to four dwords stored from byte `at` of the
+    /// output buffer.
+    fn mesh_out_store(&mut self, at: V, values: &[V]) {
+        let handle = self.mesh_out.as_ref().expect("mesh as compute").handle;
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let mut v = [iu; 4];
+        v[..values.len()].copy_from_slice(values);
+        let mask = self.s.m.i8((1u8 << values.len()) - 1);
+        let align = self.s.m.i32(4);
+        let void = self.s.t.void;
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[handle, at, iu, v[0], v[1], v[2], v[3], mask, align],
+        );
+    }
+
+    /// Mesh as compute: the lane's primitive's three vertex indices.
+    fn mesh_out_indices(&mut self, indices: [V; 3]) {
+        let at = self.mesh_out_at(true, 0);
+        self.mesh_out_store(at, &indices);
+    }
+
+    /// Mesh as compute: channel `col` of output element `id` (a vertex
+    /// output, or a per-primitive one with `prim`), as its 32 bits.
+    fn mesh_out_value(&mut self, prim: bool, id: usize, col: u8, bits: V) {
+        let mo = self.mesh_out.as_ref().expect("mesh as compute");
+        let dword = mo.layout.element_dword(prim, id) + u32::from(col) + if prim { 3 } else { 0 };
+        let at = self.mesh_out_at(prim, dword);
+        self.mesh_out_store(at, &[bits]);
+        let els = if prim { &mut self.s.prims } else { &mut self.s.outputs };
+        els[id].usage |= 1 << col;
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13909,6 +14075,10 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            if self.mesh_out.is_some() {
+                self.mesh_out_value(primitive, id, col, x);
+                continue;
+            }
             let is_ps = !mesh && matches!(self.x.native.stage, HwStage::Ps);
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
@@ -14005,9 +14175,13 @@ impl<'a> Lower<'a> {
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.mesh_out.is_some() {
+            self.mesh_out_indices([args[1], args[2], args[3]]);
+        } else {
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
