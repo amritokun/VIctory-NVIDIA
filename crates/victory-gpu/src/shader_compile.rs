@@ -11,12 +11,11 @@ use windows::core::PCSTR;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// Compiles an opt-in host shader with DXC and validates it with `dxv.exe`
-/// when the validator is available beside the configured compiler.
+/// Compiles an opt-in host shader with DXC and validates it with `dxv.exe`.
+/// An explicitly configured or colocated compiler without a validator is
+/// rejected so the experimental path cannot silently bypass DXIL validation.
 pub(crate) fn try_compile(source: &str, entry: PCSTR, target: PCSTR) -> Option<Vec<u8>> {
-    if std::env::var_os("VICTORY_INTERNAL_DXC").as_deref()
-        != Some(std::ffi::OsStr::new("1"))
-    {
+    if std::env::var_os("VICTORY_INTERNAL_DXC").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return None;
     }
     let dxc = std::env::var_os("VICTORY_DXC").map(PathBuf::from)?;
@@ -47,21 +46,26 @@ pub(crate) fn try_compile(source: &str, entry: PCSTR, target: PCSTR) -> Option<V
             .status()
             .ok()?;
         if !status.success() {
-            tracing::warn!(target, "DXC rejected an experimental host shader; using D3DCompile");
+            tracing::warn!(
+                target,
+                "DXC rejected an experimental host shader; using D3DCompile"
+            );
             return None;
         }
         let validator = std::env::var_os("VICTORY_DXIL_VALIDATOR")
             .map(PathBuf::from)
-            .or_else(|| dxc.parent().map(|p| p.join("dxv.exe")));
-        if let Some(validator) = validator.filter(|p| p.is_file()) {
-            let status = std::process::Command::new(validator)
-                .arg(&dxil)
-                .status()
-                .ok()?;
-            if !status.success() {
-                tracing::warn!(target, "DXIL validation failed; using D3DCompile");
-                return None;
-            }
+            .or_else(|| dxc.parent().map(|p| p.join("dxv.exe")))?;
+        if !validator.is_file() {
+            tracing::warn!(path = %validator.display(), target, "DXIL validator is unavailable; using D3DCompile");
+            return None;
+        }
+        let status = std::process::Command::new(validator)
+            .arg(&dxil)
+            .status()
+            .ok()?;
+        if !status.success() {
+            tracing::warn!(target, "DXIL validation failed; using D3DCompile");
+            return None;
         }
         let bytes = std::fs::read(&dxil).ok()?;
         (!bytes.is_empty()).then_some(bytes)
@@ -83,5 +87,23 @@ fn dxc_target(target: &str) -> Option<String> {
         Some(target.to_owned())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dxc_target;
+
+    #[test]
+    fn legacy_host_profiles_are_mapped_to_sm6() {
+        assert_eq!(dxc_target("cs_5_1").as_deref(), Some("cs_6_0"));
+        assert_eq!(dxc_target("vs_5_1").as_deref(), Some("vs_6_0"));
+    }
+
+    #[test]
+    fn explicit_sm6_profiles_are_preserved() {
+        assert_eq!(dxc_target("cs_6_6").as_deref(), Some("cs_6_6"));
+        assert_eq!(dxc_target("ms_6_5").as_deref(), Some("ms_6_5"));
+        assert_eq!(dxc_target("cs_5_0"), None);
     }
 }

@@ -20,6 +20,25 @@ started after the fix, but the aggregate GPU suite still exceeded the
 operational observation window after the isolated cases; it is not counted as
 fully approved. No individual permlane case failed.
 
+## Long-running VALU regression isolation
+
+The two exhaustive normalized-buffer tests in `emit::valu_tests` now isolate
+each format in a child test process. The parent keeps the complete coverage,
+and a child failure or GPU stall is reported with the format index instead of
+wedging the complete shader suite. The timeout is 60 seconds by default and is
+configurable with `VICTORY_NORMALIZED_TIMEOUT_MS`.
+
+Executed after the change:
+
+- `normalized_codes_truncate_back_to_themselves`: 2 isolated formats, 2
+  children passed, 16.21 s total.
+- `normalized_buffer_formats_load_correctly_rounded_quotients`: 6 isolated
+  formats, 6 children passed, 99.73 s total. The 10-bit format (index 4) took
+  about 33 s and was slow, not deadlocked.
+
+This is test-harness stabilization only. It does not change the translator,
+shader semantics, dispatch count, or production fallback paths.
+
 ## Official DXC and test diagnosis
 
 After explicit authorization, only the official Microsoft `v1.9.2609`
@@ -52,3 +71,10 @@ Auditoria H.1/H.2 realizada sem modificar o tradutor.
 
 O benchmark que recompila PSOs diretamente na RTX 3060 está em
 `crates/victory-gpu/src/indirect/card_compare_bench.rs`.
+
+## Checkpoint de build
+
+Após a exigência de validação DXIL, Release e DIAG foram recompilados com
+`--locked`. Os hashes e tamanhos efetivamente produzidos estão registrados em
+`ENGINE-MASTER-REPORT.md`. O teste host passou em 122 casos, com 16 ignorados;
+o pacote GPU completo passou em 457 casos, com 37 ignorados.

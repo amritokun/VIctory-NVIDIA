@@ -68,5 +68,31 @@ Reverter `22f4546` retorna ao estado de referência `b104c44`; a branch
 
 ## Restrições preservadas
 
+### Binários deste checkpoint
+
+- `target/release/victory.exe`: 11.516.928 bytes, 2026-11-28 12:01:12,
+  SHA-256 `B46FD0E2B58B3B93C5BC55A290524976ADB1F5D0C1148CD56F3CD54D3BEAE28D`.
+- `target/diag/victory.exe`: 16.111.104 bytes, 2026-11-28 12:02:22,
+  SHA-256 `CA1938D03FAD11FDDD133AB91AEA375F88C37B25A0776E8BF6CF46AC3385BF6E`.
+
+Comandos efetivamente executados: `cargo build --locked --release -p victory` e
+`cargo build --locked --profile diag -p victory --features diagnostics`; ambos
+passaram com zero erros e apenas o warning conhecido do linker.
+
+## Continuidade H.6-J — checkpoint atual
+
+Os dois testes VALU que executam milhares de dispatches agora isolam cada
+formato em subprocesso e aplicam timeout explícito, preservando toda a cobertura.
+O truncamento normalizado passou em 2/2 formatos (16,21 s); os quocientes
+normalizados passaram em 6/6 formatos (99,73 s). O formato 10-bit levou cerca
+de 33 s, mas concluiu sem travar.
+
+O caminho DXC experimental agora exige `dxv.exe`; ausência ou falha do
+validador retorna ao D3DCompile. Os testes de perfil, host, optimizer e
+regressão focada passaram. A auditoria H.6, H.7, H.8 e I.1-I.4 não encontrou
+mudança de runtime com ganho mensurável e risco aceitável sem captura de
+gameplay. J mantém Streamline/DLSS/FSR e frame pacing existentes; optical flow
+adicional e validação manual de gameplay continuam pendentes.
+
 Nenhum driver, Windows, registro, BIOS, arquivo do jogo, DRM, save, cache
 existente ou captura original foi modificado. As fases K–O não foram iniciadas.
