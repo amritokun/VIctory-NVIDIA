@@ -46,23 +46,32 @@ const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
+/// `XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_PERFORMANCE` /
+/// `..._OPTIMIZE_FOR_MEMORY_FOOTPRINT`. The two are mutually exclusive.
+const SUGGEST_PERFORMANCE: u32 = 1;
+const SUGGEST_MEMORY: u32 = 2;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
+/// The mode the console's library picks for a description and the title's
+/// flags: linear for 1D, the XOR render and depth modes for targets, a
+/// 64 KiB mode when performance is asked for, else 4 KiB standard
 /// (`.ttpf` textures without a mode of their own use it).
 ///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
+/// A performance request typically means 64 KiB R X; a memory-footprint
+/// request typically means a 4 KiB block. With no flag the console picks
+/// performance; this title passes no flag and its streamed textures were
+/// measured with 4 KiB blocks, so that existing default is kept until an
+/// in-game comparison of the two is made.
+fn suggested(desc: &ResourceDesc, flags: u32) -> Swizzle {
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
+    } else if desc.flags & ALLOW_RENDER_TARGET != 0 || flags & SUGGEST_PERFORMANCE != 0 {
         Swizzle::SW_64KB_R_X
     } else {
+        // An explicit memory-footprint request (`SUGGEST_MEMORY`), and the
+        // title's no-flag default, both use 4 KiB blocks. The latter was
+        // measured in-game; changing it would change every streamed layout.
         Swizzle::SW_4KB_S
     }
 }
@@ -71,14 +80,14 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
 /// result in the description's layout field.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    flags: u32,
     out: *mut u32,
 ) -> HRESULT {
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
         (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+            *out = SWIZZLED | suggested(desc, flags).0;
             S_OK
         }
         _ => E_INVALIDARG,
@@ -142,7 +151,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         _ => return None,
     };
     let swizzle = match desc.layout {
-        0 => suggested(desc),
+        0 => suggested(desc, 0),
         ROW_MAJOR => Swizzle::LINEAR,
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
@@ -692,8 +701,29 @@ mod tests {
         assert_eq!(out, 0x118);
         // A 1D texture has no tiled layout, whatever its use.
         d.dimension = TEXTURE_1D;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
+        XGSuggestSwizzleMode(&d, SUGGEST_PERFORMANCE, &mut out);
         assert_eq!(out, 0x100);
+    }
+
+    #[test]
+    fn suggestions_honour_the_optimisation_flags() {
+        let mut out = 0;
+        // An ordinary 2D texture: performance asks for the 64 KiB mode,
+        // memory footprint for the 4 KiB one.
+        let d = desc(256, 256, 1, 98, 0);
+        assert_eq!(XGSuggestSwizzleMode(&d, SUGGEST_PERFORMANCE, &mut out), S_OK);
+        assert_eq!(out, 0x11b);
+        assert_eq!(XGSuggestSwizzleMode(&d, SUGGEST_MEMORY, &mut out), S_OK);
+        assert_eq!(out, 0x105);
+        // The modes tied to a use are not changed by the flags.
+        let mut target = d;
+        target.flags = ALLOW_RENDER_TARGET;
+        XGSuggestSwizzleMode(&target, SUGGEST_MEMORY, &mut out);
+        assert_eq!(out, 0x11b);
+        let mut depth = d;
+        depth.flags = ALLOW_DEPTH_STENCIL;
+        XGSuggestSwizzleMode(&depth, SUGGEST_PERFORMANCE, &mut out);
+        assert_eq!(out, 0x118);
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.

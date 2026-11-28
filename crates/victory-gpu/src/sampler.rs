@@ -107,10 +107,18 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+/// Maps a console address mode to host D3D12. The console-only border modes
+/// have no exact host form: half-border uses the sampler's border colour,
+/// mirror-once-with-border keeps the mirror-once addressing; the static
+/// sampler decoder in `victory_shader::emit::sampler` makes the same choices.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
-    match mode {
-        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+    let host = match mode {
+        6 => D3D12_TEXTURE_ADDRESS_MODE_BORDER.0 as u32,
+        7 | 8 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE.0 as u32,
+        other => other,
+    };
+    match host {
+        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(host as i32),
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
@@ -291,6 +299,14 @@ mod tests {
     }
 
     #[test]
+    fn console_border_address_modes_have_host_forms() {
+        assert_eq!(address_mode(6), D3D12_TEXTURE_ADDRESS_MODE_BORDER);
+        assert_eq!(address_mode(7), D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(address_mode(8), D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(address_mode(0), D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    }
+
+    #[test]
     fn bias_address_and_comparison_stay_in_host_bounds() {
         let mut w = [0u32; 27];
         w[6..9].copy_from_slice(&[0, 6, 3]);
@@ -300,7 +316,11 @@ mod tests {
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
-            [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]
+            [
+                D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                D3D12_TEXTURE_ADDRESS_MODE_BORDER, // console half-border
+                D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 
