@@ -181,6 +181,29 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_AMBIENT_FLOOR=<level>` (unset or 0: none, as before): the least
+/// the estimate of the diffuse light is, in the units of `constant:<level>`,
+/// in a night sky's faint hue. The estimate is what the surfaces on screen
+/// send out, and at night hardly any does: rooms without a lamp in view and
+/// the ground outdoors came out black (victory-nvidia-play-20261128-080607:
+/// a bedroom at night, all black but the face a phone lit), and what the
+/// title's resolve had left of the sky's light was held to a multiple of
+/// that nothing. The title's exposure follows the light, so a level that
+/// shows at night is far under a day's estimate and changes nothing there.
+/// After zm0kiemedia/Neptune_VI's sky-following level (GPL-3.0), whose least
+/// level is 0.05; here a floor under the estimate, not a level in its place.
+/// (Tried on this PC in another fork: 0.06 in Neptune_VI's bluer hue made
+/// trees and walls seem to glow against the black sky; 0.02 did not.)
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| floor_of(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default()))
+}
+
+/// [`floor`] of the switch's text: a finite level over 0, at most 16; else none.
+fn floor_of(set: &str) -> f32 {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).map_or(0.0, |v| v.min(16.0))
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -207,7 +230,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,6 +240,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float night;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -460,6 +484,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // No less than the floor (`VICTORY_AMBIENT_FLOOR`; 0: none), hardly
+    // bluish: at night hardly anything on screen sends light out.
+    if (night > 0.0) found = max(found, float3(0.85, 0.92, 1.0) * night * open);
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -715,7 +742,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -725,6 +752,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    // (Not under the air's light nor the reflections': theirs is bounded by
+    // the estimate as it is.)
+    words[12] = if role == Role::Resolve { floor() } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -732,7 +762,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -771,6 +801,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The night floor: none unless a level over 0 is asked for, and bounded.
+    #[test]
+    fn the_floor_is_off_unless_asked_for() {
+        assert_eq!(floor_of(""), 0.0);
+        assert_eq!(floor_of("0"), 0.0);
+        assert_eq!(floor_of("-1"), 0.0);
+        assert_eq!(floor_of("nan"), 0.0);
+        assert_eq!(floor_of(" 0.02 "), 0.02);
+        assert_eq!(floor_of("1000"), 16.0);
+    }
 
     #[test]
     fn settings() {
