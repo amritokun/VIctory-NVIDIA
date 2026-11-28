@@ -2730,7 +2730,7 @@ struct CardPlan {
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
-    sends: Option<send::Memory>,
+    sends: Option<send::Blocks>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
 }
@@ -4950,8 +4950,7 @@ impl Host {
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
-                        if upq::on() && looks.is_none() {
-                            let (source, used) = own.source();
+                        if upq::on() && looks.is_none() && let Some((source, used)) = own.source() {
                             if upq::wants(used) {
                                 upload_slot = upq::send(self, &self.queue, source, used);
                                 if upload_slot.is_none() && used != 0 {
@@ -5173,7 +5172,7 @@ impl Host {
             looks.read();
         }
         if let Some(memory) = plan.sends {
-            send::give_back(memory);
+            memory.retire();
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {

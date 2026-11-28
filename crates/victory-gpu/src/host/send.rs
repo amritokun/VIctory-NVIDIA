@@ -112,6 +112,11 @@ pub(super) struct Memory {
     size: u64,
 }
 
+pub(super) enum Blocks { One(Memory), Many(Vec<Memory>) }
+impl Blocks {
+    fn at(&self, index: usize) -> &Memory { match self { Self::One(m)=>m,Self::Many(v)=>&v[index] } }
+    pub(super) fn retire(self) { match self { Self::One(m)=>give_back(m), Self::Many(v)=>{for m in v {give_back(m)}} } }
+}
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
@@ -143,9 +148,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    new_memory(host, allocation_size(size, kept()))
+}
+
+// Leave headroom for reuse only if the rounded block itself can be retained.
+fn allocation_size(request: u64, budget: u64) -> u64 {
+    request.max(8 << 20).checked_next_power_of_two()
+        .filter(|&rounded| rounded <= budget).unwrap_or(request)
+}
+
+fn new_memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -161,12 +173,24 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let budget = kept();
+    if memory.size > budget {
+        return; // Never reusable: release the D3D12 resource without taking SPARE.
     }
+    let evicted = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        // Was within budget before the push. Removing the largest (at least
+        // as large as the added block) is always sufficient. Order is not
+        // needed: consumers already find the smallest fitting block.
+        if spare.iter().map(|m| m.size).sum::<u64>() > budget {
+            let i = spare.iter().enumerate().max_by_key(|(_, m)| m.size).unwrap().0;
+            Some(spare.swap_remove(i))
+        } else {
+            None
+        }
+    };
+    drop(evicted); // No allocator or driver destruction inside the pool lock.
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -176,13 +200,14 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
+    block: usize,
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
-    memory: Memory,
+    memory: Blocks,
     copies: Vec<Copy>,
     used: u64,
 }
@@ -192,6 +217,17 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    take_with(host, dirty, |copies, at| {
+        if at > kept() && !upq::wants(at) && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v| v == "1") {
+            segmented(host, copies, at)
+        } else {
+            Some(Blocks::One(memory(host, at)?))
+        }
+    })
+}
+
+fn take_with(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    allocate: impl FnOnce(&mut [Copy], u64) -> Option<Blocks>) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -206,16 +242,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             at += ((b - a) as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { block:0,runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = allocate(&mut copies, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+        let memory=memory.at(copy.block);
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -254,10 +291,42 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies, used: at })
 }
 
+/// Rebase each complete group (bulk copies and scatter pairs) to one block.
+fn assign(group:&mut Copy, old:u64, new:u64, block:usize){
+    for (_,off,_) in &mut group.runs { *off=(*off-old)+new; }
+    group.pairs.0=(group.pairs.0-old)+new; group.block=block;
+}
+fn segmented(host:&Host,copies:&mut [Copy],total:u64)->Option<Blocks>{
+    let mut spare=SPARE.lock().unwrap_or_else(|e|e.into_inner());
+    if spare.is_empty() {
+        drop(spare);
+        // Original offsets already target block zero. No groups to rebase
+        // and no shared pool lock across resource creation or planning.
+        return Some(Blocks::One(new_memory(host, total)?));
+    }
+    let mut blocks:Vec<Memory>=Vec::new(); let mut used=Vec::<u64>::new();
+    let mut remainder=0; let mut old=0;
+    for c in copies {
+        let end=c.pairs.0+(u64::from(c.pairs.1)*8).next_multiple_of(16); let size=end-old;
+        // Select best fit, using only blocks already retired; no speculative allocation.
+        let mut hit=used.iter().enumerate().filter(|(i,u)|blocks[*i].size-**u>=size).min_by_key(|(i,u)|blocks[*i].size-**u).map(|(i,_)|i);
+        if hit.is_none() && size!=0 { if let Some(i)=spare.iter().enumerate().filter(|(_,m)|m.size>=size).min_by_key(|(_,m)|m.size).map(|(i,_)|i){ blocks.push(spare.swap_remove(i));used.push(0);hit=Some(used.len()-1); } }
+        if let Some(i)=hit { assign(c,old,used[i],i+1);used[i]+=size; } else {assign(c,old,remainder,0);remainder+=size;} old=end;
+    }
+    drop(spare);debug_assert_eq!(old,total);
+    // An oversized submission exceeds the entire spare budget, so always has a remainder.
+    let extra=match new_memory(host,remainder){Some(m)=>m,None=>{for m in blocks{give_back(m)}return None}};
+    blocks.insert(0,extra);Some(Blocks::Many(blocks))
+}
+#[test]
+fn segmented_rebase_preserves_runs_and_scatter_alignment(){
+    let mut c=Copy{block:0,runs:vec![(9,128,17),(100,160,256)],pairs:(416,3)};
+    assign(&mut c,128,16,2);assert_eq!(c.runs,[(9,16,17),(100,48,256)]);assert_eq!(c.pairs,(304,3));assert_eq!(c.block,2);
+}
 impl Own {
     /// Used extent, including the packed scatter pairs, for the copy queue.
-    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        (&self.memory.buffer, self.used)
+    pub(super) fn source(&self) -> Option<(&ID3D12Resource, u64)> {
+        match &self.memory { Blocks::One(m) => Some((&m.buffer, self.used)), Blocks::Many(_) => None }
     }
 
     /// Records the sends into `list`; the copies that `looked` says are in
@@ -274,7 +343,7 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
-        let source = from.unwrap_or(&self.memory.buffer);
+        let source = |block| from.unwrap_or_else(|| &self.memory.at(block).buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -282,7 +351,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source(copy.block), from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -309,8 +378,9 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                let mut bound=None;
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                    if bound!=Some(copy.block) { list.SetComputeRootShaderResourceView(1,source(copy.block).GetGPUVirtualAddress()); bound=Some(copy.block); }
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
@@ -331,7 +401,86 @@ impl Own {
     }
 
     /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
+    pub(super) fn memory(self) -> Blocks {
         self.memory
+    }
+}
+
+#[test]
+fn round_only_to_retainable_sizes() {
+    const M: u64 = 1 << 20;
+    for (request, expected) in [(1, 8*M), (257*M, 512*M), (512*M, 512*M),
+        (512*M+1, 512*M+1), (513*M, 513*M), (768*M, 768*M),
+        (768*M+1, 768*M+1), (u64::MAX, u64::MAX)] {
+        assert_eq!(allocation_size(request, 768*M), expected);
+    }
+    assert_eq!(allocation_size(129*M, 256*M), 256*M);
+}
+
+#[test]
+#[ignore = "native D3D12 allocation of a 513 MiB upload buffer in an isolated test process"]
+fn retain_and_reuse_513_mib_upload() {
+    let host = host().expect("D3D12 host required");
+    let size = 513 << 20;
+    assert_eq!(kept(), 768 << 20);
+    let block = memory(host, size).expect("upload");
+    let addr = unsafe { block.buffer.GetGPUVirtualAddress() };
+    assert_eq!(unsafe { block.buffer.GetDesc() }.Width, size);
+    give_back(block);
+    assert!(SPARE.lock().unwrap().iter().any(|m| m.size == size && unsafe { m.buffer.GetGPUVirtualAddress() } == addr));
+    let second = memory(host, size).expect("reuse");
+    assert_eq!(unsafe { second.buffer.GetGPUVirtualAddress() }, addr);
+}
+
+#[test]
+#[ignore = "requires D3D12 and an isolated upload pool"]
+fn mixed_uploads_read_back_exactly_from_retired_and_new_blocks() {
+    let host = host().expect("D3D12 host required");
+    const N: usize = 1024;
+    let mut src: Vec<Vec<u8>> = (0..4).map(|k| (0..N).map(|i| (13*i + 57*k + i/251) as u8).collect()).collect();
+    let dirty: Vec<_> = src.iter_mut().map(|bytes| {
+        let dest = host.uav_buffer(N as u64).unwrap();
+        (Shadow::upload_test_target(dest, bytes), vec![(16, 528), (600, 616)])
+    }).collect();
+    // Each group occupies 544 bytes; exercise both spare and fresh bindings
+    // across the two runs, including repeated use at nonzero offsets.
+    for reuse in [false, true] {
+        assert!(SPARE.lock().unwrap().is_empty());
+        if reuse { give_back(new_memory(host, 1088).unwrap()); }
+        let own = take_with(host, &dirty, |copies, at| segmented(host, copies, at)).unwrap();
+        let ids: Vec<_> = own.copies.iter().map(|c| c.block).collect();
+        assert_eq!(ids, if reuse { [1,1,0,0] } else { [0;4] });
+        assert_eq!(matches!(own.memory, Blocks::Many(_)), reuse);
+        let init = new_memory(host, N as u64).unwrap();
+        let back = host.read_back_buffer((N*dirty.len()) as u64).unwrap();
+        let list = host.new_list().unwrap(); list.close(); list.reset();
+        // SAFETY: sources, list, and readback stay alive through the fence;
+        // every destination is initialized before its partial update.
+        unsafe {
+            std::ptr::write_bytes(init.data as *mut u8, 0xA7, N);
+            for (shadow, _) in &dirty { list.list.CopyBufferRegion(&shadow.buffer, 0, &init.buffer, 0, N as u64); }
+            let slot = own.source().map(|(source, used)| upq::send(host, host.queue(), source, used).expect("copy queue"));
+            assert_eq!(slot.is_some(), !reuse);
+            own.record(host, &list.list, &dirty, |_| true, slot.as_ref().and_then(upq::Slot::bounce));
+            for (k,(shadow,_)) in dirty.iter().enumerate() {
+                list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, (k*N) as u64, &shadow.buffer, 0, N as u64);
+            }
+            list.close(); host.execute(&[&list]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1);
+            if let Some(slot) = slot { upq::give_back(slot); }
+            let mut ptr = std::ptr::null_mut(); back.Map(0, None, Some(&mut ptr)).unwrap();
+            let read = std::slice::from_raw_parts(ptr.cast::<u8>(), N*dirty.len());
+            for (k,(_,ranges)) in dirty.iter().enumerate() {
+                let mut expected = [0xA7;N];
+                for &(a,b) in ranges { expected[a..b].copy_from_slice(&src[k][a..b]); }
+                assert_eq!(&read[k*N..(k+1)*N], expected);
+            }
+            back.Unmap(0, None);
+        }
+        drop(own);
     }
 }
