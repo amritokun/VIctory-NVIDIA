@@ -60,6 +60,10 @@ pub(crate) struct Replay {
     /// Leave out the hash and compare passes over card buffers.
     #[arg(long)]
     skip_hash_passes: bool,
+    /// The hash and compare passes in batches, as VICTORY_CARD_PASS_BATCH
+    /// does: a copy's runs in one dispatch.
+    #[arg(long)]
+    batch_card_passes: bool,
     /// Where buffers lie.
     #[arg(long, value_enum, default_value_t = Buffers::AsRecorded)]
     buffers: Buffers,
@@ -283,6 +287,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         skip_clamps: r.skip_clamps,
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
+        batch_card_passes: r.batch_card_passes,
         one_submit: r.one_submit,
         merge: !r.no_merge,
         wait_all: r.wait_all,

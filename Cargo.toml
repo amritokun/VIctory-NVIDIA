@@ -83,7 +83,8 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
-# The diagnostics build is for recording and replaying a frame; it is rebuilt far
-# more often than the release build, so it skips the LTO the release profile keeps.
+# No cross-crate LTO and sixteen units: the diagnostics build is for recording
+# and replaying frames, not for the final frame time, and this makes it about a
+# minute instead of four. The release build above keeps fat LTO.
 lto = false
 codegen-units = 16
