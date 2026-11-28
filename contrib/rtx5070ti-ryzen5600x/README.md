@@ -8,7 +8,8 @@ what they want; nothing here is meant to be taken whole.
 ![Marina by the overpass](images/in-game-marina.webp)
 
 *Series X profile, DLAA at 2560x1440, DLSS model K, DLSS 5 Neural Rendering (OptiScaler DLSS5),
-DLSS Frame Generation 3X.*
+DLSS Frame Generation 3X. The profile played with is now DLSS Quality instead of DLAA: DLAA leaves
+white blocks indoors (see [Findings](#findings-worth-knowing-on-this-hardware)).*
 
 ## The PC
 
@@ -189,6 +190,17 @@ thread waiting for the card, ms per frame.*
 - **DLAA on Series S crashes at load**: the scene goes from 1280x720 to 1920x1080, the title's own
   allocator asks for ~8.9 MB that its console-sized pools do not have, and it breaks
   (`0x80000003` at `+0x2219650`, 3 of 3 starts). On Series X, DLAA at 2560x1440 runs.
+- **DLAA on Series X leaves white blocks indoors.** With the scene at the whole 2560x1440, rooms lit
+  by a sunny window (Jason's house) get tile-sized white blocks with pieces of the view outside in
+  them, always in the lower and right part of the picture, with or without frame generation and
+  DLSS 5. They show on `main` (9ce3cf9, none of this branch) with the same F1 choices too, and go
+  away with DLSS Quality (scene 1706x960): with `main`'s own defaults, and with every other choice of
+  this profile kept (light estimate 1, frame generation 3X, model K). Not them, by the runs: the
+  reflection stand-in (off in all of them), the water's tiled light (`VICTORY_WATER_LIGHT=0`: still
+  there), a cache (a separate copy with its own build and caches from before showed them too). A
+  guess, not proven: one of the title's tile lists is sized for the console's own resolution and
+  its last tiles are left with what the memory held. The profile here is DLSS Quality now
+  (`config/victory-settings.example.txt`).
 - **A start failure in about one start in three**, every build: `0xc0000005` at `+0x2215c35`, a write
   to 0 right at the start of a title thread. More likely right after another instance closed.
   Starting again works; `scripts/play.ps1` does it by itself.
@@ -211,7 +223,7 @@ thread waiting for the card, ms per frame.*
 | `scripts/compare-neural-rendering.py` | Frame rate and card waits per DLSS 5 setting from the game's log, at the same scene weight |
 | `scripts/close-background-apps.ps1` | Closes background programs before playing (`-WhatIf` lists them) |
 | `scripts/compare-logs.py` | Compares fixed-spot runs from the frame-rate lines, with standard errors |
-| `config/victory-settings.example.txt` | The F1 choices behind the screenshots |
+| `config/victory-settings.example.txt` | The F1 choices played with (DLSS Quality; the screenshots were DLAA) |
 
 ## Tests
 

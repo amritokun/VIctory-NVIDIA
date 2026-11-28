@@ -1,8 +1,10 @@
 # Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).
-# The choices behind the screenshots (RTX 5070 Ti + Ryzen 5 5600X). Copy to victory-settings.txt at the
+# The choices played with on an RTX 5070 Ti + Ryzen 5 5600X. Copy to victory-settings.txt at the
 # repository root, where scripts\play-foxhound.ps1 reads it, or set them in the F1 menu.
+# DLSS Quality, not DLAA: on Series X, DLAA (the scene at the whole 2560x1440) leaves white blocks
+# indoors (README, Findings). The screenshots were taken with DLAA, before that was found.
 VICTORY_MENU_CONSOLE=series-x
-VICTORY_MENU_DLSS=dlaa
+VICTORY_MENU_DLSS=quality
 VICTORY_MENU_FRAMEGEN=3
 VICTORY_MENU_FG_TYPE=dlss
 VICTORY_MENU_FPS=1000
