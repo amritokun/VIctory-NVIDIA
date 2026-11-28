@@ -1125,7 +1125,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -4845,7 +4845,7 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -4869,7 +4869,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -4964,7 +4964,7 @@ pub(crate) fn memory() -> [u64; 6] {
         same_bytes();
     }
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -7701,6 +7701,41 @@ pub(crate) fn in_place_gone() -> u64 {
     IN_PLACE_GONE.load(Ordering::Acquire)
 }
 
+/// Title memory mapped anew lately, for windows made with no lock held
+/// ([`reads_end`]): a count of such changes, and the last ones (number,
+/// start, end). Written with [`LOOSE`] held for writing.
+static MAPPING_CHANGES: Mutex<(u64, std::collections::VecDeque<(u64, u64, u64)>)> = Mutex::new((0, std::collections::VecDeque::new()));
+
+/// Changes kept: more than come while one window is made.
+const MAPPING_CHANGES_KEPT: usize = 1024;
+
+/// Notes that the title mapped `[at, end)` anew (with [`LOOSE`] held).
+fn note_mapping_change(at: u64, end: u64) {
+    let mut c = MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    c.0 += 1;
+    let n = c.0;
+    if c.1.len() >= MAPPING_CHANGES_KEPT {
+        c.1.pop_front();
+    }
+    c.1.push_back((n, at, end));
+}
+
+/// The count of changes so far.
+fn mapping_changes_now() -> u64 {
+    MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Whether a change after `before` touched `[at, end)` (or more came than
+/// are kept, so that it cannot be told).
+fn mapping_changed_since(before: u64, at: u64, end: u64) -> bool {
+    let c = MAPPING_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 == before {
+        return false;
+    }
+    let oldest = c.1.front().map_or(c.0, |&(n, _, _)| n);
+    oldest > before + 1 || c.1.iter().any(|&(n, a, e)| n > before && a < end && e > at)
+}
+
 /// Marks copies in place as taken out of the tables, then counts them.
 fn mark_gone(gone: &[Arc<Shadow>]) {
     for shadow in gone {
@@ -7723,6 +7758,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        note_mapping_change(at, end);
         let keys: Vec<(u64, u64)> = in_place_over(&map, at, end)
             .into_iter()
             // Windows over the pool through views of our own go only when
@@ -7764,6 +7800,7 @@ pub(crate) fn own_views_mapped(at: u64, len: u64, section: usize, offset: u64) -
     let (mut kept, mut marked) = (0, 0);
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        note_mapping_change(at, end);
         let mut keys = Vec::new();
         for key in in_place_over(&map, at, end) {
             let Some(views) = map.get(&key).and_then(|shadow| shadow.views.as_ref()) else { continue };
@@ -7795,7 +7832,7 @@ pub(crate) fn own_views_mapped(at: u64, len: u64, section: usize, offset: u64) -
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -8291,7 +8328,7 @@ pub(crate) fn taken_over_held() -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -8482,17 +8519,41 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let shadow = made_window(start, len)?;
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    if shadow.place.is_some() {
+    // Made with no lock held: a window takes milliseconds under Wine (views
+    // of the page pool mapped through the wineserver, buffers made), and
+    // every reader of the table waited for it, landings and refreshes among
+    // them (run 62's timeline: landing jobs waiting 17-19 ms at a time on
+    // it). Another thread may make the same window meanwhile: then its is
+    // taken and ours goes. One in place over memory the title mapped anew
+    // meanwhile may show the old pages: made again under the lock, as before.
+    let before = mapping_changes_now();
+    drop(map);
+    let made = made_window(start, len)?;
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(theirs) = map.get(&(start, len)) {
+        let theirs = theirs.clone();
+        drop(map);
+        drop(made);
+        note(&theirs);
+        return Some(theirs);
+    }
+    let made = if made.in_place() && mapping_changed_since(before, start, start + len) {
+        drop(made);
+        made_window(start, len)?
+    } else {
+        made
+    };
+    note(&made);
+    map.insert((start, len), made.clone());
+    if made.in_place() {
         index_in_place((start, len));
     }
-    Some(shadow)
+    Some(made)
 }
 
 /// A new copy of the window `[start, start + len)` of title memory outside
-/// buffers (not yet in [`LOOSE`]).
+/// buffers (not yet in [`LOOSE`]): in place where it can be, else a copy.
+/// Called with no lock on the table held ([`reads_end`] puts it in).
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
