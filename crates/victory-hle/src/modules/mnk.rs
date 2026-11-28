@@ -7,8 +7,71 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
+    UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    },
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
 };
+
+struct RawMouse {
+    window: usize,
+    delta: [i32; 2],
+}
+
+static RAW_MOUSE: Mutex<RawMouse> = Mutex::new(RawMouse { window: 0, delta: [0; 2] });
+
+pub(crate) fn register_mouse(hwnd: HWND) {
+    if !owns_cursor() {
+        return;
+    }
+    let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+    // SAFETY: `device` contains the live title window and the generic desktop mouse usage.
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0 {
+        *RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = RawMouse { window: hwnd as usize, delta: [0; 2] };
+    } else {
+        tracing::warn!("raw mouse registration failed; using cursor displacement for mouse look");
+    }
+}
+
+pub(crate) fn raw_motion(hwnd: HWND, handle: HRAWINPUT) -> bool {
+    let mut raw = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if raw.window != hwnd as usize {
+        return false;
+    }
+    let mut packet = RAWINPUT::default();
+    let mut len = size_of::<RAWINPUT>() as u32;
+    // SAFETY: the buffers are valid and the handle comes from this WM_INPUT message.
+    let read = unsafe {
+        GetRawInputData(handle, RID_INPUT, (&raw mut packet).cast(), &mut len, size_of::<RAWINPUTHEADER>() as u32)
+    };
+    if read != size_of::<RAWINPUT>() as u32 || packet.header.dwType != RIM_TYPEMOUSE {
+        return false;
+    }
+    // SAFETY: the packet has identified its union member as a mouse.
+    let mouse = unsafe { packet.data.mouse };
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            static FIRST_MOTION: std::sync::Once = std::sync::Once::new();
+            FIRST_MOTION.call_once(|| tracing::debug!("received relative raw mouse motion"));
+        }
+        raw.delta[0] = raw.delta[0].saturating_add(mouse.lLastX);
+        raw.delta[1] = raw.delta[1].saturating_add(mouse.lLastY);
+    }
+    true
+}
+
+pub(crate) fn clear_mouse(hwnd: HWND) {
+    let mut raw = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if raw.window == hwnd as usize {
+        raw.delta = [0; 2];
+    }
+}
+
+fn take_motion(hwnd: HWND) -> Option<[i32; 2]> {
+    let mut raw = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    (raw.window == hwnd as usize).then(|| std::mem::take(&mut raw.delta))
+}
 
 const BUTTONS: &[(&str, u32)] = &[
     ("A", A),
@@ -150,6 +213,8 @@ pub(crate) fn owns_cursor() -> bool {
     victory_core::pad::stock_mouse_look() || enabled()
 }
 
+pub(super) const STOCK_SENSITIVITY: f32 = 0.045;
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
@@ -165,7 +230,7 @@ fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.
-fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
+fn recenter(hwnd: HWND, only_at_edge: bool) -> Option<[i32; 2]> {
     let mut rect = RECT::default();
     let mut cursor = POINT::default();
     unsafe {
@@ -183,6 +248,9 @@ fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
             return None;
         }
         let delta = [cursor.x - center.x, cursor.y - center.y];
+        if only_at_edge && delta[0].abs() < rect.right / 2 - 16 && delta[1].abs() < rect.bottom / 2 - 16 {
+            return Some(delta);
+        }
         if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
             return None;
         }
@@ -192,7 +260,16 @@ fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
 
 impl Mouse {
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
+        let seconds = elapsed.as_secs_f32();
+        let mut sample_seconds = seconds;
         if delta != [0, 0] {
+            if let Some(previous) = self.last_motion {
+                // The window can dispatch several packets together on a slow frame.
+                let interval = now.duration_since(previous).as_secs_f32();
+                if interval < 0.040 {
+                    sample_seconds = sample_seconds.max(interval.min(0.032));
+                }
+            }
             self.last_motion = Some(now);
         }
         if self
@@ -203,23 +280,24 @@ impl Mouse {
             self.stick = [0.0; 2];
             return;
         }
-        let seconds = elapsed.as_secs_f32();
-        let weight = 1.0 - (-seconds / 0.020).exp();
+        let weight = -(-seconds / 0.020).exp_m1();
         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
         for (v, d) in self
             .velocity
             .iter_mut()
             .zip([delta[0] as f32, -(delta[1] as f32)])
         {
-            let target = d * sensitivity * 0.008 / seconds;
+            let target = d * sensitivity * 0.008 / sample_seconds;
             *v += weight * (target - *v);
         }
         let length = self.velocity[0].hypot(self.velocity[1]);
         if length <= 0.001 {
             self.stick = [0.0; 2];
         } else {
-            // Map small movements beyond the controller dead zone, retaining direction.
-            let gain = (0.24 + 0.76 * length.min(1.0)) / length;
+            // Ease through the stick dead zone and into the maximum turn rate.
+            let speed = -(-length).exp_m1();
+            let dead_zone = 0.20 * -(-length / 0.04).exp_m1();
+            let gain = (speed + (1.0 - speed) * dead_zone) / length;
             self.stick = self.velocity.map(|v| v * gain);
         }
     }
@@ -249,12 +327,12 @@ pub(super) fn look(sensitivity: f32) -> Option<[f32; 2]> {
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if elapsed >= Duration::from_millis(8) {
-        let displacement = recenter(hwnd);
-        let delta = if m.centered {
-            displacement.unwrap_or_default()
-        } else {
-            [0, 0]
-        };
+        let raw = take_motion(hwnd);
+        let displacement = recenter(hwnd, raw.is_some());
+        // Keep the cursor in the window. The warp itself never contributes to raw motion.
+        let delta = raw.unwrap_or_else(|| {
+            if m.centered { displacement.unwrap_or_default() } else { [0, 0] }
+        });
         m.centered = displacement.is_some();
         m.update_look(delta, now, elapsed, sensitivity);
         m.last = Some(now);
@@ -296,12 +374,12 @@ mod tests {
         let start = Instant::now();
         let dt = Duration::from_millis(8);
         m.update_look([1, 0], start, dt, 0.135);
-        assert!(m.stick[0] > 0.24);
+        assert!(m.stick[0] > 0.0 && m.stick[0] < 0.3);
         for i in 1..12 {
             m.update_look([20, -20], start + dt * i, dt, 0.135);
         }
         assert!((m.stick[0] - m.stick[1]).abs() < 0.001);
-        assert!((m.stick[0].hypot(m.stick[1]) - 1.0).abs() < 0.001);
+        assert!(m.stick[0].hypot(m.stick[1]) > 0.9);
         m.update_look([0, 0], start + dt * 12, dt, 0.135);
         assert!(m.stick[0] > 0.0);
         m.update_look([0, 0], start + dt * 17, dt, 0.135);

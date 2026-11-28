@@ -67,6 +67,7 @@
    signed): "More info", then "Run anyway".
 
 With the built-in keyboard controls, use WASD to move and the mouse to look.
+Raw mouse movement drives the game's camera through the right-stick input.
 On the supported Xbox Series build, the game shows the corresponding keyboard
 prompts by default. Animated hold prompts retain their original icons.
 Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts,

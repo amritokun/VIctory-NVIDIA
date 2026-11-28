@@ -499,6 +499,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
+            super::gameinput::mnk::register_mouse(hwnd);
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             capture_mouse(hwnd, true);
@@ -512,6 +513,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_INPUT && super::gameinput::mnk::raw_motion(hwnd, lparam as _) {
+        // SAFETY: DefWindowProc releases the foreground raw-input packet after reading it.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && super::gameinput::mnk::owns_cursor()
@@ -528,7 +533,10 @@ extern "system" fn window_proc(
         english_input();
     }
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            super::gameinput::mnk::clear_mouse(hwnd);
+            capture_mouse(hwnd, false);
+        }
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
             capture_mouse(hwnd, active);

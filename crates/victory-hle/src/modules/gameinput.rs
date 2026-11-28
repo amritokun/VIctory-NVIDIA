@@ -1400,7 +1400,7 @@ mod host {
             }
             let mut pad = fallback(keys);
             if victory_core::pad::stock_mouse_look() {
-                [pad.right_x, pad.right_y] = mnk::look(0.135).unwrap_or_default();
+                [pad.right_x, pad.right_y] = mnk::look(mnk::STOCK_SENSITIVITY).unwrap_or_default();
             }
             pad
         }
