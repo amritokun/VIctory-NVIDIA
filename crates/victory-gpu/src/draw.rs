@@ -576,16 +576,14 @@ impl State {
     /// until the title resets the list. A frame of the opening cutscene
     /// asks for 12,500 tables; held until the resets they ran the 131,072
     /// slots out, and up to 4,900 draws a frame went without their tables.
-    /// shortcut: a list the title runs a second time without a reset then
-    /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
-            return;
+    /// Returns whether a prior execution of this recording gave up slots
+    /// still named by its commands.
+    pub(crate) fn tables_done(&mut self, keep: bool) -> bool {
+        let reused_released_slots = self.tables_gone;
+        if keep || (reused_released_slots && self.dynamic.is_empty()) {
+            return reused_released_slots;
         }
-        if self.tables_gone {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
-        }
+        self.tables_gone |= !self.dynamic.is_empty();
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -593,7 +591,7 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
-        self.tables_gone = true;
+        reused_released_slots
     }
 }
 
@@ -6087,7 +6085,26 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{State, staging_budget_per_frame};
+
+    #[test]
+    fn repeated_list_reports_only_released_dynamic_tables() {
+        let mut state = State::default();
+        assert!(!state.tables_done(false));
+        assert!(!state.tables_done(false));
+
+        // Unregistered heap: the recording's bookkeeping needs no GPU.
+        state.dynamic.push((0, 0, 1, 4));
+        assert!(!state.tables_done(true));
+        assert!(!state.tables_done(true));
+        assert_eq!(state.dynamic.len(), 1);
+        assert!(!state.tables_done(false));
+        assert!(state.dynamic.is_empty());
+        assert!(state.tables_done(false));
+
+        state.reset(std::ptr::null());
+        assert!(!state.tables_done(false));
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {

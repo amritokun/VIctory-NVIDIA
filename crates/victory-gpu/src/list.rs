@@ -221,14 +221,26 @@ fn run_external(this: This, work: External) {
 /// keeps them: its state goes with its last part.
 #[cfg(windows)]
 pub(crate) fn tables_done(lists: &[This]) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var_os("VICTORY_KEEP_SYNC_TABLES").is_some_and(|value| value == "1")
+    });
     for &this in lists {
         if this.is_null() {
             continue;
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
-        if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+        if list.earlier.is_empty()
+            && list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(keep)
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    list = this as usize,
+                    "a synchronous list ran again with its dynamic descriptor slots already returned"
+                );
+            });
         }
     }
 }
@@ -281,7 +293,7 @@ impl Detached {
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        self._state.tables_done(false);
     }
 }
 
