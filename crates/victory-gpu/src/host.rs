@@ -2312,24 +2312,51 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A scratch chunk of `size` bytes or more: one kept ([`SPARE`]) or a new
+/// one; and its size.
+///
+/// A small first chunk ([`SCRATCH_FIRST`]) asked for while none of them is
+/// kept is a kept 4 MiB one. Without that, on an RTX 5080 (Jason's balcony,
+/// Series S) the spares sat at their bound the whole time, all of them
+/// 4 MiB ones, while some 35 small first chunks a frame were made new and
+/// as many came back past the bound and were freed (about 1 ms each, a
+/// committed upload buffer).
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((chunk, size)) = take_kept(&mut spare, size, scratch_any_size()) {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
+    let chunk = Chunk {
         buffer,
         data: data as usize,
+    };
+    Some((chunk, size))
+}
+
+/// A kept chunk for a list that asks for `size` bytes, and its size: one of
+/// that size, else, for a small first chunk with `any`, a kept 4 MiB one.
+fn take_kept<T>(spare: &mut Spare<T>, size: u64, any: bool) -> Option<(T, u64)> {
+    spare.take(size).map(|c| (c, size)).or_else(|| {
+        (any && size == SCRATCH_FIRST)
+            .then(|| spare.take(SCRATCH_CHUNK).map(|c| (c, SCRATCH_CHUNK)))
+            .flatten()
     })
+}
+
+/// Whether a list's small first chunk may be a kept 4 MiB one
+/// (`VICTORY_SCRATCH_ANY_SIZE`, on; `=0`: only one of its own size).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -6142,7 +6169,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            batch.copy_spans(runs, refresh_front().then_some(&parts[..]));
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -7744,7 +7771,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8090,7 +8117,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let (chunk, size) = take_chunk(host()?, size)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
@@ -8539,6 +8566,8 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// `touches` and `due` were already gathered during [`Batch::copy_spans`].
+    front_gathered: bool,
     /// Per copy the submission refreshes, the span of all its refreshes, in
     /// the order the copies first come ([`Batch::copy_spans`]); where each
     /// copy (by address) is in it.
@@ -8794,6 +8823,7 @@ impl Batch {
         self.fills.clear();
         self.ahead.clear();
         self.front = false;
+        self.front_gathered = false;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
@@ -8805,35 +8835,59 @@ impl Batch {
     /// [`Batch::spans`]: the submission's one asking asks about those
     /// ([`crate::watch::ask_once`]), and behind flights those of copies
     /// shaders may be writing are looked at ([`Batch::stale_under_flights`]).
-    /// One walk over the steps for both, where there were two, each with a
-    /// table of its own.
-    fn copy_spans(&mut self, runs: &[&HostList]) {
+    /// When `parts` is `Some`, also gathers `touches` and `due` for
+    /// [`Batch::refresh_front`] in the same single walk.
+    fn copy_spans(&mut self, runs: &[&HostList], parts: Option<&[usize]>) {
         self.spans.clear();
         self.spans_at.clear();
+        if parts.is_some() {
+            self.touches.clear();
+            self.due.clear();
+            self.front_gathered = true;
+        }
+        let textures = parts.is_some() && wide_textures();
         // (Most come several times on end.)
         let mut last = (0, 0);
-        for list in runs {
+        for (n, list) in runs.iter().enumerate() {
+            if let Some(parts) = parts
+                && parts.contains(&n)
+            {
+                self.touches.push(Touch::Part);
+            }
             for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let (from, to) = (*address, *address + *len);
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if parts.is_some() {
+                            self.touches.push(Touch::Refresh(key, from, to));
+                        }
+                        let at = if last.0 == key && key != 0 {
+                            last.1
+                        } else {
+                            match self.spans_at.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                                std::collections::hash_map::Entry::Vacant(place) => {
+                                    place.insert(self.spans.len());
+                                    self.spans.push((shadow.clone(), from, to));
+                                    self.spans.len() - 1
+                                }
+                            }
+                        };
+                        last = (key, at);
+                        let span = &mut self.spans[at];
+                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    }
+                    Step::GpuWrite(shadow, ..) if parts.is_some() => {
+                        self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize));
+                    }
+                    Step::Texture(staging) if textures => {
+                        if self.texture_due(staging) {
+                            self.due.push(staging.clone());
                         }
                     }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    _ => {}
+                }
             }
         }
     }
@@ -8920,30 +8974,10 @@ impl Batch {
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
-        if self.spans.is_empty() {
-            self.copy_spans(runs);
+        if !self.front_gathered {
+            self.copy_spans(runs, Some(parts));
         }
-        let mut due = Vec::new();
-        self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
-                    }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
-                            due.push(staging.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let due = std::mem::take(&mut self.due);
         let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
@@ -8958,35 +8992,29 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // Filter out refreshes known to copy nothing before `ask_ahead` and
+        // `wide_each`, even when there are many (> FEW), so no-ops never
+        // trigger `ask_ahead` or worker scheduling overhead.
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
+        let dropped = Self::filter_nothing_new(&mut spans);
+        FLUSHES[2].fetch_add(dropped as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        if !spans.is_empty() || !due.is_empty() {
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9098,19 +9126,53 @@ impl Batch {
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
-    fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
+    /// Drops refreshes known to copy nothing (`Shadow::nothing_new`) before
+    /// `ask_ahead` and `wide_each`, returning how many were dropped.
+    fn filter_nothing_new(items: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
+        use std::sync::atomic::AtomicU64;
+
         const FEW: usize = 256;
+        const BITS: usize = u64::BITS as usize;
+        let all = items.len();
+        if all <= FEW {
+            items.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            return all - items.len();
+        }
+        let taken = std::sync::Arc::new(std::mem::take(items));
+        let keep: std::sync::Arc<[AtomicU64]> = (0..all.div_ceil(BITS)).map(|_| AtomicU64::new(0)).collect();
+        let (ranges, marks) = (taken.clone(), keep.clone());
+        crate::shadow::wide_each(keep.len(), move |chunk| {
+            let start = chunk * BITS;
+            let end = (start + BITS).min(ranges.len());
+            let mut mask = 0u64;
+            for (offset, (shadow, from, to)) in ranges[start..end].iter().enumerate() {
+                mask |= u64::from(!shadow.nothing_new(*from, *to - *from)) << offset;
+            }
+            marks[chunk].store(mask, Ordering::Relaxed);
+        });
+        // All workers have joined. Keep the same order and backing storage.
+        *items = std::sync::Arc::try_unwrap(taken).unwrap_or_else(|_| unreachable!());
+        let mut idx = 0;
+        items.retain(|_| {
+            let needed = keep[idx / BITS].load(Ordering::Relaxed) & (1 << (idx % BITS)) != 0;
+            idx += 1;
+            needed
+        });
+        all - items.len()
+    }
+
+    fn flush_all(&mut self) {
+        // Most of a flush's copies are as they were: filter them out here
+        // (in parallel chunks when > FEW) before `ask_ahead` or worker dispatch.
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        if light {
             let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let dropped = Self::filter_nothing_new(&mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        if self.refreshes.is_empty() {
+            return;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -9138,10 +9200,6 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
                     Self::update(shadow, *from, *to);
                 });
             } else {
@@ -11356,6 +11414,26 @@ mod spare {
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
     }
+
+    /// A list's small first chunk takes a kept 4 MiB one when none of its own
+    /// size is kept (`VICTORY_SCRATCH_ANY_SIZE`), and says so by its size; a
+    /// kept small one comes first, and other sizes take only their own.
+    #[test]
+    fn a_small_first_chunk_takes_a_kept_4_mib_one() {
+        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, take_kept};
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, SCRATCH_CHUNK, u64::MAX), None);
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, false), None, "switched off: its own size only");
+        assert_eq!(take_kept(&mut spare, 8 << 20, true), None, "only the small first chunk");
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true), Some((1, SCRATCH_CHUNK)));
+        assert_eq!(spare.bytes, 0);
+        // A kept small one is taken before a 4 MiB one.
+        assert_eq!(spare.give(2, SCRATCH_CHUNK, u64::MAX), None);
+        assert_eq!(spare.give(3, SCRATCH_FIRST, u64::MAX), None);
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true), Some((3, SCRATCH_FIRST)));
+        assert_eq!(take_kept(&mut spare, SCRATCH_CHUNK, true), Some((2, SCRATCH_CHUNK)));
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true), None);
+    }
 }
 
 #[cfg(test)]
@@ -11865,6 +11943,41 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// Even when a flush has more than `FEW` (256) refreshes, `filter_nothing_new`
+    /// drops the unchanged ones up front so `ask_ahead` and `wide_each` only see
+    /// the ranges that actually changed.
+    #[test]
+    fn many_unchanged_refreshes_are_filtered_before_dispatch() {
+        const COUNT: usize = 300;
+        let region = title(2 * PAGE, false);
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 2 * PAGE) };
+        let data = memory(2 * PAGE);
+        let copy = Shadow::unbacked(region as u64, data, (2 * PAGE) as u64, false);
+        // Take the first page once so `nothing_new` is true for it.
+        copy.update(region, PAGE);
+        let mut items: Vec<(std::sync::Arc<Shadow>, usize, usize)> = (0..COUNT)
+            .map(|_| (copy.clone(), region, region + PAGE))
+            .collect();
+        // Add two ranges on the second page (never taken -> `nothing_new` is false).
+        items.push((copy.clone(), region + PAGE, region + 2 * PAGE));
+        items.push((copy.clone(), region + PAGE + 64, region + PAGE + 128));
+        // Retry `ask_once` in case another parallel test called `ask_once_end`.
+        let mut dropped = 0;
+        for _ in 0..100 {
+            crate::watch::ask_once(&[(region, region + 2 * PAGE)]);
+            let mut probe = items.clone();
+            dropped = Batch::filter_nothing_new(&mut probe);
+            crate::watch::ask_once_end();
+            if dropped == COUNT {
+                items = probe;
+                break;
+            }
+        }
+        assert_eq!(dropped, COUNT);
+        assert_eq!(items.len(), 2);
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go

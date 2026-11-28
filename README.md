@@ -139,6 +139,26 @@ internal pixels than Quality. F3 shows rendering FPS and GPU time for
 comparison. [CPU buffer comparisons](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/145)
 and [write-watch lookups](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/469).
 
+**Testing for 30 rendered FPS**
+
+The performance build reuses spare upload buffers, filters unchanged copies
+before refreshing them, and reduces descriptor lock contention. It enables
+**GPU CONSTANT COPIES** in F1. **DIRECT CONSTANT FILLS** is an optional
+submission path for waits that remain. Static-sampler ordering lets the
+driver reuse more of its compiled pipelines after the first run.
+[Upload-buffer reuse](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/700),
+[refresh and descriptor work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/814),
+and [direct constant fills](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/740).
+
+For a repeatable comparison, use the same save and camera angle. Set **FRAME
+GENERATION** to **OFF**, then save and restart. Let the shader cache settle
+and check **FPS**, **SUBMIT BUSY** and **GPU BUSY** in F3. The target is 33.3 ms
+per rendered frame. When GPU Busy is high, **DLSS PERFORMANCE** renders the
+scene at 1720×720 for 3440×1440 output. **ULTRA PERFORMANCE** renders at about
+1146×480, with softer scene detail. The two modes use the full ultrawide output
+and HUD. For a separate CPU-side test, enable **DIRECT CONSTANT FILLS** and
+restart while using the same DLSS mode.
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the

@@ -62,6 +62,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_PLACED_READS", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
@@ -143,7 +144,7 @@ const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 fn resolutions() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(victory_hle::console::SERIES_X_PICTURES.iter().map(|&(key, _)| key))
 }
-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
@@ -297,6 +298,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .filter(|r| victory_hle::console::SERIES_X_PICTURES.iter().any(|(key, _)| key == r))
         .unwrap_or(&o.res);
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    if series_s && dlss == "ultraperformance" {
+        dlss = "performance";
+    }
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
     let s_res = saved("VICTORY_MENU_S_RES")
@@ -1172,6 +1176,25 @@ mod tests {
         assert_eq!(get("VICTORY_AMBIENT_REFLECT"), None);
         assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
+    }
+
+    #[test]
+    fn ultrawide_accepts_ultra_performance_without_changing_output_size() {
+        let menu = parse_menu("VICTORY_MENU_RES=3440x1440\nVICTORY_MENU_DLSS=ultraperformance\n");
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        assert!(!series_s);
+        assert_eq!(s["VICTORY_DISPLAY_WIDE"], "3440x1440");
+        assert_eq!(s["VICTORY_DLSS_MODE"], "ultraperformance");
+        assert_eq!(s["VICTORY_MENU_DLSS"], "ultraperformance");
+        assert_eq!(s["VICTORY_AMBIENT_REFLECT"], "1");
+        assert_eq!(s["VICTORY_PLACED_READS"], "1");
+
+        let mut menu = menu;
+        menu.push(("VICTORY_MENU_CONSOLE".to_owned(), "series-s".to_owned()));
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        assert!(series_s);
+        assert_eq!(s["VICTORY_DLSS_MODE"], "performance");
+        assert_eq!(s["VICTORY_MENU_S_RES"], "540");
     }
 
     #[test]
