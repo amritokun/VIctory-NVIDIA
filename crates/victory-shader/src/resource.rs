@@ -368,7 +368,7 @@ pub fn track(
         let proof = t
             .waterfall(block, &accesses, &reads)
             .ok()
-            .or_else(|| t.waterfall_shape(block, &accesses, &reads, &loads));
+            .or_else(|| waterfall_shape_on().then(|| t.waterfall_shape(block, &accesses, &reads, &loads)).flatten());
         if let Some(proof) = proof {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
@@ -2690,6 +2690,20 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         248 => Some(0x3E22_F983),
         _ => None,
     }
+}
+
+/// Whether a waterfall loop the per-lane form cannot follow is still proven
+/// by its exact shape ([`Tracer::waterfall_shape`], VIctory-Neo 37b0ace;
+/// `VICTORY_WATERFALL_SHAPE=0`: not, as before). Part of the shader cache's
+/// key (`victory_gpu::shader_cache`).
+///
+/// On an RTX 3070 Ti the skin of a face in a cutscene came out as coloured
+/// stripes, and in a run before that as nothing, where the build before
+/// the merge drew it right (2026-11-28): this switch tells whether it is
+/// this proof.
+fn waterfall_shape_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
