@@ -37,6 +37,7 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -45,6 +46,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let staging_limit = if crate::residency::critical_commit() {
+        0
+    } else if pressure {
+        1
+    } else {
+        limit
+    };
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -52,13 +61,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
     }
     if stats_on() {
@@ -196,7 +198,8 @@ struct Block<B> {
     since: u64,
 }
 
-struct Pool<B> {
+struct Pool<'a, B> {
+    limit: &'a AtomicUsize,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
@@ -207,9 +210,9 @@ struct Pool<B> {
     retry_growth_at: u64,
 }
 
-impl<B: Clone> Pool<B> {
-    const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+impl<'a, B: Clone> Pool<'a, B> {
+    const fn new(most: usize, limit: &'a AtomicUsize) -> Self {
+        Pool { limit, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -233,7 +236,11 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        let limit = self.limit.load(Ordering::Relaxed);
+        let became_empty = self.release_ready(now);
+        if limit != 0 {
+            self.trim(limit, became_empty);
+        }
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -250,6 +257,11 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        // Reserve the range before trimming. Even a zero idle-block budget
+        // permits reusing a newly available block for this request.
+        if limit == 0 {
+            self.trim(0, became_empty);
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -308,13 +320,13 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
-    /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+    /// Return ready ranges and trim empty blocks to the current budget.
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        let became_empty = self.release_ready(now);
+        self.trim(limit, sweep || became_empty);
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn release_ready(&mut self, now: u64) -> bool {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -325,10 +337,13 @@ impl<B: Clone> Pool<B> {
                 any |= block.free.whole(BLOCK);
             }
         }
-        // (Without a piece given back too, once there is less room.)
+        any
+    }
+
+    fn trim(&mut self, limit: usize, sweep: bool) {
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
-        if sweep || any || most < previous {
+        if sweep || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
@@ -391,8 +406,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<'static, ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, &SPARES));
+static STAGING: Mutex<Pool<'static, Upload>> = Mutex::new(Pool::new(STAGING_KEPT, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -902,7 +917,7 @@ mod tests {
 
     #[test]
     fn the_census_counts_what_is_free_resting_and_how_full_blocks_are() {
-        let mut pool: Pool<u32> = Pool::new(2);
+        let mut pool: Pool<u32> = Pool::new(2, &SPARES);
         let (kept, ..) = pool.take(BLOCK / 2, 64 << 10, 0, || Some(1)).unwrap();
         let (given, ..) = pool.take(1 << 20, 64 << 10, 0, || Some(1)).unwrap();
         assert_eq!((kept.start, given.start), (0, BLOCK / 2));
@@ -935,7 +950,7 @@ mod tests {
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
-        let mut pool: Pool<u32> = Pool::new(2);
+        let mut pool: Pool<u32> = Pool::new(2, &SPARES);
         let calls = std::cell::Cell::new(0);
         let refuse = || { calls.set(calls.get() + 1); None };
         for size in [704008, 179720, 179720, 24080, 48648, 524288, 89616, 351760] {
@@ -947,7 +962,7 @@ mod tests {
 
     #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
-        let mut pool = Pool::new(STAGING_KEPT);
+        let mut pool = Pool::new(STAGING_KEPT, &SPARES);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
         pool.give(resting, 0);
@@ -969,7 +984,7 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, &SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -995,17 +1010,17 @@ mod tests {
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, 20);
         }
-        pool.rested(20 + REST);
+        pool.reclaim(20 + REST, SPARE, true);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::new(SPARE, &SPARES);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, &SPARES);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1067,11 +1082,58 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            lock(&STAGING).reclaim(u64::MAX, STAGING_KEPT, true);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn staging_reuse_releases_idle_blocks_at_the_published_limit() {
+        let limit = AtomicUsize::new(SPARE);
+        let mut pool = Pool::new(STAGING_KEPT, &limit);
+        let mut pieces = Vec::new();
+        for _ in 0..8 {
+            pieces.push(pool.take(BLOCK / 2, 512, 0, || Some(())).unwrap().0);
+        }
+        // Keep the first half block live. The next allocation can use its other half.
+        for &piece in &pieces[1..] {
+            pool.give(piece, 0);
+        }
+        limit.store(0, Ordering::Relaxed);
+        pool.reclaim(REST - 1, 0, true);
+        assert_eq!(pool.blocks(), 4);
+        let (piece, _, reused) = pool.take(BLOCK / 2, 512, REST, || None).unwrap();
+        assert_eq!(piece, pieces[1]);
+        assert!(reused);
+        assert_eq!(pool.census().empty, 0);
+    }
+
+    #[test]
+    fn a_busy_pool_can_reuse_a_whole_block_at_zero_budget_and_keep_spares_after_recovery() {
+        let limit = AtomicUsize::new(2);
+        let mut pool = Pool::new(STAGING_KEPT, &limit);
+        let mut pieces = Vec::new();
+        for _ in 0..6 {
+            pieces.push(pool.take(BLOCK / 2, 512, 0, || Some(())).unwrap().0);
+        }
+        for piece in pieces {
+            pool.give(piece, 0);
+        }
+        // A pressure tick publishes its cap while the pool lock is busy.
+        limit.store(0, Ordering::Relaxed);
+        let (used, _, again) = pool.take(BLOCK / 2, 512, REST, || None).unwrap();
+        assert!(again);
+        assert_eq!(pool.blocks(), 1);
+        pool.give(used, REST);
+        limit.store(2, Ordering::Relaxed);
+        let pieces: Vec<_> = (0..6).map(|_| pool.take(BLOCK / 2, 512, 2 * REST, || Some(())).unwrap().0).collect();
+        for piece in pieces {
+            pool.give(piece, 2 * REST);
+        }
+        let _ = pool.take(BLOCK / 2, 512, 3 * REST, || None).unwrap();
+        assert_eq!(pool.blocks(), 2);
     }
 }
