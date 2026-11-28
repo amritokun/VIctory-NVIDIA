@@ -1,5 +1,16 @@
 # Shader Compiler
 
+## Permlane isolation
+
+The permlane test now records backend, wave64, cross, fi, bc, and alias for
+every case. All 32 hardware combinations passed in separate processes. WARP
+reports wave lanes `4..4` and safely skips the two-row cases because it cannot
+represent the required 32-lane wave. The default mode isolates all 32 hardware
+and 32 WARP cases, with a 10-second per-case timeout configurable through
+`VICTORY_PERMLANE_TIMEOUT_MS`. The previous apparent hang was cumulative
+resource/driver cost from creating all PSOs and dispatches in one process, not
+a single failing lane combination.
+
 ## Official DXC and test diagnosis
 
 After explicit authorization, only the official Microsoft `v1.9.2609`

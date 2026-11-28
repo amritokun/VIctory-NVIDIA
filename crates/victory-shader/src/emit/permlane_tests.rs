@@ -141,11 +141,24 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
 
 #[test]
 fn permlane_rows_and_inactive_sources() {
+    if std::env::var_os("VICTORY_PERMLANE_IN_PROCESS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        run_isolated_permlane_cases();
+        return;
+    }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let selected_backend = std::env::var("VICTORY_PERMLANE_BACKEND").ok();
+    let selected_case = std::env::var("VICTORY_PERMLANE_CASE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
     for (backend, warp) in [("hardware", false), ("WARP", true)] {
+        if selected_backend.as_deref().is_some_and(|selected| selected != backend) {
+            continue;
+        }
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {backend}; skipped");
             continue;
@@ -172,6 +185,7 @@ fn permlane_rows_and_inactive_sources() {
         }
         ran += 1;
         eprintln!("permlane: testing row and EXEC cases on {backend}");
+        let mut case_number = 0;
         for wave64 in [false, true] {
             if options.WaveLaneCountMin > if wave64 { 64 } else { 32 } {
                 eprintln!("{backend} does not support the requested console wave size; skipped");
@@ -181,6 +195,14 @@ fn permlane_rows_and_inactive_sources() {
                 for fi in [false, true] {
                     for bc in [false, true] {
                         for alias in [false, true] {
+                        let case = case_number;
+                        case_number += 1;
+                        if selected_case.is_some_and(|selected| selected != case) {
+                            continue;
+                        }
+                        eprintln!(
+                            "permlane: case={case} backend={backend} wave64={wave64} cross={cross} fi={fi} bc={bc} alias={alias}"
+                        );
                             let shader = lowered(
                                 &native(cross, fi, bc, alias, wave64),
                                 options.WaveLaneCountMax,
@@ -250,5 +272,50 @@ fn permlane_rows_and_inactive_sources() {
     }
     if ran == 0 {
         eprintln!("no SM 6.6 device with 32-lane rows; GPU checks skipped");
+    }
+}
+
+/// Runs each hardware/WARP case in a fresh test process. A bad dispatch can
+/// stall a device queue; isolating it lets the parent terminate that one case
+/// without losing the rest of the coverage or wedging the whole test suite.
+fn run_isolated_permlane_cases() {
+    let timeout = std::env::var("VICTORY_PERMLANE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(10_000);
+    let exe = std::env::current_exe().expect("permlane test executable");
+    for backend in ["hardware", "WARP"] {
+        for case in 0..32 {
+            eprintln!("permlane isolated: starting backend={backend} case={case}");
+            let mut child = std::process::Command::new(&exe)
+                .arg("emit::permlane_tests::permlane_rows_and_inactive_sources")
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("VICTORY_PERMLANE_BACKEND", backend)
+                .env("VICTORY_PERMLANE_CASE", case.to_string())
+                .env("VICTORY_PERMLANE_IN_PROCESS", "1")
+                .spawn()
+                .expect("spawn isolated permlane case");
+            let started = std::time::Instant::now();
+            loop {
+                match child.try_wait().expect("poll isolated permlane case") {
+                    Some(status) => {
+                        assert!(
+                            status.success(),
+                            "permlane case failed: backend={backend} case={case} status={status}"
+                        );
+                        break;
+                    }
+                    None if started.elapsed().as_millis() > u128::from(timeout) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "permlane case timed out after {timeout} ms: backend={backend} case={case}"
+                        );
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        }
     }
 }
