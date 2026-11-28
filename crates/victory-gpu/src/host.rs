@@ -8961,12 +8961,12 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
+        const CHUNK: usize = 32;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            let skipped = retain_changed(&mut spans);
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
         if ahead {
@@ -8974,17 +8974,30 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        let span_jobs = if many { spans.len().div_ceil(CHUNK) } else { spans.len() };
+        crate::shadow::wide_each(due.len() + span_jobs, move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            if many {
+                let start = i * CHUNK;
+                let end = (start + CHUNK).min(spans.len());
+                let chunk = &spans[start..end];
+                let (mut dirty, skipped) = crate::shadow::filter_nothing_new_chunk(chunk);
+                if skipped > 0 {
+                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                }
+                while dirty != 0 {
+                    let k = dirty.trailing_zeros() as usize;
+                    dirty &= dirty - 1;
+                    let (shadow, from, to) = &chunk[k];
+                    Self::update(shadow, *from, *to);
+                }
                 return;
             }
+            let (shadow, from, to) = &spans[i];
             Self::update(shadow, *from, *to);
         });
         if ahead {
@@ -9028,9 +9041,16 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+        const CHUNK: usize = 32;
+        crate::shadow::wide_each(due.len().div_ceil(CHUNK), move |i| {
+            let start = i * CHUNK;
+            let end = (start + CHUNK).min(due.len());
+            let chunk = &due[start..end];
+            let (mut dirty, _) = crate::shadow::filter_nothing_new_chunk(chunk);
+            while dirty != 0 {
+                let k = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let (shadow, from, to) = &chunk[k];
                 Self::update(shadow, *from, *to);
             }
         });
@@ -9104,13 +9124,13 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
+        const CHUNK: usize = 32;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let skipped = retain_changed(&mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -9136,12 +9156,26 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                let many = refreshes.len() > FEW;
+                let jobs = if many { refreshes.len().div_ceil(CHUNK) } else { refreshes.len() };
+                crate::shadow::wide_each(jobs, move |i| {
+                    if many {
+                        let start = i * CHUNK;
+                        let end = (start + CHUNK).min(refreshes.len());
+                        let chunk = &refreshes[start..end];
+                        let (mut dirty, skipped) = crate::shadow::filter_nothing_new_chunk(chunk);
+                        if skipped > 0 {
+                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                        }
+                        while dirty != 0 {
+                            let k = dirty.trailing_zeros() as usize;
+                            dirty &= dirty - 1;
+                            let (shadow, from, to) = &chunk[k];
+                            Self::update(shadow, *from, *to);
+                        }
                         return;
                     }
+                    let (shadow, from, to) = &refreshes[i];
                     Self::update(shadow, *from, *to);
                 });
             } else {
@@ -9163,6 +9197,33 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// Drops spans from `spans` known to copy nothing, taking `JOURNAL.read()` once
+/// per chunk of 32 spans and preserving order of retained spans.
+fn retain_changed(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> u64 {
+    const CHUNK: usize = 32;
+    let mut write = 0usize;
+    let mut skipped_total = 0u64;
+    let len = spans.len();
+    let mut start = 0usize;
+    while start < len {
+        let end = (start + CHUNK).min(len);
+        let (mut dirty, skipped) = crate::shadow::filter_nothing_new_chunk(&spans[start..end]);
+        skipped_total += skipped;
+        while dirty != 0 {
+            let k = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let src = start + k;
+            if write != src {
+                spans.swap(write, src);
+            }
+            write += 1;
+        }
+        start = end;
+    }
+    spans.truncate(write);
+    skipped_total
 }
 
 /// Copies title memory at submission. The ranges were checked against their

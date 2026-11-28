@@ -4210,6 +4210,44 @@ impl Shadow {
         same
     }
 
+    fn nothing_new_snap(&self, address: usize, len: usize) -> CopySnap {
+        if self.place.is_some() {
+            return CopySnap::Skip;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return CopySnap::Skip;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return CopySnap::Update;
+        }
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return CopySnap::Update;
+        }
+        let base = start / PAGE;
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(taken) = first.checked_sub(base).and_then(|offset| copied.get(offset..last - base)) else {
+            return CopySnap::Update;
+        };
+        let ranged = self.ranged(from, to);
+        let mut min_taken = u64::MAX;
+        let mut max_taken = 0u64;
+        for &at in taken {
+            let effective = at.max(ranged);
+            if effective == 0 {
+                return CopySnap::Update;
+            }
+            min_taken = min_taken.min(effective);
+            max_taken = max_taken.max(effective);
+        }
+        if min_taken == u64::MAX {
+            return CopySnap::Skip;
+        }
+        CopySnap::Check { from, to, min_taken, exact: min_taken == max_taken }
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
@@ -5031,6 +5069,66 @@ impl Shadow {
         }
         held
     }
+}
+
+#[derive(Clone, Copy)]
+enum CopySnap {
+    Skip,
+    Update,
+    Check { from: usize, to: usize, min_taken: u64, exact: bool },
+}
+
+/// Filters up to 32 `(shadow, from, to)` refresh spans using a single shared
+/// `JOURNAL.read()` lock (with zero `Shadow` locks held across `JOURNAL`).
+/// Returns `(dirty_mask, skipped_count)` where bit `i` of `dirty_mask` is set
+/// iff `batch[i]` needs `Shadow::update`.
+pub(crate) fn filter_nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, u64) {
+    debug_assert!(batch.len() <= 32);
+    let mut snaps = [CopySnap::Skip; 32];
+    let mut has_check = false;
+    let mut dirty_mask = 0u32;
+    let mut skipped = 0u64;
+    for (i, (shadow, from, to)) in batch.iter().enumerate() {
+        let snap = shadow.nothing_new_snap(*from, *to - *from);
+        snaps[i] = snap;
+        match snap {
+            CopySnap::Skip => skipped += 1,
+            CopySnap::Update => dirty_mask |= 1u32 << i,
+            CopySnap::Check { .. } => has_check = true,
+        }
+    }
+    let mut fallback_mask = 0u32;
+    if has_check {
+        let journal = crate::watch::journal_read();
+        for (i, &snap) in snaps.iter().enumerate().take(batch.len()) {
+            if let CopySnap::Check { from, to, min_taken, exact } = snap {
+                if journal.nothing_new_min(from, to, min_taken) {
+                    skipped += 1;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from) as u64);
+                    }
+                } else if exact {
+                    dirty_mask |= 1u32 << i;
+                } else {
+                    fallback_mask |= 1u32 << i;
+                }
+            }
+        }
+    }
+    while fallback_mask != 0 {
+        let i = fallback_mask.trailing_zeros() as usize;
+        fallback_mask &= fallback_mask - 1;
+        let (shadow, from, to) = &batch[i];
+        if shadow.nothing_new(*from, *to - *from) {
+            skipped += 1;
+        } else {
+            dirty_mask |= 1u32 << i;
+        }
+    }
+    (dirty_mask, skipped)
 }
 
 #[cfg(test)]

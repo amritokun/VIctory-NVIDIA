@@ -680,20 +680,22 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
-    // Asked ahead with the submission's other ranges: the journal has it.
+    // Asked ahead with the submission's other ranges, or already read-only
+    // since an asking noted it: check both under one journal read lock.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
-    }
-    // Read-only since an asking noted it: the bits first, then the journal.
-    if guarded && published(start, end) {
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(2, 1);
-            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
-        }
+    {
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        if let Some(known) = ahead(&j) {
+            return Some(known);
+        }
+        if guarded && published(start, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(2, 1);
+                crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+            }
+            return Some((next_asking(), of(&j)));
+        }
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
@@ -750,6 +752,67 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Shared read guard over the write-watch journal so batches of `nothing_new`
+/// checks take the global `RwLock` once instead of once per buffer copy.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_read() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// Conservative [`nothing_new`] check using a single lower-bound asking
+    /// `min_taken` for all pages of `[start, end)` (`min_taken == 0` -> false).
+    pub(crate) fn nothing_new_min(&self, start: usize, end: usize, min_taken: u64) -> bool {
+        if min_taken == 0 {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &*self.0;
+        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return false;
+        }
+        if last - first == 1 {
+            j.written.get(&first).is_none_or(|&write| write <= min_taken)
+        } else {
+            j.written.range(first..last).all(|(_, &write)| write <= min_taken)
+        }
+    }
+}
+
+#[cfg(test)]
+mod journal_read_tests {
+    use super::{PAGE, journal_mut, journal_read};
+
+    #[test]
+    fn nothing_new_min_matches_single_and_multi_page_writes() {
+        let base_page = 0x10_0000usize;
+        {
+            let mut j = journal_mut();
+            j.ahead.push((base_page, base_page + 4));
+            j.written.insert(base_page + 1, 50);
+            j.written.insert(base_page + 2, 75);
+        }
+        let jr = journal_read();
+        assert!(!jr.nothing_new_min(base_page * PAGE, (base_page + 1) * PAGE, 0));
+        assert!(jr.nothing_new_min(base_page * PAGE, (base_page + 1) * PAGE, 1));
+        assert!(jr.nothing_new_min((base_page + 1) * PAGE, (base_page + 2) * PAGE, 50));
+        assert!(!jr.nothing_new_min((base_page + 1) * PAGE, (base_page + 2) * PAGE, 49));
+        assert!(jr.nothing_new_min(base_page * PAGE, (base_page + 4) * PAGE, 75));
+        assert!(!jr.nothing_new_min(base_page * PAGE, (base_page + 4) * PAGE, 60));
+        drop(jr);
+        let mut j = journal_mut();
+        j.ahead.retain(|&r| r != (base_page, base_page + 4));
+        j.written.remove(&(base_page + 1));
+        j.written.remove(&(base_page + 2));
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -771,8 +834,14 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.contains(&0) {
+        return false;
+    }
+    if last - first == 1 {
+        j.written.get(&first).is_none_or(|&write| write <= taken[0].max(ranged))
+    } else {
+        j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    }
 }
 
 impl Tracked {
