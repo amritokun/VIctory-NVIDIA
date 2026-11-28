@@ -25,6 +25,19 @@ completo de `victory-shader` foi iniciado, mas interrompido após ausência de
 progresso observável; não é contado como aprovado. `cargo test --workspace`
 teve a mesma limitação. `cargo test -p victory-pipeline` passou com 8 testes.
 
+## Validation update
+
+The real DIAG profile was rebuilt with `cargo build --profile diag -p victory
+--features diagnostics`. The executable is 16,067,584 bytes with SHA-256
+`6CF4E4C9DA65784CCF72E77456573B500ECEA3209E5DCD2E6E644512A5EAE961`. Release
+is 11,515,904 bytes with SHA-256
+`00D00BDBAAA43F87689C97ADACB034CB4BB6A833FB9E2004B319BE759C672A45`.
+
+The complete `victory-shader` test executable progressed to the high-cost
+permlane case, which was terminated by the operational timeout and is not
+counted as passed. The barycentric hardware+WARP and D3D12 intersection tests
+passed. `cargo test --workspace` was also interrupted without observable progress.
+
 ## Rollback
 
 Reverter `22f4546` retorna ao estado de referência `b104c44`; a branch

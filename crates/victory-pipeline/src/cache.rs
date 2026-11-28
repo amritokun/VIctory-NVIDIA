@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result};
 
@@ -32,7 +32,9 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
-    inflight: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
+    // Weak entries coordinate concurrent misses without retaining one mutex
+    // forever for every shader ever requested by a long-lived process.
+    inflight: Arc<Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>>,
 }
 
 impl Cache {
@@ -65,10 +67,19 @@ impl Cache {
         // rather than the whole cache, and check the path again after waiting.
         let key_lock = {
             let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            inflight
-                .entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
+            // Prune dead coordination entries opportunistically. The live
+            // Arc held by a worker keeps its key until that worker leaves the
+            // critical section; no cache result is removed by this cleanup.
+            if inflight.len() > 64 {
+                inflight.retain(|_, lock| lock.strong_count() != 0);
+            }
+            if let Some(lock) = inflight.get(&key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                inflight.insert(key, Arc::downgrade(&lock));
+                lock
+            }
         };
         let _key_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
         if path.is_file() {
@@ -193,6 +204,24 @@ mod tests {
         assert!(paths.windows(2).all(|p| p[0] == p[1]));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"ABC");
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn coordination_registry_does_not_retain_unbounded_dead_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+
+        for n in 0..66u32 {
+            cache.get_or_convert(&conv, &n.to_le_bytes()).unwrap();
+        }
+
+        let inflight = cache.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(inflight.len() <= 65, "dead cache locks were not pruned");
+        assert!(inflight.values().all(|lock| lock.strong_count() == 0));
     }
 
     #[test]
