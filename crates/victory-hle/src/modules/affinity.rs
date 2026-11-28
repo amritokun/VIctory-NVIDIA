@@ -15,7 +15,9 @@
 //! The idea and the switch's shape follow Marvisak/VIctory PR #3635
 //! (TG0000, after maren-halv/VIctory-Fast eb37550c) and PR #419
 //! (justrealyme), GPL-3.0; this file is written anew for this tree.
-//! In diagnostics builds the switch can be named in `VICTORY_AB`: at each
+//! `VICTORY_TITLE_AFFINITY_SPREAD=1` (off): given to Windows, but one
+//! physical core at a time ([`spread_order`]).
+//! In diagnostics builds either switch can be named in `VICTORY_AB`: at each
 //! phase change every remembered thread gets its own mask back, or the
 //! process's.
 #![allow(non_snake_case)]
@@ -49,6 +51,52 @@ static ASKED: Mutex<Option<HashMap<u32, Asked>>> = Mutex::new(None);
 
 /// Masks asked so far, and how often (for the log line).
 static MASKS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// `VICTORY_TITLE_AFFINITY_SPREAD=1` (off by default; with `..._FREE` off):
+/// the title's processor numbers are given to Windows one physical core at
+/// a time: its processors 0..cores are the first halves of the host's cores
+/// in order, the next ones the second halves ([`spread_order`]). The
+/// title's 0xFF (its busy workers) then takes one half of each of eight
+/// cores instead of both halves of four. A/B-able as `..._FREE` is.
+fn spread() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = victory_gpu::switched("VICTORY_TITLE_AFFINITY_SPREAD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// The host's logical processors of group 0, first halves of the physical
+/// cores first (in core order), then the second halves, and so on.
+fn spread_order(cores: &[usize]) -> Vec<u32> {
+    let per_core: Vec<Vec<u32>> = cores.iter().map(|&m| (0..usize::BITS).filter(|b| m >> b & 1 != 0).collect()).collect();
+    let most = per_core.iter().map(Vec::len).max().unwrap_or(0);
+    (0..most).flat_map(|half| per_core.iter().filter_map(move |lps| lps.get(half).copied())).collect()
+}
+
+/// `mask` in the title's numbers, in the host's by [`spread_order`]; bits
+/// past the host's processors are left out (all of them gone: as asked).
+fn spread_mask(mask: usize, order: &[u32]) -> usize {
+    let spread = (0..usize::BITS as usize)
+        .filter(|&b| mask >> b & 1 != 0)
+        .filter_map(|b| order.get(b))
+        .fold(0usize, |m, &lp| m | 1 << lp);
+    if spread == 0 { mask } else { spread }
+}
+
+/// What Windows is given for what the title asked, now; `None`: nothing.
+fn given(asked: GroupAffinity) -> Option<GroupAffinity> {
+    if free() {
+        return None;
+    }
+    if spread() && asked.group == 0 {
+        static ORDER: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        let order = ORDER.get_or_init(|| spread_order(&host::core_masks()));
+        return Some(GroupAffinity { mask: spread_mask(asked.mask, order), ..asked });
+    }
+    Some(asked)
+}
 
 /// Whether the title's affinities are left out now.
 fn free() -> bool {
@@ -96,6 +144,49 @@ mod host {
             windows_sys::Win32::System::Threading::GetThreadTimes(thread, &mut t[0], &mut t[1], &mut t[2], &mut t[3])
         };
         if ok == 0 { 0 } else { (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime) }
+    }
+
+    /// The physical cores of group 0, as masks of their logical
+    /// processors, in the system's order.
+    pub(super) fn core_masks() -> Vec<usize> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformationEx(relation: i32, buffer: *mut u8, length: *mut u32) -> i32;
+        }
+        const RELATION_PROCESSOR_CORE: i32 = 0;
+        let mut len = 0u32;
+        // SAFETY: a size query, then the call into a buffer of that size.
+        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+        let mut buffer = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let bytes = buffer.as_mut_ptr().cast::<u8>();
+        // SAFETY: as above.
+        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, bytes, &mut len) } == 0 {
+            return Vec::new();
+        }
+        let mut cores = Vec::new();
+        let mut at = 0usize;
+        // A record: relationship (u32), size (u32), then the processor
+        // relationship: flags, efficiency class, 20 reserved bytes, the
+        // group count (u16, at 30), the group masks (16 bytes each) at 32.
+        while at + 48 <= len as usize {
+            // SAFETY: inside the buffer, as the record sizes say.
+            unsafe {
+                let size = std::ptr::read_unaligned(bytes.add(at + 4).cast::<u32>()) as usize;
+                let groups = std::ptr::read_unaligned(bytes.add(at + 30).cast::<u16>());
+                if size == 0 {
+                    break;
+                }
+                if groups >= 1 {
+                    let mask = std::ptr::read_unaligned(bytes.add(at + 32).cast::<usize>());
+                    let group = std::ptr::read_unaligned(bytes.add(at + 40).cast::<u16>());
+                    if group == 0 {
+                        cores.push(mask);
+                    }
+                }
+                at += size;
+            }
+        }
+        cores
     }
 
     /// The process's processors of group 0.
@@ -149,7 +240,7 @@ fn note_mask(mask: usize, threads: usize) {
 /// process's (`free` true). Threads gone, or a later thread with the same
 /// id, are forgotten.
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
-fn reapply(free: bool) {
+fn reapply() {
     let process = GroupAffinity { mask: host::process_mask(), ..Default::default() };
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(asked) = asked.as_mut() else {
@@ -161,7 +252,7 @@ fn reapply(free: bool) {
             if host::made(thread) != a.made {
                 return false;
             }
-            let to = if free { process } else { a.affinity };
+            let to = given(a.affinity).unwrap_or(process);
             host::set(thread, &to, std::ptr::null_mut()) != 0
         });
         if kept == Some(true) {
@@ -172,13 +263,19 @@ fn reapply(free: bool) {
             false
         }
     });
-    tracing::info!(free, threads = done, forgotten = gone, "the title's thread affinities given again (VICTORY_TITLE_AFFINITY_FREE)");
+    tracing::info!(
+        free = free(),
+        spread = spread(),
+        threads = done,
+        forgotten = gone,
+        "the title's thread affinities given again (VICTORY_TITLE_AFFINITY_FREE / _SPREAD)"
+    );
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-fn hook(switch: &str, on: bool) {
-    if switch == "VICTORY_TITLE_AFFINITY_FREE" {
-        reapply(on);
+fn hook(switch: &str, _on: bool) {
+    if switch == "VICTORY_TITLE_AFFINITY_FREE" || switch == "VICTORY_TITLE_AFFINITY_SPREAD" {
+        reapply();
     }
 }
 
@@ -213,15 +310,29 @@ pub extern "system" fn SetThreadGroupAffinity(
         (told, asked.len())
     };
     note_mask(wanted.mask, threads);
-    if free() {
+    let Some(to) = given(wanted) else {
         if !previous.is_null() {
             let before = told.or_else(|| host::get(thread)).unwrap_or_default();
             // SAFETY: the title passes room for the previous affinity.
             unsafe { *previous = before };
         }
         return 1;
+    };
+    let done = host::set(thread, &to, previous);
+    if done == 0 {
+        // Windows refused it (a mask of 0, say): nothing new to remember.
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(asked) = asked.as_mut() {
+            match told {
+                Some(before) => {
+                    asked.insert(id, Asked { affinity: before, made });
+                }
+                None => {
+                    asked.remove(&id);
+                }
+            }
+        }
     }
-    let done = host::set(thread, &wanted, previous);
     if done != 0
         && !previous.is_null()
         && let Some(before) = told
@@ -269,6 +380,27 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// Eight cores of two halves each, numbered as Windows does (siblings
+    /// side by side): the title's 0xFF becomes one half of each core.
+    #[test]
+    fn spread_takes_one_half_of_each_core_first() {
+        let cores: Vec<usize> = (0..8).map(|c| 0b11 << (2 * c)).collect();
+        let order = spread_order(&cores);
+        assert_eq!(order, vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]);
+        assert_eq!(spread_mask(0xff, &order), 0x5555);
+        assert_eq!(spread_mask(0x1f00, &order), 0x2aa);
+        assert_eq!(spread_mask(0x2000, &order), 1 << 11);
+        assert_eq!(spread_mask(0xffff, &order), 0xffff);
+        assert_eq!(spread_mask(0, &order), 0);
+        // No SMT: as asked.
+        let plain: Vec<usize> = (0..8).map(|c| 1 << c).collect();
+        assert_eq!(spread_mask(0xff, &spread_order(&plain)), 0xff);
+        // This machine's cores, as masks, cover the process's processors.
+        let host = host::core_masks();
+        assert!(!host.is_empty());
+        assert_eq!(host.iter().fold(0, |a, m| a | m) & host::process_mask(), host::process_mask());
+    }
+
     /// Free or not, the title is told back what it asked, and with the
     /// switch off Windows is given it.
     #[test]
@@ -284,14 +416,13 @@ mod tests {
             let mut told = GroupAffinity::default();
             assert_eq!(GetThreadGroupAffinity(me, &mut told), 1);
             assert_eq!(told.mask, one.mask);
-            if !free() {
-                assert_eq!(host::get(me).unwrap().mask, one.mask, "given to Windows when not free");
+            if let Some(to) = given(one) {
+                assert_eq!(host::get(me).unwrap().mask, to.mask, "given to Windows when not free");
             }
             // Forgotten once the same id is a later thread: here, still the same.
-            reapply(true);
-            assert_eq!(host::get(me).unwrap().mask, host::process_mask());
-            reapply(false);
-            assert_eq!(host::get(me).unwrap().mask, one.mask);
+            reapply();
+            let now = host::get(me).unwrap().mask;
+            assert!(if free() { now == host::process_mask() } else { now == given(one).unwrap().mask });
             let back = GroupAffinity { mask: real.mask, ..one };
             assert_eq!(SetThreadGroupAffinity(me, &back, &mut previous), 1);
             assert_eq!(previous.mask, one.mask);
