@@ -171,6 +171,16 @@ pub(crate) enum C {
     /// (`VICTORY_SAME_TABLES`).
     FreshSameUsed,
     FreshSameUsedSlots,
+    /// Watch: write faults in the descriptor heaps' guarded blocks that
+    /// opened one 4 KiB part, ones that opened the whole block because
+    /// enough parts were open or because the block has other views, and,
+    /// as guards made them read-only again, the blocks with parts open and
+    /// those parts (`VICTORY_GUARD_PARTS`).
+    GuardPartFaults,
+    GuardPartWhole,
+    GuardPartAliased,
+    GuardPartBlocks,
+    GuardPartParts,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
