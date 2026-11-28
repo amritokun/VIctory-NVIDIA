@@ -1485,6 +1485,24 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
+/// Since the last frame line: the refreshes [`Shadow::nothing_new`] could
+/// not tell copy nothing, by why (`crate::watch::NotNew`, in its order). In
+/// every build: the refreshes that are told so are nine in ten, and these
+/// say what keeps the tenth from it.
+static NOT_NEW: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Counts `why` into [`NOT_NEW`]: `false`, for [`Shadow::nothing_new`].
+fn not_new(why: crate::watch::NotNew) -> bool {
+    NOT_NEW[why as usize].fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+/// [`NOT_NEW`], taken: shader writes pending, memory not watched, range not
+/// covered, a page never taken, a page written.
+pub(crate) fn not_new_taken() -> [u64; 5] {
+    std::array::from_fn(|i| NOT_NEW[i].swap(0, Ordering::Relaxed))
+}
+
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
@@ -4490,34 +4508,44 @@ impl Shadow {
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
-    /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    /// (`crate::watch::nothing_new`). `false` if it would have to ask; why
+    /// is counted ([`NOT_NEW`]).
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        match self.why_not_new(address, len) {
+            Ok(()) => true,
+            Err(why) => not_new(why),
+        }
+    }
+
+    /// [`Shadow::nothing_new`], with why not.
+    pub(crate) fn why_not_new(&self, address: usize, len: usize) -> Result<(), crate::watch::NotNew> {
+        use crate::watch::NotNew;
         if self.place.is_some() {
-            return true;
+            return Ok(());
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return true;
+            return Ok(());
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
+            return Err(NotNew::Unwatched);
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
-            return false;
+            return Err(NotNew::Writing);
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to))?;
         #[cfg(feature = "diagnostics")]
-        if same {
+        {
             use crate::copystat::{C, add};
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
         }
-        same
+        Ok(())
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
