@@ -4882,6 +4882,11 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    /// Native upload test: the caller owns the CPU bytes until GPU completion.
+    pub(crate) fn upload_test_target(buffer: ID3D12Resource, data: &mut [u8]) -> Arc<Shadow> {
+        Arc::new(Self::new(buffer, data.as_mut_ptr(), 0, 0, data.len() as u64))
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {

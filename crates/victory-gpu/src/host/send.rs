@@ -216,6 +216,17 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    take_with(host, dirty, |copies, at| {
+        if at > kept() && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v| v == "1") {
+            segmented(host, copies, at)
+        } else {
+            Some(Blocks::One(memory(host, at)?))
+        }
+    })
+}
+
+fn take_with(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    allocate: impl FnOnce(&mut [Copy], u64) -> Option<Blocks>) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -236,7 +247,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    let memory = if at > kept() && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v|v=="1") {segmented(host,&mut copies,at)?} else {Blocks::One(memory(host,at)?)};
+    let memory = allocate(&mut copies, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -286,6 +297,12 @@ fn assign(group:&mut Copy, old:u64, new:u64, block:usize){
 }
 fn segmented(host:&Host,copies:&mut [Copy],total:u64)->Option<Blocks>{
     let mut spare=SPARE.lock().unwrap_or_else(|e|e.into_inner());
+    if spare.is_empty() {
+        drop(spare);
+        // Original offsets already target block zero. No groups to rebase
+        // and no shared pool lock across resource creation or planning.
+        return Some(Blocks::One(new_memory(host, total)?));
+    }
     let mut blocks:Vec<Memory>=Vec::new(); let mut used=Vec::<u64>::new();
     let mut remainder=0; let mut old=0;
     for c in copies {
@@ -405,4 +422,54 @@ fn retain_and_reuse_513_mib_upload() {
     assert!(SPARE.lock().unwrap().iter().any(|m| m.size == size && unsafe { m.buffer.GetGPUVirtualAddress() } == addr));
     let second = memory(host, size).expect("reuse");
     assert_eq!(unsafe { second.buffer.GetGPUVirtualAddress() }, addr);
+}
+
+#[test]
+#[ignore = "requires D3D12 and an isolated upload pool"]
+fn mixed_uploads_read_back_exactly_from_retired_and_new_blocks() {
+    let host = host().expect("D3D12 host required");
+    const N: usize = 1024;
+    let mut src: Vec<Vec<u8>> = (0..4).map(|k| (0..N).map(|i| (13*i + 57*k + i/251) as u8).collect()).collect();
+    let dirty: Vec<_> = src.iter_mut().map(|bytes| {
+        let dest = host.uav_buffer(N as u64).unwrap();
+        (Shadow::upload_test_target(dest, bytes), vec![(16, 528), (600, 616)])
+    }).collect();
+    // Each group occupies 544 bytes; exercise both spare and fresh bindings
+    // across the two runs, including repeated use at nonzero offsets.
+    for reuse in [false, true] {
+        assert!(SPARE.lock().unwrap().is_empty());
+        if reuse { give_back(new_memory(host, 1088).unwrap()); }
+        let own = take_with(host, &dirty, |copies, at| segmented(host, copies, at)).unwrap();
+        let ids: Vec<_> = own.copies.iter().map(|c| c.block).collect();
+        assert_eq!(ids, if reuse { [1,1,0,0] } else { [0;4] });
+        assert_eq!(matches!(own.memory, Blocks::Many(_)), reuse);
+        let init = new_memory(host, N as u64).unwrap();
+        let back = host.read_back_buffer((N*dirty.len()) as u64).unwrap();
+        let list = host.new_list().unwrap(); list.close(); list.reset();
+        // SAFETY: sources, list, and readback stay alive through the fence;
+        // every destination is initialized before its partial update.
+        unsafe {
+            std::ptr::write_bytes(init.data as *mut u8, 0xA7, N);
+            for (shadow, _) in &dirty { list.list.CopyBufferRegion(&shadow.buffer, 0, &init.buffer, 0, N as u64); }
+            own.record(host, &list.list, &dirty, |_| true);
+            for (k,(shadow,_)) in dirty.iter().enumerate() {
+                list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, (k*N) as u64, &shadow.buffer, 0, N as u64);
+            }
+            list.close(); host.execute(&[&list]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let mut ptr = std::ptr::null_mut(); back.Map(0, None, Some(&mut ptr)).unwrap();
+            let read = std::slice::from_raw_parts(ptr.cast::<u8>(), N*dirty.len());
+            for (k,(_,ranges)) in dirty.iter().enumerate() {
+                let mut expected = [0xA7;N];
+                for &(a,b) in ranges { expected[a..b].copy_from_slice(&src[k][a..b]); }
+                assert_eq!(&read[k*N..(k+1)*N], expected);
+            }
+            back.Unmap(0, None);
+        }
+        drop(own);
+    }
 }
