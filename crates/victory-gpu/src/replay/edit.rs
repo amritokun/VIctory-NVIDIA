@@ -305,6 +305,280 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     out
 }
 
+/// The root signature, pipeline and run list of the batched compare passes
+/// (`crate::host::card_compare_pipeline`, `crate::host::card_run_list`), in
+/// lists edited by [`batch_card_passes`].
+pub const CARD_ROOT: u32 = u32::MAX - 9;
+pub const CARD_PSO: u32 = u32::MAX - 10;
+pub const CARD_RUNS: u32 = u32::MAX - 11;
+
+/// What [`batch_card_passes`] did to a list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardBatched {
+    /// Passes before; after; of them runs.
+    pub before: u32,
+    pub after: u32,
+    pub runs: u32,
+    /// Of the passes: those that hash (`compare == 0`) and those that
+    /// compare, before and after.
+    pub hash_before: u32,
+    pub hash_after: u32,
+    pub compare_before: u32,
+    pub compare_after: u32,
+}
+
+/// The runs of one copy in a list being batched.
+struct CardGroup {
+    /// The view its `now` bytes are bound as: kind, buffer, offset.
+    now: (u8, u32, u64),
+    /// As `now`, the hashes of its pieces from before.
+    hashes: (u8, u32, u64),
+    /// Where the copy starts in its piece 0, and its buffer's size.
+    skew: u32,
+    size: u32,
+    /// By run: its first piece, its pieces, its first dword of `differs`,
+    /// and its mode (`crate::host::CARD_COMPARE`'s `compare`).
+    runs: Vec<(u32, u32, u32, u32)>,
+}
+
+/// The list with its hash and compare passes batched, as `crate::host` does
+/// with `VICTORY_CARD_PASS_BATCH`: each copy's runs in one dispatch, from a
+/// run list in `jobs` (which grows; the edits' lists name it as
+/// [`CARD_RUNS`]).
+///
+/// A pass takes the time of one piece however few its pieces are: replayed,
+/// the capture's frame has 549 of them, 397 compares and 152 hash passes
+/// after sends. The pieces hashed, the dwords of `differs` written and the
+/// order of the compares of a copy are what they were (no piece is compared
+/// both with and without storing its hash, so the order does not change a
+/// flag).
+///
+/// A copy's runs in one dispatch take the hash passes to 104; the compares
+/// are one a copy already (397 to 394), so a list's copies in one dispatch
+/// (a descriptor table, not a run list) is what would take them further.
+pub fn batch_card_passes(cmds: Vec<Cmd>, psos: &HashSet<u32>, jobs: &mut Vec<u8>) -> (Vec<Cmd>, CardBatched) {
+    let mut done = CardBatched::default();
+    if psos.is_empty() {
+        return (cmds, done);
+    }
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    let mut cmds = cmds.into_iter().peekable();
+    let (mut bound, mut constants) = (NONE, [0u32; 6]);
+    // A stretch of the old passes: what they were, where they were, what
+    // they bound, and the runs in them. A second stretch in one list
+    // (which the host does not make) begins a new one.
+    let mut in_segment = false;
+    let mut segment_at = 0usize;
+    let mut original: Vec<Cmd> = Vec::new();
+    let mut groups: Vec<CardGroup> = Vec::new();
+    let mut differs: Option<(u8, u32, u64)> = None;
+    let (mut now, mut hashes) = (None, None);
+    let mut bail = false;
+    while let Some(c) = cmds.next() {
+        match &c {
+            // The old root signature and pipeline of the passes: replaced
+            // by ours at the first of their commands.
+            Cmd::RootSignature { graphics: false, .. }
+                if matches!(cmds.peek(), Some(Cmd::Pipeline { pso }) if psos.contains(pso)) =>
+            {
+                if in_segment {
+                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, &mut done);
+                }
+                in_segment = true;
+                segment_at = out.len();
+                original.push(c);
+                groups.clear();
+                differs = None;
+                now = None;
+                hashes = None;
+                bail = false;
+                bound = NONE;
+            }
+            Cmd::Pipeline { pso } if in_segment && psos.contains(pso) => {
+                bound = *pso;
+                original.push(c);
+            }
+            // What it bound: `now` (t0), the hashes from before (u0),
+            // `differs` (u1).
+            Cmd::RootView {
+                graphics: false,
+                kind,
+                param,
+                va,
+            } if in_segment => {
+                match (param, va) {
+                    (1, Va::At { res, offset }) => now = Some((*kind, *res, *offset)),
+                    (2, Va::At { res, offset }) => hashes = Some((*kind, *res, *offset)),
+                    (3, Va::At { res, offset }) => differs = Some((*kind, *res, *offset)),
+                    _ => bail = true,
+                }
+                original.push(c);
+            }
+            Cmd::Constants {
+                graphics: false,
+                param: 0,
+                offset,
+                values,
+            } if in_segment && psos.contains(&bound) => {
+                for (i, v) in values.iter().enumerate() {
+                    if let Some(c) = constants.get_mut(*offset as usize + i) {
+                        *c = *v;
+                    }
+                }
+                original.push(c);
+            }
+            Cmd::Dispatch { groups: [n, 1, 1] } if in_segment && psos.contains(&bound) => {
+                let (Some(now), Some(hashes)) = (now, hashes) else {
+                    bail = true;
+                    original.push(c);
+                    continue;
+                };
+                let key = (now, hashes, constants[1], constants[2]);
+                let at = groups
+                    .iter()
+                    .position(|g| (g.now, g.hashes, g.skew, g.size) == key);
+                let i = at.unwrap_or_else(|| {
+                    groups.push(CardGroup {
+                        now,
+                        hashes,
+                        skew: constants[1],
+                        size: constants[2],
+                        runs: Vec::new(),
+                    });
+                    groups.len() - 1
+                });
+                // (A pass of more than one dispatch's pieces was recorded
+                // as several passes; each is a run here, as it was.)
+                groups[i].runs.push((constants[0], *n, constants[4] / 4, constants[5]));
+                done.before += 1;
+                if constants[5] == 0 {
+                    done.hash_before += 1;
+                } else {
+                    done.compare_before += 1;
+                }
+                original.push(c);
+            }
+            _ => {
+                if in_segment {
+                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, &mut done);
+                    in_segment = false;
+                    groups.clear();
+                }
+                bound = match &c {
+                    Cmd::Pipeline { pso } => *pso,
+                    _ => bound,
+                };
+                out.push(c);
+            }
+        }
+    }
+    if in_segment {
+        flush(&mut out, segment_at, original, &groups, differs, bail, jobs, &mut done);
+    }
+    (out, done)
+}
+
+/// Puts the batch of a stretch of old passes where they were: ours where
+/// all of them could be batched, theirs where not.
+fn flush(
+    out: &mut Vec<Cmd>,
+    at: usize,
+    original: Vec<Cmd>,
+    groups: &[CardGroup],
+    differs: Option<(u8, u32, u64)>,
+    bail: bool,
+    jobs: &mut Vec<u8>,
+    done: &mut CardBatched,
+) {
+    if bail || groups.is_empty() {
+        out.splice(at..at, original);
+        return;
+    }
+    let mut emitted: Vec<Cmd> = Vec::with_capacity(3 + groups.len() * 4);
+    emitted.push(Cmd::RootSignature {
+        graphics: false,
+        root: CARD_ROOT,
+    });
+    emitted.push(Cmd::Pipeline { pso: CARD_PSO });
+    if let Some((kind, res, offset)) = differs {
+        emitted.push(Cmd::RootView {
+            graphics: false,
+            kind,
+            param: 3,
+            va: Va::At { res, offset },
+        });
+    }
+    for g in groups {
+        let runs: Vec<crate::host::CardRun> = g
+            .runs
+            .iter()
+            .map(|&(first, pieces, at, mode)| {
+                (
+                    crate::shadow::CardSpan {
+                        from: 0,
+                        to: 0,
+                        first,
+                        pieces,
+                        skew: g.skew,
+                    },
+                    at,
+                    mode,
+                )
+            })
+            .collect();
+        let (records, dispatches) = crate::host::card_run_list(&runs);
+        let table = jobs.len() as u64;
+        jobs.extend(records.iter().flat_map(|w| w.to_le_bytes()));
+        emitted.push(Cmd::RootView {
+            graphics: false,
+            kind: g.now.0,
+            param: 1,
+            va: Va::At {
+                res: g.now.1,
+                offset: g.now.2,
+            },
+        });
+        emitted.push(Cmd::RootView {
+            graphics: false,
+            kind: g.hashes.0,
+            param: 2,
+            va: Va::At {
+                res: g.hashes.1,
+                offset: g.hashes.2,
+            },
+        });
+        emitted.push(Cmd::RootView {
+            graphics: false,
+            kind: slot::SRV,
+            param: 4,
+            va: Va::At {
+                res: CARD_RUNS,
+                offset: table,
+            },
+        });
+        let hashing = g.runs.first().is_some_and(|r| r.3 == 0);
+        for (first, n, pieces, before) in dispatches {
+            emitted.push(Cmd::Constants {
+                graphics: false,
+                param: 0,
+                offset: 0,
+                values: vec![first, g.skew, g.size, n, before, 3],
+            });
+            emitted.push(Cmd::Dispatch {
+                groups: [pieces, 1, 1],
+            });
+            done.after += 1;
+            if hashing {
+                done.hash_after += 1;
+            } else {
+                done.compare_after += 1;
+            }
+        }
+        done.runs += g.runs.len() as u32;
+    }
+    out.splice(at..at, emitted);
+}
+
 /// The root signature, pipeline and table of the batched clamp
 /// (`crate::indirect::batch`), and the scratch buffer it writes in the
 /// first list of the frame (the next lists' are the ids before it), in lists
@@ -784,6 +1058,97 @@ mod tests {
             runs,
             [(RESULTS, 12), (RESULTS, 0), (6, 0), (RESULTS, 256 + 24)]
         );
+    }
+
+    #[test]
+    fn card_passes_are_batched_a_copy_at_a_time() {
+        let view = |kind, param, res, offset| Cmd::RootView {
+            graphics: false,
+            kind,
+            param,
+            va: Va::At { res, offset },
+        };
+        let constants = |values: [u32; 6]| Cmd::Constants {
+            graphics: false,
+            param: 0,
+            offset: 0,
+            values: values.to_vec(),
+        };
+        // The same shape the host records: a signature, the pass, the
+        // results and the view, then a copy's passes interleaved with
+        // another copy's (the host's ranges are per copy, not in address
+        // order).
+        let list = vec![
+            Cmd::RootSignature {
+                graphics: false,
+                root: 8,
+            },
+            pso(9),
+            view(slot::UAV, 3, 90, 0),
+            view(slot::SRV, 1, 70, 0),
+            view(slot::UAV, 2, 80, 0),
+            constants([10, 0, 1 << 20, 2, 0, 0]),
+            Cmd::Dispatch { groups: [2, 1, 1] },
+            view(slot::SRV, 1, 71, 0),
+            view(slot::UAV, 2, 81, 0),
+            constants([20, 0, 1 << 20, 1, 5 * 4, 1]),
+            Cmd::Dispatch { groups: [1, 1, 1] },
+            view(slot::SRV, 1, 70, 0),
+            view(slot::UAV, 2, 80, 0),
+            constants([12, 0, 1 << 20, 1, 0, 0]),
+            Cmd::Dispatch { groups: [1, 1, 1] },
+        ];
+        let mut jobs = Vec::new();
+        let (out, done) = batch_card_passes(list, &HashSet::from([9]), &mut jobs);
+        assert_eq!(
+            done,
+            CardBatched {
+                before: 3,
+                after: 2,
+                runs: 3,
+                hash_before: 2,
+                hash_after: 1,
+                compare_before: 1,
+                compare_after: 1,
+            }
+        );
+        // Ours, and the results view once.
+        assert_eq!(
+            out[0],
+            Cmd::RootSignature {
+                graphics: false,
+                root: CARD_ROOT
+            }
+        );
+        assert_eq!(out[1], pso(CARD_PSO));
+        assert_eq!(out[2], view(slot::UAV, 3, 90, 0));
+        // The first copy: two runs in one dispatch, at the ordinals the
+        // shader searches for; the second one in place.
+        assert_eq!(out[3], view(slot::SRV, 1, 70, 0));
+        assert_eq!(out[4], view(slot::UAV, 2, 80, 0));
+        assert_eq!(out[5], view(slot::SRV, 4, CARD_RUNS, 0));
+        assert_eq!(out[6], constants([0, 0, 1 << 20, 2, 0, 3]));
+        assert_eq!(out[7], Cmd::Dispatch { groups: [3, 1, 1] });
+        assert_eq!(out[8], view(slot::SRV, 1, 71, 0));
+        assert_eq!(out[9], view(slot::UAV, 2, 81, 0));
+        assert_eq!(out[10], view(slot::SRV, 4, CARD_RUNS, 2 * 32));
+        assert_eq!(out[11], constants([0, 0, 1 << 20, 1, 0, 3]));
+        assert_eq!(out[12], Cmd::Dispatch { groups: [1, 1, 1] });
+        assert_eq!(out.len(), 13);
+        // The records: the runs' ordinals, pieces and result dwords.
+        let word = |i: usize| u32::from_le_bytes(jobs[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(
+            (0..24).map(word).collect::<Vec<_>>(),
+            [
+                [0, 10, 2, 0, 0, 0, 0, 0],
+                [2, 12, 1, 0, 0, 0, 0, 0],
+                [0, 20, 1, 5 * 4, 1, 0, 0, 0]
+            ]
+            .concat()
+        );
+        // A list without passes is left as it is.
+        let plain = vec![pso(1), go(), barriers(&[uav(0)])];
+        assert_eq!(batch_card_passes(plain.clone(), &HashSet::from([9]), &mut Vec::new()).0, plain);
     }
 
     #[test]

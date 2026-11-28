@@ -76,6 +76,9 @@ pub struct Options {
     /// The clamps in batches (`edit::batch_clamps`); 2: carefully.
     pub batch_clamps: u32,
     pub skip_hash_passes: bool,
+    /// The hash and compare passes batched as `crate::host` does with
+    /// `VICTORY_CARD_PASS_BATCH` (`edit::batch_card_passes`).
+    pub batch_card_passes: bool,
     pub one_submit: bool,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
@@ -125,6 +128,7 @@ impl Default for Options {
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
+            batch_card_passes: false,
             one_submit: false,
             merge: true,
             wait_all: false,
@@ -150,6 +154,7 @@ impl Options {
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
+            || self.batch_card_passes
             || self.one_submit
             || self.wait_all
             || self.wait_lists
@@ -165,6 +170,7 @@ impl Options {
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
+            batch_card_passes: false,
             one_submit: false,
             wait_all: false,
             wait_lists: false,
@@ -1060,6 +1066,9 @@ impl Player {
     /// A pipeline's name for reports: what the host layer called it and the
     /// hashes of its shaders.
     fn pipeline_name(&self, id: u32) -> String {
+        if id == edit::CARD_PSO {
+            return "victory: card compare, batched".into();
+        }
         let Some(p) = self.frame.pipelines.iter().find(|p| p.id == id) else {
             return format!("pipeline {id}");
         };
@@ -2117,7 +2126,10 @@ impl Player {
                 .notes
                 .push(format!("{} pipelines match --skip-shader", skip.len()));
         }
-        let hash = self.pipelines_named(COMPARE);
+        let mut hash = self.pipelines_named(COMPARE);
+        if o.batch_card_passes {
+            hash.insert(edit::CARD_PSO);
+        }
         let clamp = self.pipelines_named(CLAMP);
         let compute: HashSet<u32> = self
             .frame
@@ -2128,6 +2140,8 @@ impl Player {
             .collect();
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
+        let mut card = edit::CardBatched::default();
+        let mut card_jobs = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
@@ -2172,6 +2186,17 @@ impl Player {
                         scratches.push((scratch, done.scratch));
                     }
                 }
+                if o.batch_card_passes {
+                    let done;
+                    (cmds, done) = edit::batch_card_passes(cmds, &hash, &mut card_jobs);
+                    card.before += done.before;
+                    card.after += done.after;
+                    card.runs += done.runs;
+                    card.hash_before += done.hash_before;
+                    card.hash_after += done.hash_after;
+                    card.compare_before += done.compare_before;
+                    card.compare_after += done.compare_after;
+                }
                 let mut n;
                 if !skip.is_empty() {
                     (cmds, n) = edit::skip_pipelines(cmds, &skip);
@@ -2200,6 +2225,16 @@ impl Player {
             ));
             if let Err(e) = self.make_batches(&jobs, &scratches) {
                 report.notes.push(format!("--batch-clamps failed: {e:#}"));
+            }
+        }
+        if o.batch_card_passes {
+            report.notes.push(format!(
+                "--batch-card-passes: {} hash/compare passes became {}, of {} runs \
+                 (compare {} -> {}, hash {} -> {})",
+                card.before, card.after, card.runs, card.compare_before, card.compare_after, card.hash_before, card.hash_after
+            ));
+            if let Err(e) = self.make_card_batches(&card_jobs) {
+                report.notes.push(format!("--batch-card-passes failed: {e:#}"));
             }
         }
         if !skip.is_empty() {
@@ -2260,6 +2295,35 @@ impl Player {
             };
             self.objects.insert(id, object);
         }
+        Ok(())
+    }
+
+    /// What lists edited by [`edit::batch_card_passes`] name: the compare
+    /// pass made as `crate::host` makes it (with the batched branch), and
+    /// the run list in `jobs`.
+    fn make_card_batches(&mut self, jobs: &[u8]) -> Result<()> {
+        let (root, pso) = crate::host::card_compare_pipeline(&self.device)?;
+        self.roots.insert(edit::CARD_ROOT, root);
+        self.pipelines.insert(edit::CARD_PSO, pso);
+        let (table, data) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            jobs.len().max(4) as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        // SAFETY: a mapping of as many bytes.
+        unsafe { std::ptr::copy_nonoverlapping(jobs.as_ptr(), data.cast(), jobs.len()) };
+        // SAFETY: a live buffer.
+        let va = unsafe { table.GetGPUVirtualAddress() };
+        self.objects.insert(
+            edit::CARD_RUNS,
+            Object {
+                res: table,
+                va,
+                index: 0,
+                subs: 1,
+            },
+        );
         Ok(())
     }
 
@@ -2529,7 +2593,8 @@ impl Player {
         let version = self.version_of.get(submit).copied().unwrap_or(0);
         let mut clamps = self.pipelines_named(CLAMP);
         clamps.insert(edit::BATCH);
-        let compares = self.pipelines_named(COMPARE);
+        let mut compares = self.pipelines_named(COMPARE);
+        compares.insert(edit::CARD_PSO);
         let mesh: HashSet<u32> = self
             .frame
             .pipelines

@@ -960,6 +960,144 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The batched branch of the compare (`crate::host::card_batch`,
+    /// `VICTORY_CARD_PASS_BATCH`) hashes the runs' pieces and writes their
+    /// dwords of `differs` as a pass per run does, at the same places.
+    #[test]
+    fn warp_card_compare_batched_matches_a_pass_per_run() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 5;
+        let size = PIECE * PIECES as usize;
+        let hashes_bytes = 16 * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(hashes_bytes as u64);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_runs, runs_ptr, runs_gpu) = warp.shared_buffer(1 << 10);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mappings hold what is written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            std::ptr::write_bytes(hashes_ptr, 0, hashes_bytes);
+        }
+        let span = |first: u32, pieces: u32| crate::shadow::CardSpan {
+            from: first * PIECE as u32,
+            to: (first + pieces) * PIECE as u32,
+            first,
+            pieces,
+            skew: 0,
+        };
+        let unbatched = |warp: &mut WarpHarness, runs: &[crate::host::CardRun]| {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                for (span, at, mode) in runs {
+                    let constants = [span.first, span.skew, size as u32, span.pieces, at * 4, *mode];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    warp.list.Dispatch(span.pieces, 1, 1);
+                }
+            }
+            warp.submit_and_wait();
+        };
+        let batched = |warp: &mut WarpHarness, runs: &[crate::host::CardRun]| {
+            let (records, dispatches) = crate::host::card_run_list(runs);
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), runs_ptr, records.len() * 4);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                for (first, n, pieces, before) in dispatches {
+                    // (Every span of the test starts at piece `first * 64 KiB`,
+                    // so the copy's skew is 0.)
+                    let constants = [first, 0u32, size as u32, n, before, 3];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                    warp.list.SetComputeRootShaderResourceView(4, runs_gpu);
+                    warp.list.Dispatch(pieces, 1, 1);
+                }
+            }
+            warp.submit_and_wait();
+        };
+        let read_hashes = || {
+            // SAFETY: the mapping holds them; the card has read and written it.
+            unsafe { std::slice::from_raw_parts(hashes_ptr, hashes_bytes).to_vec() }
+        };
+        let read_differs = || {
+            // SAFETY: inside the mapping, which the card has written.
+            [0, 1, 2, 3].map(|i| unsafe { differs_ptr.cast::<u32>().add(i).read_volatile() })
+        };
+        let clear_differs = || {
+            // SAFETY: inside the mapping; the card is not running.
+            unsafe {
+                for i in 0..4 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+            }
+        };
+        let clear_hashes = || {
+            // SAFETY: inside the mapping; the card is not running.
+            unsafe { std::ptr::write_bytes(hashes_ptr, 0, hashes_bytes) };
+        };
+        // The hashing of all five pieces in two runs, one pass a run, then
+        // the two runs in one batched pass: the same hashes either way.
+        let runs = [(span(0, 2), 0, 0), (span(2, 3), 0, 0)];
+        let one_pass_each = {
+            unbatched(&mut warp, &runs);
+            read_hashes()
+        };
+        clear_hashes();
+        batched(&mut warp, &runs);
+        assert_eq!(read_hashes(), one_pass_each);
+        assert_ne!(&read_hashes()[0..16], &[0; 16]);
+        // The compare of pieces 1 and 2 (results at dwords 0 and 1) and
+        // piece 4 (at dword 2) against what was hashed: a change in pieces
+        // 1 and 4 is flagged where the runs put them, and nowhere else.
+        let set = |at: usize, value: u8| {
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        let at = |piece: usize| piece * PIECE + 1234;
+        set(at(1), content[at(1)] ^ 0x40);
+        set(at(4), content[at(4)] ^ 0x20);
+        let compare_runs = [(span(1, 2), 0, 1), (span(4, 1), 2, 1)];
+        clear_differs();
+        unbatched(&mut warp, &compare_runs);
+        let one_pass_each = read_differs();
+        clear_differs();
+        batched(&mut warp, &compare_runs);
+        assert_eq!(read_differs(), one_pass_each);
+        assert_eq!([one_pass_each[0] & 1, one_pass_each[1] & 1, one_pass_each[2] & 1], [1, 0, 1]);
+        // Told 2 the batched pass stores the hashes it made, as the passes
+        // do: the change is flagged once and then not again.
+        let storing = [(span(1, 2), 0, 2), (span(4, 1), 2, 2)];
+        clear_differs();
+        batched(&mut warp, &storing);
+        let flagged = read_differs();
+        assert_eq!([flagged[0] & 1, flagged[1] & 1, flagged[2] & 1], [1, 0, 1]);
+        assert_eq!(flagged[3], 7);
+        clear_differs();
+        batched(&mut warp, &storing);
+        let again = read_differs();
+        assert_eq!([again[0] & 1, again[1] & 1, again[2] & 1], [0, 0, 0]);
+        assert_eq!(again[3], 7);
+        // Changed back: flagged, as the hash stored is the changed one.
+        set(at(1), content[at(1)]);
+        clear_differs();
+        batched(&mut warp, &storing);
+        assert_eq!(read_differs()[0] & 1, 1);
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
