@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -30,6 +32,7 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    inflight: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
 }
 
 impl Cache {
@@ -38,7 +41,10 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -52,6 +58,21 @@ impl Cache {
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
+        // Several recording/translation workers can ask for the same shader
+        // before its first writer publishes it. Serialize only that key,
+        // rather than the whole cache, and check the path again after waiting.
+        let key_lock = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            inflight
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _key_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit after wait");
             return Ok(path);
         }
         let output = converter
@@ -135,6 +156,43 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    struct Slow {
+        runs: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Converter for Slow {
+        fn id(&self) -> &'static str {
+            "test.slow"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn concurrent_misses_translate_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let converter = std::sync::Arc::new(Slow { runs: runs.clone() });
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let converter = converter.clone();
+                std::thread::spawn(move || cache.get_or_convert(&*converter, b"abc").unwrap())
+            })
+            .collect();
+        let paths: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(paths.windows(2).all(|p| p[0] == p[1]));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"ABC");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 
     #[test]
