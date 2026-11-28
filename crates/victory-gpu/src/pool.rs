@@ -76,6 +76,41 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
+/// Pieces of up to this many bytes are of the small class ([`class_of`]).
+const SMALL_PIECE: u64 = 256 << 10;
+
+/// The size class a texture's piece of `len` bytes is cut from: with
+/// [`classes`], 1 for small pieces (up to [`SMALL_PIECE`]) and 2 for the
+/// others, each from blocks of their own; 0 (any block, as before) without.
+fn class_of(len: u64) -> u8 {
+    if !classes() {
+        return 0;
+    }
+    if len <= SMALL_PIECE { 1 } else { 2 }
+}
+
+/// Whether textures' small and large pieces are cut from blocks of their own
+/// (`VICTORY_POOL_CLASSES=1`; off by default).
+///
+/// Mixed in the same 64 MiB blocks, the many small textures (13,363 of
+/// 15,836 in pieces of 64 KiB on an 8 GiB card, Series S, [`stats_on`]) and
+/// the few large ones leave holes between them as they come and go: 1,260 MB
+/// of 3,648 free in 1,655 ranges there, and 1.0 to 1.7 GB free in the blocks
+/// throughout the runs on an RTX 3070 Ti (2026-11-28), card memory the
+/// texture queue counts as room while a large texture finds no range in it
+/// and a new block is made. Kept apart, a small texture's hole is the next
+/// small texture's place, and the large ones' blocks empty out and go.
+fn classes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_POOL_CLASSES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("texture blocks: small and large pieces in blocks of their own (VICTORY_POOL_CLASSES=1)");
+        }
+        on
+    })
+}
+
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
@@ -194,6 +229,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// The size class of the pieces cut from it ([`class_of`]; 0: any).
+    class: u8,
 }
 
 struct Pool<B> {
@@ -226,6 +263,20 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_class(len, align, now, ripe, 0, make)
+    }
+
+    /// [`Self::take_ripe`] from a block of size class `class` ([`class_of`];
+    /// 0: any block, as before), or an empty one, which takes that class.
+    fn take_class(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        class: u8,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -235,12 +286,22 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
+        // Blocks of the class first, then empty ones of another (given the class).
+        for pass in 0..2 {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && (class == 0 || block.class == class || (pass == 1 && block.free.whole(BLOCK)))
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    if class != 0 {
+                        block.class = class;
+                    }
+                    found = Some((i, start));
+                    break;
+                }
+            }
+            if found.is_some() || class == 0 {
                 break;
             }
         }
@@ -258,7 +319,9 @@ impl<B: Clone> Pool<B> {
             None => {
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+                let block = self.blocks[i].as_mut()?;
+                block.class = class;
+                (i, block.free.take(len, align)?)
             }
         };
         if ripe.ahead > 0 {
@@ -300,7 +363,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), class: 0 });
         i
     }
 
@@ -822,8 +885,9 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
+    let class = class_of(info.SizeInBytes);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(&TEXTURES).take_class(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), class, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -885,6 +949,32 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_and_large_pieces_keep_to_blocks_of_their_own() {
+        let made = std::cell::Cell::new(0u64);
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (small, a, _) = pool.take_class(65536, 65536, 0, Ripe::ALL, 1, &mut make).unwrap();
+        let (large, b, _) = pool.take_class(4 << 20, 65536, 0, Ripe::ALL, 2, &mut make).unwrap();
+        assert_ne!(a, b, "a large piece does not go into the small pieces' block");
+        let (_, c, _) = pool.take_class(65536, 65536, 0, Ripe::ALL, 1, &mut make).unwrap();
+        assert_eq!(a, c, "small pieces share their block");
+        // Emptied, a block takes pieces of the other class.
+        pool.give(small, 0);
+        pool.give(large, 0);
+        let (_, d, _) = pool.take_class(65536, 65536, REST, Ripe::ALL, 1, &mut make).unwrap();
+        assert_eq!(d, a);
+        let (_, e, _) = pool.take_class(1 << 20, 65536, REST, Ripe::ALL, 2, &mut make).unwrap();
+        assert_eq!(e, b, "the emptied large block is used again, no new block");
+        assert_eq!(made.get(), 2);
+        // Class 0: any block, as before.
+        let (_, f, _) = pool.take_class(65536, 65536, REST, Ripe::ALL, 0, &mut make).unwrap();
+        assert!(f == a || f == b);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
