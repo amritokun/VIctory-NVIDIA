@@ -305,12 +305,14 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     out
 }
 
-/// The root signature, pipeline and run list of the batched compare passes
-/// (`crate::host::card_compare_pipeline`, `crate::host::card_run_list`), in
-/// lists edited by [`batch_card_passes`].
+/// The root signature, pipeline, run list and descriptor heap of the
+/// batched compare passes (`crate::host::card_compare_table_pipeline`,
+/// `crate::host::card_table_list`), in lists edited by
+/// [`batch_card_passes`].
 pub const CARD_ROOT: u32 = u32::MAX - 9;
 pub const CARD_PSO: u32 = u32::MAX - 10;
 pub const CARD_RUNS: u32 = u32::MAX - 11;
+pub const CARD_HEAP: u32 = u32::MAX - 12;
 
 /// What [`batch_card_passes`] did to a list.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -342,9 +344,10 @@ struct CardGroup {
 }
 
 /// The list with its hash and compare passes batched, as `crate::host` does
-/// with `VICTORY_CARD_PASS_BATCH`: each copy's runs in one dispatch, from a
-/// run list in `jobs` (which grows; the edits' lists name it as
-/// [`CARD_RUNS`]).
+/// with `VICTORY_CARD_PASS_BATCH`: one dispatch for the whole list, each copy
+/// an entry of the `now` and `hashes` tables and each run's record naming
+/// its copy's. `descs` (kind, buffer) gets the descriptors the tables need,
+/// which the lists name as [`CARD_HEAP`].
 ///
 /// A pass takes the time of one piece however few its pieces are: replayed,
 /// the capture's frame has 549 of them, 397 compares and 152 hash passes
@@ -353,10 +356,15 @@ struct CardGroup {
 /// both with and without storing its hash, so the order does not change a
 /// flag).
 ///
-/// A copy's runs in one dispatch take the hash passes to 104; the compares
-/// are one a copy already (397 to 394), so a list's copies in one dispatch
-/// (a descriptor table, not a run list) is what would take them further.
-pub fn batch_card_passes(cmds: Vec<Cmd>, psos: &HashSet<u32>, jobs: &mut Vec<u8>) -> (Vec<Cmd>, CardBatched) {
+/// Replayed, 549 passes become 56 and the picture is byte-identical, but the
+/// frame does not change: the cost is the pieces' bytes, not the dispatches
+/// (`crate::host::card_pass_batch`).
+pub fn batch_card_passes(
+    cmds: Vec<Cmd>,
+    psos: &HashSet<u32>,
+    jobs: &mut Vec<u8>,
+    descs: &mut Vec<(u8, u32)>,
+) -> (Vec<Cmd>, CardBatched) {
     let mut done = CardBatched::default();
     if psos.is_empty() {
         return (cmds, done);
@@ -382,7 +390,7 @@ pub fn batch_card_passes(cmds: Vec<Cmd>, psos: &HashSet<u32>, jobs: &mut Vec<u8>
                 if matches!(cmds.peek(), Some(Cmd::Pipeline { pso }) if psos.contains(pso)) =>
             {
                 if in_segment {
-                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, &mut done);
+                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, descs, &mut done);
                 }
                 in_segment = true;
                 segment_at = out.len();
@@ -460,7 +468,7 @@ pub fn batch_card_passes(cmds: Vec<Cmd>, psos: &HashSet<u32>, jobs: &mut Vec<u8>
             }
             _ => {
                 if in_segment {
-                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, &mut done);
+                    flush(&mut out, segment_at, std::mem::take(&mut original), &groups, differs, bail, jobs, descs, &mut done);
                     in_segment = false;
                     groups.clear();
                 }
@@ -473,13 +481,14 @@ pub fn batch_card_passes(cmds: Vec<Cmd>, psos: &HashSet<u32>, jobs: &mut Vec<u8>
         }
     }
     if in_segment {
-        flush(&mut out, segment_at, original, &groups, differs, bail, jobs, &mut done);
+        flush(&mut out, segment_at, original, &groups, differs, bail, jobs, descs, &mut done);
     }
     (out, done)
 }
 
 /// Puts the batch of a stretch of old passes where they were: ours where
 /// all of them could be batched, theirs where not.
+#[allow(clippy::too_many_arguments)]
 fn flush(
     out: &mut Vec<Cmd>,
     at: usize,
@@ -488,31 +497,36 @@ fn flush(
     differs: Option<(u8, u32, u64)>,
     bail: bool,
     jobs: &mut Vec<u8>,
+    descs: &mut Vec<(u8, u32)>,
     done: &mut CardBatched,
 ) {
     if bail || groups.is_empty() {
         out.splice(at..at, original);
         return;
     }
-    let mut emitted: Vec<Cmd> = Vec::with_capacity(3 + groups.len() * 4);
-    emitted.push(Cmd::RootSignature {
-        graphics: false,
-        root: CARD_ROOT,
-    });
-    emitted.push(Cmd::Pipeline { pso: CARD_PSO });
-    if let Some((kind, res, offset)) = differs {
-        emitted.push(Cmd::RootView {
-            graphics: false,
-            kind,
-            param: 3,
-            va: Va::At { res, offset },
-        });
-    }
+    // The list's copies: an entry of each table a copy, and the spare
+    // entries the root signature declares (a copy of the last, the replay
+    // fills them in).
+    let views = crate::host::CARD_TABLE_VIEWS as usize;
+    let srv = descs.len() as u32;
     for g in groups {
-        let runs: Vec<crate::host::CardRun> = g
-            .runs
-            .iter()
-            .map(|&(first, pieces, at, mode)| {
+        descs.push((g.now.0, g.now.1));
+    }
+    for _ in groups.len()..views {
+        descs.push((slot::EMPTY, 0));
+    }
+    let uav = descs.len() as u32;
+    for g in groups {
+        descs.push((g.hashes.0, g.hashes.1));
+    }
+    for _ in groups.len()..views {
+        descs.push((slot::EMPTY, 0));
+    }
+    let rows: Vec<crate::host::CardTableRun> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(k, g)| {
+            g.runs.iter().map(move |&(first, pieces, at, mode)| {
                 (
                     crate::shadow::CardSpan {
                         from: 0,
@@ -523,59 +537,76 @@ fn flush(
                     },
                     at,
                     mode,
+                    k as u32,
+                    k as u32,
+                    g.size,
                 )
             })
-            .collect();
-        let (records, dispatches) = crate::host::card_run_list(&runs);
-        let table = jobs.len() as u64;
-        jobs.extend(records.iter().flat_map(|w| w.to_le_bytes()));
+        })
+        .collect();
+    let (records, dispatches) = crate::host::card_table_list(&rows);
+    let table = jobs.len() as u64;
+    jobs.extend(records.iter().flat_map(|w| w.to_le_bytes()));
+    let mut emitted: Vec<Cmd> = Vec::with_capacity(7 + dispatches.len() * 2);
+    // (The heap first: tables are of it, and setting one forgets root
+    // arguments.)
+    emitted.push(Cmd::Heaps {
+        heaps: vec![CARD_HEAP],
+    });
+    emitted.push(Cmd::RootSignature {
+        graphics: false,
+        root: CARD_ROOT,
+    });
+    emitted.push(Cmd::Pipeline { pso: CARD_PSO });
+    emitted.push(Cmd::Table {
+        graphics: false,
+        param: 1,
+        heap: CARD_HEAP,
+        slot: srv,
+    });
+    emitted.push(Cmd::Table {
+        graphics: false,
+        param: 2,
+        heap: CARD_HEAP,
+        slot: uav,
+    });
+    if let Some((kind, res, offset)) = differs {
         emitted.push(Cmd::RootView {
             graphics: false,
-            kind: g.now.0,
-            param: 1,
-            va: Va::At {
-                res: g.now.1,
-                offset: g.now.2,
-            },
+            kind,
+            param: 3,
+            va: Va::At { res, offset },
         });
-        emitted.push(Cmd::RootView {
-            graphics: false,
-            kind: g.hashes.0,
-            param: 2,
-            va: Va::At {
-                res: g.hashes.1,
-                offset: g.hashes.2,
-            },
-        });
-        emitted.push(Cmd::RootView {
-            graphics: false,
-            kind: slot::SRV,
-            param: 4,
-            va: Va::At {
-                res: CARD_RUNS,
-                offset: table,
-            },
-        });
-        let hashing = g.runs.first().is_some_and(|r| r.3 == 0);
-        for (first, n, pieces, before) in dispatches {
-            emitted.push(Cmd::Constants {
-                graphics: false,
-                param: 0,
-                offset: 0,
-                values: vec![first, g.skew, g.size, n, before, 3],
-            });
-            emitted.push(Cmd::Dispatch {
-                groups: [pieces, 1, 1],
-            });
-            done.after += 1;
-            if hashing {
-                done.hash_after += 1;
-            } else {
-                done.compare_after += 1;
-            }
-        }
-        done.runs += g.runs.len() as u32;
     }
+    emitted.push(Cmd::RootView {
+        graphics: false,
+        kind: slot::SRV,
+        param: 4,
+        va: Va::At {
+            res: CARD_RUNS,
+            offset: table,
+        },
+    });
+    for (first, n, pieces, before) in dispatches {
+        emitted.push(Cmd::Constants {
+            graphics: false,
+            param: 0,
+            offset: 0,
+            values: vec![first, 0, 0, n, before, 3],
+        });
+        emitted.push(Cmd::Dispatch {
+            groups: [pieces, 1, 1],
+        });
+        done.after += 1;
+        // (A list's passes are all hash ones or all compare ones; a
+        // dispatch that begins in a run says which.)
+        if rows[first as usize].2 == 0 {
+            done.hash_after += 1;
+        } else {
+            done.compare_after += 1;
+        }
+    }
+    done.runs += rows.len() as u32;
     out.splice(at..at, emitted);
 }
 
@@ -1061,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn card_passes_are_batched_a_copy_at_a_time() {
+    fn card_passes_are_batched_a_list_at_a_time() {
         let view = |kind, param, res, offset| Cmd::RootView {
             graphics: false,
             kind,
@@ -1098,57 +1129,82 @@ mod tests {
             constants([12, 0, 1 << 20, 1, 0, 0]),
             Cmd::Dispatch { groups: [1, 1, 1] },
         ];
-        let mut jobs = Vec::new();
-        let (out, done) = batch_card_passes(list, &HashSet::from([9]), &mut jobs);
+        let (mut jobs, mut descs) = (Vec::new(), Vec::new());
+        let (out, done) = batch_card_passes(list, &HashSet::from([9]), &mut jobs, &mut descs);
         assert_eq!(
             done,
             CardBatched {
                 before: 3,
-                after: 2,
+                after: 1,
                 runs: 3,
                 hash_before: 2,
                 hash_after: 1,
                 compare_before: 1,
-                compare_after: 1,
+                compare_after: 0,
             }
         );
-        // Ours, and the results view once.
+        // Ours; the heap; a table each for the two copies' views; the
+        // results; the run list; and one dispatch for the list's pieces.
         assert_eq!(
             out[0],
+            Cmd::Heaps {
+                heaps: vec![CARD_HEAP]
+            }
+        );
+        assert_eq!(
+            out[1],
             Cmd::RootSignature {
                 graphics: false,
                 root: CARD_ROOT
             }
         );
-        assert_eq!(out[1], pso(CARD_PSO));
-        assert_eq!(out[2], view(slot::UAV, 3, 90, 0));
-        // The first copy: two runs in one dispatch, at the ordinals the
-        // shader searches for; the second one in place.
-        assert_eq!(out[3], view(slot::SRV, 1, 70, 0));
-        assert_eq!(out[4], view(slot::UAV, 2, 80, 0));
-        assert_eq!(out[5], view(slot::SRV, 4, CARD_RUNS, 0));
-        assert_eq!(out[6], constants([0, 0, 1 << 20, 2, 0, 3]));
-        assert_eq!(out[7], Cmd::Dispatch { groups: [3, 1, 1] });
-        assert_eq!(out[8], view(slot::SRV, 1, 71, 0));
-        assert_eq!(out[9], view(slot::UAV, 2, 81, 0));
-        assert_eq!(out[10], view(slot::SRV, 4, CARD_RUNS, 2 * 32));
-        assert_eq!(out[11], constants([0, 0, 1 << 20, 1, 0, 3]));
-        assert_eq!(out[12], Cmd::Dispatch { groups: [1, 1, 1] });
-        assert_eq!(out.len(), 13);
-        // The records: the runs' ordinals, pieces and result dwords.
+        assert_eq!(out[2], pso(CARD_PSO));
+        assert_eq!(
+            out[3],
+            Cmd::Table {
+                graphics: false,
+                param: 1,
+                heap: CARD_HEAP,
+                slot: 0
+            }
+        );
+        assert_eq!(
+            out[4],
+            Cmd::Table {
+                graphics: false,
+                param: 2,
+                heap: CARD_HEAP,
+                slot: crate::host::CARD_TABLE_VIEWS
+            }
+        );
+        assert_eq!(out[5], view(slot::UAV, 3, 90, 0));
+        assert_eq!(out[6], view(slot::SRV, 4, CARD_RUNS, 0));
+        assert_eq!(out[7], constants([0, 0, 0, 3, 0, 3]));
+        assert_eq!(out[8], Cmd::Dispatch { groups: [4, 1, 1] });
+        assert_eq!(out.len(), 9);
+        // The copies' descriptors, and the spare entries of each table.
+        let views = crate::host::CARD_TABLE_VIEWS as usize;
+        assert_eq!(descs.len(), 2 * views);
+        assert_eq!(&descs[..2], &[(slot::SRV, 70), (slot::SRV, 71)]);
+        assert!(descs[2..views].iter().all(|d| *d == (slot::EMPTY, 0)));
+        assert_eq!(&descs[views..views + 2], &[(slot::UAV, 80), (slot::UAV, 81)]);
+        assert!(descs[views + 2..].iter().all(|d| *d == (slot::EMPTY, 0)));
+        // The records: ordinals, pieces, result dwords, modes, the copies'
+        // entries and skews, and the copies' sizes.
         let word = |i: usize| u32::from_le_bytes(jobs[4 * i..4 * i + 4].try_into().unwrap());
         assert_eq!(
-            (0..24).map(word).collect::<Vec<_>>(),
+            (0..48).map(word).collect::<Vec<_>>(),
             [
-                [0, 10, 2, 0, 0, 0, 0, 0],
-                [2, 12, 1, 0, 0, 0, 0, 0],
-                [0, 20, 1, 5 * 4, 1, 0, 0, 0]
+                [0, 10, 2, 0, 0, 0, 0, 0, 1 << 20, 0, 0, 0, 0, 0, 0, 0],
+                [2, 12, 1, 0, 0, 0, 0, 0, 1 << 20, 0, 0, 0, 0, 0, 0, 0],
+                [3, 20, 1, 5 * 4, 1, 1, 1, 0, 1 << 20, 0, 0, 0, 0, 0, 0, 0]
             ]
             .concat()
         );
         // A list without passes is left as it is.
         let plain = vec![pso(1), go(), barriers(&[uav(0)])];
-        assert_eq!(batch_card_passes(plain.clone(), &HashSet::from([9]), &mut Vec::new()).0, plain);
+        let got = batch_card_passes(plain.clone(), &HashSet::from([9]), &mut Vec::new(), &mut Vec::new()).0;
+        assert_eq!(got, plain);
     }
 
     #[test]

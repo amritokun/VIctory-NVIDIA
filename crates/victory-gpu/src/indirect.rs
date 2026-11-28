@@ -631,7 +631,7 @@ pub(crate) mod tests {
     use super::*;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
@@ -657,6 +657,8 @@ void main() {
         event: HANDLE,
         clamp: Clamp,
         worker: Clamp,
+        /// The debug layer's queue, if it is on (`VICTORY_TEST_D3D_DEBUG`).
+        messages: Option<ID3D12InfoQueue>,
         /// Last, so given up last.
         _turn: std::sync::MutexGuard<'static, ()>,
     }
@@ -694,6 +696,14 @@ void main() {
                     return None;
                 }
                 let mut device: Option<ID3D12Device> = None;
+                if std::env::var_os("VICTORY_TEST_D3D_DEBUG").is_some() {
+                    let mut layer: Option<ID3D12Debug> = None;
+                    if D3D12GetDebugInterface(&mut layer).is_ok()
+                        && let Some(layer) = layer
+                    {
+                        layer.EnableDebugLayer();
+                    }
+                }
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let queue: ID3D12CommandQueue = device
@@ -712,6 +722,7 @@ void main() {
                 let event = CreateEventW(None, false, false, None).ok()?;
                 let clamp = make_for(&device).expect("clamp shader must compile on WARP");
                 let worker = compile_cs(&device, WORKER_CS).expect("worker shader must compile");
+                let messages = device.cast::<ID3D12InfoQueue>().ok();
                 Some(Self {
                     device,
                     queue,
@@ -722,6 +733,7 @@ void main() {
                     event,
                     clamp,
                     worker,
+                    messages,
                     _turn: turn,
                 })
             }
@@ -840,6 +852,23 @@ void main() {
                     .SetEventOnCompletion(self.submitted, self.event)
                     .unwrap();
                 WaitForSingleObject(self.event, INFINITE);
+                // What the debug layer said, if it is on.
+                if let Some(queue) = &self.messages {
+                    for i in 0..queue.GetNumStoredMessages() {
+                        let mut size = 0;
+                        if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                            continue;
+                        }
+                        let mut buffer = vec![0u64; size.div_ceil(8)];
+                        let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                            let m = &*message;
+                            let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                            eprintln!("D3D12: {}", String::from_utf8_lossy(text).trim_end_matches('\0'));
+                        }
+                    }
+                    queue.ClearStoredMessages();
+                }
                 self.allocator.Reset().unwrap();
                 self.list.Reset(&self.allocator, None).unwrap();
             }
@@ -848,8 +877,9 @@ void main() {
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
-        unsafe {
+        let made = unsafe {
             D3DCompile(
                 source.as_ptr().cast(),
                 source.len(),
@@ -861,8 +891,21 @@ void main() {
                 0,
                 0,
                 &mut code,
-                None,
-            )?;
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = made {
+            if let Some(blob) = &errors {
+                // SAFETY: the compiler's own message blob.
+                let text = unsafe {
+                    std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                };
+                eprintln!("shader compile failed: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        // SAFETY: the compiled blob.
+        unsafe {
             let code = code.unwrap();
             let bytes = std::slice::from_raw_parts(
                 code.GetBufferPointer().cast::<u8>(),
@@ -1096,6 +1139,193 @@ void main() {
         clear_differs();
         batched(&mut warp, &storing);
         assert_eq!(read_differs()[0] & 1, 1);
+    }
+
+    /// The table branch of the compare (`crate::host::CARD_COMPARE_TABLE`,
+    /// `card_table_batch`): a list's copies are entries of the `now` and
+    /// `hashes` tables, and one dispatch hashes and flags their pieces as a
+    /// pass each did, at each one's dwords of `differs`.
+    #[test]
+    fn warp_card_compare_table_matches_a_pass_per_copy() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare =
+            compile_cs(&warp.device, crate::host::CARD_COMPARE_TABLE).expect("the card table compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        let (_now0, now0_ptr, _) = warp.shared_buffer(PIECE as u64);
+        let (_now1, now1_ptr, _) = warp.shared_buffer(PIECE as u64);
+        let (_hashes0, hashes0_ptr, _) = warp.shared_buffer(16);
+        let (_hashes1, hashes1_ptr, _) = warp.shared_buffer(16);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_runs, runs_ptr, runs_gpu) = warp.shared_buffer(1 << 10);
+        let one: Vec<u8> = (0..PIECE).map(|i| (i * 31 + i / 251) as u8).collect();
+        let two: Vec<u8> = (0..PIECE).map(|i| (i * 17 + i / 97) as u8).collect();
+        // SAFETY: the mappings hold what is written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(one.as_ptr(), now0_ptr, PIECE);
+            std::ptr::copy_nonoverlapping(two.as_ptr(), now1_ptr, PIECE);
+            std::ptr::write_bytes(hashes0_ptr, 0, 16);
+            std::ptr::write_bytes(hashes1_ptr, 0, 16);
+        }
+        // A shader-visible heap: a table of `now` and one of `hashes`, each
+        // as long as the root signature declares, with a view a copy and the
+        // spare entries copies of the last.
+        // SAFETY: plain heap creation and CPU-side view writes of live
+        // buffers.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            warp.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * crate::host::CARD_TABLE_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap()
+        };
+        // SAFETY: a live heap.
+        let (start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart(),
+                warp.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let table = crate::host::CARD_TABLE_VIEWS as usize;
+        // SAFETY (each): a live buffer and a slot of our own heap.
+        unsafe {
+            let at = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + slot * step,
+            };
+            let srv = |res: &ID3D12Resource, elements: u32, slot: usize| {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                warp.device.CreateShaderResourceView(Some(res), Some(&view), at(slot));
+            };
+            let uav = |res: &ID3D12Resource, elements: u32, slot: usize| {
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: elements,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                };
+                warp.device.CreateUnorderedAccessView(Some(res), None, Some(&view), at(slot));
+            };
+            srv(&_now0, (PIECE / 4) as u32, 0);
+            srv(&_now1, (PIECE / 4) as u32, 1);
+            uav(&_hashes0, 4, table);
+            uav(&_hashes1, 4, table + 1);
+            // The spare entries: copies of the last view, one at a time
+            // (a range copy would overlap itself).
+            for i in 2..table {
+                warp.device.CopyDescriptorsSimple(1, at(i), at(1), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                warp.device.CopyDescriptorsSimple(
+                    1,
+                    at(table + i),
+                    at(table + 1),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+        // SAFETY: a live heap.
+        let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        let span = |first: u32, pieces: u32| crate::shadow::CardSpan {
+            from: 0,
+            to: 0,
+            first,
+            pieces,
+            skew: 0,
+        };
+        let run = |warp: &mut WarpHarness, rows: &[crate::host::CardTableRun]| {
+            let (records, dispatches) = crate::host::card_table_list(rows);
+            // SAFETY: our open list, live buffers and heap, the table pass's
+            // own root signature; the mappings hold what is read and written.
+            unsafe {
+                std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), runs_ptr, records.len() * 4);
+                warp.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                warp.list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
+                warp.list.SetComputeRootDescriptorTable(
+                    2,
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: gpu + table as u64 * step as u64,
+                    },
+                );
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootShaderResourceView(4, runs_gpu);
+                for (first, n, pieces, before) in dispatches {
+                    let constants = [first, 0u32, 0u32, n, before, 3];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    warp.list.Dispatch(pieces, 1, 1);
+                }
+            }
+            warp.submit_and_wait();
+        };
+        let read_differs = || {
+            // SAFETY: inside the mapping, which the card has written.
+            [0, 1].map(|i| unsafe { differs_ptr.cast::<u32>().add(i).read_volatile() })
+        };
+        let clear_differs = || {
+            // SAFETY: inside the mapping; the card is not running.
+            unsafe {
+                for i in 0..2 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+            }
+        };
+        // The hashing of both copies in one dispatch: their own hashes.
+        let size = PIECE as u32;
+        run(
+            &mut warp,
+            &[
+                (span(0, 1), 0, 0, 0, 0, size),
+                (span(0, 1), 0, 0, 1, 1, size),
+            ],
+        );
+        // SAFETY: inside the mappings, which the card has written.
+        let (h0, h1) = unsafe {
+            (
+                std::slice::from_raw_parts(hashes0_ptr, 16).to_vec(),
+                std::slice::from_raw_parts(hashes1_ptr, 16).to_vec(),
+            )
+        };
+        assert_ne!(h0, [0; 16], "the first copy's hash is stored");
+        assert_ne!(h1, [0; 16], "the second copy's hash is stored");
+        assert_ne!(h0, h1, "the copies' hashes are their own bytes'");
+        // A change in the first copy: flagged at its dword and not at the
+        // other's.
+        // SAFETY: inside the mapping.
+        unsafe { now0_ptr.add(1234).write_volatile(one[1234] ^ 0x40) };
+        let compares = [(span(0, 1), 0, 1, 0, 0, size), (span(0, 1), 1, 1, 1, 1, size)];
+        clear_differs();
+        run(&mut warp, &compares);
+        assert_eq!(read_differs().map(|d| d & 1), [1, 0]);
+        // Told 2 both are flagged once and then not again.
+        clear_differs();
+        let stores = [(span(0, 1), 0, 2, 0, 0, size), (span(0, 1), 1, 2, 1, 1, size)];
+        run(&mut warp, &stores);
+        assert_eq!(read_differs().map(|d| d & 1), [1, 0]);
+        clear_differs();
+        run(&mut warp, &stores);
+        assert_eq!(read_differs().map(|d| d & 1), [0, 0]);
     }
 
     /// What the passes over copies in the card's memory cost on the card
