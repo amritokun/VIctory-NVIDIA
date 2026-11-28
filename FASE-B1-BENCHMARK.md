@@ -2,6 +2,27 @@
 
 Data: 2026-11-28  
 Branch: `experimental/v28-optimization`  
+
+## Revalidação A/B/C com DXC oficial
+
+Em 28/11/2026, o benchmark foi recompilado e executado diretamente na NVIDIA
+GeForce RTX 3060, com GPU timestamp queries, aquecimento e 100 amostras por
+variante, alternadas A/B/C. A implementação agora mede o pipeline DXC, não
+apenas o compila. Os hashes de saída foram comparados bit a bit para buffers
+inalterados, parcialmente alterados e totalmente alterados; nenhuma variante
+divergiu.
+
+| Caso | A original mediana / P95 / P99 | B unroll mediana / P95 / P99 | C DXC mediana / P95 / P99 |
+|---|---:|---:|---:|
+| Inalterado, 64 KiB | 3,0454 / 3,8994 / 4,1124 ms | 3,0413 / 3,8984 / 4,1390 ms | 3,0577 / 3,9148 / 4,3407 ms |
+| Parcial, 256 KiB | 3,0874 / 4,1277 / 4,6193 ms | 3,0822 / 4,1646 / 4,2957 ms | 3,0669 / 4,1708 / 4,3756 ms |
+| Total, 1 MiB | 3,1037 / 4,4216 / 4,5937 ms | 3,0976 / 4,4698 / 4,9254 ms | 3,1181 / 4,4370 / 4,6019 ms |
+
+O dispatch simulado foi de 666 por execução. As diferenças entre A/B/C estão
+dentro da variação observada e não constituem ganho validado. `[unroll]` não foi
+promovido. O DXC foi validado por `dxv.exe`; o shader compilado teve 12.392
+bytes e BLAKE3
+`efc84305b72f968f79593f6043d218bd6ff06c61828c2cd3abf89784551753ab`.
 Commits preservados: `f043982`, `314ae7c`, `5567623`  
 Hardware confirmado: `NVIDIA GeForce RTX 3060`  
 Teste: `indirect::card_compare_bench::card_compare_100_repetitions`

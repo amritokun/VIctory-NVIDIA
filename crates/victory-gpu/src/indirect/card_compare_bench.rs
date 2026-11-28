@@ -44,7 +44,8 @@ fn card_compare_100_repetitions() {
         original.dxil.iter().zip(&unrolled.dxil).filter(|(a, b)| a != b).count()
     );
 
-    match compile_with_dxc(device, &unrolled_source) {
+    let dxc = compile_with_dxc(device, &unrolled_source);
+    match &dxc {
         Some(dxc) => eprintln!(
             "C DXC SM6.x compiled: {} bytes blake3={}",
             dxc.dxil.len(),
@@ -99,23 +100,47 @@ fn card_compare_100_repetitions() {
         let hash_b = readback(device, &queue, &allocator, &list, &fence, event, &hashes, &hash_back, pieces * 16, &submitted);
         assert_eq!(hash_a, hash_b, "A/B hashes differ for size={size} skew={skew}");
 
-        for variant in [&original, &unrolled] {
+        let mut variants = vec![("A original", &original), ("B unroll", &unrolled)];
+        if let Some(dxc) = dxc.as_ref() {
+            variants.push(("C DXC", dxc));
+        }
+        for (_, variant) in &variants {
             for warmup in 0..5 {
                 write_case(source_ptr, &base, mutation);
                 let _ = run_card_compare(device, &queue, &allocator, &list, &fence, event, &stamps, &stamp_back, &source, source_gpu, &hashes, hashes_gpu, &differs, differs_gpu, variant, size, pieces, skew, warmup % pieces, 1, frequency, &submitted);
             }
         }
-        let mut times = [Vec::with_capacity(REPETITIONS_PER_VARIANT), Vec::with_capacity(REPETITIONS_PER_VARIANT)];
-        for repetition in 0..(REPETITIONS_PER_VARIANT * 2) {
-            let variant_index = repetition & 1;
+        for (label, variant) in &variants {
+            write_case(source_ptr, &base, "unchanged");
+            let _ = run_card_compare(device, &queue, &allocator, &list, &fence, event, &stamps, &stamp_back, &source, source_gpu, &hashes, hashes_gpu, &differs, differs_gpu, variant, size, pieces, skew, 0, 0, frequency, &submitted);
+            let hash = readback(device, &queue, &allocator, &list, &fence, event, &hashes, &hash_back, pieces * 16, &submitted);
+            assert_eq!(hash, hash_a, "{label} hash differs from A for size={size} skew={skew}");
+        }
+        let mut expected_mutated_hash = None;
+        for (label, variant) in &variants {
             write_case(source_ptr, &base, mutation);
-            let elapsed = run_card_compare(device, &queue, &allocator, &list, &fence, event, &stamps, &stamp_back, &source, source_gpu, &hashes, hashes_gpu, &differs, differs_gpu, if variant_index == 0 { &original } else { &unrolled }, size, pieces, skew, repetition % pieces, 1, frequency, &submitted);
+            let _ = run_card_compare(device, &queue, &allocator, &list, &fence, event, &stamps, &stamp_back, &source, source_gpu, &hashes, hashes_gpu, &differs, differs_gpu, variant, size, pieces, skew, 0, 1, frequency, &submitted);
+            let hash = readback(device, &queue, &allocator, &list, &fence, event, &hashes, &hash_back, pieces * 16, &submitted);
+            if let Some(expected) = &expected_mutated_hash {
+                assert_eq!(hash, *expected, "{label} mutated hash differs from A for size={size} skew={skew}");
+            } else {
+                expected_mutated_hash = Some(hash);
+            }
+        }
+        let mut times: Vec<Vec<f64>> = variants
+            .iter()
+            .map(|_| Vec::with_capacity(REPETITIONS_PER_VARIANT))
+            .collect();
+        for repetition in 0..(REPETITIONS_PER_VARIANT * variants.len()) {
+            let variant_index = repetition % variants.len();
+            write_case(source_ptr, &base, mutation);
+            let elapsed = run_card_compare(device, &queue, &allocator, &list, &fence, event, &stamps, &stamp_back, &source, source_gpu, &hashes, hashes_gpu, &differs, differs_gpu, variants[variant_index].1, size, pieces, skew, repetition % pieces, 1, frequency, &submitted);
             times[variant_index].push(elapsed);
         }
         let flags = readback(device, &queue, &allocator, &list, &fence, event, &differs, &diff_back, DISPATCHES * 4, &submitted);
         let flagged = flags.chunks_exact(4).filter(|word| u32::from_le_bytes((*word).try_into().unwrap()) & 1 != 0).count();
         eprintln!("case={mutation} size={size} skew={skew} flagged_dispatches={flagged}/{DISPATCHES}");
-        for (label, values) in [("A original", &mut times[0])] {
+        for ((label, _), values) in variants.iter().zip(&mut times) {
             values.sort_by(f64::total_cmp);
             let median = values[values.len() / 2];
             let p95 = values[(values.len() * 95 / 100).min(values.len() - 1)];
@@ -123,13 +148,6 @@ fn card_compare_100_repetitions() {
             let bandwidth = (DISPATCHES * PIECE) as f64 / (median / 1e3) / (1u64 << 30) as f64;
             eprintln!("  {label}: median={median:.4} ms p95={p95:.4} ms p99={p99:.4} ms bandwidth={bandwidth:.2} GiB/s");
         }
-        let values = &mut times[1];
-        values.sort_by(f64::total_cmp);
-        let median = values[values.len() / 2];
-        let p95 = values[(values.len() * 95 / 100).min(values.len() - 1)];
-        let p99 = values[(values.len() * 99 / 100).min(values.len() - 1)];
-        let bandwidth = (DISPATCHES * PIECE) as f64 / (median / 1e3) / (1u64 << 30) as f64;
-        eprintln!("  B unroll: median={median:.4} ms p95={p95:.4} ms p99={p99:.4} ms bandwidth={bandwidth:.2} GiB/s");
     }
 }
 
@@ -158,13 +176,35 @@ fn compile_pipeline(device: &ID3D12Device, source: &str) -> CardComparePipeline 
 }
 
 fn compile_with_dxc(device: &ID3D12Device, source: &str) -> Option<CardComparePipeline> {
-    let dxc = std::env::var_os("DXC").or_else(|| Some("dxc.exe".into()))?;
+    let dxc = std::env::var_os("VICTORY_DXC")
+        .or_else(|| std::env::var_os("DXC"))
+        .or_else(|| Some("dxc.exe".into()))?;
     let dir = tempfile::tempdir().ok()?;
     let input = dir.path().join("card_compare.hlsl");
     let output = dir.path().join("card_compare.dxil");
     std::fs::write(&input, source).ok()?;
-    let status = std::process::Command::new(dxc).args(["-T", "cs_6_0", "-E", "main", "-O3", "-Fo"]).arg(&output).arg(&input).status().ok()?;
-    if !status.success() { return None; }
+    let status = std::process::Command::new(&dxc).args(["-T", "cs_6_0", "-E", "main", "-O3", "-Fo"]).arg(&output).arg(&input).status().ok()?;
+    if !status.success() {
+        return None;
+    }
+    if let Some(validator) = std::env::var_os("VICTORY_DXIL_VALIDATOR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::path::Path::new(&dxc)
+                .parent()
+                .map(|path| path.join("dxv.exe"))
+        })
+        .filter(|path| path.is_file())
+    {
+        if !std::process::Command::new(validator)
+            .arg(&output)
+            .status()
+            .ok()?
+            .success()
+        {
+            return None;
+        }
+    }
     Some(pipeline_from_dxil(device, std::fs::read(output).ok()?))
 }
 
