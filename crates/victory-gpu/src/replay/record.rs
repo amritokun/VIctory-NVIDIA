@@ -2324,22 +2324,42 @@ unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D
         if n == 0 {
             return;
         }
-        // This is the full-queue synchronization emitted by host::place.
-        let first = &*groups;
-        if n == 1 && first.Type == D3D12_BARRIER_TYPE_GLOBAL && first.NumBarriers == 1 {
-            let barrier = &*first.Anonymous.pGlobalBarriers;
-            if barrier.SyncBefore == D3D12_BARRIER_SYNC_ALL
-                && barrier.SyncAfter == D3D12_BARRIER_SYNC_ALL
-                && barrier.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
-                && barrier.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
-            {
-                note(this, |_| Cmd::GlobalSync {});
-                return;
+        let groups = std::slice::from_raw_parts(groups, n as usize);
+        if groups.iter().any(|group| group.Type != D3D12_BARRIER_TYPE_GLOBAL) {
+            if let Some((r, _)) = of(this) {
+                r.problem("enhanced Barrier call containing buffer or texture barriers is not recorded");
             }
+            return;
         }
-        if let Some((r, _)) = of(this) {
-            r.problem("unsupported enhanced Barrier call is not recorded");
-        }
+        note(this, |_| {
+            let groups: Vec<Vec<[i32; 4]>> = groups
+                .iter()
+                .map(|group| {
+                    if group.NumBarriers == 0 {
+                        return Vec::new();
+                    }
+                    std::slice::from_raw_parts(
+                        group.Anonymous.pGlobalBarriers,
+                        group.NumBarriers as usize,
+                    )
+                    .iter()
+                    .map(|b| [b.SyncBefore.0, b.SyncAfter.0, b.AccessBefore.0, b.AccessAfter.0])
+                    .collect()
+                })
+                .collect();
+            // Retain the older encoding and replay fallback for host::place's full sync.
+            let full = [
+                D3D12_BARRIER_SYNC_ALL.0,
+                D3D12_BARRIER_SYNC_ALL.0,
+                D3D12_BARRIER_ACCESS_COMMON.0,
+                D3D12_BARRIER_ACCESS_COMMON.0,
+            ];
+            if groups.len() == 1 && groups[0].as_slice() == [full] {
+                Cmd::GlobalSync {}
+            } else {
+                Cmd::GlobalBarriers { groups }
+            }
+        });
     }
 }
 

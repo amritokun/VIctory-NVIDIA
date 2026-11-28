@@ -492,14 +492,14 @@ impl Player {
             })
             .cloned()
             .collect();
-        self.translate(&l.1, &before, unit.submit, None, false);
+        self.translate(&l.1, &before, unit.submit, None, false)?;
         self.translate(
             &l.1,
             &unit.cmds[unit.from..unit.to],
             unit.submit,
             None,
             wait,
-        );
+        )?;
         // SAFETY: an open list.
         unsafe { l.1.Close()? };
         lists.push(l);

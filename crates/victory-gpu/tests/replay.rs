@@ -1351,6 +1351,19 @@ impl Scene {
                         pGlobalBarriers: &global,
                     },
                 }]);
+                let targeted = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                };
+                list.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pGlobalBarriers: &targeted,
+                    },
+                }]);
             }
             self.arguments(&l, COMMON);
             self.targets(&l);
@@ -1770,13 +1783,26 @@ fn a_frame_is_recorded_and_replayed() {
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
     let (mut syncs, mut clears) = (0, 0);
+    let mut scoped = Vec::new();
+    let render_target_sync = D3D12_BARRIER_SYNC_RENDER_TARGET.0;
+    let render_target_access = D3D12_BARRIER_ACCESS_RENDER_TARGET.0;
     play::listing(&folder, (0, u32::MAX), &mut |line| {
         syncs += usize::from(line.contains("GlobalSync"));
         clears += usize::from(line.contains("ClearUavFloat"));
+        if let Some(command) = line.split_once("GlobalBarriers") {
+            scoped.push(command.1.to_owned());
+        }
     }).unwrap();
     assert_eq!(clears, 1, "one floating-point UAV clear captured");
     if enhanced_barriers(&device) {
         assert_eq!(syncs, 1, "one global synchronization call captured");
+        assert_eq!(
+            scoped,
+            [format!(
+                " {{ groups: [[[{render_target_sync}, {render_target_sync}, {render_target_access}, {render_target_access}]]] }}"
+            )],
+            "the render-target dependency retains all four masks"
+        );
     }
 
     let plain = Options {

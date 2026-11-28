@@ -136,9 +136,13 @@ The `--diverge` family runs the recorded copies without the merge.
 ## Limits
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
-  ray tracing, render passes, enhanced barriers, predication, stream output,
+  ray tracing, render passes, enhanced barrier calls containing texture or buffer
+  barriers, predication, stream output,
   `ClearUnorderedAccessView`, shading rate, newer creation methods
   (`CreateCommittedResource1` and on).
+- Calls containing only enhanced global barriers keep their original masks and groups.
+  Scoped global barriers require enhanced-barrier support on the replay device.
+  Version 2 readers still open version 1 captures.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.
 - Texture states come from the barriers seen. A resource that overlaps the

@@ -567,6 +567,19 @@ struct Built {
     stamps: Vec<Stamp>,
 }
 
+fn supports_enhanced_barriers(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a writable options structure of the requested size.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+        )
+    };
+    result.is_ok() && options.EnhancedBarriersSupported.as_bool()
+}
+
 impl Player {
     pub fn load(folder: &Path, options: &Options) -> Result<Player> {
         let folder = find(folder)?;
@@ -588,6 +601,14 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        if commands
+            .iter()
+            .flatten()
+            .any(|cmd| matches!(cmd, Cmd::GlobalBarriers { .. }))
+            && !supports_enhanced_barriers(&device)
+        {
+            bail!("this capture requires D3D12 enhanced global barriers");
+        }
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
@@ -2384,7 +2405,7 @@ impl Player {
                     i,
                     o.detailed.then_some((&heap, &mut next)),
                     o.wait_all,
-                );
+                )?;
                 built.push(self.close(open, &heap, &mut next, stamps)?);
             }
             steps.push((delta, built));
@@ -2437,14 +2458,7 @@ impl Player {
     unsafe fn wait_for_all(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: the caller's; a feature structure of its size.
         unsafe {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            let size = size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32;
-            let known = self
-                .device
-                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size)
-                .is_ok();
-            if known
-                && o.EnhancedBarriersSupported.as_bool()
+            if supports_enhanced_barriers(&self.device)
                 && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>()
             {
                 let all = [D3D12_GLOBAL_BARRIER {
@@ -2525,7 +2539,7 @@ impl Player {
         submit: usize,
         mut stamp: Option<(&ID3D12QueryHeap, &mut u32)>,
         wait: bool,
-    ) -> Vec<Stamp> {
+    ) -> Result<Vec<Stamp>> {
         let version = self.version_of.get(submit).copied().unwrap_or(0);
         let mut clamps = self.pipelines_named(CLAMP);
         clamps.insert(edit::BATCH);
@@ -2565,13 +2579,13 @@ impl Player {
                     self.merge_all(list, from, &[what]);
                     self.wait_for_all(list);
                     for c in &compute {
-                        self.command(list, c, version);
+                        self.command(list, c, version)?;
                     }
                 }
             } else {
                 // SAFETY: an open list; the objects are the frame's, alive
                 // with the player; commands the host recorded the same way.
-                unsafe { self.command(list, c, version) };
+                unsafe { self.command(list, c, version) }?;
             }
             match c {
                 Cmd::RootSignature {
@@ -2604,7 +2618,7 @@ impl Player {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } | Cmd::GlobalSync {} => "barriers",
+                    c if c.is_barrier() => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2638,7 +2652,7 @@ impl Player {
                 **next += 1;
             }
         }
-        stamps
+        Ok(stamps)
     }
 
     /// Which copies a copy is counted with: by the memory it crosses.
@@ -2669,7 +2683,7 @@ impl Player {
         }
     }
 
-    unsafe fn command(&self, l: &ID3D12GraphicsCommandList, c: &Cmd, version: usize) {
+    unsafe fn command(&self, l: &ID3D12GraphicsCommandList, c: &Cmd, version: usize) -> Result<()> {
         let res = |id: u32| self.resource(id);
         let view = |s: &Slot| self.targets.get(s).copied().unwrap_or_default();
         // SAFETY: the caller's.
@@ -2832,6 +2846,38 @@ impl Player {
                     barriers(l, &all);
                 }
                 Cmd::GlobalSync {} => self.wait_for_all(l),
+                Cmd::GlobalBarriers { groups } => {
+                    let list: ID3D12GraphicsCommandList7 = l
+                        .cast()
+                        .context("the replay command list cannot encode enhanced global barriers")?;
+                    let barriers: Vec<Vec<D3D12_GLOBAL_BARRIER>> = groups
+                        .iter()
+                        .map(|group| {
+                            group
+                                .iter()
+                                .map(|&[before, after, access_before, access_after]| {
+                                    D3D12_GLOBAL_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC(before),
+                                        SyncAfter: D3D12_BARRIER_SYNC(after),
+                                        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+                                        AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let groups: Vec<D3D12_BARRIER_GROUP> = barriers
+                        .iter()
+                        .map(|group| D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: group.len() as u32,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: group.as_ptr(),
+                            },
+                        })
+                        .collect();
+                    list.Barrier(&groups);
+                }
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
@@ -3061,6 +3107,7 @@ impl Player {
                 }
             }
         }
+        Ok(())
     }
 
     fn barrier(&self, b: &Barrier) -> Option<D3D12_RESOURCE_BARRIER> {

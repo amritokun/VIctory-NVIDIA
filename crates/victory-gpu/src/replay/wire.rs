@@ -1,9 +1,9 @@
 //! What a capture holds and how it is written: plain little-endian bytes,
-//! fields in order. Read on the machine that wrote it; nothing here is kept
-//! compatible between versions beyond the number in [`VERSION`].
+//! fields in order. Read on the machine that wrote it. Each layout change
+//! increments [`VERSION`].
 
 /// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 
@@ -375,12 +375,13 @@ wire_enum! {
         33 DepthBounds { min: f32, max: f32 },
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
+        36 GlobalBarriers { groups: Vec<Vec<[i32; 4]>> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 36;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -413,7 +414,7 @@ impl Cmd {
     }
 
     pub fn is_barrier(&self) -> bool {
-        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {})
+        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {} | Cmd::GlobalBarriers { .. })
     }
 
     /// Whether it runs the pipeline bound.
@@ -599,7 +600,8 @@ impl Frame {
         if from.take(8)? != MAGIC {
             return Err(Bad("it is not a frame").into());
         }
-        if u32::get(&mut from)? != VERSION {
+        // Version 2 adds an opcode without changing version 1 records.
+        if !matches!(u32::get(&mut from)?, 1 | VERSION) {
             return Err(Bad("it was made by another version of the recorder").into());
         }
         let frame = Frame::get(&mut from)?;
@@ -830,6 +832,9 @@ pub(crate) mod tests {
                 color: [0.0, 1.0, 0.5, -0.25],
                 rects,
             },
+            Cmd::GlobalBarriers {
+                groups: vec![vec![[1, 2, 3, 4], [8, 9, 10, 11]], vec![[-1, 0, 12, 13]]],
+            },
         ]
     }
 
@@ -994,6 +999,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.bin");
         frame.write(&path).unwrap();
+        assert_eq!(Frame::read(&path).unwrap(), frame);
+        let mut version_one = MAGIC.to_vec();
+        1u32.put(&mut version_one);
+        frame.put(&mut version_one);
+        std::fs::write(&path, version_one).unwrap();
         assert_eq!(Frame::read(&path).unwrap(), frame);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
