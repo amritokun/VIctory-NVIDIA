@@ -649,6 +649,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        // Pure decompress: takes no GUARDS/descriptor lock, so
+                        // it may live on the far core complex (VICTORY_CCD_SPLIT).
+                        victory_gpu::cores::keep_off_fast_cores("dstorage");
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};

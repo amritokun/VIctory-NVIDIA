@@ -69,6 +69,47 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// `VICTORY_CCD_SPLIT`: off unless `1` (an experiment; measured to be slower on
+/// the 9955HX: cross-CCD cache-line sharing costs more than the parallelism).
+/// 1: pure-compute worker threads that take no GUARDS/descriptor lock (DStorage
+/// decompress) are kept on the OTHER core complex — the upper half of the
+/// logical processors (16..31 on a 2x8-core Ryzen) — while the frame's own
+/// threads are kept on the lower half. Requires the process to be allowed on
+/// all cores (not launched with /affinity FFFF), else it is a no-op.
+fn ccd_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CCD_SPLIT").is_some_and(|v| v == "1"))
+}
+
+/// Pins the calling thread (a pure-compute worker that touches no GUARDS lock)
+/// to the far core complex, under [`ccd_split`]. No-op off, or where the
+/// processor has a single complex (all sets in one half).
+pub fn keep_off_fast_cores(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if !ccd_split() {
+        return;
+    }
+    static FAR: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let far = FAR.get_or_init(|| {
+        let sets = cpu_sets();
+        if sets.len() < 4 {
+            return Vec::new();
+        }
+        // The upper half by id order — the second core complex.
+        let mut by_id: Vec<(u32, u8)> = sets;
+        by_id.sort_by_key(|c| c.0);
+        by_id[by_id.len() / 2..].iter().map(|c| c.0).collect()
+    });
+    if far.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), far.as_ptr(), far.len() as u32) };
+    if ok != 0 {
+        tracing::info!(what, far = far.len(), "the thread is kept on the far core complex (VICTORY_CCD_SPLIT)");
+    }
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
 /// from -2 to 2; not given: as made, normal, the submitting thread above
@@ -96,7 +137,14 @@ fn ask(what: &str, from: u32) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let sets_len = sets.len();
+        let mut fast = fast_of(&sets);
+        if fast.is_empty() && ccd_split() && sets.len() >= 4 {
+            let mut by_id = sets;
+            by_id.sort_by_key(|c| c.0);
+            fast = by_id[..by_id.len() / 2].iter().map(|c| c.0).collect();
+        }
+        (fast, sets_len)
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
