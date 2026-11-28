@@ -8378,9 +8378,9 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.1} of it asking about {:.0} of them first), {:.0} \
-         on several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before \
-         copies among them), {:.1} snapshots, {:.1} for copies in the card's memory, {:.1} sending the lists \
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing ({:.1} ms asking about {:.0} of them first, all \
+         threads), {:.0} on several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the \
+         refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the card's memory, {:.1} sending the lists \
          (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} planning steps done on \
          the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting for the \
          heaps' records; after the sending {after:.1} (the flight noted, landed lists reset and given back)",
@@ -9149,18 +9149,39 @@ impl Batch {
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+            let all = self.refreshes.len();
+            FLUSHES[3].fetch_add(all as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                let filter = all > FEW;
+                if filter && crate::toggled!("VICTORY_REFRESH_BULK") {
+                    // Those with anything new are found a chunk of ranges at a
+                    // time, each chunk from one look at the journal: a flush
+                    // of thousands was a take of the journal's global lock for
+                    // every range (asked one at a time beside the others,
+                    // where the small flushes above take one look for all of
+                    // theirs). A chunk of about 128 ranges: the look is held
+                    // only as long as its asking.
+                    let pieces = all.div_ceil(128).clamp(1, 64);
+                    let size = all.div_ceil(pieces);
+                    crate::shadow::wide_each(all.div_ceil(size), move |c| {
+                        let first = c * size;
+                        let last = (first + size).min(all);
+                        if first < last {
+                            Self::refresh_chunk(&refreshes, first, last);
+                        }
+                    });
+                } else {
+                    crate::shadow::wide_each(all, move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if filter && shadow.nothing_new(*from, *to - *from) {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -9179,6 +9200,37 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+
+    /// A flush's refreshes `[first, last)` on one of the threads: those with
+    /// anything new, from one look at the journal for the whole chunk, then
+    /// brought up to date — each skipped before [`Batch::update`] takes the
+    /// copy's locks, as one at a time asked it would be.
+    fn refresh_chunk(refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], first: usize, last: usize) {
+        thread_local! {
+            /// Chunk room, on the flush's threads.
+            static STALE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        STALE.with_borrow_mut(|stale| {
+            stale.clear();
+            let asked = std::time::Instant::now();
+            let seen = crate::watch::snapshot();
+            for (i, (shadow, from, to)) in refreshes.iter().enumerate().take(last).skip(first) {
+                if !shadow.nothing_new_with(&seen, *from, *to - *from) {
+                    stale.push(i);
+                }
+            }
+            // (Dropped before any is brought up to date: that asks the journal
+            // again, and would wait on this look.)
+            drop(seen);
+            FLUSHES[2].fetch_add((last - first - stale.len()) as u64, Ordering::Relaxed);
+            FLUSHES[4].fetch_add((last - first) as u64, Ordering::Relaxed);
+            FLUSHES[5].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            for &i in stale.iter() {
+                let (shadow, from, to) = &refreshes[i];
+                Self::update(shadow, *from, *to);
+            }
+        });
     }
 }
 
