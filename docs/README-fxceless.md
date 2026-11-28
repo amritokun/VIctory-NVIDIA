@@ -103,9 +103,12 @@ use):
   holds (2.2 to 3.0 GB of the copies were levels it does not hold). Its test
   runs on the software adapter; it has not run on a card yet.
 - Refused texture slots are held back for a few seconds so that a pass
-  reaches the slots behind them (`VICTORY_FULL_CARD_PASS=0` = as before);
-  room can be kept for the card copies of title buffers
-  (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`, off).
+  reaches the slots behind them (`VICTORY_FULL_CARD_PASS=0` = as before), and
+  a slot that holds no host texture of its own is refused before the pass
+  looks at its memory, its mapping or its view - all of which the refusal
+  threw away (`VICTORY_TEXSPK_SKIP_WHEN_FULL=0` = as before); room can be kept
+  for the card copies of title buffers (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`,
+  off).
 
 Tools and diagnostics:
 - `victory translate <shader file> --warm all --jobs N` translates every
