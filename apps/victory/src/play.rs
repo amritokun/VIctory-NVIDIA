@@ -135,14 +135,16 @@ const LOW_VRAM_MB: u64 = 9 * 1024;
 /// Settings for a small card, put in before the menu's and `--set` so that
 /// either can still override them. `VICTORY_LOW_VRAM=0` turns this off.
 ///
-/// `VICTORY_LEVELS_ON_DEMAND` is the console's own answer to a small memory:
-/// give a texture only the levels the title has actually streamed in,
-/// instead of card memory for all of them. `VICTORY_CARD_BUFFERS_MB` caps the
-/// card's copies of title buffers (the 64 KiB minimum stays, so small
-/// buffers shaders touch still have a device-side copy). `VICTORY_TEXTURE_ROOM_PERCENT`
-/// leaves room for render targets and for the copy-back, and
-/// `VICTORY_BUFFERS_AHEAD=0` stops keeping 64 KiB buffers made ahead on the
-/// card once the scene has started.
+/// The budget cap is the only part of the profile that changes what the
+/// title gets: the card-buffer limit, the texture-room line and the level
+/// granularity all scale from it already. `VICTORY_BUFFERS_AHEAD=0` stops
+/// keeping 64 KiB buffers made ahead on the card once the scene has started.
+///
+/// A/B runs on an 8 GiB card showed that forcing a smaller card-buffer cap,
+/// tiled levels and a fixed room line all cost more than they save there:
+/// the card copies of title buffers fell from 3,407 to 4, preparing rose
+/// from 80 ms to 287 ms a frame and gameplay fell from about 9.6 to 2.3 fps.
+/// Those settings stay at their normal defaults on a small card.
 fn low_vram_settings(vram_mb: Option<u64>) -> Option<Vec<(&'static str, String)>> {
     let mb = vram_mb?;
     if mb == 0 || mb > LOW_VRAM_MB {
@@ -156,9 +158,6 @@ fn low_vram_settings(vram_mb: Option<u64>) -> Option<Vec<(&'static str, String)>
     Some(vec![
         ("VICTORY_LOW_VRAM", "1".to_owned()),
         ("VICTORY_VRAM_BUDGET_MB", cap.to_string()),
-        ("VICTORY_TEXTURE_ROOM_PERCENT", "80".to_owned()),
-        ("VICTORY_LEVELS_ON_DEMAND", "1".to_owned()),
-        ("VICTORY_CARD_BUFFERS_MB", "512".to_owned()),
         ("VICTORY_BUFFERS_AHEAD", "0".to_owned()),
     ])
 }
@@ -175,16 +174,18 @@ fn card_vram_mb() -> Option<u64> {
     None
 }
 
-/// The texture-room share to leave for a card of this size with frame
-/// generation on or made ready: frame generation keeps 1.4-2 GiB on the card
-/// even while switched off. Small cards need a larger share of the budget
-/// kept free than the 80/86 percent used on a 12 GiB card.
-fn framegen_room_percent(low_vram: bool, framegen: bool) -> &'static str {
-    match (low_vram, framegen) {
-        (true, true) => "70",
-        (true, false) => "78",
-        (false, true) => "80",
-        (false, false) => "86",
+/// The texture-room share to leave with frame generation on or made ready:
+/// frame generation keeps 1.4-2 GiB on the card even while switched off. A
+/// fixed 70 or 80 percent was tried on an 8 GiB card and cost about a third
+/// of the frame rate; there the default line, which already scales with the
+/// budget, is left alone (`None`).
+fn framegen_room_percent(low_vram: bool, framegen: bool) -> Option<&'static str> {
+    if low_vram {
+        None
+    } else if framegen {
+        Some("80")
+    } else {
+        Some("86")
     }
 }
 
@@ -425,11 +426,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert((*k).to_owned(), v.clone());
         }
     }
-    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    let insert = |s: &mut BTreeMap<String, String>, k: &str, v: &str| {
+        s.insert(k.to_owned(), v.to_owned());
+    };
     if !series_s {
         match res {
-            "1440" => set("VICTORY_NATIVE_1440P", "1"),
-            "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
+            "1440" => insert(&mut s, "VICTORY_NATIVE_1440P", "1"),
+            "1080to1440" => insert(&mut s, "VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
     }
@@ -438,21 +441,25 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         && let Some(dir) = streamline
     {
         dlss_on = true;
-        set("VICTORY_DLSS", "1");
-        set("VICTORY_DLSS_MODE", dlss);
-        set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+        insert(&mut s, "VICTORY_DLSS", "1");
+        insert(&mut s, "VICTORY_DLSS_MODE", dlss);
+        insert(&mut s, "VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
-            set("VICTORY_FRAMEGEN", "1");
-            set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", framegen_room_percent(low_vram, framegen));
+            insert(&mut s, "VICTORY_FRAMEGEN", "1");
+            insert(&mut s, "VICTORY_FRAMEGEN_X", &x.to_string());
+            // Frame generation takes 1.5 to 2 GB of the card's memory. On a
+            // larger card a fifth of the budget is left free; on a small one
+            // the default line is kept (a fixed share measured slower).
+            if let Some(percent) = framegen_room_percent(low_vram, framegen) {
+                insert(&mut s, "VICTORY_TEXTURE_ROOM_PERCENT", percent);
+            } else {
+                s.remove("VICTORY_TEXTURE_ROOM_PERCENT");
+            }
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -462,15 +469,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
     if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
-        set("VICTORY_FSR_FRAMEGEN", "1");
+        insert(&mut s, "VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
         }
-        let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
-        set("VICTORY_FRAMEGEN_X", &x.to_string());
-        if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") || low_vram {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), framegen_room_percent(low_vram, framegen).to_owned());
+        insert(&mut s, "VICTORY_FRAMEGEN_X", &x.to_string());
+        if low_vram {
+            s.remove("VICTORY_TEXTURE_ROOM_PERCENT");
+        } else if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT")
+            && let Some(percent) = framegen_room_percent(low_vram, framegen)
+        {
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), percent.to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1115,10 +1125,12 @@ mod tests {
         assert_eq!(get("VICTORY_LOW_VRAM"), Some("1"));
         // 85 percent of 8 GiB, below the 7 GiB ceiling.
         assert_eq!(get("VICTORY_VRAM_BUDGET_MB"), Some("6963"));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
-        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("1"));
-        assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), Some("512"));
         assert_eq!(get("VICTORY_BUFFERS_AHEAD"), Some("0"));
+        // A/B measured these three slower on an 8 GiB card; the profile
+        // leaves them at their defaults.
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
+        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), None);
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), None);
         // The profile is capped for a card at or below the limit, and a
         // smaller card gets a smaller cap, never below 4 GiB.
         assert_eq!(
@@ -1128,11 +1140,11 @@ mod tests {
     }
 
     #[test]
-    fn frame_generation_leaves_more_room_on_a_small_card() {
-        assert_eq!(framegen_room_percent(false, false), "86");
-        assert_eq!(framegen_room_percent(false, true), "80");
-        assert_eq!(framegen_room_percent(true, false), "78");
-        assert_eq!(framegen_room_percent(true, true), "70");
+    fn frame_generation_leaves_the_default_line_on_a_small_card() {
+        assert_eq!(framegen_room_percent(false, false), Some("86"));
+        assert_eq!(framegen_room_percent(false, true), Some("80"));
+        assert_eq!(framegen_room_percent(true, false), None);
+        assert_eq!(framegen_room_percent(true, true), None);
     }
 
     fn options() -> Play {
