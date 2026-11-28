@@ -106,12 +106,56 @@ pub(crate) struct Staging {
 struct Last {
     hash: Option<Digest>,
     asked: u64,
-    /// The frame a partly mapped texture was last read in.
-    partial: Option<u64>,
+    /// When a partly mapped texture was last read and how much was mapped.
+    partial: Option<PartialRead>,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+}
+
+/// State of a sparse read. The global mapping counter avoids asking the
+/// view map repeatedly. Only growth inside this texture bypasses the retry
+/// interval, so unrelated streaming cannot trigger another sparse read.
+struct PartialRead {
+    frame: u64,
+    observed_change: u64,
+    view_bytes: u64,
+}
+
+impl PartialRead {
+    fn new(at: usize, len: usize) -> Self {
+        Self {
+            frame: crate::frame::current(),
+            observed_change: crate::watch::changes(),
+            view_bytes: crate::inplace::shown_bytes(at, len).unwrap_or(0),
+        }
+    }
+
+    fn view_grew_after_remap(&mut self, at: usize, len: usize) -> bool {
+        if crate::watch::changes() == self.observed_change {
+            return false;
+        }
+        // A descriptor notification can be consumed before the mapping
+        // is complete. Wait before deciding that a staging read can skip.
+        let _mapped = waited(2, crate::watch::title_memory_reading);
+        self.view_grew(at, len)
+    }
+
+    fn view_grew(&mut self, at: usize, len: usize) -> bool {
+        let change = crate::watch::changes();
+        if change == self.observed_change || !change.is_multiple_of(2) {
+            return false;
+        }
+        let bytes = crate::inplace::shown_bytes(at, len).unwrap_or(0);
+        if bytes > self.view_bytes {
+            // Leave this pending until a refresh reads the new mapping.
+            return true;
+        }
+        self.observed_change = change;
+        self.view_bytes = bytes;
+        false
+    }
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1763,10 +1807,12 @@ impl Staging {
         }
         let exact = !early && self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.hash.is_some() {
+        let view_grew = last.partial.as_mut().is_some_and(|partial| partial.view_grew_after_remap(start, size));
+        if alone && !exact && !view_grew && last.hash.is_some() {
             return 0;
         }
         if !alone
+            && !view_grew
             && let Some((now, dirty)) =
                 waited(1, || crate::watch::written_since(start, start + size, if exact { 0 } else { last.asked }, false))
         {
@@ -1815,7 +1861,7 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            if !exact && !view_grew && unwritten && !turn && !hot {
                 return 0;
             }
             blind = unwritten;
@@ -1870,14 +1916,18 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Retry periodically even if the runtime did not report
+            // additional mapped views.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if !exact && !view_grew
+                && last.partial.as_mut().is_some_and(|partial| {
+                    frame.saturating_sub(partial.frame) < 30
+                        && !partial.view_grew(start, size)
+                })
+            {
                 return 0;
             }
-            last.partial = Some(frame);
+            last.partial = Some(PartialRead::new(start, size));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1902,6 +1952,7 @@ impl Staging {
             }
             return size;
         }
+        last.partial = None;
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
@@ -1960,6 +2011,7 @@ impl Staging {
             true
         });
         if read {
+            last.partial = None;
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
@@ -1993,6 +2045,9 @@ impl Staging {
             }
             true
         });
+        if read {
+            last.partial = None;
+        }
         EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
         read.then_some(changed)
     }
@@ -2008,6 +2063,7 @@ impl Staging {
     fn fill(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
+        let partial = PartialRead::new(start as usize, size);
         let mut there = 0;
         let got = with_read(size, |read| {
             let mut got = 0;
@@ -2025,7 +2081,7 @@ impl Staging {
             }
             got
         });
-        last.partial = Some(crate::frame::current());
+        last.partial = (got < size as u64).then_some(partial);
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
@@ -2634,6 +2690,108 @@ mod title_memory_tests {
             }
             assert!(all_there);
             assert!(!with_hole);
+        }
+    }
+
+    #[test]
+    fn arriving_texture_view_bypasses_the_sparse_read_interval() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this test owns the reservation and its view-map entries.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(base, 0);
+            let map = |block: usize| {
+                let _changing = crate::watch::title_memory_remapping();
+                crate::title_memory_view(base + block * BLOCK, BLOCK, base, (block * BLOCK) as u64);
+            };
+            let snapshot = || {
+                let _mapped = crate::watch::title_memory_reading();
+                super::PartialRead::new(base, 3 * BLOCK)
+            };
+            let observe = |partial: &mut super::PartialRead| {
+                partial.view_grew_after_remap(base, 3 * BLOCK)
+            };
+            map(0);
+            let mut partial = snapshot();
+            assert!(!observe(&mut partial));
+
+            map(3);
+            assert!(!observe(&mut partial), "an unrelated view leaves the retry deferred");
+
+            {
+                let _changing = crate::watch::title_memory_remapping();
+                crate::title_memory_view(base + BLOCK, BLOCK, base, BLOCK as u64);
+                assert!(!partial.view_grew(base, 3 * BLOCK), "a remap in progress is not observed");
+            }
+            assert!(observe(&mut partial));
+            assert!(observe(&mut partial), "growth stays pending until read");
+
+            partial = snapshot();
+            assert!(!observe(&mut partial));
+            {
+                let _changing = crate::watch::title_memory_remapping();
+                crate::inplace::views_gone(base + BLOCK, BLOCK);
+            }
+            assert!(!observe(&mut partial));
+            map(1);
+            assert!(observe(&mut partial), "a departed view can arrive again");
+
+            crate::inplace::views_gone(base, 4 * BLOCK);
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the host D3D12 device"]
+    fn staging_refreshes_when_a_view_arrives_with_other_pages_still_missing() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const WIDTH: u32 = 512;
+        let desc = [3, 0, 0, 0, WIDTH, 0, WIDTH, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&desc).expect("BC7 layout") as usize;
+        assert!(bytes > 2 * BLOCK);
+        // SAFETY: this test owns the reservation and the range's view-map
+        // entries. It directly touches only pages that it committed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let map = |block: usize, value: u8| {
+                let _changing = crate::watch::title_memory_remapping();
+                let at = base.add(block * BLOCK);
+                assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                at.write_bytes(value, BLOCK);
+                crate::title_memory_view(at as usize, BLOCK, base as usize, (block * BLOCK) as u64);
+            };
+            map(0, 0x36);
+            let resource = crate::resource::texture_at(base as u64, &desc).expect("placed texture");
+            crate::resource::want_level(resource, 0);
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let stage = super::staging(resource, &copy, 0).expect("staging buffer");
+            assert!(stage.read > 2 * BLOCK);
+            let frame = crate::frame::current();
+            assert_eq!(stage.refresh_timed(), stage.read);
+            let first = stage.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+            assert!(first.is_some());
+            assert_eq!(stage.refresh_timed(), 0);
+
+            map(1, 0xa9);
+            assert_eq!(crate::frame::current(), frame);
+            assert_eq!(stage.refresh_timed(), stage.read);
+            let last = stage.last.lock().unwrap_or_else(|e| e.into_inner());
+            assert_ne!(last.hash, first, "newly mapped bytes enter the staging upload");
+            let mut expected = vec![0; stage.read];
+            expected[..BLOCK].fill(0x36);
+            expected[BLOCK..2 * BLOCK].fill(0xa9);
+            assert_eq!(last.hash, Some(super::digest(&expected)));
+            assert!(last.partial.is_some(), "the remainder is still sparse");
+            drop(last);
+            assert_eq!(stage.refresh_timed(), 0);
+
+            super::unstage(resource);
+            drop((stage, copy));
+            crate::inplace::views_gone(base as usize, bytes);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 
