@@ -5043,7 +5043,7 @@ impl State {
             }
             // SAFETY: an open list with everything set; the list keeps the
             // argument buffer, which is readable as indirect arguments.
-            unsafe { list.list.ExecuteIndirect(&dispatch, 1, &records, u64::from(r) * 32, None, 0) };
+            unsafe { list.list.ExecuteIndirect(dispatch, 1, &records, u64::from(r) * 32, None::<&ID3D12Resource>, 0) };
             list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if !self.prepare_for(list, false, true) {
                 break;
@@ -5053,7 +5053,7 @@ impl State {
             unsafe {
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                list.list.ExecuteIndirect(&draw, 1, &records, u64::from(r) * 32 + 16, None, 0);
+                list.list.ExecuteIndirect(draw, 1, &records, u64::from(r) * 32 + 16, None::<&ID3D12Resource>, 0);
             }
             self.mesh_scissor(list, false);
             drew = true;
