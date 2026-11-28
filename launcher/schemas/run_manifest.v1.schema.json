@@ -1,0 +1,68 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "$id":  "victory.launcher.run_manifest.v1",
+    "title":  "run_manifest.v1",
+    "type":  "object",
+    "required":  [
+                     "schema",
+                     "run_id",
+                     "started_utc",
+                     "build",
+                     "game",
+                     "command_preview",
+                     "env",
+                     "config_hash",
+                     "visual_config_hash",
+                     "cache",
+                     "diagnostics_level",
+                     "telemetry_dir",
+                     "limits",
+                     "environment"
+                 ],
+    "properties":  {
+                       "schema":  {
+                                      "enum":  [
+                                                   "victory.launcher.run_manifest.v1"
+                                               ]
+                                  },
+                       "run_id":  {
+
+                                  },
+                       "started_utc":  {
+
+                                       },
+                       "build":  {
+
+                                 },
+                       "game":  {
+
+                                },
+                       "command_preview":  {
+
+                                           },
+                       "env":  {
+
+                               },
+                       "config_hash":  {
+
+                                       },
+                       "visual_config_hash":  {
+
+                                              },
+                       "cache":  {
+
+                                 },
+                       "diagnostics_level":  {
+
+                                             },
+                       "telemetry_dir":  {
+
+                                         },
+                       "limits":  {
+
+                                  },
+                       "environment":  {
+
+                                       }
+                   }
+}

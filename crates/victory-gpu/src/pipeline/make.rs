@@ -49,9 +49,37 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// `left_out` is a ray-tracing omission (no structure builder), kept as a flag
+    /// so a drop classifies without scanning the text (diagnostics only).
+    #[cfg(feature = "diagnostics")]
+    left_out_rt: bool,
+    /// Index in the diagnostics registry (see `crate::diag::register_pipeline`).
+    #[cfg(feature = "diagnostics")]
+    diag_index: u32,
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Pending {
+    /// Why a draw or dispatch of this pipeline dropped, read without a lock,
+    /// allocation or formatting: left out on purpose, pending, or refused.
+    pub(crate) fn diag_index(&self) -> u32 {
+        self.diag_index
+    }
+
+    pub(crate) fn drop_class(&self) -> crate::diag::Drop {
+        use crate::diag::Drop;
+        if self.left_out.is_some() {
+            return if self.left_out_rt { Drop::RtUnavailable } else { Drop::IntentionalLeaveOut };
+        }
+        match self.made.get() {
+            None => Drop::PipelinePending,
+            Some(None) => Drop::PipelineRefused,
+            Some(Some(_)) => Drop::Unknown,
+        }
+    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -307,17 +335,31 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders, dead_rt);
+        #[cfg(feature = "diagnostics")]
+        let left_out_rt = left_out.is_some_and(|r| r.contains("BVH"));
+        let key_hex = key.finalize().to_hex()[..32].to_owned();
+        // Diagnostics (DETAILED minimal): a stable index for per-pipeline drop counts,
+        // registered once here at creation (not on the draw path).
+        #[cfg(feature = "diagnostics")]
+        let diag_index = crate::diag::register_pipeline(
+            key_hex.clone(),
+            shaders.iter().map(|s| (s.stage.to_string(), s.hash.clone())).collect(),
+        );
         Pending {
             screen,
             scene_input,
             left_out,
+            #[cfg(feature = "diagnostics")]
+            left_out_rt,
+            #[cfg(feature = "diagnostics")]
+            diag_index,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key: key_hex,
             used: AtomicBool::new(false),
         }
     }

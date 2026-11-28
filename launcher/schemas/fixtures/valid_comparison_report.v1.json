@@ -1,0 +1,10 @@
+{
+    "run_b":  "b",
+    "verdict":  "NOT_DECLARED",
+    "schema":  "victory.launcher.comparison_report.v1",
+    "blockers":  [
+                     "x"
+                 ],
+    "run_a":  "a",
+    "status":  "NOT_COMPARABLE"
+}

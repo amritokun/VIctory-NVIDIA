@@ -84,3 +84,27 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+
+# ---- publication hygiene (added by the fork; see PUBLICATION_AUDIT.md) ----
+target/
+runs/
+logs/
+cache/
+telemetry*.jsonl
+session_summary.json
+run_result.json
+agent_report.json
+identity.json
+effective_env.json
+*.dmp
+*.stderr.log
+*.stdout.log
+# local profiles that point at your own files (copy profiles/*.example.json and edit the copy)
+profiles/*.json
+!profiles/*.example.json
+# game files and extracted assets: never committed, wherever they came from
+*.xvd
+game_scarlett_master.exe
+extracted/
+run-home/
+run-scene/

@@ -417,6 +417,15 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let result = run_main();
+    // A normal return ends the diagnostics session (closed:true). A crash or a
+    // kill never gets here, so the summary keeps closed:false.
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::finish_diagnostics();
+    result
+}
+
+fn run_main() -> Result<()> {
     #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.

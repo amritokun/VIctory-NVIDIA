@@ -1,0 +1,40 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "$id":  "victory.launcher.comparison_report.v1",
+    "title":  "comparison_report.v1",
+    "type":  "object",
+    "required":  [
+                     "schema",
+                     "run_a",
+                     "run_b",
+                     "status",
+                     "blockers",
+                     "verdict"
+                 ],
+    "properties":  {
+                       "schema":  {
+                                      "enum":  [
+                                                   "victory.launcher.comparison_report.v1"
+                                               ]
+                                  },
+                       "run_a":  {
+
+                                 },
+                       "run_b":  {
+
+                                 },
+                       "status":  {
+                                      "enum":  [
+                                                   "COMPARABLE",
+                                                   "PARTIALLY_COMPARABLE",
+                                                   "NOT_COMPARABLE"
+                                               ]
+                                  },
+                       "blockers":  {
+
+                                    },
+                       "verdict":  {
+
+                                   }
+                   }
+}

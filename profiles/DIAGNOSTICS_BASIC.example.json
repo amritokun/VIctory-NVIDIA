@@ -1,0 +1,21 @@
+{
+  "schema": "victory.launcher.profile.v1",
+  "name": "DIAGNOSTICS_BASIC",
+  "victory_exe": "<PATH-TO-YOUR-BUILD>\\release\\victory.exe",
+  "game_exe": "<PATH-TO-YOUR-OWN-DUMP>\\game_scarlett_master.exe",
+  "game_dir": "<PATH-TO-YOUR-OWN-DUMP>",
+  "console": "series-x",
+  "args_extra": [],
+  "env": {
+    "VICTORY_LEAVE_OUT": "",
+    "VICTORY_PIPELINE_BOOK": "1",
+    "VICTORY_HOME": "<PATH-TO-A-SEPARATE-HOME-FOLDER>",
+    "VICTORY_CONFIG": "<PATH-TO-YOUR-LOCAL-victory.toml>",
+    "VICTORY_LOG": "info"
+  },
+  "diagnostics_level": "BASIC",
+  "cache": {
+    "mode": "USE_EXISTING",
+    "dir": "<PATH-TO-A-SEPARATE-HOME-FOLDER>\\cache"
+  }
+}

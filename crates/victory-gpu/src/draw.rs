@@ -1312,13 +1312,12 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Marks the last traced draw as not run on the host.
+/// Counts a draw or dispatch that did not run on the host (diagnostics).
+/// BASIC: one atomic add; the trace marker on the last frame's text
+/// (`FRAME` lock + string) is gone from the draw path (it belongs to DETAILED/TRACE).
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
     crate::pipeline::note_drop(pipeline as This);
-    if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
-        last.push_str(" DROPPED");
-    }
 }
 
 /// Dispatches run on the host so far.
@@ -2063,7 +2062,13 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// Accounting is not done here: each command counts its own request once at
+    /// entry, and its execution where it runs (see `crate::diag`).
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_for_inner(list, indexed, mesh)
+    }
+
+    fn prepare_for_inner(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -4064,6 +4069,9 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        // Accounting (diagnostics): one request per dispatch, one outcome below.
+        #[cfg(feature = "diagnostics")]
+        crate::diag::dispatch_requested();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4075,6 +4083,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
+                crate::diag::drop_code(crate::diag::Drop::RtUnavailable);
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
                 self.list_dropped_roots([x, y, z]);
             }
@@ -4095,6 +4104,8 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            #[cfg(feature = "diagnostics")]
+            crate::diag::drop_code(crate::diag::Drop::Unknown);
             return;
         }
         if self.sky_miss_left_out(p) {
@@ -4102,6 +4113,8 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::diag::drop_code(crate::diag::Drop::BindFailed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4138,6 +4151,8 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::diag::dispatch_executed();
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && ![x, y, z].contains(&0)
@@ -4794,6 +4809,9 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "diagnostics")]
+        crate::diag::draw_requested();
+        #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
@@ -4817,6 +4835,8 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::diag::draw_executed();
                     true
                 }
                 Err(_) => false,
@@ -4839,15 +4859,15 @@ impl State {
     /// the frame in which that changes.
     fn walls_census(&self, p: &HostPipeline, compute: bool) {
         const CULL: [(&str, &str); 9] = [
-            ("55679a0547649d0b", "tree"),
-            ("89d08e561897d4e5", "tree_imposter"),
-            ("9209777e8face9dd", "grass"),
-            ("17af15c4015cb4b6", "prop"),
-            ("fdd56d97a806bcca", "prop_nocull"),
-            ("42f717f1b4d18e94", "simple"),
-            ("1c4b3c0547e3e6fa", "slod"),
-            ("9146291b38ea9ce1", "meshlet_args"),
-            ("42683eebec081520", "depth_pyramid_cpu_occlusion"),
+            ("cull-class-01", "tree"),
+            ("cull-class-02", "tree_imposter"),
+            ("cull-class-03", "grass"),
+            ("cull-class-04", "prop"),
+            ("cull-class-05", "prop_nocull"),
+            ("cull-class-06", "simple"),
+            ("cull-class-07", "slod"),
+            ("cull-class-08", "meshlet_args"),
+            ("cull-class-09", "depth_pyramid_cpu_occlusion"),
         ];
         type Census = (u64, std::collections::BTreeMap<[i32; 4], u32>, [u32; 9]);
         static CENSUS: std::sync::Mutex<Census> =
@@ -5274,6 +5294,8 @@ impl State {
     ) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
+        crate::diag::draw_requested();
+        #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
@@ -5304,6 +5326,8 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::diag::draw_executed();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5468,6 +5492,9 @@ impl State {
     ) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "diagnostics")]
+        crate::diag::draw_requested();
+        #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, false);
@@ -5487,6 +5514,8 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            crate::diag::draw_executed();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5577,7 +5606,39 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    /// ExecuteIndirect with its own accounting (diagnostics). The call's `max` is its
+    /// MaxCommandCount, counted as the request only without a count buffer; the
+    /// executed number is `max` then. A call that does not run drops all `max`.
+    /// With a count buffer the executed number is not known to the CPU: the call is
+    /// counted as `indirect_count_unknown` and nothing is read back for it.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::diag::indirect_call(kind, u64::from(max), count.is_some());
+        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if count.is_none() {
+            if ran {
+                crate::diag::indirect_executed(u64::from(max));
+            } else {
+                // Ray-tracing structure builder off: an omission, not a failure.
+                let code = if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+                    crate::diag::Drop::RtUnavailable
+                } else {
+                    crate::pipeline::drop_class(self.pipeline as This)
+                };
+                crate::diag::indirect_dropped(code, u64::from(max));
+            }
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
@@ -5587,7 +5648,6 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -5602,8 +5662,6 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {

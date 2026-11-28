@@ -1,0 +1,16 @@
+{
+    "top_drop_reasons":  [
+
+                         ],
+    "schema":  "victory.launcher.agent_report.v1",
+    "claims":  [
+
+               ],
+    "unavailable":  [
+
+                    ],
+    "regression_summary":  {
+
+                           },
+    "run_id":  "r-1"
+}

@@ -1,0 +1,56 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "$id":  "victory.launcher.run_result.v1",
+    "title":  "run_result.v1",
+    "type":  "object",
+    "required":  [
+                     "schema",
+                     "run_id",
+                     "session_closed",
+                     "frames",
+                     "draws_requested",
+                     "draws_executed",
+                     "drops_unintentional",
+                     "skips_intentional",
+                     "rt_left_out",
+                     "render_status"
+                 ],
+    "properties":  {
+                       "schema":  {
+                                      "enum":  [
+                                                   "victory.launcher.run_result.v1"
+                                               ]
+                                  },
+                       "run_id":  {
+
+                                  },
+                       "session_closed":  {
+
+                                          },
+                       "frames":  {
+
+                                  },
+                       "draws_requested":  {
+
+                                           },
+                       "draws_executed":  {
+
+                                          },
+                       "drops_unintentional":  {
+
+                                               },
+                       "skips_intentional":  {
+
+                                             },
+                       "rt_left_out":  {
+
+                                       },
+                       "render_status":  {
+                                             "enum":  [
+                                                          "COMPLETE",
+                                                          "INCOMPLETE",
+                                                          "NO_DATA"
+                                                      ]
+                                         }
+                   }
+}

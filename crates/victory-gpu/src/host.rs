@@ -10235,6 +10235,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+            // Per presented frame (diagnostics BASIC): atomics, then the writer thread.
+            crate::diag::end_frame(crate::diag::FrameIn::default());
         }
         let now = std::time::Instant::now();
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);

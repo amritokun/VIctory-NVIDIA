@@ -1,0 +1,44 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "$id":  "victory.launcher.profile.v1",
+    "title":  "profile.v1",
+    "type":  "object",
+    "required":  [
+                     "schema",
+                     "name",
+                     "victory_exe",
+                     "game_exe",
+                     "game_dir",
+                     "console",
+                     "diagnostics_level",
+                     "cache"
+                 ],
+    "properties":  {
+                       "schema":  {
+                                      "enum":  [
+                                                   "victory.launcher.profile.v1"
+                                               ]
+                                  },
+                       "name":  {
+
+                                },
+                       "victory_exe":  {
+
+                                       },
+                       "game_exe":  {
+
+                                    },
+                       "game_dir":  {
+
+                                    },
+                       "console":  {
+
+                                   },
+                       "diagnostics_level":  {
+
+                                             },
+                       "cache":  {
+
+                                 }
+                   }
+}

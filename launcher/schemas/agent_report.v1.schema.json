@@ -1,0 +1,36 @@
+{
+    "$schema":  "https://json-schema.org/draft/2020-12/schema",
+    "$id":  "victory.launcher.agent_report.v1",
+    "title":  "agent_report.v1",
+    "type":  "object",
+    "required":  [
+                     "schema",
+                     "run_id",
+                     "regression_summary",
+                     "top_drop_reasons",
+                     "unavailable",
+                     "claims"
+                 ],
+    "properties":  {
+                       "schema":  {
+                                      "enum":  [
+                                                   "victory.launcher.agent_report.v1"
+                                               ]
+                                  },
+                       "run_id":  {
+
+                                  },
+                       "regression_summary":  {
+
+                                              },
+                       "top_drop_reasons":  {
+
+                                            },
+                       "unavailable":  {
+
+                                       },
+                       "claims":  {
+
+                                  }
+                   }
+}

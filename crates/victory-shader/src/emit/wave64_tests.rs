@@ -1600,6 +1600,23 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     assert_eq!(wave, Some(32));
 }
 
+/// Offline probe (not a game run): translates a container file on a host of 32-lane waves and
+/// prints the wave size and refusal. `WAVE_PROBE=<path>` `cargo test -p victory-shader
+/// wave_probe -- --ignored --nocapture`, with `VICTORY_WAVE_WHY=1` for the reasons.
+#[test]
+#[ignore]
+fn wave_probe() {
+    let Ok(path) = std::env::var("WAVE_PROBE") else { return };
+    let bytes = std::fs::read(&path).expect("read container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let r = super::translate(&bytes);
+    lower::TEST_HOST_WAVE.set(was);
+    match r {
+        Ok(s) => eprintln!("PROBE {path}: OK dxil_bytes={}", s.dxil.len()),
+        Err(e) => eprintln!("PROBE {path}: ERR {e:?}"),
+    }
+}
+
 /// One console wave (64 threads) run as two host waves of 32: a per-lane loop (lane t adds 1
 /// to its sum (t >> 4) + 1 times), then `if ((t & 31) < s1)` the lane writes its sum to LDS
 /// and adds that of lane t ^ 32, in the other host wave. Per lane, that exchange stands where

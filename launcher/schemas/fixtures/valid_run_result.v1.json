@@ -1,0 +1,12 @@
+{
+    "session_closed":  true,
+    "run_id":  "r-1",
+    "render_status":  "COMPLETE",
+    "draws_requested":  1,
+    "drops_unintentional":  0,
+    "draws_executed":  1,
+    "frames":  1,
+    "schema":  "victory.launcher.run_result.v1",
+    "skips_intentional":  0,
+    "rt_left_out":  0
+}

@@ -172,12 +172,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
+                    Err(e) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::diag::shader_failed(&self.hash, self.stage, &e.to_string());
+                        tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
                         "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    );
+                    }
                 }
                 done.ok()
             })
@@ -531,17 +535,26 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
-        note_why(why);
+    // Hot path: two atomic adds (the class total, and the pipeline's count for it).
+    // No text, no lock, no allocation here.
+    if this.is_null() {
+        crate::diag::drop_code(crate::diag::Drop::PipelineMissing);
+        return;
     }
+    let p = pipeline(this);
+    let class = p.host.drop_class();
+    crate::diag::drop_code(class);
+    crate::diag::count_pipeline(p.host.diag_index(), class);
+}
+
+/// The class of a draw or dispatch dropped for pipeline `this` (diagnostics):
+/// an atomic-free read of the pipeline's state; no lock, allocation or formatting.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drop_class(this: This) -> crate::diag::Drop {
+    if this.is_null() {
+        return crate::diag::Drop::PipelineMissing;
+    }
+    pipeline(this).host.drop_class()
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).

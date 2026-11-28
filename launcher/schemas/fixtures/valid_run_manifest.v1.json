@@ -1,0 +1,26 @@
+{
+    "cache":  {
+
+              },
+    "run_id":  "r-1",
+    "telemetry_dir":  "t",
+    "environment":  "e",
+    "limits":  {
+
+               },
+    "diagnostics_level":  "BASIC",
+    "schema":  "victory.launcher.run_manifest.v1",
+    "game":  {
+
+             },
+    "build":  {
+
+              },
+    "started_utc":  "t",
+    "visual_config_hash":  "v",
+    "config_hash":  "c",
+    "command_preview":  "",
+    "env":  [
+
+            ]
+}

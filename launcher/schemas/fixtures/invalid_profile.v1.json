@@ -1,0 +1,13 @@
+{
+    "name":  "FIDELITY",
+    "victory_exe":  "C:\\b\\victory.exe",
+    "game_exe":  "C:\\g\\game.exe",
+    "game_dir":  "C:\\g",
+    "diagnostics_level":  "BASIC",
+    "cache":  {
+                  "dir":  "C:\\c",
+                  "mode":  "USE_EXISTING"
+              },
+    "schema":  "victory.launcher.WRONG.v0",
+    "console":  "series-x"
+}
