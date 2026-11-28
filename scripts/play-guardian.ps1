@@ -1,6 +1,7 @@
 # Guardian's launcher: `victory.exe play` with the lighting settings Guardian adds.
+# `Play-Guardian.cmd` in the folder above starts it by a double-click; by hand:
 #
-#   scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+#   scripts\play-guardian.ps1 -Exe '<path to your game_scarlett_master.exe>'
 #       Series S profile, DLSS Quality, no frame rate cap
 #   ... -Preload            make every shader and the pipelines of earlier runs first (a while)
 #   ... -SeriesX            the Series X profile (2560x1440) in place of Series S
@@ -9,9 +10,10 @@
 #   ... -Set 'VICTORY_AMBIENT_FLOOR=0'    add or override a switch
 #   ... -Set 'VICTORY_X=1','VICTORY_Y=2'  more than one
 #
-# The first start builds the layer if `target\release\victory.exe` is not there
-# (a few minutes). Settings, saves, caches and logs go where upstream's do:
-# `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
+# With Rust installed, every start builds the layer first: a few minutes the first
+# time and after an update, a second or two otherwise. Settings, saves, caches and
+# logs go where upstream's do: `%LOCALAPPDATA%\victory`, or the folder
+# `VICTORY_HOME` names.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$SeriesX,
@@ -22,15 +24,15 @@ param(
 )
 $repo = Split-Path -Parent $PSScriptRoot
 $victory = Join-Path $repo 'target\release\victory.exe'
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
-if (-not (Test-Path -LiteralPath $victory)) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."
-        return
-    }
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 2 }
+if (Get-Command cargo -ErrorAction SilentlyContinue) {
     Push-Location $repo
     try { cargo build --release --locked -p victory } finally { Pop-Location }
-    if (-not (Test-Path -LiteralPath $victory)) { Write-Host "The build did not make $victory."; return }
+    if ($LASTEXITCODE -ne 0) { Write-Host "The build failed (above)."; exit 2 }
+}
+if (-not (Test-Path -LiteralPath $victory)) {
+    Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."
+    exit 2
 }
 $arguments = @('play', $Exe, '--dlss', $Dlss, '--fps', "$Fps")
 if (-not $SeriesX) { $arguments += '--series-s' }
@@ -52,3 +54,4 @@ $given = $Set | ForEach-Object { ($_ -split '=', 2)[0] }
 foreach ($s in $defaults) { if (($s -split '=', 2)[0] -notin $given) { $arguments += @('--set', $s) } }
 foreach ($s in $Set) { $arguments += @('--set', $s) }
 & $victory @arguments
+exit $LASTEXITCODE

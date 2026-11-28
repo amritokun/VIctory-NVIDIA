@@ -5,6 +5,9 @@ by trustno1-coder, which is itself a fork of
 [VIctory](https://github.com/Marvisak/VIctory): a compatibility layer that runs
 an Xbox Series title natively on Windows from files **you** supply.
 
+Guardian began as a fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay)
+and moved to this base on 2026-11-28 ([Credits](#credits)).
+
 Guardian's work is on the branch `Guardian`: upstream's release v2026.11.28.03
 plus the three fixes below. Everything else is upstream's, and so is the rest
 of this page from [VIctory on NVIDIA](#victory-on-nvidia) down.
@@ -29,58 +32,46 @@ of this page from [VIctory on NVIDIA](#victory-on-nvidia) down.
   NVIDIA GeForce RTX card with a recent driver.
 - [Rust](https://rustup.rs) and the
   [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-  with "Desktop development with C++".
+  with "Desktop development with C++". Guardian is built on your PC from this
+  source; there is no Guardian download, and the `victory.exe` of upstream's
+  releases does not have these fixes.
 - **Your own dump** of the title's Xbox Series build v1.0.2.1: the folder with
-  `game_scarlett_master.exe`. Keep it outside this folder.
+  `game_scarlett_master.exe`. Keep it outside Guardian's folder.
 
-There is no Guardian download. The `victory.exe` of upstream's releases does
-not have these fixes, so Guardian is built from this source.
+### 1. Get Guardian
 
-### The first start
+[Download the Guardian branch as a ZIP](https://github.com/Zulenka/Guardian/archive/refs/heads/Guardian.zip)
+and extract it anywhere. (Or, with git: `git clone -b Guardian https://github.com/Zulenka/Guardian`.)
 
-In PowerShell:
+### 2. Double-click `Play-Guardian.cmd`
 
-```powershell
-git clone -b Guardian https://github.com/Zulenka/Guardian
-cd Guardian
-.\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Preload
-```
+That is the whole launch. The first time, it does a few things once:
 
-1. `git clone -b Guardian` gets the branch with the fixes.
-2. `Get-NVIDIA-DLSS.cmd` downloads NVIDIA's DLSS files from NVIDIA's own
-   GitHub, once (about 70 MB). They are NVIDIA's and not part of this
-   repository. Without them the game runs with its own upscaling.
-3. In the last line, put the path to **your** `game_scarlett_master.exe`.
-   The script builds the layer first if it is not built yet, which takes a
-   few minutes.
-4. `-Preload` makes every shader before the game starts. That takes a while,
-   possibly a long time, and saves the stutter of making them while you play.
+1. **It asks where your game is.** Paste the full path to your own
+   `game_scarlett_master.exe` and press Enter:
 
-### Every start after that
+   ```
+   <path to your dump folder>\game_scarlett_master.exe
+   ```
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-guardian.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
-```
+   The folder alone works too, and so does dragging your
+   `game_scarlett_master.exe` onto `Play-Guardian.cmd`. The path is remembered
+   in `guardian-game-path.txt` beside the launcher; delete that file to be
+   asked again.
+2. **It asks whether to make every shader first.** Yes takes a while, possibly
+   a long time, and saves the stutter of making them while you play.
+3. **It builds the layer.** A few minutes the first time.
+4. **The game asks whether to download NVIDIA's DLSS files** from NVIDIA's own
+   GitHub (about 70 MB). They are NVIDIA's and not part of this repository.
+   Without them the game runs with its own upscaling.
 
-Add `-Preload` again after a graphics driver update, or after an update of
-Guardian that changes how shaders are translated.
-
-### The launcher's options
-
-| Option | What |
-| --- | --- |
-| *(none)* | Series S profile (1280x720 inside), DLSS Quality, no frame rate cap |
-| `-SeriesX` | the Series X profile (2560x1440): sharper, slower |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-Fps 30` | a frame rate cap (30 is the title's own) |
-| `-Preload` | make every shader before the game starts |
-| `-Set 'VICTORY_X=1'` | add or override any switch; `-Set 'VICTORY_X=1','VICTORY_Y=2'` for more than one |
+Every start after that: double-click `Play-Guardian.cmd` and the game starts.
 
 ### What the launcher sets
 
-These four settings are the difference between `scripts\play-guardian.ps1` and
-a plain `victory.exe play`. A name given with `-Set` wins over them.
+`Play-Guardian.cmd` starts the game on the Series S profile with DLSS Quality,
+no frame rate cap, and these four settings, which are the difference to a
+plain start of upstream's `victory.exe`:
 
 | Setting | What it does |
 | --- | --- |
@@ -89,14 +80,19 @@ a plain `victory.exe play`. A name given with `-Set` wins over them.
 | `VICTORY_AMBIENT_REFLECT=1` | The reflection hold. `0` turns it off |
 | `VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` | The two resolves the hold runs after |
 
-### Without the launcher
+### Options, if you want them
 
-The same start, by hand, once `target\release\victory.exe` is built
-(`cargo build --release --locked -p victory`):
+None are needed. To change something, open a command prompt in Guardian's
+folder and put options after the launcher's name, for example
+`.\Play-Guardian.cmd -SeriesX -Fps 30`.
 
-```powershell
-target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss quality --set VICTORY_AMBIENT=0.4 --set VICTORY_AMBIENT_FLOOR=0.02 --set VICTORY_AMBIENT_REFLECT=1 --set VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha
-```
+| Option | What |
+| --- | --- |
+| `-SeriesX` | the Series X profile (2560x1440): sharper, slower |
+| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
+| `-Fps 30` | a frame rate cap (30 is the title's own) |
+| `-Preload` | make every shader before the game starts. Worth doing again after a graphics driver update |
+| `-Set VICTORY_X=1` | add or override any switch; `-Set VICTORY_X=1,VICTORY_Y=2` for more than one |
 
 ### In the game, and where things are
 
@@ -116,13 +112,30 @@ the picture is then as it is without the hold.
 
 ### Updating
 
-```powershell
-git pull
-cargo build --release --locked -p victory
-```
+Download the ZIP again (or `git pull`), then start `Play-Guardian.cmd` as
+always. It rebuilds what changed before the game starts.
 
-The launcher builds only when `target\release\victory.exe` is missing, so
-build by hand after a pull.
+## Credits
+
+Guardian stands on other people's work:
+
+- **[Vice-Tay](https://github.com/TaynanGT/Vice-Tay)** by Taynan Piza
+  (TaynanGT). Guardian began as a fork of Vice-Tay and was developed on it
+  before moving to this base, and the head fix here is Vice-Tay's (its
+  change 372).
+- **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by
+  trustno1-coder: the base Guardian is built on now.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak: the layer
+  all of these come from.
+- **Serph91P**: the reflection hold
+  (avatarmanz/VIctory-7900XTX#314). That the reflections can be
+  held to the ambient light, and the switch's name, are **beloooo**'s
+  (VIctory-Belobug-AMD).
+- **zm0kiemedia/Neptune_VI**: the sky-following light level the night floor
+  follows.
+- **avatarmanz/VIctory-7900XTX**: where the producer of the head's map was
+  identified (#166).
+- Everyone upstream credits in [Credits](#credits-1) below.
 
 ---
 
