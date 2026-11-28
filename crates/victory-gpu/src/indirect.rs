@@ -308,6 +308,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    let mut fallback: Vec<u8> = Vec::new();
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
@@ -335,13 +336,18 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             };
             tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
         }
-        return Err(e);
+        tracing::info!(error = %e, "argument clamp: D3DCompile failed; trying DXC (cs_6_0)");
+        fallback = crate::dxc::compile(SOURCE, "cs_6_0")?;
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes: &[u8] = match (&code, fallback.is_empty()) {
+            (Some(code), true) => std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            ),
+            _ => &fallback,
+        };
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -850,7 +856,7 @@ void main() {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
         unsafe {
-            D3DCompile(
+            let compiled = D3DCompile(
                 source.as_ptr().cast(),
                 source.len(),
                 s!("worker"),
@@ -862,12 +868,20 @@ void main() {
                 0,
                 &mut code,
                 None,
-            )?;
-            let code = code.unwrap();
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
             );
+            let fallback: Vec<u8>;
+            let bytes: &[u8] = match (compiled, &code) {
+                (Ok(()), Some(code)) => std::slice::from_raw_parts(
+                    code.GetBufferPointer().cast::<u8>(),
+                    code.GetBufferSize(),
+                ),
+                (compiled, _) => {
+                    let e = compiled.err().unwrap_or_else(windows::core::Error::empty);
+                    tracing::info!(error = %e, "indirect worker: D3DCompile failed; trying DXC (cs_6_0)");
+                    fallback = crate::dxc::compile(source, "cs_6_0")?;
+                    &fallback
+                }
+            };
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),

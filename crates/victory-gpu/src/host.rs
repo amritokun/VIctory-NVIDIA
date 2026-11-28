@@ -1722,7 +1722,10 @@ pub(crate) fn compile(
             };
             tracing::warn!("a shader of ours: {}", String::from_utf8_lossy(text));
         }
-        return Err(e);
+        // SAFETY: the callers pass NUL-terminated names.
+        let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
+        tracing::info!(error = %e, "shader of ours ({entry}, {target}): D3DCompile failed; trying DXC");
+        return crate::dxc::compile_entry(source, &entry, &target);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes.
@@ -4926,10 +4929,11 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
+        let code_bytes: Vec<u8>;
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
-            D3DCompile(
+            let compiled = D3DCompile(
                 CARD_COMPARE.as_ptr().cast(),
                 CARD_COMPARE.len(),
                 windows::core::s!("card compare"),
@@ -4941,9 +4945,19 @@ impl Host {
                 0,
                 &mut code,
                 None,
-            )?;
+            );
+            match (compiled, &code) {
+                (Ok(()), Some(code)) => {
+                    let b = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                    code_bytes = b.to_vec();
+                }
+                (compiled, _) => {
+                    let e = compiled.err().unwrap_or_else(windows::core::Error::empty);
+                    tracing::info!(error = %e, "card compare: D3DCompile failed; trying DXC (cs_6_0)");
+                    code_bytes = crate::dxc::compile(CARD_COMPARE, "cs_6_0")?;
+                }
+            }
         }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -4953,7 +4967,7 @@ impl Host {
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let bytes: &[u8] = &code_bytes;
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),

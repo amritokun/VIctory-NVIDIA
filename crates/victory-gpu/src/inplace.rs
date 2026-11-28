@@ -764,9 +764,17 @@ impl Rig {
         // SAFETY: the source and names live through the call; then the
         // blob's own bytes, which hold the root signature too.
         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-            let code = code.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let compiled = D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None);
+            let fallback: Vec<u8>;
+            let bytes: &[u8] = match (compiled, &code) {
+                (Ok(()), Some(code)) => std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()),
+                (compiled, _) => {
+                    let e = compiled.err().unwrap_or_else(windows::core::Error::empty);
+                    tracing::info!(error = %e, "inplace probe: D3DCompile failed; trying DXC (cs_6_0)");
+                    fallback = crate::dxc::compile(SOURCE, "cs_6_0")?;
+                    &fallback
+                }
+            };
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
