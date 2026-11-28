@@ -118,6 +118,27 @@ or `-Res 3440x1440` with the PowerShell launcher. Saved F1 settings take
 precedence. The UI settings patch builds on [Remorc-e's native UI scaling
 work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/541).
 
+**Reflection cleanup and frame times**
+
+**REFLECTION CLEANUP** in F1 limits overbright opaque and transparent
+reflections and skips their sky fallback when the ray-tracing structures
+are unavailable. This targets the white haze and grain on indoor floors,
+furniture, and glass. Water keeps its own miss pass. To keep just the sky
+fallback, launch with `victory play --more VICTORY_RAYMISS_KEEP=1`.
+[Reflection brightness fix](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/818)
+and [reflection grain fix](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/428).
+
+**SHADER NAN CLEANUP** in F1 can be enabled to test whether invalid shader
+outputs cause lingering bright or dark patches. It builds a separate shader
+cache on first use. F1 changes take effect after saving and restarting.
+
+The renderer uses AVX2 where available for CPU buffer comparisons and speeds
+up lookups of modified memory ranges. DLSS 3×–6× reserves extra VRAM for
+generated frames. At 3440×1440, DLSS Balanced processes about 24% fewer
+internal pixels than Quality. F3 shows rendering FPS and GPU time for
+comparison. [CPU buffer comparisons](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/145)
+and [write-watch lookups](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/469).
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the

@@ -102,6 +102,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    ("VICTORY_AMBIENT_REFLECT", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
@@ -349,10 +350,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            // Leave DLSS Multi Frame Generation more room to hold its frames
+            // without paging textures out of VRAM.
+            let texture_room = match x {
+                0 => "86",
+                3..=6 if fg_type != "fsr" => "74",
+                _ => "80",
+            };
+            set("VICTORY_TEXTURE_ROOM_PERCENT", texture_room);
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -1125,6 +1130,7 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), None));
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("3")));
         assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         // dlss: no FSR 3
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
@@ -1144,12 +1150,28 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn ultrawide_keeps_the_saved_rendering_choices() {
+        let menu = parse_menu(
+            "VICTORY_MENU_RES=3440x1440\nVICTORY_MENU_FRAMEGEN=4\n\
+            VICTORY_AMBIENT_REFLECT=\nVICTORY_NAN_SCRUB=1\nVICTORY_TEXTURE_ROOM_PERCENT=78\n",
+        );
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(!series_s);
+        assert_eq!(get("VICTORY_DISPLAY_WIDE"), Some("3440x1440"));
+        assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("4"));
+        assert_eq!(get("VICTORY_AMBIENT_REFLECT"), None);
+        assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
     }
 
     #[test]

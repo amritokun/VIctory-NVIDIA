@@ -24,6 +24,16 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// Bind present heaps in view/sampler order without a temporary allocation.
+fn descriptor_heap_bindings<T>(heaps: &[Option<T>; 2]) -> &[Option<T>] {
+    match heaps {
+        [Some(_), Some(_)] => heaps,
+        [Some(_), None] => &heaps[..1],
+        [None, Some(_)] => &heaps[1..],
+        [None, None] => &[],
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -1904,18 +1914,14 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
+            let heaps = [view_heap, sampler_heap];
+            let bindings = descriptor_heap_bindings(&heaps);
+            for heap in bindings.iter().flatten() {
+                list.keep(heap);
             }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
+            if !bindings.is_empty() {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(bindings) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -3734,6 +3740,9 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.skip_sky_miss(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3773,11 +3782,40 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
+            // A resolve of no groups writes nothing: a hold would rewrite what the image held before.
+            && (role.reflection_slot().is_none() || (x != 0 && y != 0 && z != 0 && crate::ambient::clean_reflections()))
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// Which layer the reflection miss shader is writing, in its first root constant.
+    fn miss_layer(&self, p: &HostPipeline) -> Option<u32> {
+        let stage = p.stages.first()?.translated();
+        let constant = stage.used.iter().find(|u| u.root == RootType::Constants)?;
+        match self.roots_ref(true).get(usize::from(constant.slot)) {
+            Some(Root::Constants(words)) => words.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Screen-space reflections retain their samples where no opaque or alpha
+    /// ray hit. Water and any unknown layers still get the title's miss pass.
+    fn skip_sky_miss(&self, p: &HostPipeline) -> bool {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(Role::Miss)
+            || !crate::ambient::clean_reflections()
+            || *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || crate::pipeline::builder_runs()
+            || !matches!(self.miss_layer(p), Some(MISS_OPAQUE | MISS_ALPHA))
+        {
+            return false;
+        }
+        once!("sky fallback bypassed for opaque and alpha reflections because there are no ray-tracing structures");
+        true
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -3787,21 +3825,10 @@ impl State {
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        let layer = if role == Role::Miss { self.miss_layer(p) } else { None };
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
-        let layer = match role {
-            Role::Miss => t
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Constants)
-                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
-                    Some(Root::Constants(c)) => c.first().copied(),
-                    _ => None,
-                })
-                .unwrap_or(u32::MAX),
-            _ => 0,
-        };
         // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
         // are of transparent surfaces (glass, foam, wakes on water) and the
         // depth read is the opaque one behind them; outdoors on water that is
@@ -3810,13 +3837,14 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
-            crate::ambient::note_miss(MissNote::Water);
-            return false;
+        if role == Role::Miss {
+            let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+            if layer != Some(crate::ambient::MISS_OPAQUE) && !(alpha_too && layer == Some(crate::ambient::MISS_ALPHA)) {
+                crate::ambient::note_miss(MissNote::Water);
+                return false;
+            }
         }
+        let reflection_slot = role.reflection_slot();
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3834,6 +3862,17 @@ impl State {
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
             let resource = match view {
+                View::Unordered(r, _, desc) if reflection_slot.is_some() => {
+                    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+                    if desc.is_some_and(|d| {
+                        d[1] != D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32
+                            || (d[0] != 0 && crate::resource::pc_format(d[0]) != DXGI_FORMAT_R32_UINT.0 as u32)
+                    }) {
+                        return None;
+                    }
+                    r
+                }
+                _ if reflection_slot.is_some() => return None,
                 View::Shader(r, _) | View::Unordered(r, ..) => r,
                 _ => return None,
             };
@@ -3851,6 +3890,10 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::ReflectOpaque | Role::ReflectAlpha => {
+                let Some(slot) = reflection_slot else { return false };
+                slot
+            }
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -3910,6 +3953,11 @@ impl State {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
+            }),
+            Role::ReflectOpaque | Role::ReflectAlpha => entry(ResourceType::Uav, at).filter(|(d, _)| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.DepthOrArraySize == 1
+                    && d.SampleDesc.Count == 1
             }),
             _ => entry(ResourceType::Uav, at),
         };
@@ -4008,7 +4056,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::ReflectOpaque | Role::ReflectAlpha => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4047,7 +4095,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if role == Role::Resolve || reflection_slot.is_some() { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -4084,7 +4132,7 @@ impl State {
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
         });
-        if ran && role == Role::Miss {
+        if ran && let Some(layer) = layer {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
         ran
@@ -5157,6 +5205,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.skip_sky_miss(p) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -5411,13 +5462,13 @@ impl State {
         } else {
             self.drew(Some(p));
         }
-        // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
-        // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
+        // Flush the title's reflection pass before reading its result. Joined
+        // commands and counted resolves may not have written the bound image.
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && (role == crate::ambient::Role::Miss
+                || (role.reflection_slot().is_some() && counter.is_none() && crate::ambient::clean_reflections()))
             && crate::ambient::on()
         {
             unsettle_indirect(list);
@@ -5971,7 +6022,15 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{descriptor_heap_bindings, staging_budget_per_frame};
+
+    #[test]
+    fn descriptor_bindings_omit_empty_slots_and_preserve_heap_order() {
+        assert!(descriptor_heap_bindings::<u8>(&[None, None]).is_empty());
+        assert_eq!(descriptor_heap_bindings(&[Some(3), None]), &[Some(3)]);
+        assert_eq!(descriptor_heap_bindings(&[None, Some(7)]), &[Some(7)]);
+        assert_eq!(descriptor_heap_bindings(&[Some(3), Some(7)]), &[Some(3), Some(7)]);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {

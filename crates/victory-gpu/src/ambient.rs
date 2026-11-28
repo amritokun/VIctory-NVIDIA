@@ -68,6 +68,20 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Resolves the opaque or alpha layer's reflections.
+    ReflectOpaque,
+    ReflectAlpha,
+}
+
+impl Role {
+    /// The resolve's R9G9B9E5 output, bound as R32_UINT.
+    pub(crate) fn reflection_slot(self) -> Option<(u8, u32)> {
+        match self {
+            Self::ReflectOpaque => Some((1, 128)),
+            Self::ReflectAlpha => Some((1, 136)),
+            _ => None,
+        }
+    }
 }
 
 /// The program's part in this, by its name in the container.
@@ -81,6 +95,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"CS_TemporalResolve2_Opaque") {
+        Some(Role::ReflectOpaque)
+    } else if has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::ReflectAlpha)
     } else {
         None
     }
@@ -154,6 +172,37 @@ fn parse_specular(set: &str) -> Option<Specular> {
     let share = parts.next().flatten().filter(|v| *v > 0.0)?;
     let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
     Some(Specular { share, sky })
+}
+
+/// The most a resolved reflection may hold, as a multiple of the light
+/// around (`VICTORY_AMBIENT_REFLECT=<multiple>`; unset, `0` or `off`: the
+/// title's own). Acts only while `VICTORY_AMBIENT` is set and the builder
+/// does not run. Ported from TaynanGT/Vice-Tay#99 (fc9ef8a, fa90adf), itself
+/// from Serph91P's avatarmanz/VIctory-7900XTX#314 (6c7e3a87, GPL-3.0); the
+/// idea and the switch's name are beloooo's (VIctory-Belobug-AMD 44dcd437).
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_reflect(&std::env::var("VICTORY_AMBIENT_REFLECT").unwrap_or_default()))
+}
+
+fn parse_reflect(set: &str) -> f32 {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+pub(crate) fn clean_reflections() -> bool {
+    set() != Set::Off && reflect() > 0.0
+}
+
+/// Reflections' resolves held since the start.
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A resolve of the reflections was held after.
+fn note_held() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = HELD.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(5000) {
+        tracing::info!(n, "reflections held after their resolve, since the start (VICTORY_AMBIENT_REFLECT)");
+    }
 }
 
 fn specular() -> Option<Specular> {
@@ -388,7 +437,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -402,6 +451,45 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef HOLD
+// The resolved reflections: no brighter than `most` times the light around,
+// as the estimate has it at the four points about the texel (with a fifth of
+// the room's slow mean), or the constant; hue kept.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    uint encoded = light[at.xy];
+    if ((encoded & 0x07ffffffu) == 0) return;
+    float3 around = float3(1.0, 0.98, 0.94) * constant;
+    if (constant <= 0.0) {
+        float4 mean = cells[CELLS];
+        if (!(mean.a > 0.0)) return;
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        around = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            uint at0 = (q.y * PX + q.x) * 3;
+            around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+        around = lerp(around, mean.rgb, 0.2);
+    }
+    float top = most * dot(around, LUMA);
+    if (isnan(top) || isinf(top) || top < 0.0) return;
+    float3 c = unpack(encoded);
+    float has = dot(c, LUMA);
+    if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-9)));
+}
+#endif
+
+#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -435,6 +523,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
+        if (any(isnan(found)) || any(isinf(found))) return;
         light[p] = pack(found);
         return;
     }
@@ -460,6 +549,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) return;
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -507,6 +597,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    /// Made only while the hold of the reflections is on.
+    hold: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -539,6 +631,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    // Not made unless the hold is on, and on its own: without it the rest of
+    // the stand-in still runs.
+    let hold = if clean_reflections() {
+        pipeline("HOLD", s!("hold")).inspect_err(|e| tracing::warn!(%e, "no hold of the reflections")).ok()
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -549,6 +648,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        hold,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -703,6 +803,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    // The traced reflections are the title's own while its rays run.
+    let reflection = role.reflection_slot().is_some();
+    if reflection && (pass.hold.is_none() || crate::pipeline::builder_runs()) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -722,7 +827,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = if reflection { reflect() } else { 4.0f32 }.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
@@ -755,6 +860,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::ReflectOpaque | Role::ReflectAlpha => {
+                if let Some(hold) = &pass.hold {
+                    run(hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    note_held();
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -799,6 +910,10 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        let opaque = role(b"CS_TemporalResolve2_Opaque_a911b49c_Wrapped");
+        let alpha = role(b"CS_TemporalResolve1_Alpha_a911b49c_Wrapped");
+        assert_eq!(opaque.and_then(Role::reflection_slot), Some((1, 128)));
+        assert_eq!(alpha.and_then(Role::reflection_slot), Some((1, 136)));
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);

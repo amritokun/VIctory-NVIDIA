@@ -126,8 +126,8 @@ struct Journal {
     /// written whole, as far as anyone knows.
     parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
-    /// and the asking that did: `writes` answers for a range inside one
-    /// from the journal, without another kernel call.
+    /// and the asking that did. Sorted and merged so `writes` can use a
+    /// binary search to avoid another kernel call.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -360,6 +360,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    ahead_normalize(&mut asked);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -562,13 +563,17 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let sorted = ahead.len();
     let mut written = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        // This loop appends in the caller's order. Only the original
+        // ranges are sorted until the end.
+        if !ahead_holds(&ahead[..sorted], first, last)
+            && !ahead[sorted..].iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
@@ -576,6 +581,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    ahead_normalize(&mut ahead);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -660,10 +666,31 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_holds(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// Sorts and merges overlapping or adjacent ranges in place.
+fn ahead_normalize(ahead: &mut Vec<(usize, usize)>) {
+    ahead.sort_unstable();
+    let mut merged = 0;
+    for i in 0..ahead.len() {
+        let (start, end) = ahead[i];
+        if merged > 0 && start <= ahead[merged - 1].1 {
+            ahead[merged - 1].1 = ahead[merged - 1].1.max(end);
+        } else {
+            ahead[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    ahead.truncate(merged);
+}
+
+/// Whether `ahead` (in order, one range of those that touch) holds
+/// `[first, last)` whole.
+fn ahead_holds(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && ahead[i - 1].1 >= last
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -681,7 +708,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +792,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_holds(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3274,6 +3301,21 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahead_lookup_merges_overlaps_and_preserves_gaps() {
+        let mut ranges = vec![(14, 16), (5, 9), (2, 5), (3, 4), (7, 12), (14, 15)];
+        ahead_normalize(&mut ranges);
+        assert_eq!(ranges, [(2, 12), (14, 16)]);
+        assert!(ahead_holds(&ranges, 2, 12));
+        assert!(ahead_holds(&ranges, 8, 12));
+        assert!(ahead_holds(&ranges, 14, 16));
+        assert!(!ahead_holds(&ranges, 0, 2));
+        assert!(!ahead_holds(&ranges, 10, 14));
+        assert!(!ahead_holds(&ranges, 12, 13));
+        assert!(!ahead_holds(&ranges, 15, 17));
+        assert!(!ahead_holds(&[], 0, 1));
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
