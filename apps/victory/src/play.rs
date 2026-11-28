@@ -175,6 +175,9 @@ pub(crate) struct Play {
     /// (The default now; still taken.)
     #[arg(long)]
     no_framegen_ready: bool,
+    /// Do not prompt, download optional dependencies, or enable frame generation.
+    #[arg(long)]
+    pub(crate) non_interactive: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
     /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
     /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
@@ -305,12 +308,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         dlss = *mode;
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
-    let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
-        let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
-        framegen = n.is_some();
-        if let Some(n) = n.filter(|n| *n >= 2) {
-            times = n;
+    let (mut framegen, mut times) = if o.non_interactive {
+        (false, 2)
+    } else {
+        (o.framegen.is_some(), o.framegen.unwrap_or(2))
+    };
+    if !o.non_interactive {
+        if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
+            let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
+            framegen = n.is_some();
+            if let Some(n) = n.filter(|n| *n >= 2) {
+                times = n;
+            }
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
@@ -465,6 +474,17 @@ pub(crate) fn get_dlss() -> Result<()> {
 /// the next start: they are, without asking, also after an earlier "no"
 /// (players who said no and later picked DLSS in F1 saw it turn off again at
 /// every start, #514).
+fn accepts_download(read_result: std::io::Result<usize>, answer: &str) -> bool {
+    let Ok(count) = read_result else { return false };
+    if count == 0 {
+        return false;
+    }
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" | "y" | "yes" => true,
+        _ => false,
+    }
+}
+
 fn offer_dlss(picked: bool) {
     let Ok(to) = nvidia_home() else { return };
     if picked {
@@ -486,8 +506,8 @@ fn offer_dlss(picked: bool) {
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
-    if answer.trim().to_ascii_lowercase().starts_with('n') {
+    let read_result = std::io::stdin().read_line(&mut answer);
+    if !accepts_download(read_result, &answer) {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
         println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
@@ -542,8 +562,8 @@ fn offer_fsr(card: &str) {
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
-    if answer.trim().to_ascii_lowercase().starts_with('n') {
+    let read_result = std::io::stdin().read_line(&mut answer);
+    if !accepts_download(read_result, &answer) {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
         println!("Not downloaded. `victory get-fsr` does it later; the title runs without frame generation.");
@@ -727,7 +747,7 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// heaps indexed directly), and the title closed a second after its first
 /// frame (2026-11-27, Windows 10 21H2 LTSC with an RTX 4060, issue #290;
 /// #123 and discussion #186 found the same refusal).
-fn check_shader_model() -> Result<()> {
+fn check_shader_model(non_interactive: bool) -> Result<()> {
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
     let Some(found) = shader_model() else { return Ok(()) };
     let to = d3d12_dir()?;
@@ -736,7 +756,7 @@ fn check_shader_model() -> Result<()> {
     if found >= needed && !windows_10 {
         return Ok(());
     }
-    if !had {
+    if !had && !non_interactive {
         if found < needed {
             println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
             println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
@@ -752,10 +772,10 @@ fn check_shader_model() -> Result<()> {
             print!("Download it now? [Y/n] ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
-            !answer.trim().to_ascii_lowercase().starts_with('n')
+            let read_result = std::io::stdin().read_line(&mut answer);
+            accepts_download(read_result, &answer)
         } else {
-            true
+            false
         };
         if yes {
             match fetch_d3d12(&to) {
@@ -845,21 +865,21 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
 
-    check_shader_model()?;
+    check_shader_model(o.non_interactive)?;
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+    if !o.non_interactive && picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
-    if s.contains_key("VICTORY_FSR_FRAMEGEN") {
+    if !o.non_interactive && s.contains_key("VICTORY_FSR_FRAMEGEN") {
         if fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| t == "fsr");
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
@@ -874,7 +894,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
     // on such a card with DLSS on, where the choice was never made and no mod DLL is beside us.
     let mods = mod_dlls(&here);
-    if s.contains_key("VICTORY_DLSS")
+    if !o.non_interactive
+        && s.contains_key("VICTORY_DLSS")
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
@@ -968,8 +989,8 @@ fn restart_args(o: &Play, exe: &Path) -> String {
 
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
-pub(crate) fn hold_window() {
-    if std::io::stdin().is_terminal() {
+pub(crate) fn hold_window(non_interactive: bool) {
+    if !non_interactive && std::io::stdin().is_terminal() {
         print!("Press Enter to close this window.");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -989,6 +1010,7 @@ mod tests {
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
+            non_interactive: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
             more: Vec::new(),
@@ -1166,6 +1188,68 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    #[test]
+    fn download_confirmation_accepts_only_explicit_yes_or_default_enter() {
+        assert!(!accepts_download(Ok(0), ""));
+        assert!(!accepts_download(
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "synthetic read failure")),
+            "y",
+        ));
+        assert!(accepts_download(Ok(1), ""));
+        assert!(accepts_download(Ok(2), "y\r\n"));
+        assert!(accepts_download(Ok(4), "YES\r\n"));
+        assert!(!accepts_download(Ok(2), "n\r\n"));
+        assert!(!accepts_download(Ok(3), "no\r\n"));
+        assert!(!accepts_download(Ok(4), "maybe\r\n"));
+    }
+
+    #[test]
+    fn non_interactive_ignores_persisted_frame_generation_and_keeps_dlss() {
+        let mut o = options();
+        o.non_interactive = true;
+        o.framegen = Some(6);
+        o.fg_type = "fsr".to_owned();
+        let menu = parse_menu(
+            "VICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_FG_TYPE=fsr\r\nVICTORY_MENU_DLSS=performance\r\n",
+        );
+        let (s, _) = settings(&o, &menu, Some(Path::new(r"C:\nvidia")));
+        assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("performance"));
+        assert_eq!(s.get("VICTORY_MENU_FRAMEGEN").map(String::as_str), Some("0"));
+        assert_eq!(s.get("VICTORY_MENU_FG_TYPE").map(String::as_str), Some("fsr"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+    }
+
+    #[test]
+    fn non_interactive_preserves_resolution_fps_and_preload_options() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        let o = Line::try_parse_from([
+            "x",
+            "--res",
+            "1440",
+            "--dlss",
+            "performance",
+            "--fps",
+            "30",
+            "--preload",
+            "--non-interactive",
+        ])
+        .unwrap()
+        .play;
+        assert!(o.non_interactive && o.preload);
+        assert_eq!(o.res, "1440");
+        assert_eq!(o.dlss, "performance");
+        assert_eq!(o.fps, 30);
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).

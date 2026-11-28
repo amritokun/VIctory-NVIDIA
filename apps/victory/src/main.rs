@@ -435,7 +435,7 @@ fn main() -> Result<()> {
             && bare
         {
             eprintln!("Error: {e:#}");
-            play::hold_window();
+            play::hold_window(options.non_interactive);
         }
         return done;
     }
