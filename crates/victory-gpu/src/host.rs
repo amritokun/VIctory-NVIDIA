@@ -1481,9 +1481,17 @@ pub(crate) struct HostList {
     /// ([`crate::mesh_rest`]): a draw state that saw another number binds
     /// its pipeline and root signature again.
     rests: std::sync::atomic::AtomicU64,
-    /// Pooled 256 KiB 64 KiB-page dirty bitmap (`u250`) for shaders that
-    /// track buffer writes on the GPU, returned when the list is reset.
+    /// Sub-allocated 256 KiB 64 KiB-page dirty bitmap (`u250`) for shaders
+    /// that track buffer writes on the GPU; ownership moves out into the
+    /// submission (`HostList::take_dirty_slot`) so slots recycle as soon as
+    /// the submission or flight lands without waiting on `BURY` or `IDLE`.
     dirty: Mutex<Option<std::sync::Arc<crate::dirty::DirtySlot>>>,
+    /// `dirty::acquire()` hit the slab cap and bound `dirty::sink_gpu()`
+    /// instead: this recording's buffer writes fall back to `Shadow::before`.
+    dirty_overflowed: std::sync::atomic::AtomicBool,
+    /// Set once `take_dirty_slot` transferred this recording's slot to an
+    /// earlier submission without an intervening `reset()`.
+    dirty_submitted_once: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4688,7 +4696,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
-/// Ranges declared without `SLOT_DIRTY` tracking ( plus dynamically picked heap UAVs).
+/// Ranges declared without `SLOT_DIRTY` tracking (or on lists that overflowed
+/// into `dirty::sink_gpu` / were re-submitted without `reset`, plus picked heap UAVs).
 fn untracked_writes(
     runs: &[&HostList],
     picked: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
@@ -4697,8 +4706,11 @@ fn untracked_writes(
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
+        let list_untracked = list.dirty_untracked();
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len, false) = step {
+            if let Step::GpuWrite(shadow, address, len, tracked) = step
+                && (!*tracked || list_untracked)
+            {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if seen.insert((key, *address, *len)) {
                     let i = *places.entry(key).or_insert_with(|| {
@@ -4713,13 +4725,17 @@ fn untracked_writes(
     crate::picked::with(out, picked)
 }
 
-/// Unique `SLOT_DIRTY` bitmap buffers bound across `runs`.
+/// Transfers ownership of unique `SLOT_DIRTY` bitmap slots out of `runs` into
+/// the submission so `Flight` / `submit` recycles them immediately upon landing.
 fn dirty_slots_of(runs: &[&HostList]) -> Vec<std::sync::Arc<crate::dirty::DirtySlot>> {
     let mut slots: Vec<std::sync::Arc<crate::dirty::DirtySlot>> = Vec::new();
+    let mut seen = std::collections::HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        if let Some(slot) = list.dirty_slot()
-            && !slots.iter().any(|s| std::sync::Arc::ptr_eq(s, &slot))
-        {
+        if !seen.insert(std::ptr::from_ref(*list) as usize) {
+            continue;
+        }
+        if let Some(slot) = list.take_dirty_slot() {
+            list.dirty_submitted_once.store(true, Ordering::Relaxed);
             slots.push(slot);
         }
     }
@@ -5038,6 +5054,8 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 dirty: Mutex::default(),
+                dirty_overflowed: std::sync::atomic::AtomicBool::new(false),
+                dirty_submitted_once: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6187,7 +6205,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    pub(crate) fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
             return 0;
@@ -6910,6 +6928,9 @@ impl Host {
         let dirty_slots = dirty_slots_of(runs);
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back, &untracked, &dirty_slots);
+        for slot in dirty_slots {
+            crate::dirty::release(slot);
+        }
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -7474,6 +7495,8 @@ impl HostList {
             }
         }
         // Nor runs its prelude or writes its dirty bitmap: the next list takes them.
+        self.dirty_overflowed.store(false, Ordering::Relaxed);
+        self.dirty_submitted_once.store(false, Ordering::Relaxed);
         if let Some(slot) = self.dirty.lock().unwrap_or_else(|e| e.into_inner()).take() {
             crate::dirty::release(slot);
         }
@@ -8300,18 +8323,35 @@ impl HostList {
     }
 
     /// GPU virtual address of this list's 256 KiB `SLOT_DIRTY` bitmap buffer,
-    /// lazily acquired from [`crate::dirty`].
+    /// sub-allocated from a 16 MiB slab in [`crate::dirty`], or [`crate::dirty::sink_gpu`]
+    /// without stalling if all slabs are simultaneously active.
     pub(crate) fn dirty_gpu(&self) -> Option<u64> {
-        let mut slot = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = crate::dirty::acquire();
+        if self.dirty_overflowed.load(Ordering::Relaxed) {
+            return crate::dirty::sink_gpu();
         }
-        slot.as_deref().map(crate::dirty::DirtySlot::gpu)
+        let mut slot = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.as_deref() {
+            return Some(s.gpu());
+        }
+        if let Some(acquired) = crate::dirty::acquire() {
+            let gpu = acquired.gpu();
+            *slot = Some(acquired);
+            return Some(gpu);
+        }
+        drop(slot);
+        self.dirty_overflowed.store(true, Ordering::Relaxed);
+        crate::dirty::sink_gpu()
     }
 
-    /// The `SLOT_DIRTY` bitmap buffer bound on this list, if any.
-    pub(crate) fn dirty_slot(&self) -> Option<std::sync::Arc<crate::dirty::DirtySlot>> {
-        self.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Moves ownership of this list's `SLOT_DIRTY` slot into the submission.
+    pub(crate) fn take_dirty_slot(&self) -> Option<std::sync::Arc<crate::dirty::DirtySlot>> {
+        self.dirty.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Whether this list's buffer writes must fall back to `Shadow::before`.
+    pub(crate) fn dirty_untracked(&self) -> bool {
+        self.dirty_overflowed.load(Ordering::Relaxed)
+            || self.dirty_submitted_once.load(Ordering::Relaxed)
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -8897,7 +8937,8 @@ impl HostList {
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
-                    shadow.writing_with(*address, *len, *tracked);
+                    let tracked = *tracked && !self.dirty_untracked();
+                    shadow.writing_with(*address, *len, tracked);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);

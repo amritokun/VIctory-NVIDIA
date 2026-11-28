@@ -1120,6 +1120,7 @@ fn run_wave32_lds_on_hardware(
         root_srvs: low.root_srvs,
         root_uavs: low.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        dirty_tracked: low.dirty_tracked,
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = match Host::new(false) {
@@ -2017,6 +2018,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
+            dirty_tracked: lowered.dirty_tracked,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
