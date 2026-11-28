@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -24,8 +24,134 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// What of a copy is known to be as title memory was as of an asking
+/// (`crate::watch`), for the refreshes' quick look ([`Shadow::clean`]): a
+/// range `[from, to)` and the asking. Read with no lock (a sequence count
+/// says whether it was read whole), written by one thread at a time (an odd
+/// count holds out the others). One cache line, or half of one.
+///
+/// Written at the end of a refresh that copied what was written
+/// ([`Shadow::copy_stale`]) and where a refresh is told it copies nothing
+/// ([`Shadow::nothing_new`]); forgotten where shaders are given the copy
+/// or what they wrote lands, and where the memory turns out not to be
+/// watched. It is only ever the answer the journal would give: the quick
+/// look takes it only for a range inside it, covered by the standing
+/// asking or known by its bits, of which no page was found written by an
+/// asking after it (`crate::watch::written_after`), with no shader writes
+/// declared since.
+#[repr(align(32))]
+struct Clean {
+    /// Even when `from`, `to` and `at` may be read.
+    seq: AtomicU32,
+    /// Whether shader writes are declared and not landed (`pending` is
+    /// not empty): nothing is noted while they are.
+    writing: AtomicU32,
+    from: AtomicUsize,
+    to: AtomicUsize,
+    /// The asking (0: nothing is known; `u64::MAX`: in place, always as
+    /// title memory is).
+    at: AtomicU64,
+}
+
+impl Clean {
+    fn new() -> Clean {
+        Clean { seq: AtomicU32::new(0), writing: AtomicU32::new(0), from: AtomicUsize::new(0), to: AtomicUsize::new(0), at: AtomicU64::new(0) }
+    }
+
+    /// Changes it with `f` (`writing`, and what is noted), the others held
+    /// out.
+    fn write(&self, f: impl FnOnce(&Clean)) {
+        let mut seq = self.seq.load(Ordering::Relaxed);
+        loop {
+            if seq & 1 != 0 {
+                std::hint::spin_loop();
+                seq = self.seq.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => seq = now,
+            }
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        f(self);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// `[from, to)` is as title memory was as of asking `at`, unless shader
+    /// writes are declared.
+    fn note(&self, from: usize, to: usize, at: u64) {
+        self.write(|c| {
+            if c.at.load(Ordering::Relaxed) == u64::MAX {
+                return;
+            }
+            let at = if c.writing.load(Ordering::Relaxed) != 0 { 0 } else { at };
+            c.from.store(from, Ordering::Relaxed);
+            c.to.store(to, Ordering::Relaxed);
+            c.at.store(at, Ordering::Relaxed);
+        });
+    }
+
+    /// Nothing is known any more.
+    fn forget(&self) {
+        self.write(|c| {
+            if c.at.load(Ordering::Relaxed) != u64::MAX {
+                c.at.store(0, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Nothing is known any more, and shader writes are declared now or
+    /// not (`writing`). Told with `pending`'s lock held.
+    fn writing(&self, writing: bool) {
+        self.write(|c| {
+            c.writing.store(u32::from(writing), Ordering::Relaxed);
+            if c.at.load(Ordering::Relaxed) != u64::MAX {
+                c.at.store(0, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// `(from, to, at)`, if read whole and no shader writes are declared.
+    fn read(&self) -> Option<(usize, usize, u64)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & 1 != 0 {
+            return None;
+        }
+        let got = (
+            self.writing.load(Ordering::Relaxed),
+            self.from.load(Ordering::Relaxed),
+            self.to.load(Ordering::Relaxed),
+            self.at.load(Ordering::Relaxed),
+        );
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == seq && got.0 == 0).then_some((got.1, got.2, got.3))
+    }
+}
+
+/// Whether refreshes take the quick look first ([`Shadow::clean`]): a
+/// copy's range known to be as it was, with no lock and a cache line or two
+/// read, is told so before anything else is looked at
+/// (`VICTORY_CLEAN_CHECK=0`: as before, every one asks
+/// [`Shadow::nothing_new`]).
+///
+/// 9,319 of a frame's 10,367 refreshes are told they copy nothing, each
+/// after three of the copy's locks, the journal's lock, a search of the
+/// asking's ranges, a walk of the copy's pages and of the journal's tree:
+/// most of 15.2 ms a frame of the submitting thread (the play log of
+/// 2026-11-28 at 1120dd7).
+pub(crate) fn clean_check() -> bool {
+    #[cfg(test)]
+    if let Some(on) = crate::switch::set_in_test("VICTORY_CLEAN_CHECK") {
+        return on && crate::watch::light();
+    }
+    crate::toggled!("VICTORY_CLEAN_CHECK") && crate::watch::light()
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    /// What is known to be as title memory was ([`Clean`]).
+    clean: Clean,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -3573,6 +3699,9 @@ impl Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
+        // As title memory is, whatever is asked.
+        *shadow.clean.to.get_mut() = usize::MAX;
+        *shadow.clean.at.get_mut() = u64::MAX;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
@@ -3596,6 +3725,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            clean: Clean::new(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -3716,6 +3846,9 @@ impl Shadow {
         if pending.contains(&range) {
             return;
         }
+        // (Under `pending`'s lock, as where it lands: who says it is empty
+        // again says so after this.)
+        self.clean.writing(true);
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
@@ -4037,6 +4170,9 @@ impl Shadow {
             pending.retain(|r| !ranges.contains(r));
         }
         self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        // What the shaders wrote is in title memory now, and the next
+        // asking finds it written; until then nothing is taken as known.
+        self.clean.writing(!pending.is_empty());
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -4329,6 +4465,7 @@ impl Shadow {
                         *at = now;
                     }
                 }
+                self.clean.forget();
             }
             if pages_read > 0 {
                 MERGED[0].fetch_add(pages_read, Ordering::Relaxed);
@@ -4465,6 +4602,36 @@ impl Shadow {
         }
     }
 
+    /// The quick look ([`clean_check`]): whether `[address, address + len)`
+    /// is known to be as title memory is, with no lock. Only ever where
+    /// [`Shadow::nothing_new`] would say so too; `false` is "not known
+    /// here", and the refresh asks that.
+    ///
+    /// Inside the range noted ([`Clean`]), as of an asking, with no shader
+    /// writes declared since; covered by the standing asking (`ahead`, a
+    /// copy of its ranges) or known by its bits, as `nothing_new` asks, so
+    /// that the journal has every write the asking found; and no page of it
+    /// found written after that asking.
+    pub(crate) fn clean(&self, address: usize, len: usize, ahead: &crate::watch::Ahead) -> bool {
+        let Some((from, to, at)) = self.clean.read() else {
+            return false;
+        };
+        if at == u64::MAX {
+            return true;
+        }
+        let end = address.saturating_add(len);
+        if at == 0 || address < from || end > to || address >= end {
+            return false;
+        }
+        if !(ahead.covers(address, end) || crate::watch::known_by_bits(address, end)) {
+            return false;
+        }
+        // The notes are read after the bits or the ranges that say the
+        // journal holds every write found: a note comes before either.
+        std::sync::atomic::fence(Ordering::Acquire);
+        !crate::watch::written_after(address, end, at)
+    }
+
     /// [`Shadow::nothing_new`], with why not.
     pub(crate) fn why_not_new(&self, address: usize, len: usize) -> Result<(), crate::watch::NotNew> {
         use crate::watch::NotNew;
@@ -4486,7 +4653,9 @@ impl Shadow {
             return Err(NotNew::Writing);
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to))?;
+        let at = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to))?;
+        self.clean.note(from, to, at);
+        drop(copied);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -4522,6 +4691,7 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.clean.forget();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -4653,6 +4823,9 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            // (With `copied`'s lock held: what notes it is the copy's
+            // refresh or the look that told it copies nothing.)
+            self.clean.note(from, to, now);
         }
         bytes
     }
@@ -5337,6 +5510,9 @@ impl Shadow {
         if held {
             *at = (*at).max(now);
         }
+        // What shaders wrote landed: nothing is taken as known until a
+        // refresh looks again.
+        self.clean.forget();
         held
     }
 }
