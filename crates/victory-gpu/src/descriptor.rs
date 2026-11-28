@@ -878,6 +878,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn constant_slot(
     heap: usize,
     index: u32,
@@ -892,6 +893,45 @@ pub(crate) fn constant_slot(
     {
         host.constant_at(index, buffer, gpu, size);
     }
+}
+
+/// Batched version of [`constant_slot`] for a slice of `(heap, index, offset, size)`
+/// all targeting the same `buffer` (whose GPU virtual address is `base_gpu`):
+/// acquires `SHADER_HEAPS` once, avoids per-slot `GetGPUVirtualAddress`, and
+/// retires replaced resources in one deduplicated batch.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    slots: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    base_gpu: u64,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let mut retired = Vec::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+        for &(heap, index, offset, size) in slots {
+            let host_heap = match last {
+                Some((h, found)) if h == heap => found,
+                _ => {
+                    let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+                        unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                    } else {
+                        None
+                    };
+                    last = Some((heap, found));
+                    found
+                }
+            };
+            if let Some(host_heap) = host_heap {
+                host_heap.constant_at_batched(index, buffer, base_gpu, offset, size, &mut retired);
+            }
+        }
+    }
+    crate::host::retire_resources(retired);
 }
 
 #[cfg(windows)]
