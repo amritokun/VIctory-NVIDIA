@@ -1394,22 +1394,79 @@ fn upload_guard() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_GUARD").is_none_or(|v| v != "0"))
 }
 
-/// The guard's predicates: an upload buffer of 64-bit values, used in turn.
+/// The guard's predicates: an upload buffer of 64-bit values leased to
+/// recorded lists until they reset after execution or are dropped.
 struct Predicates {
     buffer: ID3D12Resource,
     at: usize,
+    slots: Mutex<PredicateSlots>,
 }
 // SAFETY: the buffer is a COM object safe across threads; `at` is its
 // persistent mapping, written one 64-bit value per slot.
 unsafe impl Send for Predicates {}
 unsafe impl Sync for Predicates {}
-const PREDICATE_SLOTS: u64 = 1 << 18;
+const PREDICATE_SLOTS: u32 = 1 << 18;
+
+#[derive(Default)]
+struct PredicateSlots {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl PredicateSlots {
+    fn take(&mut self, capacity: u32) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next == capacity {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        Some(slot)
+    }
+}
+
+#[test]
+fn predicate_slots_do_not_wrap_over_live_recordings() {
+    let mut slots = PredicateSlots::default();
+    assert_eq!(slots.take(2), Some(0));
+    assert_eq!(slots.take(2), Some(1));
+    assert_eq!(slots.take(2), None);
+    slots.free.push(1);
+    assert_eq!(slots.take(2), Some(1));
+    assert_eq!(slots.take(2), None);
+}
+
+struct PredicateLease {
+    pool: &'static Predicates,
+    slot: u32,
+}
+
+impl Drop for PredicateLease {
+    fn drop(&mut self) {
+        self.pool.slots.lock().unwrap_or_else(|e| e.into_inner()).free.push(self.slot);
+    }
+}
+
+struct UploadPredicate {
+    data: usize,
+    _lease: Option<PredicateLease>,
+}
+
+impl UploadPredicate {
+    fn write(&self, skip: bool) {
+        // SAFETY: the recorded list exclusively owns this aligned slot
+        // until reset. Writes happen before the list is handed to the GPU.
+        unsafe { (self.data as *mut u64).write_volatile(u64::from(skip)) };
+    }
+}
 
 fn predicates() -> Option<&'static Predicates> {
     static P: std::sync::OnceLock<Option<Predicates>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
-        let (buffer, at) = host()?.upload_buffer(PREDICATE_SLOTS * 8)?;
-        Some(Predicates { buffer, at: at as usize })
+        let (buffer, at) = host()?.upload_buffer(u64::from(PREDICATE_SLOTS) * 8)?;
+        Some(Predicates { buffer, at: at as usize, slots: Mutex::new(PredicateSlots::default()) })
     })
     .as_ref()
 }
@@ -1419,26 +1476,34 @@ fn predicates() -> Option<&'static Predicates> {
 /// write of the texture was submitted before. Whether the list is
 /// predicated now.
 fn guard_upload(list: &HostList, resource: This) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !upload_guard() {
         return false;
     }
-    let Some(p) = predicates() else { return false };
+    let pooled = predicates().and_then(|pool| {
+        let slot = pool.slots.lock().unwrap_or_else(|e| e.into_inner()).take(PREDICATE_SLOTS)?;
+        Some(PredicateLease { pool, slot })
+    });
+    let scratch;
+    let (buffer, offset, data) = if let Some(lease) = &pooled {
+        let offset = u64::from(lease.slot) * 8;
+        (&lease.pool.buffer, offset, lease.pool.at + offset as usize)
+    } else {
+        // A full pool cannot lend out an offset still named by another
+        // list. Fall back to that list's own (fence-retired) scratch.
+        let Some((buffer, offset, data)) = list.scratch_at(8) else { return false };
+        scratch = buffer;
+        (&scratch, offset, data as usize)
+    };
+    // SAFETY: an open list and a live upload buffer (GENERIC_READ holds
+    // PREDICATION). The lease or the list's scratch keeps the offset live.
+    unsafe { list.list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    let predicate = UploadPredicate { data, _lease: pooled };
+    predicate.write(false);
     let r = resource as usize;
     let written = crate::resource::upload_write_state(resource);
-    let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
-    let value = p.at + slot as usize * 8;
-    // SAFETY: a slot of the mapped buffer; the GPU reads it only when the
-    // list runs, after its submission.
-    unsafe { (value as *mut u64).write_volatile(0) };
-    // SAFETY: an open list and a live upload buffer (GENERIC_READ holds
-    // PREDICATION).
-    unsafe { list.list.SetPredication(&p.buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
     list.defer_host(move || {
         if written.load(Ordering::Acquire) {
-            // SAFETY: as above; the list is being submitted, not run yet.
-            unsafe { (value as *mut u64).write_volatile(1) };
+            predicate.write(true);
             over_write(r, true);
         }
     });
