@@ -83,14 +83,28 @@ fn cpus() -> Vec<Cpu> {
     all
 }
 
+/// The processors the title keeps its threads on: the console's sixteen,
+/// the first sixteen here.
+const TITLE_PROCESSORS: usize = 16;
+
 /// The processors `asked` names among `all`: `<first>-<last>` by their
 /// numbers; `auto`, those of every last-level cache but the one processor 0
-/// has, if there is more than one (a processor of two dies). `None`: not
+/// has, if there is more than one (a processor of two dies) and processor
+/// 0's holds the title's sixteen ([`TITLE_PROCESSORS`]). `None`: not
 /// understood, or none.
 fn own_of(asked: &str, all: &[Cpu]) -> Option<Vec<u32>> {
     let asked = asked.trim();
     let chosen: Vec<u32> = if asked.eq_ignore_ascii_case("auto") {
         let first = all.iter().find(|c| c.logical == 0)?.cache;
+        // The title keeps its threads on the first sixteen processors: only
+        // where those are one die is the other die free for ours. On a die of
+        // twelve (a Ryzen 9 9900X) four of the title's sixteen lie on the
+        // other die, and ours crowded there beside them: the frame of 3,500 to
+        // 5,000 draws 63.9 ms where it was 44.7 with ours on every processor
+        // (RTX 3070 Ti, 2026-11-28).
+        if all.iter().filter(|c| c.cache == first).count() < TITLE_PROCESSORS {
+            return None;
+        }
         all.iter().filter(|c| c.cache != first).map(|c| c.id).collect()
     } else {
         let (from, to) = asked.split_once('-')?;
@@ -427,6 +441,17 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn auto_takes_the_other_die_only_where_the_first_holds_the_titles_sixteen() {
+        let dies = |per: u8| -> Vec<Cpu> { (0..per * 2).map(|i| Cpu { id: 256 + u32::from(i), logical: i, cache: i / per }).collect() };
+        // 9950X: two dies of sixteen: the second.
+        assert_eq!(own_of("auto", &dies(16)), Some((272..288).collect()));
+        // 9900X: two dies of twelve: the title's sixteen spill over, none.
+        assert_eq!(own_of("auto", &dies(12)), None);
+        // A range is taken as asked, whatever the dies.
+        assert_eq!(own_of("12-23", &dies(12)), Some((268..280).collect()));
     }
 
     #[test]

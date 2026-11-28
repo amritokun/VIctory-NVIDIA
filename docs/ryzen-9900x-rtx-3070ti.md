@@ -1,67 +1,101 @@
 # Ryzen 9 9900X, RTX 3070 Ti 8 GB, 32 GB DDR5
 
-What the layer does for this kind of PC on its own, and the settings to
-start from. Not measured on this exact PC yet: compare with a log of each run
-(F3 shows frame rate, VRAM and RAM) and report what you find.
+What was measured on one such PC on 2026-11-28 (Windows 11, the layer started
+by VILauncher with `victory run`), the settings it ended with, and what did not
+work. Frame rates are the layer's own count; scenes are told apart by their
+draws a frame.
 
-## What the code does by itself
+## Where it ended
 
-- **The layer's frame threads stay on one die of the 9900X.** Its twelve
-  cores sit on two dies (CCDs) of six, each with its own 32 MB L3. The
-  threads a frame waits for hand their work to each other; across the two
-  dies every hand-over goes over the link between them, at several times the
-  latency. They are now kept on the die of the system's preferred cores
-  (`crates/victory-gpu/src/cores.rs`, `one_cache_of`). The title's own
-  threads and the list translators keep both dies. `VICTORY_ONE_CCD=0`
-  turns it off, to compare. Single-die Ryzens (9700X, 9800X3D) and Intel's
-  hybrid cores are not affected.
-- **8 GB cards keep less room for render targets.** The texture queue held
-  back a flat 3,072 MB for render targets not made yet, measured on 12 GB
-  cards. On an 8 GB card that is 40-60 % of the budget, and the picture
-  stayed black while textures waited for room (docs/windows-memory.md). It
-  is now at most three tenths of the budget (about 2.1 GB of a 7.2 GB
-  budget); 12 GB cards and up are unchanged.
-  `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` still sets it by hand.
-- **32 GB of RAM counts as limited**, so 8 pipeline workers at most and
-  smaller idle caches (already so before).
+| Scene (draws a frame) | At the start | At the end |
+| --- | --- | --- |
+| Light cutscenes (1,000-2,000) | 6-14, VRAM past its budget | 29-30 (the title's own cap) |
+| Heavy cutscenes, the boat (3,500-5,000) | about 17 | about 22-23 |
+| The beach (5,000-8,000) | 6-9, textures in patches | about 18-19, textures whole |
+| Seconds without a frame over 50 ms | about 25 % | about 47 % |
+| First cutscene of a session | black for a minute, every session | right from the second session on |
 
-## Settings to start from
+## Settings (VILauncher: Arguments and Switches)
 
-| | |
-|---|---|
-| Console profile | **Series S** (F1, CONSOLE). Series X at 1440p needs more than 8 GB of VRAM for its targets and textures together |
-| DLSS | **Quality** (720p inside, 1080p out); Performance (540p) if the GPU is the limit |
-| Frame generation | **FSR 3, 2x** (DLSS frame generation needs an RTX 40). It takes 1.5-2 GB of VRAM: off if textures come late or the F3 panel shows VRAM over the budget |
-| Frame rate cap | 60, or your monitor's rate with frame generation |
-| Build | `-Build native` (below) |
+Arguments: `--console series-s`
 
-```powershell
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -SeriesS -Dlss quality -Build native
+Switches, on top of VILauncher's `play-foxhound` preset:
+
+```
+VICTORY_DLSS=1
+VICTORY_DLSS_MODE=quality
+VICTORY_STREAMLINE_DIR=C:\NVIDIA\Streamline\bin\x64
+VICTORY_SHADER_CACHE_DIR=C:\VictoryCache
+VICTORY_CARD_AWAKE=0
+VICTORY_FAULT_UNLOCKED=1
+VICTORY_STORE_BESIDE=1
+VICTORY_POOL_CLASSES=1
+VICTORY_HELPER_PRIORITY=1
+VICTORY_TEXSPK_PASS_MS=8
+VICTORY_PASSES_HOT=1
+VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=5000
+VICTORY_AMBIENT_REFLECT=1
+VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha
+VICTORY_AMBIENT_ALPHA=4
+VICTORY_LOG_FILE=C:\Users\<you>\Desktop\victory-log.txt
 ```
 
-`victory.exe` alone: `victory.exe play --series-s --dlss quality --fps 60`.
+NVIDIA's files: `scripts\get-nvidia-sdks.ps1 -To C:\NVIDIA`. Optional:
+`VICTORY_WATER_LIGHT=0` takes away the dark blocks in the water behind boats
+(the water is then bluer and darker; no frame rate either way).
 
-## A build for this CPU
+Not set, on purpose: `VICTORY_OWN_CPUS` (below), `VICTORY_THIN_THREADS`,
+`VICTORY_FRAME_INTERVAL_US` (a cap under the title's rate made cutscenes
+stutter and cut their sound), frame generation (below).
 
-`-Build native` builds `target\native\victory.exe` with the CPU's own
-instructions (`-C target-cpu=native`: AVX-512 on Zen 5) and one optimisation
-over the whole program (`[profile.native]` in `Cargo.toml`: fat LTO, one code
-generation unit). It takes several minutes more to build and runs only on a
-CPU with the same instructions. It helps the CPU side (shader translation,
-hashing, copies), not the GPU. By hand:
+## The PC itself
 
-```powershell
-$env:RUSTFLAGS = '-C target-cpu=native'; cargo build --locked --profile native -p victory
-```
+- **The graphics card in PCIe x16.** It ran at 4.0 x8: on the Gigabyte X870E
+  AORUS PRO an M.2 drive in `M2B_CPU` or `M2C_CPU` halves the graphics slot.
+  The drive moved to another slot: x16, 25 to 28 frames a second where the
+  card waited for memory read over the bus. Check with
+  `nvidia-smi --query-gpu=pcie.link.width.current --format=csv`.
+- **A page file of 16 to 32 GB.** With 32 GB of RAM the system's commit
+  limit, not the RAM, ran out (3.8 GB left with 7.1 GB of RAM free), and the
+  layer held back texture prefetch for the whole session.
+- **Other programs closed.** With a browser and the rest open, 3 GB of RAM
+  was left and the same holding back came on.
+- The NVIDIA driver's shader cache at its largest.
 
-## Windows
+## What the code does for it
 
-- **A page file**, managed by Windows. With 32 GB of RAM and none, the first
-  scene load ran out of commit (docs/windows-memory.md).
-- **AMD chipset driver** installed: it tells Windows which cores are
-  preferred, and so which die the layer's threads keep.
-- **Resizable BAR** on in the BIOS (an RTX 30 supports it) and
-  **hardware-accelerated GPU scheduling** on (needed for frame generation).
-- **EXPO** on for the DDR5, so it runs at its rated speed.
-- Close programs that hold VRAM (browsers with video, overlays): every MB of
-  the 8 GB counts.
+- A render target reserve sized to an 8 GB card, given up once the targets
+  hold 1 GiB (the Series S profile's never reached half of the flat 3,072 MB,
+  which stayed kept for whole runs while textures waited).
+- `VICTORY_SHADER_CACHE_DIR`: VILauncher emptied its cache folder after a
+  change of its options or an update (7 of 11 sessions began with no
+  translation and no pipeline library).
+- `VICTORY_POOL_CLASSES`: small and large textures in blocks of their own.
+- VIctory-Neo's merge (KyleS98): no keep-awake loop on the card, write faults
+  without the write watch's lock, the reflections' hold indoors.
+- `VICTORY_OWN_CPUS=auto` does nothing on a die of twelve: the title's sixteen
+  processors spill onto the other die, and the layer's threads crowded there
+  beside them (heavy scenes 16.5 frames a second with it, 22.6 without).
+- VIctory-Neo's proof of waterfalls by their shape is off
+  (`VICTORY_WATERFALL_SHAPE=1` turns it on): it drew a face's skin as coloured
+  stripes. It was worth 3 to 5 frames a second on the boat.
+
+## What did not work
+
+| Tried | What came of it |
+| --- | --- |
+| `VICTORY_VRAM_BUDGET_MB=5000` | 3 fps: what left the card went to the PC's memory, read over the bus |
+| `VICTORY_SELECTIVE_BARRIERS` (no wait for barrier groups that order no write) | 4 % of the groups qualified, and the title stopped submitting: 3.5 fps |
+| `VICTORY_INDIRECT_ONE_WAIT` | No indirect command is clamped one at a time in this build |
+| Leaving out the title's heaviest passes | Nothing measured (0.3-1 ms each) for what they may draw |
+| `VICTORY_WATER_LIGHT=0` for speed | The same frame rate |
+| `VICTORY_THIN_THREADS=12` with more pool threads | Textures and light came later |
+| `VICTORY_THIN_THREADS=6` with `VICTORY_OWN_CPUS=auto` | Slower everywhere: more threads on the same twelve processors |
+| FSR 3 frame generation 2x | 40-59 shown, but on 8 GB the textures waited and cutscenes went black while pipelines were made |
+
+## What the frame waits for now
+
+The card at 70-93 % busy in light scenes; in heavy ones the title's own
+threads and the layer's thread that prepares submissions (35-45 ms a frame
+at 4,000 draws and more). Thousands of small commands, each between waits the
+title asks for, keep the card at about half its power.
