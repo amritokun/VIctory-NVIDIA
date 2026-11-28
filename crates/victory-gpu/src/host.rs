@@ -2656,6 +2656,13 @@ fn rehash_gap() -> u32 {
     })
 }
 
+/// Since the last frame-rate line, where the stage "copies in the card's
+/// memory" spent its time, in nanoseconds: gathering what changed
+/// ([`crate::shadow::card_dirty`]), the declared writes and the views picked,
+/// the sends and hashes recorded before the submission's lists, and the
+/// compare recorded after them.
+static CARD_STAGE_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
@@ -4866,8 +4873,10 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let gather_began = std::time::Instant::now();
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        CARD_STAGE_US[0].fetch_add(gather_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -4899,6 +4908,7 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
+            let record_began = std::time::Instant::now();
             let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
@@ -4975,12 +4985,13 @@ impl Host {
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            // (Any order: `joined_piece_runs` sorts them.)
+                            // (In order: the ranges come from `gathered`.)
                             ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
                         // The same pieces in fewer passes (`rehash_runs`,
-                        // `rehash_join`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs, gap) } else { runs };
+                        // `rehash_join`), already in order (`VICTORY_CARD_HASH_ORDER`).
+                        let ordered = crate::toggled!("VICTORY_CARD_HASH_ORDER");
+                        let runs = if joins { crate::shadow::joined_piece_runs(runs, gap, ordered) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -4992,6 +5003,7 @@ impl Host {
                     Ok(())
                 })()
             };
+            CARD_STAGE_US[2].fetch_add(record_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
@@ -5009,6 +5021,7 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
+        let compare_began = std::time::Instant::now();
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
@@ -5103,6 +5116,7 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
+        CARD_STAGE_US[3].fetch_add(compare_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         work.out += 1;
         Some(plan)
     }
@@ -6296,11 +6310,15 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        // (Where the stage's time goes, for the frame-rate line: this part,
+        // the gathering, the sends and the compare — `CARD_STAGE_US`.)
+        let declared_began = std::time::Instant::now();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        CARD_STAGE_US[1].fetch_add(declared_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -9908,6 +9926,17 @@ impl Meter {
                      {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+        }
+        {
+            let [gather, declared, sends, compare] =
+                [0, 1, 2, 3].map(|i| CARD_STAGE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if gather + declared + sends + compare > 0.0 {
+                tracing::info!(
+                    "copies in the card's memory, its parts per frame: {gather:.2} ms gathering what changed, {declared:.2} ms \
+                     the declared writes and the views picked, {sends:.2} ms sending and hashing before the lists, {compare:.2} \
+                     ms the compare after them"
                 );
             }
         }

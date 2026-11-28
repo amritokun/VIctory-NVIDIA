@@ -961,8 +961,16 @@ fn gathered(
 /// A piece hashed that need not be, or one not hashed that should be, costs
 /// a fetch that finds nothing and loses no shader write (`rehash_runs` in
 /// `host`), so the pieces between runs are only bytes.
-pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>, gap: u32) -> Vec<CardSpan> {
-    runs.sort_unstable_by_key(|r| r.first);
+///
+/// `ordered`: the runs are already in order by their first piece, as the
+/// gathering of the ranges (`gathered`) leaves them, so the sort is skipped
+/// (`VICTORY_CARD_HASH_ORDER`; `=0` sorts, as before). The card's stage is
+/// given 64,000 to 85,000 ranges a frame in the heavy runs, and a sort of
+/// them is a pass over all of them.
+pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>, gap: u32, ordered: bool) -> Vec<CardSpan> {
+    if !ordered {
+        runs.sort_unstable_by_key(|r| r.first);
+    }
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
         match out.last_mut() {
@@ -1037,13 +1045,30 @@ mod card_tests {
         let mut wanted: Vec<u32> = runs.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        let joined = joined_piece_runs(runs, 0);
+        let joined = joined_piece_runs(runs, 0, false);
         let got: Vec<u32> = joined.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
         assert_eq!(got, wanted);
         assert_eq!(joined.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 5), (9, 1), (40, 3), (100, 1)]);
         assert!(joined.iter().all(|r| r.skew == 7));
-        assert!(joined_piece_runs(Vec::new(), 0).is_empty());
-        assert!(joined_piece_runs(Vec::new(), 16).is_empty());
+        assert!(joined_piece_runs(Vec::new(), 0, false).is_empty());
+        assert!(joined_piece_runs(Vec::new(), 16, false).is_empty());
+    }
+
+    /// A copy's runs come in order (`gathered` sorts its ranges, and a piece
+    /// run's first piece only grows): joined without the sort they are joined
+    /// as the sort would have joined them (`VICTORY_CARD_HASH_ORDER`).
+    #[test]
+    fn runs_already_in_order_join_the_same() {
+        let run = |first: u32, pieces: u32| CardSpan {
+            from: first * 65536,
+            to: (first + pieces) * 65536,
+            first,
+            pieces,
+            skew: 3,
+        };
+        let runs = vec![run(3, 1), run(3, 2), run(5, 1), run(9, 1), run(40, 1), run(41, 2), run(100, 1)];
+        assert_eq!(joined_piece_runs(runs.clone(), 4, true), joined_piece_runs(runs, 4, false));
+        assert!(joined_piece_runs(Vec::new(), 16, true).is_empty());
     }
 
     /// A gap joins the runs whose pieces lie at most that many apart, and the
@@ -1059,13 +1084,13 @@ mod card_tests {
             skew: 0,
         };
         // Pieces 3 and 6: two apart, so `gap` 2 joins them (3..=6), 1 does not.
-        let mut two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 2);
+        let mut two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 2, false);
         assert_eq!(two.len(), 1);
         assert_eq!((two[0].first, two[0].pieces), (3, 4));
-        two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 1);
+        two = joined_piece_runs(vec![run(3, 1), run(6, 1)], 1, false);
         assert_eq!(two.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 1), (6, 1)]);
         // A wide gap joins the whole copy in one pass, and holds its pieces once.
-        let all = joined_piece_runs(vec![run(0, 2), run(70, 3), run(200, 1)], 1024);
+        let all = joined_piece_runs(vec![run(0, 2), run(70, 3), run(200, 1)], 1024, false);
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].first, all[0].pieces), (0, 201));
         assert_eq!(all[0].to, 201 * 65536);
