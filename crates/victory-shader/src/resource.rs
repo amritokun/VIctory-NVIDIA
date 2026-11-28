@@ -2694,16 +2694,16 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 
 /// Whether a waterfall loop the per-lane form cannot follow is still proven
 /// by its exact shape ([`Tracer::waterfall_shape`], VIctory-Neo 37b0ace;
-/// `VICTORY_WATERFALL_SHAPE=0`: not, as before). Part of the shader cache's
-/// key (`victory_gpu::shader_cache`).
+/// `VICTORY_WATERFALL_SHAPE=1`; off by default in this fork). Its effect is
+/// part of the shader cache's key (`victory_gpu::shader_cache`).
 ///
 /// On an RTX 3070 Ti the skin of a face in a cutscene came out as coloured
-/// stripes, and in a run before that as nothing, where the build before
-/// the merge drew it right (2026-11-28): this switch tells whether it is
-/// this proof.
-fn waterfall_shape_on() -> bool {
+/// stripes with it, and in a run before that as nothing; with
+/// `VICTORY_WATERFALL_SHAPE=0` the same shot drew the face right
+/// (2026-11-28). It saved some 3 ms of the card a frame on an RTX 3090 Ti.
+pub fn waterfall_shape_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

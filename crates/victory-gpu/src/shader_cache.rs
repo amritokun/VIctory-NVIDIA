@@ -60,6 +60,10 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // And whether waterfalls are proven by their shape: by its effect, not
+        // its switch's text, since the default changed (on in VIctory-Neo, off
+        // here) and a translation cached with it on must not be served without.
+        bytes.extend_from_slice(if victory_shader::resource::waterfall_shape_on() { b"shape1" } else { b"shape0" });
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
