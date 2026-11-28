@@ -1881,7 +1881,8 @@ pub(crate) struct Presenting {
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present, and the present is not a movie plane).
+/// since the last present). A Bink decoder can keep working beside a 3D
+/// scene, so its movie lease alone does not rule out fresh scene inputs.
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
@@ -1996,9 +1997,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        // A movie plane was recorded for this present: the tags are kept in
-        // step, but generation must not interpolate the black bars.
-        if video { false } else { code == 0 }
+        // Fresh depth and motion vectors belong to this scene's submission.
+        // Bink calls can continue throughout gameplay: on d459907 the lease
+        // held all 1,884 gameplay presents off while DLSS upscaled normally.
+        // As in the FSR path, generate with fresh inputs; a movie without
+        // them still takes the no-inputs branch below. The old letterbox
+        // gate remains opt-in for a matched check.
+        code == 0 && (!video || !dlssg_movie_gate())
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -2092,6 +2097,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
     Some(Presenting { token, frame })
+}
+
+/// Whether the movie heuristic may veto otherwise fresh scene inputs.
+/// `VICTORY_DLSSG_MOVIE_GATE=1` restores the old gate; off by default,
+/// matching FSR's policy for decoders that remain active during gameplay.
+fn dlssg_movie_gate() -> bool {
+    static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GATE.get_or_init(|| std::env::var_os("VICTORY_DLSSG_MOVIE_GATE").is_some_and(|v| v == "1"))
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
