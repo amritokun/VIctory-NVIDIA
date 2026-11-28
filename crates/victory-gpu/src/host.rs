@@ -6094,9 +6094,17 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
+            if ask_dedup() {
+                batch.spans_union(runs);
+            }
+            let dedup = ask_dedup();
+            let Batch { spans, ranges, union, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            if dedup {
+                ranges.extend(union.iter().filter(|u| u.0.asked_ahead()).map(|u| (u.1, u.2)));
+            } else {
+                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
@@ -8495,6 +8503,9 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
+    /// With [`ask_dedup`]: per copy that `runs` refresh, the disjoint union of
+    /// its real refreshed intervals (`VICTORY_ASK_DEDUP`), for the one asking.
+    union: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Room for the submission's one asking's ranges, and for
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
@@ -8537,6 +8548,19 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+/// Whether a submission's one write-watch asking uses the disjoint intervals
+/// each copy is refreshed at, instead of the min..max hull of them
+/// (`VICTORY_ASK_DEDUP=1`; off unless given). The hull fills the gap between
+/// two far refreshes of one big buffer (the late world refreshes the 174 MB
+/// heap in several places), and that gap is most of the span `GetWriteWatch`
+/// then walks. Intervals stay merged by `ask_ahead` (AHEAD_GAP), so the call
+/// count does not grow; the pages asked fall. The hull stays for
+/// [`Batch::stale_under_flights`], which wants a cover, not the intervals.
+fn ask_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_DEDUP").is_some_and(|v| v != "0"))
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -8745,6 +8769,7 @@ impl Batch {
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
+        self.union.clear();
         self.ranges.clear();
         self.touches.clear();
         SPARE_BATCH.set(Some(self));
@@ -8785,6 +8810,45 @@ impl Batch {
                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
             }
         }
+    }
+
+    /// With [`ask_dedup`]: the disjoint intervals each copy is really
+    /// refreshed at, into [`Batch::union`] (NOT the min..max hull of them that
+    /// [`Batch::copy_spans`] keeps for [`Batch::stale_under_flights`]). Two far
+    /// refreshes of one big buffer then ask as two ranges, and `ask_ahead`
+    /// merges only what is close (its AHEAD_GAP), so the span GetWriteWatch
+    /// walks is the real one, not the gap between them. Intervals of one copy
+    /// that repeat are kept once (the steps already come deduped per list, and
+    /// `ask_ahead` sorts and coalesces); `ask_dedup`'s own tally shows the
+    /// calls and pages it asks.
+    fn spans_union(&mut self, runs: &[&HostList]) {
+        self.union.clear();
+        for list in runs {
+            for step in &list.deferred().copies {
+                let Step::Refresh(shadow, address, len) = step else {
+                    continue;
+                };
+                if *len == 0 {
+                    continue;
+                }
+                self.union.push((shadow.clone(), *address, *address + *len));
+            }
+        }
+        // One copy's identical/contained intervals collapse; the rest are the
+        // real intervals. Sort by (copy, start) so a containment test is local.
+        self.union.sort_unstable_by_key(|u| (std::sync::Arc::as_ptr(&u.0) as usize, u.1));
+        let mut out: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(self.union.len());
+        for u in self.union.drain(..) {
+            if let Some(last) = out.last_mut()
+                && std::sync::Arc::ptr_eq(&last.0, &u.0)
+                && u.1 <= last.2
+            {
+                last.2 = last.2.max(u.2);
+                continue;
+            }
+            out.push(u);
+        }
+        self.union = out;
     }
 
     /// [`stale_under_flights`] of the submission's refreshes, from

@@ -382,6 +382,15 @@ thread_local! {
 /// Logs where a block of ours of 64 MB or more is made, for the first 24:
 /// the memory census lists their sizes alone (one of 401 MB in run leak3).
 fn name_big(size: usize) {
+    // `VICTORY_NAME_BIG=1`: name big blocks with a backtrace, for the first 24.
+    // Off by default: capturing and symbolizing a backtrace from inside the
+    // global allocator on the first handful of 64 MB+ allocations OOMs under
+    // memory pressure during world load (a diag-only path; the census lists
+    // their sizes alone without it). `VICTORY_NAME_BIG=0`/unset: no backtrace.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAME_BIG").is_some_and(|v| v == "1")) {
+        return;
+    }
     if NAMING_BIG.with(|n| n.replace(true)) {
         return;
     }
