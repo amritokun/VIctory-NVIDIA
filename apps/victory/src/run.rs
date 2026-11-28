@@ -175,19 +175,20 @@ pub fn run(
         }
         let patch_error = |e: anyhow::Error| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) };
         let standard = [native_1440p::WIDTH, native_1440p::HEIGHT];
-        let (output, display, [w, h], profile) = if let Some(wide) = wide {
+        let (output, [w, h], profile) = if let Some(wide) = wide {
             wide.prepare(&mut prepared).map_err(patch_error)?;
             let [width, height] = wide.output;
             let [uw, uh] = wide.layout;
             println!("HUD            {uw}x{uh} logical canvas across the {width}x{height} output");
-            (wide.output, wide.layout, wide.output, format!("ultrawide-hud-{width}x{height}"))
+            (wide.output, wide.output, format!("ultrawide-hud-{width}x{height}"))
         } else {
             let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none()).map_err(patch_error)?;
-            (standard, standard, [w, h], "native-1440p".to_owned())
+            (standard, [w, h], "native-1440p".to_owned())
         };
+        let [ow, oh] = output;
         // SAFETY: the title and display mode list read these at startup below.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", display[0], display[1]));
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}"));
             if wide.is_none() {
                 std::env::set_var("VICTORY_NATIVE_1440P", "1");
             } else {
@@ -195,7 +196,6 @@ pub fn run(
                 std::env::remove_var("VICTORY_NATIVE_1440P");
             }
         }
-        let [ow, oh] = output;
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size(output);

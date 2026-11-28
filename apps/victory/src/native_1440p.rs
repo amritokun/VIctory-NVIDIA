@@ -33,6 +33,9 @@ pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const UI_POOL_SIZE: u32 = 0x0247_ad4a;
+const UI_POOL_CHECK: u32 = 0x0247_af25;
+const STOCK_UI_POOL_CHECK: &str = "a82361972f2771864a7cf22c0b00e9e84aef1572c945d0c5d93dc3a24177f5b2";
+const UI_POOL_ALIGNMENT: u64 = 2 << 20;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
@@ -59,6 +62,11 @@ pub(super) struct Ultrawide {
     pub layout: [u32; 2],
 }
 
+struct UiPool {
+    reserved: u32,
+    unused_limit: u32,
+}
+
 impl Ultrawide {
     pub fn from_setting(value: &str) -> Result<Self> {
         const UI_HEIGHT: u32 = 2160;
@@ -67,20 +75,31 @@ impl Ultrawide {
         Ok(Self { output: [width, height], layout: [width * UI_HEIGHT / height, UI_HEIGHT] })
     }
 
-    /// Two tiled RGBA8 legacy surfaces and two output targets. The title's
-    /// allocator checks that the unused space is less than 2 MiB.
-    fn ui_pool(self) -> Result<u32> {
-        let pair = surface_bytes(self.layout)? + surface_bytes(self.output)?;
-        Ok(u32::try_from((2 * pair).next_multiple_of(2 << 20))?)
+    /// At startup the two output targets can still use the Series X 1440p
+    /// defaults. Reserve room for either size, with the two legacy surfaces
+    /// at the selected HUD size. The game's slack check needs to account for
+    /// the difference if it starts with the smaller targets.
+    fn ui_pool(self) -> Result<UiPool> {
+        let legacy = 2 * surface_bytes(self.layout)?;
+        let requested = 2 * surface_bytes(self.output)?;
+        let startup = 2 * surface_bytes([WIDTH, HEIGHT])?;
+        let minimum_used = legacy + requested.min(startup);
+        let reserved = (legacy + requested.max(startup)).next_multiple_of(UI_POOL_ALIGNMENT);
+        let unused_limit = (reserved - minimum_used).max(UI_POOL_ALIGNMENT - 1);
+        Ok(UiPool {
+            reserved: u32::try_from(reserved)?,
+            // The comparison sign-extends its 32-bit immediate.
+            unused_limit: i32::try_from(unused_limit)? as u32,
+        })
     }
 
     /// Adapted from Remorc-e's settings-copy fix (upstream PR 541). The SDR
-    /// mode and reported TV match the logical canvas. The video settings
-    /// carry the actual scanout size independently, as on a Series S.
+    /// mode describes the output and the video settings set the HUD canvas.
     pub fn prepare(self, image: &mut PreparedImage) -> Result<()> {
         ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "ultrawide needs the supported retail 1.0.2.1 image");
         ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
         ensure!(*field::<5>(image, UI_POOL_SIZE)? == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool");
+        ensure!(same(&field::<9>(image, UI_POOL_CHECK)?[..], STOCK_UI_POOL_CHECK), "unexpected UI pool slack check");
         ensure!(*field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected temporal scene scale");
         ensure!(same(&field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?[..], STOCK_SETTINGS_COPY), "unexpected video settings copy");
         ensure!(field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?.iter().all(|&b| b == 0xcc), "video settings padding in use");
@@ -88,9 +107,10 @@ impl Ultrawide {
         let pool = self.ui_pool()?;
         let (body, site) = self.settings_code();
         let mode = field::<16>(image, SDR_MODE)?;
-        mode[..4].copy_from_slice(&self.layout[0].to_le_bytes());
-        mode[4..8].copy_from_slice(&self.layout[1].to_le_bytes());
-        field::<5>(image, UI_POOL_SIZE)?[1..].copy_from_slice(&pool.to_le_bytes());
+        mode[..4].copy_from_slice(&self.output[0].to_le_bytes());
+        mode[4..8].copy_from_slice(&self.output[1].to_le_bytes());
+        field::<5>(image, UI_POOL_SIZE)?[1..].copy_from_slice(&pool.reserved.to_le_bytes());
+        field::<9>(image, UI_POOL_CHECK)?[2..6].copy_from_slice(&pool.unused_limit.to_le_bytes());
         *field::<4>(image, TEMPORAL_SCALE)? = 1.0f32.to_le_bytes();
         field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..body.len()].copy_from_slice(&body);
         *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = site;
@@ -259,11 +279,26 @@ mod tests {
             assert_eq!(mode.output, [width, height]);
             assert_eq!(mode.layout[0] * height, width * mode.layout[1]);
             assert!(mode.layout[0] <= 7680);
-            let used = 2 * (surface_bytes(mode.layout).unwrap() + surface_bytes(mode.output).unwrap());
-            let reserved = u64::from(mode.ui_pool().unwrap());
-            assert!((used..used + (2 << 20)).contains(&reserved));
+            let pool = mode.ui_pool().unwrap();
+            assert_eq!(u64::from(pool.reserved) % UI_POOL_ALIGNMENT, 0);
+            for output in [mode.output, [WIDTH, HEIGHT]] {
+                let used = 2 * (surface_bytes(mode.layout).unwrap() + surface_bytes(output).unwrap());
+                let unused = u64::from(pool.reserved).checked_sub(used).unwrap();
+                assert!(unused <= u64::from(pool.unused_limit));
+            }
         }
         assert!(Ultrawide::from_setting("1440").is_err());
+    }
+
+    #[test]
+    fn ultrawide_ui_pool_accepts_1440p_startup_targets() {
+        let mode = Ultrawide::from_setting("3440x1440").unwrap();
+        let pool = mode.ui_pool().unwrap();
+        // Two 5160x2160 HUD surfaces and two 2560x1440 targets consume
+        // 0x7520000 bytes. The old check rejected the resulting slack.
+        assert_eq!(pool.reserved, 128 << 20);
+        assert_eq!(pool.unused_limit, 0xae_0000);
+        assert_eq!(pool.reserved - 0x752_0000, pool.unused_limit);
     }
 
     #[test]
