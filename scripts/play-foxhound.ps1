@@ -144,6 +144,23 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# Mouse and keyboard (F1, MOUSE AND KEYBOARD): the layer reads its keys from the file VICTORY_MNK_BINDINGS names,
+# and with none it stays off. The same file victory.exe uses (bindings.ini in %LOCALAPPDATA%\victory, or
+# VICTORY_HOME), written with this folder's defaults the first time; a VICTORY_MNK_BINDINGS in -More names another.
+if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
+    $mnkHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $binds = Join-Path $mnkHome 'bindings.ini'
+    if (-not (Test-Path -LiteralPath $binds -PathType Leaf)) {
+        New-Item -ItemType Directory -Force $mnkHome | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo 'bindings.ini') -Destination $binds -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $binds -PathType Leaf) {
+        Write-Host "mouse/keyboard on: keys and sensitivity in $binds"
+        $settings.VICTORY_MNK_BINDINGS = $binds
+    } else {
+        Write-Host "mouse/keyboard on, but no $binds could be written: mouse and keyboard stay off."
+    }
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
