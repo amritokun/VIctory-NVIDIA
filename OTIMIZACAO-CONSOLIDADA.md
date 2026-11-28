@@ -116,3 +116,107 @@ Os commits desta rodada são independentes. Para retornar ao estado anterior à 
 ## Conclusão
 
 Não há, nesta rodada, evidência suficiente para declarar ganho real de FPS no jogo além das correções de integridade da Fase A e dos benchmarks sintéticos. As hipóteses sem benefício mensurável foram rejeitadas ou mantidas apenas como diagnóstico. A integridade funcional, os fallbacks genéricos e a compatibilidade NVIDIA/AMD/Intel foram priorizados.
+
+## Nova rodada de otimização profunda — checkpoint 2026-11-28
+
+A auditoria foi direcionada pelos custos já medidos: preparação/submissão, cópias de buffers, descriptors e copy-back. `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_JOIN_COPIES=1`, refresh paralelo, `VICTORY_LAND_ECHO` e `VICTORY_UNDER_WIDE` já estavam ativos no perfil experimental; não foram promovidos novamente como alterações novas. `VICTORY_SEND_CHANGED=1` foi rechecado no teste de refresh e piorou o caminho medido, além de possuir regressões gráficas documentadas, portanto continua desativado.
+
+Foi implementada uma otimização isolada no caminho de descriptors em [crates/victory-gpu/src/draw.rs](./crates/victory-gpu/src/draw.rs): a seleção de índices de tabelas dinâmicas usa armazenamento inline para até 64 índices e faz spill para `Vec<u32>` apenas em tabelas maiores. A ordenação, deduplicação, lookup, criação de slots, dependências e descarte seguro não foram alterados. Os testes cobrem seleção pequena, spill e equivalência da lista ordenada.
+
+Validação desta alteração:
+
+- `cargo test --locked -p victory-gpu --lib selected_indices_tests`: 2 aprovados.
+- `cargo test --locked -p victory-gpu --lib`: 459 aprovados, 37 ignorados, 0 falhas.
+- `git diff --check`: aprovado.
+- Não foi iniciado gameplay e não foi repetido o Replay antigo: a captura já contém command lists gravadas e não reexecuta a preparação de descriptors que foi alterada. Assim, não há ganho de Replay ou gameplay medido nesta rodada.
+- A alteração é aprovada como redução de alocação no caminho CPU, não como ganho comprovado de FPS. O baseline prático permanece aproximadamente 9 FPS; a meta de 30 FPS continua sem comprovação.
+
+Builds deste checkpoint (working tree após `62ac140`, pois a escrita do índice Git foi bloqueada pelo ambiente):
+
+| Perfil | Caminho | Tamanho | SHA-256 |
+|---|---|---:|---|
+| Release | `target/release/victory.exe` | 11.501.056 bytes | `7B3F7C73CC4684CB7786616C7AD2EC37515B20E6782DEFAEAAC3ACABC0795C7E` |
+| DIAG | `target/diag/victory.exe` | 16.114.688 bytes | `066925647058596C1FDDA618945EE38D9FFCD088B148B45A937A317491BB239D` |
+
+Os binários anteriores foram preservados em `artifacts/deep-opt-20261128/before-build/`, com hashes `9AD6B021BDF59D83AB636B69A17DD8E8BBA78C997E4DED2C9B6A54BDEA19C835` (Release) e `8A4ACE1F4D25C320D2A90D3899AD673349CBE8F641975D373F2C5A7119EA21F4` (DIAG).
+
+O hash esperado pelo launcher foi atualizado para o DIAG final. `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/gameplay-launcher.ps1 -SelfTest` terminou com código 0 e `-SelfTestStreams` terminou com `STREAM_SELFTEST=0`. Nenhum desses testes inicia o jogo.
+
+As hipóteses de alterar waits tardios, buffers de card, `SEND_CHANGED`, root UAV bounds, Wave32 e métodos de criação de pipeline não foram promovidas: ou já estavam ativas, ou exigem dados de cena/hardware não disponíveis sem alterar semântica, ou podem descartar trabalho. O método de criação de pipeline desconhecido em `device.rs` permanece fallback `E_NOTIMPL` até que o layout real da descrição seja identificado; responder sucesso sem criar um PSO seria incorreto.
+
+## Fase de compatibilidade sintética - checkpoint atual
+
+Foi implementado encaminhamento conservador de `CheckFeatureSupport` para as
+estruturas PC conhecidas de Shader Model e Options1-19 em
+[device.rs](crates/victory-gpu/src/device.rs). Options0 e métodos ainda não
+identificados permanecem separados/fallback.
+
+`DispatchMeshX` indireto usa o caminho existente de `ExecuteIndirect` para um
+registro de três contagens `u32` sem flags/payload; layouts desconhecidos
+continuam rejeitados com diagnóstico. O Replay sintético confirmou um mesh
+draw indireto e imagem/hash BLAKE3 `4aaec8b6026567d0` sem descarte.
+
+O launcher recebeu seleção Series X/S e resolução, logs por execução e bloqueio
+por PID; `-SelfTest` e `-SelfTestStreams` passaram sem iniciar o jogo.
+
+Validação final: `victory-gpu` Release 460 aprovados/37 ignorados; DIAG 516
+aprovados/37 ignorados; WARP 13/13; Replay 1/1; `victory` 29/29. A suíte do
+shader foi executada, mas não aprovada: 292 passaram, 1 falhou no formato
+normalizado 10-bit de índice 4 por timeout de dispatch, e 5 foram ignorados.
+
+Builds finais desta rodada:
+
+- Release: `target/release/victory.exe`, 11.491.328 bytes, SHA-256
+  `E0F8B1CACA120A0C2EF4D1CDE5BBBDC593ABE0D95E542FA1B1F1D3EE84FB16D3`.
+- DIAG: `target/diag/victory.exe`, 16.091.648 bytes, SHA-256
+  `6259098F5B54C014FA7F37B02CD103B62C8B63A59A00A603636D29CD94D2E3C4`.
+
+Os binários que existiam antes do build foram preservados em
+`artifacts/compatibility-20261128/before-build/`; a referência DIAG do
+launcher foi atualizada para o hash acima.
+
+O fechamento desta rodada repetiu os testes focados das alteracoes: 4/4
+passaram (`SelectedIndices`, categorias de falha indireta e metadados de
+`DispatchMeshX`). `-SelfTest` e `-SelfTestStreams` passaram. O `-SelfTestGpu`
+nao foi promovido: o DIAG detectou a RTX 3060 e inicializou Streamline/DLSS,
+mas `upscaler-check --device` ficou sem conclusao apos o aviso de dimensao
+`0 x 0`. Nao houve execucao do jogo, carregamento de conteudo externo ou
+download. Isso mantem a separacao entre testes aprovados e o diagnostico
+bloqueado; nao ha ganho de gameplay comprovado.
+
+## Estabilizacao, compatibilidade e desempenho - checkpoint 2026-11-28
+
+O DIAG anterior e o atual foram executados com o mesmo ambiente isolado. Ambos
+detectaram a RTX 3060/SM 6.8 e expiraram dentro de
+`slDLSSGetOptimalSettings` para DLSS Performance 1280x720 -> 2560x1440, depois
+do aviso `getOptimalSettings invalid size (0 x 0)`. Portanto o timeout e
+preexistente no caminho nativo do SDK, nao uma evidencia de regressao causada
+por `device.rs`. O código continua mantendo DLSS habilitado e registra o ponto
+exato da chamada, sem transformar timeout em sucesso.
+
+Foram validados 462 testes Release de `victory-gpu`, 518 testes DIAG de
+`victory-gpu`, 29 testes do binário `victory`, todos sem falhas; regressões
+focadas de Streamline, SelectedIndices, ExecuteIndirect/DispatchMeshX e
+categorias de diagnóstico também passaram. O teste mínimo do formato
+normalizado 4 passou na tradução e validação DXIL, mas a equivalência com
+dispatch para todos os códigos continua bloqueada pelo runner de GPU. A suíte
+completa de `victory-shader` não foi promovida. Não há ganho de gameplay ou FPS
+real comprovado.
+
+O launcher agora seleciona explicitamente Release/DIAG para o perfil B,
+bloqueia execuções simultâneas A/B, exporta o diagnóstico e referencia o hash
+DIAG atual. `-SelfTest` e `-SelfTestStreams` passaram; `SelfTestGpu` encerra
+controladamente com `timeout`/código 1 porque o SDK não retorna. Nenhum jogo,
+conteúdo externo, DLL, driver, cache original ou SDK foi alterado.
+
+Builds do working tree atual no branch `experimental/engine-reconstruction`:
+
+| Perfil | Caminho | Tamanho | SHA-256 |
+|---|---|---:|---|
+| Release | `C:\Users\rilld\Downloads\Victory-NVIDIA-V28\target\release\victory.exe` | 11.520.512 | `8B6E444CF76837C659920723473DCCB45473E345BD823F643A95D0036393BD5D` |
+| DIAG | `C:\Users\rilld\Downloads\Victory-NVIDIA-V28\target\diag\victory.exe` | 16.087.040 | `098E15C38138BDECAE00EF3324CAB98F63B3281604E12D20B47CC3131D554FC5` |
+
+Os binários anteriores estão preservados em
+`artifacts/stabilization-build-backup-20261128-1800/`. O working tree possui
+alterações locais, portanto os hashes são de uma compilação não commitada e
+não de um novo commit.
