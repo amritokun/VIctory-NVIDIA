@@ -714,7 +714,6 @@ pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
 }
 
 const NEUTRAL_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
 cbuffer Params : register(b0) { float level; uint width; uint height; };
 RWTexture2D<uint> light : register(u0);
 uint pack(float3 c) {
@@ -727,7 +726,6 @@ uint pack(float3 c) {
     }
     return (uint(exponent + 15) << 27) | m.r | (m.g << 9) | (m.b << 18);
 }
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void neutral(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
@@ -742,9 +740,13 @@ struct NeutralPass {
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
     let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
-    // SAFETY: the shader contains its root signature; the code lives through creation.
+    // The root signature is made here (not embedded under Wine): three
+    // constants at b0, the probe image as a table at u0.
+    let uav = crate::host::root_range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 0);
+    let params = [crate::host::root_constants(0, 3), crate::host::root_table(&uav, D3D12_SHADER_VISIBILITY_ALL)];
+    let root = crate::host::root_signature(device, &params, "neutral probe")?;
+    // SAFETY: the code lives through creation.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },

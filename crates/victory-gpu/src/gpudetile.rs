@@ -69,7 +69,6 @@ pub(crate) const CONSTANTS: usize = 22;
 /// (the tiled bytes, then the mask of held levels, then the pattern
 /// tables); root UAV: the linear buffer.
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
 cbuffer P : register(b0) {
     uint flags;       // bit 0: linear
     uint n;           // element bytes: 1, 2, 4, 8, 16
@@ -114,7 +113,6 @@ uint element(uint x, uint y, uint z) {
     return base + row + col + (py | pz) + px;
 }
 
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= words || id.y >= height || id.z >= depth) return;
@@ -156,42 +154,21 @@ unsafe impl Send for Detiler {}
 // SAFETY: as above.
 unsafe impl Sync for Detiler {}
 
-/// Compiles [`SOURCE`] (`cs_5_1`, the root signature inside it) on `device`.
+/// Compiles [`SOURCE`] (`cs_5_1`: D3DCompile first, DXC when it refuses)
+/// on `device`, with its root signature made in code: Wine's compiler does
+/// not embed a `[RootSignature]`.
 pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out
-    // pointers are ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            windows::core::s!("texture detile"),
-            None,
-            None,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-            tracing::warn!("the texture detile shader: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    let bytes = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+    // What the shader's `RS` once said: the [`CONSTANTS`] at b0, the staging
+    // buffer as a root SRV at t0, the linear buffer as a root UAV at u0.
+    let params = [
+        crate::host::root_constants(0, CONSTANTS as u32),
+        crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        crate::host::root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+    ];
+    let root = crate::host::root_signature(device, &params, "texture detile")?;
+    // SAFETY: the code lives through the call; plain creation.
     unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
