@@ -507,11 +507,6 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
     Some(all)
 }
 
-/// Per-lane branches and the blocks only some lanes can reach from them.
-pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    lane_regions_of(st, false)
-}
-
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     lane_regions_with(st, group, PAIR_MEETINGS.get())
 }
