@@ -119,10 +119,9 @@ the numbers as reference values.
 - **Not console fidelity.** Rendering is still incomplete: telemetry shows dropped
   draws, and part of them come from four wave64 pipelines the translator still refuses.
 - **The numbers do not share one configuration.** Runs 2 to 4 were taken at different
-  times, with binaries and variables that changed. Only runs 4 and 5 used the
-  diagnostic profile; run 5 used `VICTORY_LEAVE_OUT` **empty**, that is, without the
-  fidelity cut that the default launcher applies to gain FPS.
-- **FPS is the median of samples with ≥100 draws per frame.** Menus and loading
+  times, with binaries and variables that changed. Run 5 used the diagnostic profile with
+  `VICTORY_LEAVE_OUT` **empty**, that is, without the fidelity cut that the default launcher
+  applies to gain FPS.
   screens were excluded from the medians.
 - **One scene, one machine.** No second piece of hardware has been tested.
 
