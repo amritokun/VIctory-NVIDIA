@@ -225,6 +225,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "synthetic cache contention benchmark"]
+    fn benchmark_equal_and_distinct_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let converter = Arc::new(Slow { runs: runs.clone() });
+
+        let equal_start = std::time::Instant::now();
+        let equal_threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let converter = converter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        cache.get_or_convert(&*converter, b"equal").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in equal_threads {
+            thread.join().unwrap();
+        }
+        let equal_elapsed = equal_start.elapsed();
+        let equal_runs = runs.load(Ordering::Relaxed);
+
+        runs.store(0, Ordering::Relaxed);
+        let distinct_start = std::time::Instant::now();
+        let distinct_threads: Vec<_> = (0..8)
+            .map(|thread| {
+                let cache = cache.clone();
+                let converter = converter.clone();
+                std::thread::spawn(move || {
+                    for n in 0..8u32 {
+                        cache
+                            .get_or_convert(&*converter, &(thread * 8 + n).to_le_bytes())
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in distinct_threads {
+            thread.join().unwrap();
+        }
+        let distinct_elapsed = distinct_start.elapsed();
+
+        eprintln!(
+            "cache contention: equal={equal_elapsed:?} ({equal_runs} conversions), distinct={distinct_elapsed:?} ({} conversions)",
+            runs.load(Ordering::Relaxed)
+        );
+        assert_eq!(equal_runs, 1);
+        assert_eq!(runs.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
     fn failed_publication_removes_the_staging_file() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
