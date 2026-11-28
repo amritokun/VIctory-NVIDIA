@@ -74,6 +74,11 @@
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
+- On a card with 8 GiB of its own memory or less, `victory.exe` picks smaller
+  memory defaults by itself (no launcher needed): a 6.5 GiB budget,
+  console-style on-demand texture levels and room left for render targets.
+  The F1 menu and saved settings still win. See
+  [docs/low-vram.md](docs/low-vram.md); `VICTORY_LOW_VRAM=0` turns it off.
 - **The first start of each new version restarts by itself once.** A new
   `victory.exe` runs at about 14 fps on its first start, and normally from then
   on. So the first start plays about 20 seconds, says so at the top of the
@@ -364,6 +369,9 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   runs under Proton (experimental).
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
+- [docs/windows-memory.md](docs/windows-memory.md): swap, commits and 8 GB cards.
+- [docs/low-vram.md](docs/low-vram.md): the GDK's memory facts, the automatic
+  small-card settings and what is still not emulated.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
   repository.
 

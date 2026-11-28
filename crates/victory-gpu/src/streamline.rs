@@ -679,6 +679,13 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// The card's own memory in MiB, from the adapter description. The front end
+/// asks for this before the title starts, so a card with little memory can be
+/// given settings that fit it instead of filling it to a desktop-sized line.
+pub fn adapter_vram_mb() -> Option<u64> {
+    default_adapter().map(|a| a.2 >> 20)
+}
+
 /// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
 /// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU"),
 /// or a workstation card of those generations ("NVIDIA RTX 2000 Ada Generation",
@@ -699,10 +706,13 @@ pub fn dlss_framegen_card(name: &str) -> bool {
 
 /// The card the host device is made on (`hardware_adapter`; else the first
 /// adapter, where a device made with no adapter named is), its name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
-        // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID, u64)> {
+    if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter() {
+        // SAFETY: a plain DXGI query. Trust the memory from the pick over the
+        // description: the same adapter was chosen for the game's device.
+        return unsafe { adapter.GetDesc1() }
+            .ok()
+            .map(|d| (name, d.AdapterLuid, (d.DedicatedVideoMemory as u64).max(own)));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -710,7 +720,11 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.AdapterLuid,
+            desc.DedicatedVideoMemory as u64,
+        ))
     }
 }
 
@@ -2673,6 +2687,19 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_memory_is_reported_in_mib() {
+        // A DXGI description is in bytes; a caller comparing it with a card
+        // size in MiB must get MiB back. On a machine with no adapter there
+        // is nothing to check.
+        if let Some(mb) = adapter_vram_mb() {
+            println!("adapter: {} MiB of own memory", mb);
+            assert!((1..=(1 << 20)).contains(&mb), "implausible adapter memory {mb} MiB");
+        } else {
+            println!("no adapter on this machine");
+        }
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

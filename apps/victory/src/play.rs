@@ -124,6 +124,70 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_BUDGET_PACK", "1"),
 ];
 
+/// A card with this much own memory or less gets the small-memory settings
+/// below. A Series X has 16 GiB and a Series S 8 GiB of memory the CPU and
+/// the card share. A discrete card has its own, separate memory, so the layer
+/// has to mirror what the title keeps in the PC's: filling the card to a
+/// desktop-sized line leaves nothing for the mirror, the render targets and
+/// the copy-back of what shaders wrote.
+const LOW_VRAM_MB: u64 = 9 * 1024;
+
+/// Settings for a small card, put in before the menu's and `--set` so that
+/// either can still override them. `VICTORY_LOW_VRAM=0` turns this off.
+///
+/// `VICTORY_LEVELS_ON_DEMAND` is the console's own answer to a small memory:
+/// give a texture only the levels the title has actually streamed in,
+/// instead of card memory for all of them. `VICTORY_CARD_BUFFERS_MB` caps the
+/// card's copies of title buffers (the 64 KiB minimum stays, so small
+/// buffers shaders touch still have a device-side copy). `VICTORY_TEXTURE_ROOM_PERCENT`
+/// leaves room for render targets and for the copy-back, and
+/// `VICTORY_BUFFERS_AHEAD=0` stops keeping 64 KiB buffers made ahead on the
+/// card once the scene has started.
+fn low_vram_settings(vram_mb: Option<u64>) -> Option<Vec<(&'static str, String)>> {
+    let mb = vram_mb?;
+    if mb == 0 || mb > LOW_VRAM_MB {
+        return None;
+    }
+    // The GDK gives a Series S title about 8 GiB of GPU-optimal memory with
+    // no page file. A discrete card has to give the driver and Windows some
+    // of that back, so scale every budget-derived limit from a smaller cap:
+    // 85 percent of the card, never more than 7 GiB.
+    let cap = (mb * 85 / 100).clamp(4096, 7 * 1024);
+    Some(vec![
+        ("VICTORY_LOW_VRAM", "1".to_owned()),
+        ("VICTORY_VRAM_BUDGET_MB", cap.to_string()),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "80".to_owned()),
+        ("VICTORY_LEVELS_ON_DEMAND", "1".to_owned()),
+        ("VICTORY_CARD_BUFFERS_MB", "512".to_owned()),
+        ("VICTORY_BUFFERS_AHEAD", "0".to_owned()),
+    ])
+}
+
+/// The card's own memory, asked before the title starts. Unit tests do not
+/// look for an adapter: they call the helpers below with a known size.
+#[cfg(not(test))]
+fn card_vram_mb() -> Option<u64> {
+    victory_hle::streamline::adapter_vram_mb()
+}
+
+#[cfg(test)]
+fn card_vram_mb() -> Option<u64> {
+    None
+}
+
+/// The texture-room share to leave for a card of this size with frame
+/// generation on or made ready: frame generation keeps 1.4-2 GiB on the card
+/// even while switched off. Small cards need a larger share of the budget
+/// kept free than the 80/86 percent used on a 12 GiB card.
+fn framegen_room_percent(low_vram: bool, framegen: bool) -> &'static str {
+    match (low_vram, framegen) {
+        (true, true) => "70",
+        (true, false) => "78",
+        (false, true) => "80",
+        (false, false) => "86",
+    }
+}
+
 /// Path settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
@@ -316,6 +380,15 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // Ask the adapter before the title starts: the built-in settings are made
+    // for a card with room to spare, and a card with 8 GiB of its own needs
+    // the smaller defaults. The menu and `--set` still win over these.
+    let profile = saved("VICTORY_LOW_VRAM")
+        .filter(|v| *v == "0")
+        .is_none()
+        .then(|| low_vram_settings(card_vram_mb()))
+        .flatten();
+    let low_vram = profile.is_some();
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
@@ -347,6 +420,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    if let Some(profile) = &profile {
+        for (k, v) in profile {
+            s.insert((*k).to_owned(), v.clone());
+        }
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -374,7 +452,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
             // otherwise fills with textures: on from the start it is left a fifth of the
             // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            set("VICTORY_TEXTURE_ROOM_PERCENT", framegen_room_percent(low_vram, framegen));
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -391,8 +469,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
-        if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
+        if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") || low_vram {
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), framegen_room_percent(low_vram, framegen).to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1026,6 +1104,36 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_cards_get_a_smaller_memory_profile() {
+        assert!(low_vram_settings(None).is_none());
+        assert!(low_vram_settings(Some(0)).is_none());
+        assert!(low_vram_settings(Some(10 * 1024)).is_none()); // 10 GiB: desktop settings
+        let profile = low_vram_settings(Some(8 * 1024)).expect("8 GiB card");
+        let get = |k: &str| profile.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_LOW_VRAM"), Some("1"));
+        // 85 percent of 8 GiB, below the 7 GiB ceiling.
+        assert_eq!(get("VICTORY_VRAM_BUDGET_MB"), Some("6963"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("1"));
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), Some("512"));
+        assert_eq!(get("VICTORY_BUFFERS_AHEAD"), Some("0"));
+        // The profile is capped for a card at or below the limit, and a
+        // smaller card gets a smaller cap, never below 4 GiB.
+        assert_eq!(
+            low_vram_settings(Some(4 * 1024)).unwrap()[1].1,
+            "4096"
+        );
+    }
+
+    #[test]
+    fn frame_generation_leaves_more_room_on_a_small_card() {
+        assert_eq!(framegen_room_percent(false, false), "86");
+        assert_eq!(framegen_room_percent(false, true), "80");
+        assert_eq!(framegen_room_percent(true, false), "78");
+        assert_eq!(framegen_room_percent(true, true), "70");
+    }
 
     fn options() -> Play {
         Play {
