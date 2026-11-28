@@ -11242,6 +11242,12 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+static HIDDEN_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_hidden_window(on: bool) {
+    HIDDEN_WINDOW.store(on, Ordering::Relaxed);
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("VIctory");
     // SAFETY: registers our class once and creates a window of it.
@@ -11256,6 +11262,24 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
+        if HIDDEN_WINDOW.load(Ordering::Relaxed) {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                CLASS,
+                w!("VIctory Warmup"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            return Ok(hwnd);
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,

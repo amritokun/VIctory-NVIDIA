@@ -74,11 +74,13 @@
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
-- **The first start of each new version restarts by itself once.** A new
-  `victory.exe` runs at about 14 fps on its first start, and normally from then
-  on. So the first start plays about 20 seconds, says so at the top of the
-  picture, and starts the game again. It doesn't happen again for that version
-  (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
+- **Each new version runs a brief pre-launch DLSS warm-up once.** A brand-new
+  `victory.exe` performs a quick background `victory dlss-warmup` pass
+  (hidden 1x1 window, 24 frames) before launching the game so Streamline and
+  the driver caches are ready from the first frame without an in-game restart
+  (marked in `%LOCALAPPDATA%\victory\warmed`; skip with `--no-dlss-warmup` /
+  `VICTORY_DLSS_WARMUP=0`, or force with `--dlss-warmup` /
+  `VICTORY_DLSS_WARMUP=force`).
 - RTX 20 and 30 cards can try DLSS frame generation with the
   [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod (not ours, and
   not tested with this fork, which was only run on an RTX 50). It is an option,
@@ -98,9 +100,35 @@
 **In the game**
 
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap and more.
+  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
+  `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+- **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
+  sensitivity down/up by 15%.
+- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
+  default; `=0` falls back to `VICTORY_MOUSE_CAPTURE`):
+  - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
+    ADS/zoom scaling, and automatically release/restore the cursor on the Pause
+    menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
+    without firing).
+  - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
+    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
+    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
+    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
+    `Z`/`C` also drive the stand-in right stick and triggers).
+  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
+    mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
+    inverts wheel direction).
+  - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
+    (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
+    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
+    (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+  - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
+    `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
+    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
+    `VICTORY_NATIVE_MOUSE=0`.
 
 **Building it yourself instead**
 
@@ -353,6 +381,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   (set-up by hand, warming up, its switches).
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
+- [docs/notes-9950x-4090.md](docs/notes-9950x-4090.md): Ryzen 9 9950X + RTX 4090
+  measurements, native 1:1 mouse aiming / vehicle controls, and pre-launch DLSS warm-up notes.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
 - [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
   runs under Proton (experimental).

@@ -384,6 +384,26 @@ enum Command {
         #[arg(long)]
         present: bool,
     },
+    /// Run a brief pre-launch DLSS and Frame Generation warm-up pass in an
+    /// unfocused 1x1 background window (`play` runs this once per new build).
+    #[cfg(windows)]
+    DlssWarmup {
+        /// Output size `<width>x<height>` matching the game's swap chain.
+        #[arg(long, default_value = "2560x1440")]
+        output: String,
+        /// Number of Frame Generation presents to run when Frame Generation is enabled.
+        #[arg(long, default_value_t = 24)]
+        frames: u32,
+    },
+}
+
+#[cfg(windows)]
+fn parse_output_size(output: &str) -> Result<[u32; 2]> {
+    output
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+        .filter(|&[w, h]| w > 0 && h > 0)
+        .ok_or_else(|| anyhow::anyhow!("--output {output}: expected positive <width>x<height>"))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -425,6 +445,7 @@ fn main() -> Result<()> {
             if preload {
                 play::preload(&ready.exe);
             }
+            play::warmup(&ready);
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
@@ -438,6 +459,14 @@ fn main() -> Result<()> {
             play::hold_window();
         }
         return done;
+    }
+    #[cfg(windows)]
+    if let Command::DlssWarmup { output, frames } = &cli.command {
+        let level = if std::env::var_os("VICTORY_LOG").is_some() { "info" } else { "error" };
+        victory_core::logging::init(level);
+        play::load_mfg();
+        let size = parse_output_size(output)?;
+        return victory_hle::streamline::warmup(size, *frames).map_err(anyhow::Error::msg);
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -533,15 +562,14 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
-            let size = output
-                .split_once(['x', 'X'])
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            let size = parse_output_size(&output)?;
             for line in victory_hle::streamline::check(size, device || present, present) {
                 println!("{line}");
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Command::DlssWarmup { .. } => unreachable!("handled above"),
     }
 }
 

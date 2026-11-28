@@ -135,6 +135,14 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_NATIVE_MOUSE",
+    "VICTORY_MOUSE_SENS",
+    "VICTORY_MOUSE_INVERT_Y",
+    "VICTORY_WHEEL_SENS",
+    "VICTORY_WHEEL_SCROLL_INVERT",
+    "VICTORY_VEHICLE_AUTO_CENTER",
+    "VICTORY_DLSS_WARMUP",
+    "VICTORY_WARMUP_RESTART",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -191,6 +199,14 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Force a pre-launch DLSS / Frame Generation warm-up pass before starting
+    /// the game, even if this build is already marked warmed (`VICTORY_DLSS_WARMUP=force`).
+    #[arg(long, conflicts_with = "no_dlss_warmup")]
+    pub(crate) dlss_warmup: bool,
+    /// Skip the automatic pre-launch DLSS / Frame Generation warm-up pass
+    /// (`VICTORY_DLSS_WARMUP=0`).
+    #[arg(long)]
+    pub(crate) no_dlss_warmup: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -806,22 +822,81 @@ fn mod_dlls(here: &Path) -> Vec<String> {
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
 }
 
-/// How long the first start of a new victory.exe plays before it restarts,
-/// counted from the first frame of the game's world (100 draws or more).
-const WARMUP_SECONDS: u32 = 10;
+/// Output resolution string (`<width>x<height>`) matching the configured swap chain.
+fn warmup_output(series_s: bool, s: &BTreeMap<String, String>) -> &'static str {
+    if series_s {
+        return "1920x1080";
+    }
+    match s.get("VICTORY_MENU_RES").map(String::as_str) {
+        Some("4k") => "3840x2160",
+        _ => "2560x1440",
+    }
+}
 
-/// The file that says this victory.exe (its bytes) had its warm-up start:
-/// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
-fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
+/// Computes the 16-hex build id, whether this exe build is already warmed, and
+/// the marker path (`%LOCALAPPDATA%\victory\warmed\<hash>-{fg|dlss}`).
+fn warmup_marks(home: &Path, program: &Path, framegen: bool) -> Option<(String, bool, PathBuf)> {
     let bytes = std::fs::read(program).ok()?;
-    let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
+    let hex = blake3::hash(&bytes).to_hex();
+    let short = hex.as_str()[..16].to_owned();
+    let dir = home.join("warmed");
+    let legacy = dir.join(&short);
+    let fg_mark = dir.join(format!("{short}-fg"));
+    let dlss_mark = dir.join(format!("{short}-dlss"));
+    if framegen {
+        let already = fg_mark.exists() || legacy.exists();
+        Some((short, already, fg_mark))
+    } else {
+        let already = dlss_mark.exists() || fg_mark.exists() || legacy.exists();
+        Some((short, already, dlss_mark))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmupDecision {
+    NotNeeded,
+    Disabled,
+    AlreadyWarmed,
+    Run { forced: bool },
+}
+
+fn decide_warmup(
+    s: &BTreeMap<String, String>,
+    force_flag: bool,
+    skip_flag: bool,
+    already_warmed: bool,
+) -> WarmupDecision {
+    let dlss_on = s.get("VICTORY_DLSS").is_some_and(|v| v == "1");
+    let fg_on = s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
+    if !dlss_on && !fg_on {
+        return WarmupDecision::NotNeeded;
+    }
+    let env_val = s.get("VICTORY_DLSS_WARMUP").map(|v| v.trim());
+    let legacy_off = s.get("VICTORY_WARMUP_RESTART").is_some_and(|v| v.trim() == "0");
+    if skip_flag || env_val == Some("0") || (legacy_off && !force_flag && env_val.is_none()) {
+        return WarmupDecision::Disabled;
+    }
+    let forced = force_flag || env_val.is_some_and(|v| v.eq_ignore_ascii_case("force"));
+    if !forced && already_warmed {
+        WarmupDecision::AlreadyWarmed
+    } else {
+        WarmupDecision::Run { forced }
+    }
+}
+
+/// Pre-launch DLSS / Frame Generation warm-up action resolved by [`prepare`].
+pub(crate) enum WarmupAction {
+    NotNeeded,
+    Disabled,
+    AlreadyWarmed { build_id: String },
+    Run { build_id: String, output: &'static str, mark: PathBuf, forced: bool },
 }
 
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
     pub(crate) series_s: bool,
+    pub(crate) warmup: WarmupAction,
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -888,21 +963,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     {
         s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
     }
-    // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
-    // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
-    // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
-    // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
-    // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
-    {
-        println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
-        println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
-        s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
-        s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
-    }
+    let fg_on = s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
+    let warmup = match warmup_marks(&home, &program, fg_on) {
+        Some((build_id, already, mark)) => {
+            match decide_warmup(&s, o.dlss_warmup, o.no_dlss_warmup, already) {
+                WarmupDecision::NotNeeded => WarmupAction::NotNeeded,
+                WarmupDecision::Disabled => WarmupAction::Disabled,
+                WarmupDecision::AlreadyWarmed => WarmupAction::AlreadyWarmed { build_id },
+                WarmupDecision::Run { forced } => WarmupAction::Run {
+                    build_id,
+                    output: warmup_output(series_s, &s),
+                    mark,
+                    forced,
+                },
+            }
+        }
+        None => WarmupAction::NotNeeded,
+    };
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
@@ -934,7 +1011,53 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
-    Ok(Ready { exe, series_s })
+    Ok(Ready { exe, series_s, warmup })
+}
+
+/// Runs the pre-launch DLSS / Frame Generation warm-up subprocess when needed,
+/// printing step-by-step progress before the title executable is mapped.
+pub(crate) fn warmup(ready: &Ready) {
+    match &ready.warmup {
+        WarmupAction::NotNeeded => {}
+        WarmupAction::Disabled => {
+            println!("[DLSS Warm-up] Skipped (--no-dlss-warmup / VICTORY_DLSS_WARMUP=0).");
+        }
+        WarmupAction::AlreadyWarmed { build_id } => {
+            println!("[DLSS Warm-up] Build {build_id} already warmed up (use --dlss-warmup to re-run).");
+        }
+        WarmupAction::Run { build_id, output, mark, forced } => {
+            println!(
+                "[DLSS Warm-up] Preparing NVIDIA Streamline/driver cache for build {build_id} ({output}){}; \
+                 runs once per build before launching the game (skip with --no-dlss-warmup or VICTORY_DLSS_WARMUP=0).",
+                if *forced { " [forced]" } else { "" }
+            );
+            let _ = std::io::stdout().flush();
+            let began = std::time::Instant::now();
+            let done = std::env::current_exe().and_then(|program| {
+                std::process::Command::new(program)
+                    .args(["dlss-warmup", "--output", output, "--frames", "24"])
+                    // Keep the child's console output clean without grabbing the game log.
+                    .env_remove("VICTORY_LOG_FILE")
+                    .status()
+            });
+            let elapsed = began.elapsed().as_secs_f64();
+            match done {
+                Ok(s) if s.success() => {
+                    if let Some(dir) = mark.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(mark, "pre-launch DLSS warm-up completed\r\n");
+                    println!("[DLSS Warm-up] Completed in {elapsed:.1}s. Starting the game.");
+                }
+                Ok(s) => {
+                    println!("[DLSS Warm-up] Warm-up stopped ({s}) after {elapsed:.1}s; starting the game anyway.");
+                }
+                Err(e) => {
+                    println!("[DLSS Warm-up] Warm-up did not start ({e}); starting the game anyway.");
+                }
+            }
+        }
+    }
 }
 
 /// A PowerShell word holding `text` as it is.
@@ -960,6 +1083,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.no_dlss_warmup {
+        args.push("--no-dlss-warmup".to_owned());
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -993,6 +1119,8 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            dlss_warmup: false,
+            no_dlss_warmup: false,
         }
     }
 
@@ -1191,9 +1319,60 @@ mod tests {
     /// Settings read again after `prepare` clears the others survive it.
     #[test]
     fn paths_and_the_named_card_are_kept() {
-        for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+        for k in [
+            "VICTORY_HOME",
+            "VICTORY_ADAPTER",
+            "VICTORY_CACHE_DIR",
+            "VICTORY_DATA_DIR",
+            "VICTORY_WHEEL_SCROLL_INVERT",
+            "VICTORY_VEHICLE_AUTO_CENTER",
+            "VICTORY_DLSS_WARMUP",
+        ] {
             assert!(KEPT.contains(&k), "{k}");
         }
+    }
+
+    #[test]
+    fn dlss_warmup_decision_and_output_sizes() {
+        let mut s = BTreeMap::new();
+        assert_eq!(decide_warmup(&s, false, false, false), WarmupDecision::NotNeeded);
+
+        s.insert("VICTORY_DLSS".to_owned(), "1".to_owned());
+        assert_eq!(decide_warmup(&s, false, false, false), WarmupDecision::Run { forced: false });
+        assert_eq!(decide_warmup(&s, false, false, true), WarmupDecision::AlreadyWarmed);
+        assert_eq!(decide_warmup(&s, true, false, true), WarmupDecision::Run { forced: true });
+        assert_eq!(decide_warmup(&s, false, true, false), WarmupDecision::Disabled);
+
+        s.insert("VICTORY_DLSS_WARMUP".to_owned(), "0".to_owned());
+        assert_eq!(decide_warmup(&s, true, false, false), WarmupDecision::Disabled);
+
+        s.insert("VICTORY_DLSS_WARMUP".to_owned(), "force".to_owned());
+        assert_eq!(decide_warmup(&s, false, false, true), WarmupDecision::Run { forced: true });
+        assert_eq!(decide_warmup(&s, false, true, false), WarmupDecision::Disabled);
+
+        s.remove("VICTORY_DLSS_WARMUP");
+        s.insert("VICTORY_WARMUP_RESTART".to_owned(), "0".to_owned());
+        assert_eq!(decide_warmup(&s, false, false, false), WarmupDecision::Disabled);
+
+        assert_eq!(warmup_output(true, &s), "1920x1080");
+        assert_eq!(warmup_output(false, &s), "2560x1440");
+        s.insert("VICTORY_MENU_RES".to_owned(), "4k".to_owned());
+        assert_eq!(warmup_output(false, &s), "3840x2160");
+    }
+
+    #[test]
+    fn restart_args_keep_no_dlss_warmup_only() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        let exe = Path::new(r"C:\Games\game_scarlett_master.exe");
+        let forced = Line::try_parse_from(["x", "--dlss-warmup"]).unwrap().play;
+        assert!(!restart_args(&forced, exe).contains("--dlss-warmup"));
+        let skipped = Line::try_parse_from(["x", "--no-dlss-warmup"]).unwrap().play;
+        assert!(restart_args(&skipped, exe).contains("--no-dlss-warmup"));
     }
 
     #[test]

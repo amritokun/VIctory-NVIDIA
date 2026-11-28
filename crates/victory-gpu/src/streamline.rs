@@ -2044,6 +2044,162 @@ pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     lines
 }
 
+/// Runs a brief pre-launch warm-up pass for NVIDIA Streamline DLSS and Frame
+/// Generation using an unfocused 1x1 tool window and stand-in textures,
+/// printing live step-by-step progress before returning.
+pub fn warmup(output: [u32; 2], frames: u32) -> Result<(), String> {
+    use std::io::Write;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    crate::host::set_hidden_window(true);
+    let asked = Asked::from_env()?;
+    if !asked.dlss && !asked.framegen {
+        println!("  [1/1] Neither DLSS nor Frame Generation is enabled — nothing to warm up.");
+        return Ok(());
+    }
+
+    let steps = if asked.framegen { 4 } else { 3 };
+    let step_begin = |n: u32, msg: &str| {
+        print!("  [{n}/{steps}] {msg}... ");
+        let _ = std::io::stdout().flush();
+    };
+
+    let run = || -> Result<(), String> {
+        step_begin(1, "Loading NVIDIA Streamline & initializing D3D12 device");
+        load_and_init(&asked, false).map_err(|why| format!("Streamline load failed: {why}"))?;
+        let Some(host) = crate::host::host() else {
+            return Err("failed to create host D3D12 device".into());
+        };
+        CHECK_DEVICE.store(true, Relaxed);
+        let adapter = default_adapter().map_or_else(|| "unknown adapter".to_owned(), |(name, _)| name);
+        println!("ok ({adapter})");
+
+        let render = asked.mode.render_size(output);
+        let camera = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [render[0] as f32, render[1] as f32],
+            render,
+            output,
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 1.0,
+            reset: true,
+            flags: plan::FFX_HIGH_DYNAMIC_RANGE | plan::FFX_DEPTH_INVERTED | plan::FFX_AUTO_EXPOSURE,
+        };
+        let device = &host.device;
+        let (depth, motion, colour, out, base) = (|| -> windows::core::Result<_> {
+            let depth = texture(device, render, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ)?;
+            let motion = texture(device, render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+            let colour = texture(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+            let out = texture(device, output, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, UNORDERED)?;
+            let base = texture(device, output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 0)?;
+            Ok((depth, motion, colour, out, base))
+        })()
+        .map_err(|e| format!("stand-in texture allocation failed: {e}"))?;
+
+        if DLSS_READY.load(Acquire) {
+            step_begin(
+                2,
+                &format!(
+                    "Evaluating DLSS Super Resolution ({}x{} -> {}x{}, {})",
+                    render[0],
+                    render[1],
+                    output[0],
+                    output[1],
+                    asked.mode.name()
+                ),
+            );
+            let mut textures: Textures = Default::default();
+            textures[COLOUR] = Some((colour, SHADER_READ));
+            textures[DEPTH] = Some((depth.clone(), SHADER_READ));
+            textures[MOTION] = Some((motion.clone(), SHADER_READ));
+            textures[OUTPUT] = Some((out, UNORDERED));
+            for _ in 0..3 {
+                let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+                let list = host.new_list().map_err(|e| format!("no command list: {e}"))?;
+                let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+                list.close();
+                host.execute_sync_internal(&list);
+                // SAFETY: plain device-status query.
+                let removed = unsafe { device.GetDeviceRemovedReason() };
+                if let Err(why) = recorded {
+                    println!("failed");
+                    return Err(format!("DLSS evaluation failed: {why}"));
+                }
+                if let Err(e) = removed {
+                    println!("failed");
+                    return Err(format!("device removed during DLSS warm-up: {e}"));
+                }
+            }
+            println!("ok");
+        } else {
+            println!("  [2/{steps}] DLSS Super Resolution not active on this GPU — skipped");
+        }
+
+        if asked.framegen {
+            if FG_READY.load(Acquire) {
+                let total_frames = frames.clamp(8, 240);
+                step_begin(
+                    3,
+                    &format!(
+                        "Presenting {total_frames} Frame Generation frames on {}x{} swap chain",
+                        output[0], output[1]
+                    ),
+                );
+                CHECKING.store(true, Relaxed);
+                let copy = texture(device, output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, COPY_DEST).ok();
+                let on_before = FG_ON_ALL.load(Relaxed);
+                for frame in 1..=u64::from(total_frames) {
+                    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+                    *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
+                        id,
+                        depth: Source::Fixed(depth.clone(), SHADER_READ),
+                        motion: Source::Fixed(motion.clone(), SHADER_READ),
+                        camera,
+                        frame_ms: 16.7,
+                    });
+                    if let Some(copy) = &copy {
+                        lock(&HUD_SUBMITTED).push(Copied {
+                            id: frame,
+                            target: base.as_raw() as usize,
+                            texture: copy.clone(),
+                        });
+                    }
+                    host.present_planes(&base, 0, None, frame);
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                crate::host::settle_for_fence();
+                // SAFETY: plain device-status query.
+                if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
+                    println!("failed");
+                    return Err(format!("device removed during Frame Generation warm-up: {e}"));
+                }
+                let fg_on = FG_ON_ALL.load(Relaxed) - on_before;
+                let status = FG_STATUS.load(Relaxed);
+                println!("ok ({fg_on}/{total_frames} FG presents, status {status:#x})");
+            } else {
+                println!("  [3/{steps}] DLSS Frame Generation not supported on this GPU — skipped");
+            }
+        }
+
+        step_begin(steps, "Releasing warm-up swap chain & Streamline session");
+        let _ = shut_down();
+        CHECK_DEVICE.store(false, Relaxed);
+        println!("ok");
+        Ok(())
+    };
+
+    let result = run();
+    if result.is_err() && CHECK_DEVICE.load(Relaxed) {
+        let _ = shut_down();
+        CHECK_DEVICE.store(false, Relaxed);
+    }
+    result
+}
+
 /// The host device was made for [`check`].
 static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 
