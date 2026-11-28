@@ -1378,6 +1378,56 @@ mod tests {
         );
     }
 
+    /// The same work done part by part and with parts taken along: each
+    /// queue's order is the same, a part behind a wait for another queue's
+    /// signal comes after the part that signal is behind, nothing is joined
+    /// across a present, and what was given before a look (a drain, before
+    /// the CPU reads a result) is all done when it ends.
+    #[test]
+    fn parts_taken_along_keep_the_order_and_the_fences_of_parts_done_alone() {
+        let flat = |joined: bool| -> Vec<String> {
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let (f, g) = (fence(), fence());
+            let part = |name: &'static str| {
+                if joined { T::Group(vec![name], log.clone(), Vec::new()) } else { T::Run(name, log.clone()) }
+            };
+            lane.push(1, [part("a1"), T::Signal(f, 1, log.clone()), part("a2")]);
+            lane.push(2, [T::Wait(f, 1), part("b1"), T::Signal(g, 2, log.clone())]);
+            lane.push(1, [T::Wait(g, 2), part("a3")]);
+            lane.push(2, [part("b2")]);
+            look(&lane);
+            // A drain: everything given so far was done, the fences set.
+            assert_eq!((value(f), value(g)), (1, 2));
+            let before = log.lock().unwrap().join("+");
+            for name in ["a1", "a2", "a3", "b1", "b2"] {
+                assert!(before.contains(name), "{name} is done before the CPU reads: {before}");
+            }
+            lane.push(1, [part("a4"), T::Present("present", log.clone()), part("a5")]);
+            lane.push(2, [part("b3")]);
+            look(&lane);
+            let log = log.lock().unwrap();
+            assert!(!log.iter().any(|l| l.contains("present") && l.contains('+')), "{log:?}");
+            log.iter().flat_map(|l| l.split('+').map(str::to_owned).collect::<Vec<_>>()).filter(|l| !l.starts_with("signal")).collect()
+        };
+        let (alone, along) = (flat(false), flat(true));
+        let of = |log: &[String], queue: char| -> Vec<String> {
+            log.iter().filter(|l| l.starts_with(queue) || *l == "present").cloned().collect()
+        };
+        for queue in ['a', 'b'] {
+            assert_eq!(of(&alone, queue), of(&along, queue), "queue {queue}: {alone:?} {along:?}");
+        }
+        let at = |log: &[String], name: &str| log.iter().position(|l| l == name).unwrap();
+        for log in [&alone, &along] {
+            assert!(at(log, "a1") < at(log, "b1"), "b1 waits for the signal behind a1: {log:?}");
+            assert!(at(log, "b1") < at(log, "a3"), "a3 waits for the signal behind b1: {log:?}");
+            assert!(at(log, "a4") < at(log, "present") && at(log, "present") < at(log, "a5"), "{log:?}");
+        }
+        // Taken along, there were fewer of them, each ended for a reason.
+        let ended = ENDED_HERE.take();
+        assert!(ended.contains(&Ended::Fence) && ended.contains(&Ended::Present), "{ended:?}");
+    }
+
     /// A wait that nothing meets holds its queue until a present, which
     /// comes behind everything given before it and before what comes after.
     #[test]
