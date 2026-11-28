@@ -10857,22 +10857,27 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+    let _got = if !title_dst && len >= 64 << 10 {
+        read_sparse(src, dst, len)
     } else {
-        read_pieces(src, dst, len);
-    }
+        read_pieces(src, dst, len)
+    };
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    {
+        crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+        crate::copystat::add(crate::copystat::C::Unmapped, (len - _got) as u64);
+    }
 }
 
-/// After a failed bulk read into host memory, skip contiguous holes. Never
-/// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+/// After a failed bulk [`read`] into host memory, skip contiguous holes.
+/// The bulk read first materializes lazy views. Keep querying on each copy
+/// because the title can remap the range. Returns bytes read successfully.
+fn read_sparse(src: *const u8, dst: *mut u8, len: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
+    let mut got = 0;
     while offset < len {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
@@ -10885,6 +10890,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         if let Some(soft) = crate::watch::soft() {
             let (from_pages, n) = (soft.read)(at as usize, to, remaining);
             if from_pages && n != 0 {
+                got += n;
                 offset += n;
                 continue;
             }
@@ -10898,38 +10904,42 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(plain);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
-            break;
+            return got + read_pieces(at, to, remaining);
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if read(at, to, n) {
+            got += n;
+        } else {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            got += read_pieces(at, to, n);
         }
         offset += n;
     }
+    got
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(src: *const u8, dst: *mut u8, len: usize) -> usize {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
+    let mut got = 0;
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    zero(to, n);
-                }
-            });
+        if read(at as *const u8, to, n) {
+            got += n;
+            return;
         }
+        for_pieces(at, n, 4 << 10, |at, n| {
+            let to = dst.wrapping_add(at - src as usize);
+            if read(at as *const u8, to, n) {
+                got += n;
+            } else {
+                zero(to, n);
+            }
+        });
     });
+    got
 }
 
 /// Zeros at `to`, in one 4 KiB page or two. It may be title memory (the
@@ -10963,36 +10973,20 @@ pub(crate) fn read_mapped_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
-/// reads). What the runtime's record says is mapped is read in one go each,
-/// and by pieces where that fails; memory it has no record of by pieces.
+/// reads). Try whole ranges between view boundaries before falling back to
+/// the shared sparse page walk.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
     let mut read_part = |at: usize, n: usize| {
         let piece = &mut dst[at - start..at - start + n];
-        if read_into(at as *const u8, piece) {
-            got += n;
-            return;
-        }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
-        for_pieces(at, n, 64 << 10, |from, n| {
-            let piece = &mut dst[from - start..from - start + n];
-            if read_into(from as *const u8, piece) {
-                got += n;
-                return;
-            }
-            piece.fill(0);
-            for_pieces(from, n, 4 << 10, |from, n| {
-                let piece = &mut dst[from - start..from - start + n];
-                if read_into(from as *const u8, piece) {
-                    got += n;
-                } else {
-                    piece.fill(0);
-                }
-            });
-        });
+        got += if read_into(at as *const u8, piece) {
+            n
+        } else if n < 64 << 10 {
+            read_pieces(at as *const u8, piece.as_mut_ptr(), n)
+        } else {
+            read_sparse(at as *const u8, piece.as_mut_ptr(), n)
+        };
     };
     let mut next = start;
     let runs = crate::inplace::shown_runs(start, len);
