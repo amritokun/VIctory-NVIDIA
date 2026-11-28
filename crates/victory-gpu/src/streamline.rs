@@ -18,6 +18,9 @@
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
+//! - `VICTORY_STREAMLINE_FAKE_HWS=1`: Streamline is told GPU hardware
+//!   scheduling is on (Wine's D3DKMT says it is off, and Streamline then
+//!   turns DLSS Frame Generation down); see [`hws`].
 //!
 //! Anything missing (the folder, a signature, a feature on this GPU, the
 //! device hand-over) leaves the title's own upscaling and our plain present
@@ -79,6 +82,9 @@ pub struct Asked {
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
     pub present_hook: bool,
+    /// `VICTORY_STREAMLINE_FAKE_HWS=1`: Streamline is told GPU hardware
+    /// scheduling is on ([`hws`]).
+    pub fake_hws: bool,
     /// `VICTORY_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
     /// (`VICTORY_FIDELITYFX_DIR`).
@@ -123,6 +129,7 @@ impl Asked {
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            fake_hws: on("VICTORY_STREAMLINE_FAKE_HWS"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -192,6 +199,7 @@ macro_rules! once {
 }
 
 pub(crate) mod fsr;
+mod hws;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -521,6 +529,10 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     verify_signature(&path)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
+    // Before slInit, which loads the plugins.
+    if asked.fake_hws {
+        hws::install(&asked.dir);
+    }
     let dir_wide: Vec<u16> = wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = asked.log_dir.as_deref().map(wide);
