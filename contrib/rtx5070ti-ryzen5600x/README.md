@@ -272,7 +272,8 @@ source, the source overwritten before either shader reads, a pooled buffer reuse
 The reason it is small is the card: in this profile it was **80-87 % busy** (about 9 ms a frame with
 nothing of ours queued) and the submitting thread already waited ~10.8 ms a frame for it. On 27 Nov,
 before DLSS 5 and frame generation 3X, it was ~31 %. CPU waits taken out now buy at most the card's
-idle time. It stays off by default and is in F1 to compare.
+idle time. It is off by default; the profile played here has it on
+(`config/victory-settings.example.txt`).
 
 ## Findings worth knowing on this hardware
 

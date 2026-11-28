@@ -16,3 +16,5 @@ VICTORY_NEURAL=1
 # processors; and SKIP SAME PAGES on (README, Host-copy refreshes). Both live in F1.
 VICTORY_WIDE_THREADS=8
 VICTORY_PAGE_SKIP=1
+# CONSTANTS AFTER COPIES on (README, Constants that read a placed copy): +1.5 %, live in F1.
+VICTORY_PLACED_CONSTANTS=1
