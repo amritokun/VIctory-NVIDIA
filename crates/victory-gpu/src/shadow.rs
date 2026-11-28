@@ -118,7 +118,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: std::sync::OnceLock<ID3D12Resource>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -823,7 +823,8 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// and no other piece is. Ranges sent up lie close together (514 a frame
 /// for 87 MB in run 102), and each had a pass of its own over its pieces,
 /// so a piece that held several ranges was hashed once for each.
-pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+#[cfg(test)]
+fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
@@ -2931,7 +2932,7 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
@@ -4495,7 +4496,7 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -4655,10 +4656,9 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((&card.staging, card.before.get(), card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4670,15 +4670,17 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
-        let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
-        if before.is_some() {
+        if card.before.get().is_some() {
             return false;
         }
-        *before = make(card.size);
-        if before.is_some() {
+        let Some(made) = make(card.size) else {
+            return false;
+        };
+        if card.before.set(made).is_ok() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            return true;
         }
-        before.is_some()
+        false
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -4891,7 +4893,7 @@ impl Shadow {
         if card {
             shadow.card = Some(Card {
                 staging: none(),
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5048,7 +5050,7 @@ mod land_tests {
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
             staging: buffer,
-            before: Mutex::default(),
+            before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -5493,7 +5495,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 );
                 let card = Card {
                     staging: buffer,
-                    before: Mutex::default(),
+                    before: std::sync::OnceLock::new(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
@@ -5722,7 +5724,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
-        before: Mutex::default(),
+        before: std::sync::OnceLock::new(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
@@ -5812,7 +5814,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
-                before: Mutex::default(),
+                before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),

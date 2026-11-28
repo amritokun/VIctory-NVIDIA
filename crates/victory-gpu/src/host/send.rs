@@ -27,6 +27,24 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether `card_before` overlaps `send` copies asynchronously and batches its
+/// sync command list into the submission's `ExecuteCommandLists`
+/// (`VICTORY_CARD_BEFORE_FAST=0`: original synchronous path).
+pub(super) fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BEFORE_FAST").is_none_or(|v| v != "0"))
+}
+
+fn send_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SEND_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(2, |n| n.clamp(1, 8))
+    })
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -189,6 +207,356 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Target copy bytes per async worker chunk.
+const COPY_CHUNK: usize = 256 << 10;
+/// Target scatter words per async worker chunk.
+const SCATTER_WORDS_CHUNK: usize = 2048;
+/// Below both thresholds, execute inline to avoid waking workers.
+const INLINE_COPY_BYTES: u64 = 32 << 10;
+const INLINE_SCATTER_WORDS: u64 = 512;
+
+enum SendChunk {
+    Copies {
+        start: usize,
+        end: usize,
+    },
+    Scatter {
+        from: usize,
+        to: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+struct SendBatch {
+    _shadows: Vec<std::sync::Arc<Shadow>>,
+    moves: Vec<(usize, usize, usize)>,
+    scatters: Vec<(u32, u32)>,
+    chunks: Vec<SendChunk>,
+}
+
+impl SendBatch {
+    /// # Safety
+    /// Every `(src, dst, len)` and scatter range referenced by `chunk` must
+    /// point to live, disjoint memory that outlives execution of this batch.
+    unsafe fn run_chunk(&self, chunk: &SendChunk) {
+        match *chunk {
+            SendChunk::Copies { start, end } => {
+                for &(src, dst, len) in &self.moves[start..end] {
+                    // SAFETY: caller's contract.
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                }
+            }
+            SendChunk::Scatter { from, to, start, end } => {
+                let mut out = to as *mut [u32; 2];
+                for &(a, b) in &self.scatters[start..end] {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: caller's contract; `a` and `b` are 4-byte aligned.
+                        unsafe {
+                            let word = ((from + offset as usize) as *const u32).read_unaligned();
+                            out.write([offset, word]);
+                            out = out.add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Same contract as [`Self::run_chunk`] for every chunk in this batch.
+    unsafe fn run_inline(&self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        for chunk in &self.chunks {
+            // SAFETY: caller's contract.
+            unsafe { self.run_chunk(chunk) };
+        }
+        flush_wc();
+    }
+}
+
+#[inline]
+fn flush_wc() {
+    // Flush this core's write-combining fill buffers before signaling completion.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+struct SendJob {
+    batch: SendBatch,
+    next: std::sync::atomic::AtomicUsize,
+    remaining: std::sync::atomic::AtomicUsize,
+    done: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl SendJob {
+    fn new(batch: SendBatch) -> std::sync::Arc<Self> {
+        let len = batch.chunks.len();
+        std::sync::Arc::new(Self {
+            batch,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            remaining: std::sync::atomic::AtomicUsize::new(len),
+            done: (Mutex::new(len == 0), std::sync::Condvar::new()),
+        })
+    }
+
+    fn help(&self) {
+        let mut ran = 0usize;
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(chunk) = self.batch.chunks.get(i) else {
+                break;
+            };
+            // SAFETY: chunk ranges are disjoint slices of live `shadow.data`
+            // and `memory.data` pinned until `Pending::finish` / `Drop`.
+            unsafe { self.batch.run_chunk(chunk) };
+            ran += 1;
+        }
+        if ran > 0 {
+            flush_wc();
+            if self.remaining.fetch_sub(ran, Ordering::Release) == ran {
+                let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                self.done.1.notify_all();
+            }
+        }
+    }
+}
+
+struct PoolState {
+    epoch: u64,
+    job: Option<std::sync::Arc<SendJob>>,
+}
+
+struct SendPoolInner {
+    state: Mutex<PoolState>,
+    cv: std::sync::Condvar,
+}
+
+fn send_pool() -> &'static std::sync::Arc<SendPoolInner> {
+    static POOL: OnceLock<std::sync::Arc<SendPoolInner>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let inner = std::sync::Arc::new(SendPoolInner {
+            state: Mutex::new(PoolState { epoch: 0, job: None }),
+            cv: std::sync::Condvar::new(),
+        });
+        let count = send_threads();
+        for i in 0..count {
+            let shared = inner.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-send-{i}"))
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        let job = {
+                            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.epoch == seen {
+                                st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = st.epoch;
+                            st.job.clone()
+                        };
+                        if let Some(job) = job {
+                            job.help();
+                        }
+                    }
+                });
+        }
+        inner
+    })
+}
+
+fn dispatch_batch(batch: SendBatch) -> Pending {
+    if batch.chunks.is_empty() {
+        return Pending { job: None };
+    }
+    let n = batch.chunks.len();
+    let job = SendJob::new(batch);
+    let pool = send_pool();
+    {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.epoch = st.epoch.wrapping_add(1);
+        st.job = Some(job.clone());
+    }
+    if n == 1 {
+        pool.cv.notify_one();
+    } else {
+        pool.cv.notify_all();
+    }
+    Pending { job: Some(job) }
+}
+
+/// In-flight async copy/scatter filling a submission's `send::Memory`.
+/// Must be finished (or dropped) before `shadow.data` is mutated by
+/// `placed_copy` or `memory.buffer` is read by `ExecuteCommandLists`.
+pub(super) struct Pending {
+    job: Option<std::sync::Arc<SendJob>>,
+}
+
+impl Pending {
+    pub(super) fn finish(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        if job.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        job.help();
+        for _ in 0..128 {
+            if job.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let mut done = job.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = job.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+        let _ = job.remaining.load(Ordering::Acquire);
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Plans `dirty`'s sends and kicks off copying/scattering into the
+/// submission's upload memory asynchronously on `victory-send` workers.
+pub(super) fn begin(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<(Own, Pending)> {
+    let began = std::time::Instant::now();
+    pass(host)?;
+    let mut at = 0u64;
+    let mut copies = Vec::with_capacity(dirty.len());
+    let mut short_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut short_spans: Vec<(usize, usize)> = Vec::with_capacity(dirty.len());
+    let mut move_bytes = 0u64;
+    let mut move_count = 0u64;
+    let mut total_words = 0u64;
+    for (_, ranges) in dirty {
+        let mut runs = Vec::new();
+        let s_start = short_ranges.len();
+        let mut words = 0usize;
+        for &(a, b) in ranges {
+            let len = b - a;
+            if short(a, len) {
+                short_ranges.push((a as u32, b as u32));
+                words += len / 4;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+                move_bytes += len as u64;
+                move_count += 1;
+            }
+        }
+        short_spans.push((s_start, short_ranges.len()));
+        copies.push(Copy { runs, pairs: (at, words as u32) });
+        at += (words as u64 * 8).next_multiple_of(16);
+        total_words += words as u64;
+    }
+    if at == 0 {
+        return None;
+    }
+    let memory = memory(host, at)?;
+    let mut shadows: Vec<std::sync::Arc<Shadow>> = Vec::with_capacity(dirty.len());
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(move_count as usize);
+    let mut chunks: Vec<SendChunk> = Vec::new();
+    let mut batch_start = 0usize;
+    let mut batch_bytes = 0usize;
+    for (((shadow, _), copy), (s_start, s_end)) in dirty.iter().zip(&copies).zip(short_spans) {
+        if copy.runs.is_empty() && s_start == s_end {
+            continue;
+        }
+        shadows.push(shadow.clone());
+        let from = shadow.card_data() as usize;
+        for &(a, to, n) in &copy.runs {
+            let mut src = from + a;
+            let mut dst = memory.data + to as usize;
+            let mut rem = n;
+            while rem > 0 {
+                let take = if batch_bytes > 0 && batch_bytes + rem > COPY_CHUNK {
+                    rem.min(COPY_CHUNK - batch_bytes)
+                } else {
+                    rem.min(COPY_CHUNK)
+                };
+                moves.push((src, dst, take));
+                batch_bytes += take;
+                src += take;
+                dst += take;
+                rem -= take;
+                if batch_bytes >= COPY_CHUNK {
+                    chunks.push(SendChunk::Copies {
+                        start: batch_start,
+                        end: moves.len(),
+                    });
+                    batch_start = moves.len();
+                    batch_bytes = 0;
+                }
+            }
+        }
+        if s_start < s_end {
+            let mut dst = memory.data + copy.pairs.0 as usize;
+            let mut sc_start = s_start;
+            let mut sc_words = 0usize;
+            let mut sc_start_dst = dst;
+            for (idx, &(a, b)) in short_ranges[s_start..s_end].iter().enumerate() {
+                let w = ((b - a) / 4) as usize;
+                sc_words += w;
+                dst += w * 8;
+                if sc_words >= SCATTER_WORDS_CHUNK {
+                    let sc_end = s_start + idx + 1;
+                    chunks.push(SendChunk::Scatter {
+                        from,
+                        to: sc_start_dst,
+                        start: sc_start,
+                        end: sc_end,
+                    });
+                    sc_start = sc_end;
+                    sc_words = 0;
+                    sc_start_dst = dst;
+                }
+            }
+            if sc_start < s_end {
+                chunks.push(SendChunk::Scatter {
+                    from,
+                    to: sc_start_dst,
+                    start: sc_start,
+                    end: s_end,
+                });
+            }
+        }
+    }
+    if batch_start < moves.len() {
+        chunks.push(SendChunk::Copies {
+            start: batch_start,
+            end: moves.len(),
+        });
+    }
+    let batch = SendBatch {
+        _shadows: shadows,
+        moves,
+        scatters: short_ranges,
+        chunks,
+    };
+    STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(move_count, Ordering::Relaxed);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
+    let pending = if move_bytes < INLINE_COPY_BYTES && total_words < INLINE_SCATTER_WORDS {
+        // SAFETY: ranges lie inside live `shadow.data` and `memory.data`.
+        unsafe { batch.run_inline() };
+        Pending { job: None }
+    } else {
+        dispatch_batch(batch)
+    };
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some((Own { memory, copies }, pending))
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -325,5 +693,178 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_send_pool_copies_and_scatters_exact_bytes() {
+        let len = (COPY_CHUNK * 3) + 1234;
+        let src_a: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8).collect();
+        let src_b: Vec<u8> = (0..8192usize).map(|i| (i.wrapping_mul(19).wrapping_add(7) & 0xff) as u8).collect();
+        let mut dst = vec![0u8; len];
+
+        // Pack multiple small moves in chunk 0, then single-move chunks and a partial tail.
+        let mut moves = Vec::new();
+        let mut chunks = Vec::new();
+        let mut at = 0usize;
+        for part in [300usize, 700, 1024] {
+            moves.push((src_a.as_ptr() as usize + at, dst.as_mut_ptr() as usize + at, part));
+            at += part;
+        }
+        chunks.push(SendChunk::Copies { start: 0, end: moves.len() });
+        while at < len {
+            let start = moves.len();
+            let n = COPY_CHUNK.min(len - at);
+            moves.push((src_a.as_ptr() as usize + at, dst.as_mut_ptr() as usize + at, n));
+            chunks.push(SendChunk::Copies { start, end: moves.len() });
+            at += n;
+        }
+
+        // Flatten scatter ranges from two distinct sources into one Vec and split across 3 chunks.
+        let scatters = vec![
+            (0u32, 64u32),
+            (1024u32, 1088u32),
+            (4096u32, 4112u32),
+            (16u32, 48u32),
+            (512u32, 576u32),
+        ];
+        let words_of = |slice: &[(u32, u32)]| -> usize {
+            slice.iter().map(|&(a, b)| ((b - a) / 4) as usize).sum()
+        };
+        let w0 = words_of(&scatters[0..2]);
+        let w1 = words_of(&scatters[2..3]);
+        let w2 = words_of(&scatters[3..5]);
+        let mut pairs = vec![[0u32; 2]; w0 + w1 + w2];
+        chunks.push(SendChunk::Scatter {
+            from: src_a.as_ptr() as usize,
+            to: pairs.as_mut_ptr() as usize,
+            start: 0,
+            end: 2,
+        });
+        chunks.push(SendChunk::Scatter {
+            from: src_a.as_ptr() as usize,
+            to: pairs.as_mut_ptr() as usize + w0 * 8,
+            start: 2,
+            end: 3,
+        });
+        chunks.push(SendChunk::Scatter {
+            from: src_b.as_ptr() as usize,
+            to: pairs.as_mut_ptr() as usize + (w0 + w1) * 8,
+            start: 3,
+            end: 5,
+        });
+
+        let mut pending = dispatch_batch(SendBatch {
+            _shadows: Vec::new(),
+            moves,
+            scatters: scatters.clone(),
+            chunks,
+        });
+        pending.finish();
+        assert_eq!(dst, src_a);
+
+        let mut idx = 0usize;
+        for &(a, b) in &scatters[0..3] {
+            for off in (a..b).step_by(4) {
+                let expected = u32::from_le_bytes(src_a[off as usize..off as usize + 4].try_into().unwrap());
+                assert_eq!(pairs[idx], [off, expected]);
+                idx += 1;
+            }
+        }
+        for &(a, b) in &scatters[3..5] {
+            for off in (a..b).step_by(4) {
+                let expected = u32::from_le_bytes(src_b[off as usize..off as usize + 4].try_into().unwrap());
+                assert_eq!(pairs[idx], [off, expected]);
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, pairs.len());
+    }
+
+    #[test]
+    fn pending_drop_completes_before_buffers_drop() {
+        let len = COPY_CHUNK * 2;
+        let src: Vec<u8> = (0..len).map(|i| (i ^ 0x5a) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let moves = vec![
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, COPY_CHUNK),
+            (
+                src.as_ptr() as usize + COPY_CHUNK,
+                dst.as_mut_ptr() as usize + COPY_CHUNK,
+                COPY_CHUNK,
+            ),
+        ];
+        let chunks = vec![
+            SendChunk::Copies { start: 0, end: 1 },
+            SendChunk::Copies { start: 1, end: 2 },
+        ];
+        {
+            let _pending = dispatch_batch(SendBatch {
+                _shadows: Vec::new(),
+                moves,
+                scatters: Vec::new(),
+                chunks,
+            });
+        }
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn flattened_batch_inline_and_empty_boundaries() {
+        let mut empty = dispatch_batch(SendBatch {
+            _shadows: Vec::new(),
+            moves: Vec::new(),
+            scatters: Vec::new(),
+            chunks: Vec::new(),
+        });
+        empty.finish();
+
+        let src: Vec<u8> = (0..1024usize).map(|i| (i.wrapping_mul(29) & 0xff) as u8).collect();
+        let mut dst = vec![0u8; 1024];
+        let moves = vec![
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, 256),
+            (src.as_ptr() as usize + 256, dst.as_mut_ptr() as usize + 256, 512),
+            (src.as_ptr() as usize + 768, dst.as_mut_ptr() as usize + 768, 256),
+        ];
+        let scatters = vec![(0u32, 16u32), (128u32, 144u32), (512u32, 520u32)];
+        let mut pairs = vec![[0u32; 2]; 10];
+        let batch = SendBatch {
+            _shadows: Vec::new(),
+            moves,
+            scatters: scatters.clone(),
+            chunks: vec![
+                SendChunk::Copies { start: 0, end: 2 },
+                SendChunk::Copies { start: 2, end: 3 },
+                SendChunk::Scatter {
+                    from: src.as_ptr() as usize,
+                    to: pairs.as_mut_ptr() as usize,
+                    start: 0,
+                    end: 1,
+                },
+                SendChunk::Scatter {
+                    from: src.as_ptr() as usize,
+                    to: pairs.as_mut_ptr() as usize + 4 * 8,
+                    start: 1,
+                    end: 3,
+                },
+            ],
+        };
+        // SAFETY: `src`, `dst`, and `pairs` are live and disjoint.
+        unsafe { batch.run_inline() };
+        assert_eq!(dst, src);
+
+        let mut idx = 0usize;
+        for (a, b) in scatters {
+            for off in (a..b).step_by(4) {
+                let expected = u32::from_le_bytes(src[off as usize..off as usize + 4].try_into().unwrap());
+                assert_eq!(pairs[idx], [off, expected]);
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, pairs.len());
     }
 }
