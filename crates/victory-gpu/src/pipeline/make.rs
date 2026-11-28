@@ -49,6 +49,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Why the host refused it, once it is made and has none
+    /// (`VICTORY_DROP_NOTES`; `HostPipeline::new` leaves it on the thread).
+    refusal: OnceLock<&'static str>,
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
@@ -317,6 +320,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
+            refusal: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -331,6 +335,11 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if made.is_none()
+                && let Some(why) = super::host::take_refused()
+            {
+                let _ = self.refusal.set(why);
+            }
             made
         });
     }
@@ -386,6 +395,45 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
+}
+
+/// Why a pipeline has no host pipeline (`VICTORY_DROP_NOTES`), without
+/// starting or waiting for one; `None` if it has one. As [`missing`], without
+/// hashes: the refused pipeline and the shader that does not translate are
+/// named in the log.
+pub(crate) fn drop_reason(p: &Pending) -> Option<&'static str> {
+    if let Some(why) = p.left_out {
+        return Some(why);
+    }
+    match p.made.get() {
+        Some(Some(_)) => None,
+        None => Some("the host pipeline is still being made"),
+        Some(None) => {
+            let failed = p
+                .shaders
+                .iter()
+                .find(|s| matches!(s.translated.get(), Some(None)));
+            match failed {
+                Some(s) => Some(untranslated(s.stage)),
+                None => p
+                    .refusal
+                    .get()
+                    .copied()
+                    .or(Some("the host refused the pipeline")),
+            }
+        }
+    }
+}
+
+/// A shader stage's name for the drop notes: what does not translate.
+fn untranslated(stage: &str) -> &'static str {
+    match stage {
+        "vertex" => "the vertex shader does not translate",
+        "pixel" => "the pixel shader does not translate",
+        "mesh" => "the mesh shader does not translate",
+        "compute" => "the compute shader does not translate",
+        _ => "a shader does not translate",
+    }
 }
 
 /// Signalled whenever a worker has made a pipeline.
@@ -1195,5 +1243,33 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// The drop notes name why a pipeline has no host pipeline: left out on
+    /// purpose, being made, or refused. The untranslated stage's name comes
+    /// from `untranslated`.
+    #[test]
+    fn drop_reasons_name_the_want_of_a_host_pipeline() {
+        let mut left = Pending::new(Vec::new(), None);
+        left.left_out = Some("shades ray-tracing hits without BVH, left out");
+        let left = Arc::new(left);
+        assert_eq!(
+            drop_reason(&left),
+            Some("shades ray-tracing hits without BVH, left out")
+        );
+
+        let making = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(
+            drop_reason(&making),
+            Some("the host pipeline is still being made")
+        );
+        making.make_with(|| None);
+        assert_eq!(drop_reason(&making), Some("the host refused the pipeline"));
+
+        assert_eq!(untranslated("vertex"), "the vertex shader does not translate");
+        assert_eq!(untranslated("pixel"), "the pixel shader does not translate");
+        assert_eq!(untranslated("compute"), "the compute shader does not translate");
+        assert_eq!(untranslated("mesh"), "the mesh shader does not translate");
+        assert_eq!(untranslated("hull"), "a shader does not translate");
     }
 }
