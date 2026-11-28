@@ -109,6 +109,10 @@ use):
   threw away (`VICTORY_TEXSPK_SKIP_WHEN_FULL=0` = as before); room can be kept
   for the card copies of title buffers (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`,
   off).
+- The slots due are taken from the queue's order by due frame
+  (`VICTORY_DUE_ORDERED=0` = a walk of every slot, as before): taking them
+  walked 9,000 to 40,000 slots to find the 120 to 250 due and held the queue's
+  lock for 196 ms of a 5 s stretch (264 takes).
 
 Tools and diagnostics:
 - `victory translate <shader file> --warm all --jobs N` translates every
