@@ -86,7 +86,33 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let level = safe_level(asked, crate::host::late());
+        if level != asked {
+            // Once, by the OnceLock this runs inside.
+            tracing::warn!(
+                asked,
+                running = level,
+                "VICTORY_INPLACE=2 with VICTORY_LATE_WAIT is the combination this module's rule forbids: stage 2 assumes every submission is waited for, and late wait does not. In place runs at 1."
+            );
+        }
+        level
+    })
+}
+
+/// The asked level made safe: 2 with late wait is the combination the
+/// module's own rule forbids (the doc above `level`: "Do not combine 2 with
+/// late wait" -- stage 2 assumes every submission is waited for, and late
+/// wait does not wait, so a buffer a flight still writes can be handed the
+/// title while its shader writes are in flight). The gate falls back to 1,
+/// which assumes nothing about waits. Pure, for testing.
+fn safe_level(level: u8, late_wait: bool) -> u8 {
+    if level == 2 && late_wait {
+        1
+    } else {
+        level
+    }
 }
 
 /// The most title memory in place at once, in bytes
@@ -1312,6 +1338,23 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The gate the module's own rule asked for: 2 with late wait runs at 1
+    /// (stage 2 assumes every submission is waited for; late wait does not
+    /// wait, so a buffer a flight still writes could be handed the title
+    /// with its shader writes in flight). Everything else passes through
+    /// exactly as asked -- including late wait alone, and 2 alone, which are
+    /// both legal.
+    /// Mutation probes (2026-11-28, run red and restored): the fallback
+    /// changed to 2 failed the first assertion; the level-2 condition
+    /// changed to level-1 failed the third. Restored.
+    #[test]
+    fn an_inplace_level_of_2_with_late_wait_runs_at_1() {
+        assert_eq!(safe_level(2, true), 1, "the forbidden combination runs at 1");
+        assert_eq!(safe_level(2, false), 2, "2 alone is legal and stays");
+        assert_eq!(safe_level(1, true), 1, "1 with late wait is fine and stays");
+        assert_eq!(safe_level(0, true), 0, "nothing asked, nothing granted");
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
