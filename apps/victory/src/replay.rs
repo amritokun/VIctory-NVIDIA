@@ -428,7 +428,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         println!("{}", report.text(what));
     }
     if let [(_, before), (_, after)] = &reports[..] {
-        println!("{:+.2} ms", after.median_ms() - before.median_ms());
+        if before.valid && after.valid {
+            println!("{:+.2} ms", after.median_ms() - before.median_ms());
+        } else {
+            println!("not comparable: at least one replay experiment is invalid");
+        }
     }
     Ok(())
 }

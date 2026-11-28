@@ -177,8 +177,11 @@ impl Options {
 }
 
 /// How a run went.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Report {
+    /// False when the edited command stream could not be safely constructed.
+    /// An invalid experiment must not be presented as a successful gain.
+    pub valid: bool,
     /// Per loop: from the first list's start to the last one's end, in ms.
     pub frame_ms: Vec<f64>,
     /// Per loop: how long the lists of submissions ran.
@@ -198,6 +201,23 @@ pub struct Report {
     pub pictures: Vec<(f64, String)>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Self {
+            valid: true,
+            frame_ms: Vec::new(),
+            busy_ms: Vec::new(),
+            delta_ms: Vec::new(),
+            submits: Vec::new(),
+            categories: Vec::new(),
+            shaders: Vec::new(),
+            picture: None,
+            pictures: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
 }
 
 impl Report {
@@ -235,6 +255,9 @@ impl Report {
                 .collect::<Vec<_>>()
                 .join(", ")
         });
+        if !self.valid {
+            let _ = writeln!(t, "  validation: INVALID EXPERIMENT (do not compare as a gain)");
+        }
         if !self.categories.is_empty() {
             let _ = writeln!(t, "  by kind of command, ms (commands):");
             for (name, ms, n) in &self.categories {
@@ -2195,10 +2218,29 @@ impl Player {
         }
         if o.batch_clamps > 0 {
             report.notes.push(format!(
-                "--batch-clamps: {} clamp passes became {}, of {} records",
-                batched.clamps, batched.batches, batched.jobs
+                "--batch-clamps: {} clamp passes became {}, of {} records; indirect commands: {} original, {} grouped, {} preserved, {} discarded",
+                batched.clamps,
+                batched.batches,
+                batched.jobs,
+                batched.original,
+                batched.grouped,
+                batched.preserved,
+                batched.discarded
             ));
-            if let Err(e) = self.make_batches(&jobs, &scratches) {
+            if batched.discarded > 0 {
+                report.valid = false;
+                report.notes.push(
+                    "--batch-clamps invalid: commands were discarded; timing is not an optimization result"
+                        .into(),
+                );
+            }
+            if batched.clamps > 0 && batched.jobs == 0 {
+                report.notes.push(
+                    "--batch-clamps fallback: no records were grouped; original lists were preserved"
+                        .into(),
+                );
+            } else if let Err(e) = self.make_batches(&jobs, &scratches) {
+                report.valid = false;
                 report.notes.push(format!("--batch-clamps failed: {e:#}"));
             }
         }

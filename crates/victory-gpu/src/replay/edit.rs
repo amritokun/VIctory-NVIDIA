@@ -323,6 +323,12 @@ pub struct Batched {
     pub jobs: u32,
     /// The bytes of the scratch buffer.
     pub scratch: u64,
+    /// Indirect commands seen while batching, by outcome. These are command
+    /// counts, not the number of clamp jobs written to the table.
+    pub original: u32,
+    pub grouped: u32,
+    pub preserved: u32,
+    pub discarded: u32,
 }
 
 /// A clamp batch being filled by [`batch_clamps`].
@@ -361,8 +367,15 @@ pub fn batch_clamps(
         found.iter().map(|c| c.scratch).collect()
     };
     if scratches.is_empty() {
+        let original = cmds.iter().filter(|c| matches!(c, Cmd::Indirect { .. })).count() as u32;
+        done.original = original;
+        done.preserved = original;
         return (cmds, done);
     }
+    // Keep a transaction copy. A clamp-only list is common in captures: it
+    // must not lose its bounds merely because no indirect consumer followed
+    // it in the same list.
+    let original = cmds.clone();
     let of_clamp =
         |b: &Barrier| matches!(b, Barrier::Transition { res, .. } if scratches.contains(res));
     let moved = |before, after| Barrier::Transition {
@@ -501,9 +514,15 @@ pub fn batch_clamps(
                 count,
                 count_at,
             } if clamps.contains_key(args) => {
+                done.original += 1;
                 let (source, offset, kind) = clamps.get(args).copied().unwrap_or_default();
                 let Some(o) = &mut open else {
-                    // Not clamped by any batch: left out, which shows.
+                    // A clamp can be followed by an indirect command after a
+                    // dependency closed the current batch. Keep the original
+                    // command: dropping it changes the frame and makes a
+                    // faster replay look valid when it is merely incomplete.
+                    done.preserved += 1;
+                    out.push(c);
                     continue;
                 };
                 let slot = match o.sources.iter().position(|&s| s == source) {
@@ -556,9 +575,15 @@ pub fn batch_clamps(
                     count: *count,
                     count_at: *count_at,
                 });
+                done.grouped += 1;
                 if compute.contains(&bound) {
                     (written, dirty) = (true, true);
                 }
+            }
+            Cmd::Indirect { .. } => {
+                done.original += 1;
+                done.preserved += 1;
+                out.push(c);
             }
             Cmd::Dispatch { .. } => {
                 (written, dirty) = (true, true);
@@ -571,6 +596,13 @@ pub fn batch_clamps(
         out.push(Cmd::Barriers {
             all: vec![moved(INDIRECT_ARGUMENT, 0)],
         });
+    }
+    if done.jobs == 0 {
+        done.batches = 0;
+        done.grouped = 0;
+        done.preserved = done.original;
+        done.scratch = 0;
+        return (original, done);
     }
     (out, done)
 }
@@ -844,6 +876,8 @@ mod tests {
             let mut jobs = Vec::new();
             let (out, done) = batch_clamps(list.clone(), &clamps, &compute, 99, careful, &mut jobs);
             assert_eq!((done.clamps, done.batches, done.jobs), (5, batches, 6), "careful {careful}");
+            assert_eq!(done.original, done.grouped + done.preserved);
+            assert_eq!(done.discarded, 0);
             assert_eq!(jobs.len(), table * batches as usize);
             let passes = out.iter().filter(|c| matches!(c, Cmd::Pipeline { pso: BATCH })).count();
             assert_eq!(passes, batches as usize);
@@ -891,5 +925,96 @@ mod tests {
         let plain = vec![pso(1), go(), barriers(&[uav(0)])];
         let (out, done) = batch_clamps(plain.clone(), &clamps, &compute, 99, false, &mut Vec::new());
         assert_eq!((out, done), (plain, Batched::default()));
+    }
+
+    #[test]
+    fn a_closed_batch_preserves_the_indirect_command() {
+        let clamp = |kind, source| {
+            let view = |param, res| Cmd::RootView {
+                graphics: false,
+                kind: 2,
+                param,
+                va: Va::At { res, offset: 0 },
+            };
+            vec![
+                pso(9),
+                Cmd::Constants {
+                    graphics: false,
+                    param: 0,
+                    offset: 0,
+                    values: vec![kind, 32, 1, 0, 0, 0],
+                },
+                view(1, source),
+                view(2, source),
+                view(3, 5),
+                view(4, 6),
+                go(),
+                barriers(&[uav(0), moved(5, 8, 0x200)]),
+            ]
+        };
+        let indirect = Cmd::Indirect {
+            signature: 1,
+            most: 1,
+            args: 5,
+            at: 0,
+            count: 0,
+            count_at: 0,
+        };
+        let mut list = clamp(2, 70);
+        // This wait closes the batch after its clamp, before the command that
+        // consumes the clamp's arguments.
+        list.push(pso(1));
+        list.push(go());
+        list.push(barriers(&[uav(0)]));
+        list.push(indirect.clone());
+        let mut jobs = Vec::new();
+        let (out, done) = batch_clamps(
+            list,
+            &HashSet::from([9]),
+            &HashSet::from([9]),
+            99,
+            false,
+            &mut jobs,
+        );
+        assert_eq!(
+            (done.original, done.grouped, done.preserved, done.discarded),
+            (1, 0, 1, 0)
+        );
+        assert!(out.contains(&indirect));
+    }
+
+    #[test]
+    fn a_clamp_without_consumers_is_left_intact() {
+        let list = vec![
+            pso(9),
+            Cmd::Constants {
+                graphics: false,
+                param: 0,
+                offset: 0,
+                values: vec![2, 32, 1, 0, 0, 0],
+            },
+            Cmd::RootView {
+                graphics: false,
+                kind: 2,
+                param: 3,
+                va: Va::At {
+                    res: 5,
+                    offset: 0,
+                },
+            },
+            go(),
+            barriers(&[moved(5, 8, 0x200)]),
+        ];
+        let mut jobs = Vec::new();
+        let (out, done) = batch_clamps(
+            list.clone(),
+            &HashSet::from([9]),
+            &HashSet::new(),
+            99,
+            false,
+            &mut jobs,
+        );
+        assert_eq!(out, list);
+        assert_eq!((done.clamps, done.batches, done.jobs, done.discarded), (1, 0, 0, 0));
     }
 }

@@ -1837,6 +1837,18 @@ fn a_frame_is_recorded_and_replayed() {
         "{:?}",
         report.notes
     );
+    let batched = Options {
+        batch_clamps: 1,
+        ..plain.clone()
+    };
+    let report = check(&mut player, &batched, &expected, "batched clamps");
+    assert!(report.valid, "batch-clamps report is invalid: {:?}", report.notes);
+    assert!(
+        report.notes.iter().any(|n| n.contains("indirect commands:"))
+            && report.notes.iter().all(|n| !n.contains("discarded 1")),
+        "{:?}",
+        report.notes
+    );
     let one = Options {
         one_submit: true,
         ..plain.clone()
