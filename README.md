@@ -123,8 +123,7 @@ os números como valores de referência.
   mostra draws descartados, e parte deles vem de quatro pipelines wave64 que o
   tradutor ainda recusa.
 - **Os números não são de uma mesma configuração.** As execuções 2 a 4 foram feitas
-  em momentos diferentes, com binários e variáveis que mudaram. Só as execuções 4 e 5
-  usaram o perfil de diagnóstico; a 5 usou `VICTORY_LEAVE_OUT` **vazio**, ou seja,
+  em momentos diferentes, com binários e variáveis que mudaram. A execução 5 usou o perfil de diagnóstico com `VICTORY_LEAVE_OUT` **vazio**, ou seja,
   sem o corte de fidelidade que o launcher padrão aplica para ganhar FPS.
 - **FPS é média de amostras com ≥100 draws por frame.** Menus e telas de carregamento
   foram excluídos das medianas.
