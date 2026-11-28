@@ -1373,6 +1373,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Submission callbacks can outlive the title resource and still need
+    /// its upload guard, even after the allocator reuses the address.
+    write_submitted: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -4345,6 +4348,11 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+#[cfg(windows)]
+pub(crate) fn upload_write_state(this: This) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    resource(this).host.write_submitted.get_or_init(Default::default).clone()
+}
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -4368,6 +4376,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            write_submitted: std::sync::OnceLock::new(),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -5348,6 +5357,34 @@ mod tests {
             S_OK
         );
         heap
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deferred_texture_write_stays_with_its_original_resource() {
+        use std::sync::atomic::Ordering::{Acquire, Release as Publish};
+
+        let memory = vec![0u8; KIB_64 as usize];
+        let null = std::ptr::null();
+        let make = || {
+            let mut out = null;
+            assert_eq!(
+                create_at_address(null, memory.as_ptr() as u64, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let old = make();
+        let pending_write = upload_write_state(old);
+        let old_upload = upload_write_state(old);
+        assert_eq!(slot::<Release>(old, 0x10)(old), 0);
+
+        let current = make();
+        let current_upload = upload_write_state(current);
+        pending_write.store(true, Publish);
+        assert!(old_upload.load(Acquire));
+        assert!(!current_upload.load(Acquire));
+        assert_eq!(slot::<Release>(current, 0x10)(current), 0);
     }
 
     /// Only a resource made at an address the title mapped can lose its
