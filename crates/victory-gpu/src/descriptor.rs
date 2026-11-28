@@ -456,6 +456,11 @@ pub(crate) fn sync_heaps() {
     let (pages_a_job, records_a_job) = sync_jobs();
     let null_runs_on = crate::toggled!("VICTORY_SYNC_NULL_RUNS");
     let (mut null_in_runs, mut runs_made) = (0u64, 0u64);
+    // (The round's own descriptors made for records: the next slot of the
+    // same record copies one, `VICTORY_SYNC_MAKE_CACHE`.)
+    if crate::toggled!("VICTORY_SYNC_MAKE_CACHE") {
+        host::make_round_next();
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -572,6 +577,9 @@ pub(crate) fn sync_heaps() {
                     // where 2,048 reads in place would fault.
                     page_bytes.resize(to - from, 0);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                        // (A page that could not be read: its records are not
+                        // all there, and the asking is not to trust it.)
+                        out.short += 1;
                         continue;
                     }
                     out.pages += 1;
@@ -641,6 +649,11 @@ pub(crate) fn sync_heaps() {
         drop(copied);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            if part.short > 0 {
+                // (What was noted of those pages is not all that was written
+                // in them: the range is asked about in full from now on.)
+                written.short_read();
+            }
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -856,6 +869,7 @@ pub(crate) fn sync_line(frames: f64) {
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
     let nulls = [0, 1].map(|i| SYNC_NULLS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let cached = [0, 1].map(|i| host::MADE_CACHE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(
@@ -885,6 +899,8 @@ pub(crate) fn sync_line(frames: f64) {
             ("VICTORY_SYNC_WORDS", crate::toggled!("VICTORY_SYNC_WORDS")),
             ("VICTORY_SYNC_JOIN", crate::toggled!("VICTORY_SYNC_JOIN")),
             ("VICTORY_SYNC_NULL_RUNS", crate::toggled!("VICTORY_SYNC_NULL_RUNS")),
+            ("VICTORY_SYNC_MAKE_CACHE", crate::toggled!("VICTORY_SYNC_MAKE_CACHE")),
+            ("VICTORY_SYNC_ASK_CLEAN", crate::toggled!("VICTORY_SYNC_ASK_CLEAN")),
         ] {
             if !on {
                 off.push_str(if off.is_empty() { " (off: " } else { ", " });
@@ -903,7 +919,8 @@ pub(crate) fn sync_line(frames: f64) {
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
          {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making; {:.1} of \
          the mirrored made to show nothing by copying a run of nulls, in {:.1} runs a frame (VICTORY_SYNC_NULL_RUNS=0: a slot \
-         at a time){off}",
+         at a time); {:.0} descriptors made for the round's records into the cache's heap and {:.0} slots made by copying one \
+         (VICTORY_SYNC_MAKE_CACHE=0: each made){off}",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -922,7 +939,9 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames,
         nulls[0],
-        nulls[1]
+        nulls[1],
+        cached[0],
+        cached[1]
     );
 }
 
