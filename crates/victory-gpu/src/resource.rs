@@ -1323,6 +1323,9 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// Encoded pool block `((small_pool as u32) << 31) | block_idx` for O(1)
+    /// block-aware idle eviction (`u32::MAX` when unpooled or evicted).
+    pool_block: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1843,9 +1846,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A waitable texture deferred by the pool gate (`pool::waiting`)
+            // is retried later, not permanently refused.
+            if !crate::pool::waits() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
+        r.host.pool_block.store(crate::pool::take_last_block_tag(), Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1973,11 +1981,60 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < line
+            weighed(budget, used) < line
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// What [`room`] weighs against [`room_line`]: card use less pool free bytes,
+/// plus buffer/target reserves, clamped to [`blocks_full`] when the pool gate
+/// is closed so the queue and sweep go by the remaining free holes.
+#[cfg(windows)]
+fn weighed(budget: u64, used: u64) -> u64 {
+    let free = crate::pool::texture_room();
+    let by_use = used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept(budget);
+    let bs = crate::pool::large_block_size();
+    if crate::pool::gate() && !block_room(bs, Some([budget, used, 0, 0])) {
+        by_use.max(blocks_full(room_line(budget), free, bs))
+    } else {
+        by_use
+    }
+}
+
+/// What is weighed against `line` while no new block of `block_size` bytes can
+/// be allocated: under `line` while more than one block's worth is free.
+#[cfg(any(windows, test))]
+fn blocks_full(line: u64, free: u64, block_size: u64) -> u64 {
+    line.saturating_add(block_size).saturating_sub(free)
+}
+
+/// Whether the card has room to allocate a brand-new `block_size`-byte texture
+/// pool heap (`crate::pool::gate`): uses real DXGI `used` (NOT `used - free`,
+/// because a new heap immediately increases DXGI `used` by `block_size`).
+#[cfg(windows)]
+pub(crate) fn block_room(block_size: u64, memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::pool::gate() {
+        crate::pool::note_full(false);
+        return true;
+    }
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    if filled < floor {
+        crate::pool::note_full(false);
+        return true;
+    }
+    let ok = match memory {
+        Some([budget, used, ..]) => {
+            let line = room_line(budget);
+            let reserve = crate::shadow::card_room_kept().saturating_add(targets_room_kept(budget));
+            used.saturating_add(block_size).saturating_add(reserve) <= line
+        }
+        None => true,
+    };
+    crate::pool::note_full(!ok);
+    ok
 }
 
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
@@ -2011,8 +2068,8 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // subtracted from `used` below, and are what a placed texture takes before
     // a new block is asked for (pool.rs `texture_room`).
     let free_blocks = crate::pool::texture_room();
-    let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept()
+    let counted = memory.map_or(0, |[budget, used, ..]| {
+        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(budget)
     });
     let why = first_upload_decision(
         memory,
@@ -2116,8 +2173,8 @@ fn first_upload_decision(
 pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     let free_blocks = crate::pool::texture_room();
-    let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept()
+    let counted = memory.map_or(0, |[budget, used, ..]| {
+        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(budget)
     });
     first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
 }
@@ -2189,26 +2246,29 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 /// the whole-card budget in five seconds). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    static DLSS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dlss = *DLSS.get_or_init(|| std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "1"));
+    let most = targets_most(asked, budget, dlss);
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(10_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    // The most the targets have held this run: what the room is sized by
-    // (`targets_kept_from_peak`), unless the switch above set it flat.
+    // Highest target footprint seen this run, used to avoid locking out
+    // 1.5-2.5 GiB on lower internal render resolutions (DLSS / Series S).
     static PEAK: AtomicU64 = AtomicU64::new(0);
     let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
     // The targets' bytes at their last change of 64 MiB or more, and when
@@ -2219,11 +2279,24 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+    let still_ms = now.saturating_sub(since);
+    if asked.is_some() {
+        targets_kept(most, targets, still_ms, settle)
+    } else {
+        targets_kept_from_peak(most, targets, peak, still_ms, settle)
     }
-    targets_kept_from_peak(most, targets, peak)
+}
+
+/// Cap for [`targets_room_kept`]: explicit switch, or `3072 MiB` (`2048 MiB`
+/// with DLSS) clamped to 30% of the local VRAM `budget`.
+#[cfg(any(windows, test))]
+fn targets_most(asked: Option<u64>, budget: u64, dlss: bool) -> u64 {
+    let base = if dlss { 2048 << 20 } else { 3072 << 20 };
+    match asked {
+        Some(asked) => asked,
+        None if budget == 0 => base,
+        None => base.min(budget / 10 * 3),
+    }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2245,16 +2318,6 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
 /// What [`targets_room_kept`] keeps of `most`: what the targets do not
 /// hold yet, or nothing once a real set of targets has stopped growing for
 /// `settle` ms (`still_ms`; `settle` 0: always kept).
-///
-/// The earlier half-of-the-reserve floor was wrong at the 1706x960 render
-/// scale of DLSS Quality. The world's targets levelled off at 1,402 MiB,
-/// just under half of the 3,072 MiB reserve, so 1,670 MiB stayed kept for
-/// targets that never came. `room_for_first_upload` then refused every
-/// never-before-seen texture at the whole-card budget (53,235 in five
-/// seconds at 00:06:25), leaving their slots black. A quarter of the
-/// reserve still proves the world made its targets; once they have stopped
-/// growing, the unused reserve is returned. If a new scene grows them by
-/// 64 MiB, [`targets_seen`] starts the clock and the reserve comes back.
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
     if settle > 0 && targets >= most / 4 && still_ms >= settle {
@@ -2264,25 +2327,18 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
     }
 }
 
-/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
-/// as much again as the targets have held at their most (`peak`), and at
-/// least 256 MiB, never more than `most`.
-///
-/// The flat 3,072 MB is only ever given back once the targets hold half of
-/// it, which the runtime's own targets of a 720p world (the SeriesS and
-/// SeriesX2 profiles) never do: measured on an 8 GB card (RTX 4060 Laptop,
-/// 2026-11-27) the targets held 390 MB, so 2,675 MB stayed reserved for
-/// them for the whole run, and the texture queue weighed 6,182 MB against a
-/// line of 6,181 MB with the card 41 % used ("no room, new textures wait"):
-/// the skin textures of passers-by and the coffee shop's waitress were never
-/// uploaded (black faces, the phone's screen empty) until the reserve was
-/// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
-/// targets of a 1440p world (peak 2.9 GB) still get what they had.
+/// Peak-sized [`targets_room_kept`]: reserves up to `clamp(peak * 1.5, 256 MiB, most)`
+/// while targets are growing, and settles to `0` once targets reach at least
+/// `min(most / 4, 1 GiB)` and stay steady for `settle` ms.
 #[cfg(any(windows, test))]
-fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
-    /// Room for targets to grow into while they are still being made.
-    const LEAST: u64 = 256 << 20;
-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
+    const FLOOR: u64 = 256 << 20;
+    const ENOUGH: u64 = 1 << 30;
+    if settle > 0 && targets >= (most / 4).min(ENOUGH) && still_ms >= settle {
+        return 0;
+    }
+    let want = peak.saturating_add(peak / 2).clamp(FLOOR, most);
+    want.saturating_sub(targets)
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -2302,7 +2358,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
             // What `room()` actually compares against, after the headroom
             // kept inside the 72% line, and the texture bytes that count
@@ -2668,10 +2724,17 @@ pub(crate) fn let_go_idle() {
         Some(ms) => (ms, u64::MAX),
         None => match memory {
             Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::host::vram_keep_below(budget, used, room_line(budget))
+                // Cap trapped pool-free credit at 256 MiB during eviction so
+                // fragmented heaps still trigger block-aware eviction and drain
+                // back to WDDM; never evict for phantom `targets_room_kept`.
+                let free = crate::pool::texture_room();
+                let line = room_line(budget);
+                let bs = crate::pool::large_block_size();
+                let mut eff = used.saturating_sub(free.min(256 << 20)) + crate::shadow::card_room_kept();
+                if crate::pool::gate() && !block_room(bs, Some([budget, used, 0, 0])) {
+                    eff = eff.max(blocks_full(line, free, bs));
+                }
+                crate::host::vram_keep_below(budget, eff, line)
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         },
@@ -2680,15 +2743,30 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    // With a limit, prefer evicting idle textures from the emptiest pool
+    // blocks (<25% full, then 25-50%, then >=50%/unpooled) so whole D3D12
+    // heaps drain to 0 and return to the OS instead of leaving trapped holes.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
+        let (large_tiers, small_tiers) = crate::pool::block_occupancy_tiers();
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                let tag = r.host.pool_block.load(Relaxed);
+                let tier = if tag == u32::MAX {
+                    2u8
+                } else {
+                    let small = (tag >> 31) != 0;
+                    let idx = (tag & 0x7fff_ffff) as usize;
+                    if small {
+                        small_tiers.get(idx).copied().unwrap_or(2)
+                    } else {
+                        large_tiers.get(idx).copied().unwrap_or(2)
+                    }
+                };
+                by_age.push(((u64::from(tier) << 32) | (used & 0xffff_ffff), at));
             }
         }
         by_age.sort_unstable();
@@ -2759,6 +2837,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                r.host.pool_block.store(u32::MAX, Relaxed);
                 made.take()
             } else {
                 None
@@ -3427,6 +3506,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
+    crate::pool::clear_last_block_tag();
     if fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -3444,6 +3524,11 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some(t);
+    }
+    // Waitable texture deferred by the pool gate: do not bypass the gate via a
+    // committed resource allocation.
+    if crate::pool::waits() {
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3649,6 +3734,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -5676,6 +5762,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn room_for_targets_is_given_up_once_they_settle() {
         const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
         let most = 3072 * MIB;
         // Before the world: kept, however long.
         assert_eq!(targets_kept(most, 652 * MIB, 300_000, 20_000), 2420 * MIB);
@@ -5691,8 +5778,24 @@ float4 lit() : SV_Target { return 1.0; }
         // whole-card budget and its slot draws black.
         assert_eq!(targets_kept(most, 1402 * MIB, 60_000, 20_000), 0);
         assert_eq!(targets_kept(most, 1402 * MIB, 5_000, 20_000), 1670 * MIB);
+        // Series S / DLSS Performance (~1,420 MB < 3,072/2): settles once stable.
+        assert_eq!(targets_kept(most, 1420 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(most, 1420 * MIB, 5_000, 20_000), 1652 * MIB);
         // `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`: kept as before.
         assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
+
+        // Peak-sized reserve avoids locking out 1.5+ GiB on DLSS / Series S and settles to 0.
+        assert_eq!(targets_kept_from_peak(2048 * MIB, 0, 0, 0, 10_000), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(2048 * MIB, 1220 * MIB, 1220 * MIB, 5_000, 10_000), 610 * MIB);
+        assert_eq!(targets_kept_from_peak(2048 * MIB, 1220 * MIB, 1220 * MIB, 10_000, 10_000), 0);
+        assert_eq!(targets_kept_from_peak(2048 * MIB, 1565 * MIB, 1565 * MIB, 1_000, 10_000), 483 * MIB);
+
+        // Cap scales with VRAM budget (30%) and DLSS mode unless explicitly set.
+        assert_eq!(targets_most(None, 0, false), 3072 * MIB);
+        assert_eq!(targets_most(None, 0, true), 2048 * MIB);
+        assert_eq!(targets_most(None, 8 * GIB, false), 8 * GIB / 10 * 3);
+        assert_eq!(targets_most(None, 8 * GIB, true), 2048 * MIB);
+        assert_eq!(targets_most(Some(1536 * MIB), 8 * GIB, true), 1536 * MIB);
 
         // Growth of 64 MiB restarts the clock; less does not.
         assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
@@ -5712,15 +5815,15 @@ float4 lit() : SV_Target { return 1.0; }
         let most = 3072 * MIB;
         // The SeriesS profile on an 8 GB card: the targets stay at 390 MB,
         // and 195 MB is kept where the flat reserve kept 2,682 MB.
-        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 0, 20_000), 195 * MIB);
         // A world's first frames: half as much again as their peak so far.
-        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB, 0, 20_000), 325 * MIB);
         // 1440p: the peak passes what the switch allows; never more than it.
-        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB, 0, 20_000), 172 * MIB);
         // A scene's targets given back: the peak still holds what they may want.
-        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB, 0, 20_000), most);
         // Nothing made yet: at least 256 MiB.
-        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 0, 0, 20_000), 256 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
