@@ -2647,7 +2647,7 @@ struct CardPlan {
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
-    sends: Option<send::Memory>,
+    sends: Option<send::Blocks>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5052,7 +5052,7 @@ impl Host {
             looks.read();
         }
         if let Some(memory) = plan.sends {
-            send::give_back(memory);
+            memory.retire();
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {

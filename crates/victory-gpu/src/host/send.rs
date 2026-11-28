@@ -112,6 +112,11 @@ pub(super) struct Memory {
     size: u64,
 }
 
+pub(super) enum Blocks { One(Memory), Many(Vec<Memory>) }
+impl Blocks {
+    fn at(&self, index: usize) -> &Memory { match self { Self::One(m)=>m,Self::Many(v)=>&v[index] } }
+    pub(super) fn retire(self) { match self { Self::One(m)=>give_back(m), Self::Many(v)=>{for m in v {give_back(m)}} } }
+}
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
@@ -145,7 +150,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    new_memory(host, if size > kept() {size} else {size.max(8 << 20).next_power_of_two()})
+}
+fn new_memory(host:&Host,size:u64)->Option<Memory>{
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -176,13 +183,14 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
+    block: usize,
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
-    memory: Memory,
+    memory: Blocks,
     copies: Vec<Copy>,
 }
 
@@ -205,16 +213,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             at += ((b - a) as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { block:0,runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = if at > kept() && std::env::var_os("VICTORY_STAGE_SEGMENTS").is_some_and(|v|v=="1") {segmented(host,&mut copies,at)?} else {Blocks::One(memory(host,at)?)};
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+        let memory=memory.at(copy.block);
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -253,6 +262,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies })
 }
 
+/// Rebase each complete group (bulk copies and scatter pairs) to one block.
+fn assign(group:&mut Copy, old:u64, new:u64, block:usize){
+    for (_,off,_) in &mut group.runs { *off=(*off-old)+new; }
+    group.pairs.0=(group.pairs.0-old)+new; group.block=block;
+}
+fn segmented(host:&Host,copies:&mut [Copy],total:u64)->Option<Blocks>{
+    let mut spare=SPARE.lock().unwrap_or_else(|e|e.into_inner());
+    let mut blocks:Vec<Memory>=Vec::new(); let mut used=Vec::<u64>::new();
+    let mut remainder=0; let mut old=0;
+    for c in copies {
+        let end=c.pairs.0+(u64::from(c.pairs.1)*8).next_multiple_of(16); let size=end-old;
+        // Select best fit, using only blocks already retired; no speculative allocation.
+        let mut hit=used.iter().enumerate().filter(|(i,u)|blocks[*i].size-**u>=size).min_by_key(|(i,u)|blocks[*i].size-**u).map(|(i,_)|i);
+        if hit.is_none() && size!=0 { if let Some(i)=spare.iter().enumerate().filter(|(_,m)|m.size>=size).min_by_key(|(_,m)|m.size).map(|(i,_)|i){ blocks.push(spare.swap_remove(i));used.push(0);hit=Some(used.len()-1); } }
+        if let Some(i)=hit { assign(c,old,used[i],i+1);used[i]+=size; } else {assign(c,old,remainder,0);remainder+=size;} old=end;
+    }
+    drop(spare);debug_assert_eq!(old,total);
+    // An oversized submission exceeds the entire spare budget, so always has a remainder.
+    let extra=match new_memory(host,remainder){Some(m)=>m,None=>{for m in blocks{give_back(m)}return None}};
+    blocks.insert(0,extra);Some(Blocks::Many(blocks))
+}
+#[test]
+fn segmented_rebase_preserves_runs_and_scatter_alignment(){
+    let mut c=Copy{block:0,runs:vec![(9,128,17),(100,160,256)],pairs:(416,3)};
+    assign(&mut c,128,16,2);assert_eq!(c.runs,[(9,16,17),(100,48,256)]);assert_eq!(c.pairs,(304,3));assert_eq!(c.block,2);
+}
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
@@ -274,7 +309,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.at(copy.block).buffer, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -301,8 +336,9 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                let mut bound=None;
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                    if bound!=Some(copy.block) { list.SetComputeRootShaderResourceView(1,self.memory.at(copy.block).buffer.GetGPUVirtualAddress()); bound=Some(copy.block); }
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
@@ -323,7 +359,7 @@ impl Own {
     }
 
     /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
+    pub(super) fn memory(self) -> Blocks {
         self.memory
     }
 }
