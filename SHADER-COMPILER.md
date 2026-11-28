@@ -11,6 +11,15 @@ and 32 WARP cases, with a 10-second per-case timeout configurable through
 resource/driver cost from creating all PSOs and dispatches in one process, not
 a single failing lane combination.
 
+## Regression status
+
+The isolated permlane test passed 65 harness results (parent plus 64 child
+cases). The host-focused suite with opt-in DXC passed 135 tests and ignored 16;
+the app package passed 28 tests. A complete serial `victory-shader` run was
+started after the fix, but the aggregate GPU suite still exceeded the
+operational observation window after the isolated cases; it is not counted as
+fully approved. No individual permlane case failed.
+
 ## Official DXC and test diagnosis
 
 After explicit authorization, only the official Microsoft `v1.9.2609`
