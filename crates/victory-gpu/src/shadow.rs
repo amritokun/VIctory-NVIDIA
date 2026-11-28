@@ -3559,6 +3559,20 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
+/// Why a refresh at the title's submit leaves a copy to the submission
+/// ([`Shadow::not_ahead`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum NotAhead {
+    /// Shaders write it (or the card reads title memory itself).
+    Written,
+    /// In the card's memory.
+    Card,
+    /// Guarded view memory.
+    Guarded,
+    /// Not write-watched, or not known yet.
+    Unwatched,
+}
+
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
 /// and sends it, as before).
@@ -5455,6 +5469,9 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Not while a refresh at the title's submit copies into it: it looks
+        // at the ranges shaders may be writing under this lock.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -6228,23 +6245,47 @@ impl Shadow {
     /// refreshing it, or it is not such a copy (any more): in the card's
     /// memory, not write-watched by the kernel, written by shaders, or with
     /// ranges shaders may be writing are left to the submission.
-    pub(crate) fn update_ahead(&self, address: usize, len: usize) -> Option<usize> {
+    /// `cards`: copies in the card's memory too (`VICTORY_REFRESH_AT_SUBMIT=2`).
+    pub(crate) fn update_ahead(&self, address: usize, len: usize, cards: bool) -> Option<usize> {
         let _refreshing = self.refreshing.try_lock().ok()?;
-        // (Looked at under the lock: `gpu_writes` takes it before saying so.)
-        if !self.ahead_kind() || self.writes_pending() {
+        // (Looked at under the lock: `gpu_writes` and `writing` take it before
+        // they say so.)
+        if self.not_ahead(cards).is_some() || self.writes_pending() {
             return None;
         }
         Some(self.update_held(address, len))
     }
 
-    /// Whether a refresh at the title's submit may take the copy: on the CPU's
-    /// side alone, write-watched by the kernel, never written by shaders.
-    /// (Not guarded view memory: the submitting thread opens a block's guards
+    /// Whether a refresh at the title's submit may take the copy: never
+    /// written by shaders, write-watched by the kernel, on the CPU's side alone
+    /// or, with `cards`, in the card's memory (whose CPU side it then brings up
+    /// to date, and notes to go up, as the submission's refresh does). Else
+    /// why not.
+    ///
+    /// Not guarded view memory: the submitting thread opens a block's guards
     /// before it copies into title memory there, and a refresh beside it could
     /// guard the block again in between and never hear of that copy. The
-    /// kernel's dirty bits see every write.)
-    pub(crate) fn ahead_kind(&self) -> bool {
-        self.place.is_none() && self.card.is_none() && !self.written.load(Ordering::Relaxed) && self.watched.load(Ordering::Relaxed) == 1
+    /// kernel's dirty bits see every write.
+    pub(crate) fn not_ahead(&self, cards: bool) -> Option<NotAhead> {
+        if self.place.is_some() || self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed) {
+            return Some(NotAhead::Written);
+        }
+        if let Some(card) = &self.card {
+            if !cards || crate::host::upcheck::on() {
+                return Some(NotAhead::Card);
+            }
+            // Compared on the card (declared or looked at through views picked
+            // by index: `Host::card_before`), or landed in: what the card wrote
+            // comes back into its CPU side beside the submission.
+            if self.landing.load(Ordering::Acquire) || card.before.get().is_some() {
+                return Some(NotAhead::Written);
+            }
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            1 => None,
+            GUARDED => Some(NotAhead::Guarded),
+            _ => Some(NotAhead::Unwatched),
+        }
     }
 
     /// [`Shadow::update`] with `refreshing` held.
@@ -6940,6 +6981,9 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
+        // Not while a refresh at the title's submit copies into it: a copy with
+        // its bytes from before is left to the submission from now on.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         if card.before.get().is_some() {
             return false;
         }
