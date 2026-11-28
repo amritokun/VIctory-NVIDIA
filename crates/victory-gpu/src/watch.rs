@@ -1494,6 +1494,20 @@ pub(crate) static GDIAG_GUARD_TOTAL: std::sync::atomic::AtomicU64 = std::sync::a
 /// Nanoseconds in `settle()` (the OPENED replay under the GUARDS lock), all threads.
 #[cfg(feature = "diagnostics")]
 pub(crate) static GDIAG_SETTLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GUARD_SHARDING feasibility: of contended GUARDS acquisitions, how many the
+/// waiter's range is DISJOINT from the holder's (a shard would help) vs
+/// overlapping (a real dependency; a shard would not). [0]=disjoint [1]=overlap.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG_OVERLAP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The range the current GUARDS holder last asked about (block first/last),
+/// for the overlap test: lo=first, hi=last, and a thread id so a waiter can
+/// tell it is not comparing to itself.
+#[cfg(feature = "diagnostics")]
+static HOLDER_RANGE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The range the current thread is asking about (block first/last), for the
+/// overlap test in [`guards`]. Set just before an in-range acquisition.
+#[cfg(feature = "diagnostics")]
+thread_local! { static GDIAG_WAITER: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 // [0]=acquires [1]=wouldblock(contended) [2]=max acquire ns [3]=sum acquire ns
 // [4]=hist <10us [5]=10us..100us [6]=100us..1ms [7]>=1ms
 
@@ -1821,6 +1835,22 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Err(std::sync::TryLockError::WouldBlock) => {
             #[cfg(feature = "diagnostics")]
             let blocked = std::time::Instant::now();
+            // GUARD_SHARDING feasibility: is the waiter's [wf,wl) disjoint from
+            // the holder's last asked range? (Approximate: the holder may have
+            // moved on, but across thousands of contends the ratio is the signal.)
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let hlo = HOLDER_RANGE[0].load(Relaxed);
+                let hhi = HOLDER_RANGE[1].load(Relaxed);
+                if hlo < hhi {
+                    let (wf, wl) = GDIAG_WAITER.with(|w| w.get());
+                    if wl > wf {
+                        let idx = if (wl as u64) <= hlo || (wf as u64) >= hhi { 0 } else { 1 };
+                        GDIAG_OVERLAP[idx].fetch_add(1, Relaxed);
+                    }
+                }
+            }
             let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
             #[cfg(feature = "diagnostics")]
             {
@@ -2095,6 +2125,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            GDIAG_WAITER.with(|w| w.set((first, last)));
+            HOLDER_RANGE[0].store(first as u64, Relaxed);
+            HOLDER_RANGE[1].store(last as u64, Relaxed);
+        }
         let g = guards_timed();
         // GUARD_SUMMARY (VICTORY_GUARD_SUMMARY, on by default): test the range
         // whole with `clean.all` (O(words), early-out on the first clean block

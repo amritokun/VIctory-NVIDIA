@@ -1271,6 +1271,13 @@ pub(crate) fn log(frames: f64) {
             guard_ns as f64 / 1e6 / frames,
         );
         tracing::info!("GUARDS settle per frame: {:.2} ms (OPENED replay under the lock, all threads)", settle_ns as f64 / 1e6 / frames);
+        let ov = [0, 1].map(|i| crate::watch::GDIAG_OVERLAP[i].swap(0, Relaxed));
+        let ovt = (ov[0] + ov[1]).max(1);
+        tracing::info!(
+            "GUARDS overlap per frame: {:.0} contended with a known holder range, {:.0} disjoint ({:.1}%), {:.0} overlap; \
+             [disjoint high => sharding helps; overlap high => real dependency, sharding won't]",
+            ovt as f64 / frames, ov[0] as f64 / frames, 100.0 * ov[0] as f64 / ovt as f64, ov[1] as f64 / frames,
+        );
     }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
