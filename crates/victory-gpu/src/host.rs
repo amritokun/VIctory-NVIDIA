@@ -13101,6 +13101,182 @@ mod refresh_tests {
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }
+
+    /// The submitting thread's refreshes at the shape of a gameplay frame
+    /// (a play log of 2026-11-28, on hcx work: 10,367 refreshes in 41
+    /// flushes, 9,319 of them known to copy nothing): 6,000 copies, a
+    /// sixth of them of view memory, each a few KiB in a page of its own,
+    /// made in no order among other allocations; a flush of 4,100 (the
+    /// heap's views) and 39 of 160 picked among all of them, the same each
+    /// frame; the title writing a tenth of the copies between frames; and
+    /// eight threads beside, each walking 48 MiB of its own, as the title's
+    /// and the translating threads keep the caches busy.
+    ///
+    /// The switches named in `VICTORY_BENCH_AB` (comma-separated) are
+    /// turned off and on in turns of `VICTORY_BENCH_FRAMES` frames (30),
+    /// `VICTORY_BENCH_RUNS` turns each (6), in one process, so that both
+    /// see the same load; printed are the median and 95th percentile of the
+    /// submitting thread's time in the flushes, per frame. Run alone:
+    ///
+    /// ```text
+    /// VICTORY_BENCH_AB=VICTORY_CLEAN_CHECK cargo test --release -p victory-gpu --lib refreshes_at_a_frames_shape -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "benchmark"]
+    fn refreshes_at_a_frames_shape() {
+        const PLAIN: usize = 5_000;
+        const VIEWS: usize = 1_000;
+        const HEAP: usize = 4_100;
+        const FLUSHES: usize = 40;
+        const SMALL: usize = 160;
+        const BUSY: usize = 8;
+        let number = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(or);
+        let (frames, runs) = (number("VICTORY_BENCH_FRAMES", 30), number("VICTORY_BENCH_RUNS", 6));
+        let ab: Vec<&'static str> = std::env::var("VICTORY_BENCH_AB")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| &*Box::leak(s.to_owned().into_boxed_str()))
+            .collect();
+        let mut random = Random(0x5DEE_CE66_D1CE_4E5B);
+        let plain = title(PLAIN * PAGE, false);
+        let views = title(VIEWS * PAGE, true);
+        let mut junk = Vec::new();
+        // (Copy, from, to) of each copy, in no order of address.
+        let mut order: Vec<usize> = (0..PLAIN + VIEWS).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, random.below(i + 1));
+        }
+        let mut copies: Vec<Option<(Arc<Shadow>, usize, usize)>> = vec![None; PLAIN + VIEWS];
+        for &i in &order {
+            let page = if i < PLAIN { plain + i * PAGE } else { views + (i - PLAIN) * PAGE };
+            let len = 512 + random.below(16 << 10);
+            let from = page + random.below(PAGE - len) / 64 * 64;
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(from as *mut u8, 1, len) };
+            copies[i] = Some((Shadow::unbacked(page as u64, memory(PAGE), PAGE as u64, false), from, from + len));
+            junk.push(vec![i as u8; 64 + random.below(4096)]);
+        }
+        let copies: Vec<(Arc<Shadow>, usize, usize)> = copies.into_iter().map(Option::unwrap).collect();
+        // The flushes, the same each frame: the heap's, then the others.
+        let mut flushes: Vec<Vec<usize>> = vec![(0..HEAP).collect()];
+        for _ in 1..FLUSHES {
+            flushes.push((0..SMALL).map(|_| random.below(PLAIN + VIEWS)).collect());
+        }
+        let refreshes: usize = flushes.iter().map(Vec::len).sum();
+        let asked: Vec<(usize, usize)> = copies.iter().map(|c| (c.1, c.2)).collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy: Vec<_> = (0..BUSY)
+            .map(|k| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut walk = vec![k as u64; (48 << 20) / 8];
+                    let mut i = 0usize;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        for at in (i % 8..walk.len()).step_by(8 * 64) {
+                            walk[at] = walk[at].wrapping_mul(31).wrapping_add(1);
+                        }
+                        i += 1;
+                    }
+                    std::hint::black_box(walk);
+                })
+            })
+            .collect();
+        // Frames since the counts were taken.
+        let framed = std::cell::Cell::new(0usize);
+        let frame = |random: &mut Random| -> f64 {
+            framed.set(framed.get() + 1);
+            // The title's writes since the last frame.
+            for _ in 0..(PLAIN + VIEWS) / 10 {
+                let c = &copies[random.below(PLAIN + VIEWS)];
+                let at = c.1 + random.below(c.2 - c.1) / 8 * 8;
+                // SAFETY: the test's own memory.
+                unsafe { (at as *mut u64).write_volatile(random.0) };
+            }
+            let _one = one_submission();
+            crate::watch::ask_once(&asked);
+            let mut batch = Batch::reused();
+            let mut took = std::time::Duration::ZERO;
+            for flush in &flushes {
+                let started = std::time::Instant::now();
+                for &i in flush {
+                    let (shadow, from, to) = &copies[i];
+                    batch.add(shadow, *from, to - from);
+                }
+                batch.flush();
+                took += started.elapsed();
+            }
+            crate::watch::ask_once_end();
+            batch.give_back();
+            took.as_secs_f64() * 1e3
+        };
+        let set = |on: Option<bool>| ab.iter().for_each(|name| crate::switch::set_for_test(name, on));
+        for _ in 0..3 {
+            frame(&mut random);
+        }
+        let _ = crate::shadow::not_new_taken();
+        framed.set(0);
+        // Per setting (off, on): each frame's milliseconds.
+        let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut told = [[0u64; 4]; 2];
+        for run in 0..runs.max(1) {
+            // Off first in one turn, on first in the next.
+            for k in [run % 2, 1 - run % 2] {
+                if ab.is_empty() && k == 0 {
+                    continue;
+                }
+                set(Some(k == 1));
+                // A frame to settle into the setting.
+                frame(&mut random);
+                for n in &super::FLUSHES {
+                    n.swap(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                for _ in 0..frames {
+                    times[k].push(frame(&mut random));
+                }
+                for (t, n) in told[k].iter_mut().zip(&super::FLUSHES) {
+                    *t += n.swap(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        set(None);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        busy.into_iter().for_each(|b| b.join().unwrap());
+        let not = crate::shadow::not_new_taken();
+        let quantile = |times: &mut Vec<f64>, q: f64| -> f64 {
+            times.sort_by(f64::total_cmp);
+            times.get(((times.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(f64::NAN)
+        };
+        println!(
+            "bench: {} copies, {refreshes} refreshes a frame in {FLUSHES} flushes, {BUSY} threads busy beside; switches {ab:?}",
+            PLAIN + VIEWS
+        );
+        for (k, what) in [(0, "off"), (1, "on")] {
+            let n = times[k].len();
+            if n == 0 {
+                continue;
+            }
+            let t = told[k].map(|v| v as f64 / n as f64);
+            let (median, p95) = (quantile(&mut times[k], 0.5), quantile(&mut times[k], 0.95));
+            println!(
+                "bench: {what}: {n} frames, flushes {median:.2} ms in the median, {p95:.2} at the 95th percentile; per frame {:.0} \
+                 refreshes, {:.0} known to copy nothing, {:.0} on several threads",
+                t[1], t[2], t[3]
+            );
+        }
+        let frames_all = framed.get() as f64;
+        println!(
+            "bench: not known to copy nothing, per frame: {:.0} with shader writes pending, {:.0} not watched, {:.0} not covered, \
+             {:.0} with a page never taken, {:.0} written",
+            not[0] as f64 / frames_all,
+            not[1] as f64 / frames_all,
+            not[2] as f64 / frames_all,
+            not[3] as f64 / frames_all,
+            not[4] as f64 / frames_all
+        );
+        drop(junk);
+    }
 }
 
 #[cfg(test)]
