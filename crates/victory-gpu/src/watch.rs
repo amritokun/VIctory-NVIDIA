@@ -483,6 +483,10 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
+/// Fast-path mirror of `journal().kept`: avoids building/sorting `ask_ahead`
+/// ranges and taking an exclusive `journal_mut()` write lock on every flush
+/// while a submission's one asking (`VICTORY_ASK_ONCE`) stands.
+static JOURNAL_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -1040,11 +1044,60 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
+/// `copied_at` (the asking after which each page from page `base` on was taken)
+/// and `ranged` (the asking after which a range that holds this one was taken
+/// whole, or 0) does not hold, using a pre-snapshotted `ahead` list and
+/// [`WRITTEN_EPOCHS`]. Acquires zero locks; `false` if something would have to
+/// be asked.
+pub(crate) fn nothing_new_with(
+    ahead: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    if !known && !ahead_holds(ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
+/// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
+/// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
+/// without cloning.
+pub(crate) fn nothing_new_single(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    if !known && !ahead_holds(&read_journal().0.ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
