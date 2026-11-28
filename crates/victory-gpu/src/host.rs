@@ -10940,9 +10940,9 @@ impl Meter {
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
                 }
-                let [looks, mapped, same, staged, all, made, views] =
-                    [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
-                let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
+                let [looks, mapped, same, staged, all, made, views, placed] =
+                    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+                let rest = all.saturating_sub(looks + mapped + same + staged + made + views + placed);
                 let parts = crate::draw::HEAP_TEXTURE_REST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
@@ -10952,9 +10952,9 @@ impl Meter {
                         "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
                          again at slots uploaded whole, {mapped} ms asking what of a texture's memory is mapped, {same} ms asking \
                          whether a host copy holds what memory holds, {made} ms making host copies (creation and residency), \
-                         {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; uploaded since the start: \
-                         {} textures, {} MB",
-                        all.saturating_sub(looks + mapped + same + staged + made + views),
+                         {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; of the views {placed} ms \
+                         is the placed texture's resource; uploaded since the start: {} textures, {} MB",
+                        all.saturating_sub(looks + mapped + same + staged + made + views + placed),
                         crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                         crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
                     );
@@ -10974,21 +10974,22 @@ impl Meter {
                     );
                 }
                 if all > 0 || parts[7] > 0 {
-                    let [queue, records, prints, ahead, shown, whole, checks, before] = parts;
+                    let [queue, records, prints, ahead, shown, whole, checks, before, reserve, texture] = parts;
                     let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes] = passes;
                     tracing::info!(
                         "the pass over textures picked by index, its rest in the last 5 seconds: {queue} ms telling the queue \
                          what came of each slot, {records} ms reading the slots' records, {prints} ms fingerprints after uploads \
                          and looks that found the host copy the same, {ahead} ms handing first uploads to the copy queue ahead, \
                          {shown} ms slots shown after their upload, flipped or made at once, {whole} ms asking whether a staged \
-                         texture's memory is all there, {checks} ms other checks, {} ms not told apart; waited for locks: the \
+                         texture's memory is all there, {reserve} ms the commit reserve, {texture} ms the slot's texture (what \
+                         fills it, its staging), {checks} ms other checks, {} ms not told apart; waited for locks: the \
                          queue's {} ms by the pass ({} ms by other threads), the views' {} ms by the pass ({} ms by other threads); \
                          {before} ms before the passes' loops (not in the line above); passes: {n_frame} the frame's ({} ms), \
                          {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
                          bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
                          {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
                          ahead, {} uploaded in the pass's list, {} read through tables",
-                        rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
+                        rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks + reserve + texture),
                         waits[0],
                         waits[1],
                         waits[2],
@@ -11009,6 +11010,22 @@ impl Meter {
                     );
                 }
                 let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let mirror = crate::descriptor::host::MIRROR.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let hosted = crate::resource::HOSTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                if mirror[0] + mirror[1] + mirror[2] + hosted[0] + hosted[1] > 0 {
+                    tracing::info!(
+                        "the slots' views and the host copies in the last 5 seconds (the draws, the heap's records and the \
+                         pass together): views {} from a slot's quick key, {} kept as the old view of the same placed \
+                         texture, {} made in {} ms; host copies asked for: {} found made, {} made in {} ms",
+                        mirror[0],
+                        mirror[1],
+                        mirror[2],
+                        mirror[3] / 1_000_000,
+                        hosted[0],
+                        hosted[1],
+                        hosted[2] / 1_000_000
+                    );
+                }
                 let nothing = crate::draw::HEAP_TEXTURE_NOTHING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let ahead_of = crate::draw::HEAP_TEXTURE_BEFORE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 if all > 0 || parts[7] > 0 {
