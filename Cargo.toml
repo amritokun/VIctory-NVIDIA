@@ -83,3 +83,7 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+# The diagnostics build is for recording and replaying a frame; it is rebuilt far
+# more often than the release build, so it skips the LTO the release profile keeps.
+lto = false
+codegen-units = 16
