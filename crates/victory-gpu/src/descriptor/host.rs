@@ -3948,6 +3948,19 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.mirror_words(index, handle, words, for_draw)
+    }
+
+    /// As [`HostHeap::mirror`], for a caller that already has the record's
+    /// words `[tag, i, generation]` as it read them (the pass over the
+    /// records copied in as bytes, `super::sync_heaps`
+    /// `VICTORY_SYNC_WORDS`): title memory is not read a second time for
+    /// it. What is made is the record as that pass read it; a record the
+    /// title writes in between is the next pass's (as any write of the same
+    /// page while a pass runs is), and the page is still changed then.
+    pub(crate) fn mirror_words(&self, index: u32, handle: u64, [tag, i, generation]: [u32; 3], for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3962,8 +3975,6 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
