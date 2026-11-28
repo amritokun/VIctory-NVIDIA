@@ -14,7 +14,7 @@ O Card Compare usa grupos de 64 threads, uma parte de hash por thread e uma redu
 
 ## Alteração implementada
 
-O loop fixo de 64 elementos recebeu `[unroll]`. A ordem das operações, seeds, loads, modos de comparação, barreiras e escritas em `hashes`/`differs` não foi alterada. A alteração está no commit `314ae7c`.
+O commit `314ae7c` avaliou `[unroll]` no loop fixo de 64 elementos. A ordem das operações, seeds, loads, modos de comparação, barreiras e escritas em `hashes`/`differs` foi preservada. A validação B.1 não encontrou ganho robusto; o caminho default voltou a `[loop]`, mantendo `[unroll]` apenas como variante experimental do benchmark.
 
 Foram adicionados testes determinísticos para dados inalterados, alteração parcial, alteração de um byte e escritas concorrentes observadas em landings.
 

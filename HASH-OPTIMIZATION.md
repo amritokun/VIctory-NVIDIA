@@ -2,7 +2,7 @@
 
 ## Hipótese e implementação
 
-O shader `CARD_COMPARE` reduz 64 estados de hash. O trip count é constante, mas a redução precisa continuar serial e na ordem original para permanecer equivalente ao hash CPU e aos hashes armazenados. O atributo HLSL `[loop]` foi trocado por `[unroll]` somente nessa redução. Nenhuma leitura, escrita, barreira, fence ou comparação foi removida.
+O shader `CARD_COMPARE` reduz 64 estados de hash. O trip count é constante, mas a redução precisa continuar serial e na ordem original para permanecer equivalente ao hash CPU e aos hashes armazenados. O atributo HLSL `[unroll]` foi avaliado somente nessa redução. Nenhuma leitura, escrita, barreira, fence ou comparação foi removida; como não houve ganho robusto, o default permanece `[loop]`.
 
 ## Validação executada
 
