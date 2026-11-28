@@ -19,6 +19,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use victory_core::pad::{PadControl, fallback_key};
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -89,20 +91,20 @@ const POLL: Duration = Duration::from_millis(8);
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU),
+    (fallback_key(PadControl::View), VIEW),
+    (fallback_key(PadControl::A), A),
+    (fallback_key(PadControl::B), B),
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP),
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
@@ -208,33 +210,33 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn keyboard_pad(&self, keys: &[KeyState]) -> PadState {
+        fallback(keys)
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    #[cfg(windows)]
-    if let Some(state) = mnk::sample() {
-        return state;
-    }
-    let on = |vk: u8| {
+    let on_key = |vk: u8| {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let on = |control| on_key(fallback_key(control));
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
+            .filter(|(vk, _)| on_key(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_trigger: on(PadControl::LeftTrigger),
+        right_trigger: on(PadControl::RightTrigger),
+        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+        left_y: on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
+        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
     }
 }
 
@@ -534,12 +536,20 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, keyboard_pad, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let keys = source.keys();
+            let keyboard_pad = if self.one_pad || pads.iter().all(Option::is_none) {
+                source.keyboard_pad(&keys)
+            } else {
+                PadState::default()
+            };
+            (pads, keys, keyboard_pad, source.mouse())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, keyboard_pad, mouse);
         self.deliver(events);
     }
 
@@ -585,13 +595,14 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        keyboard_pad: PadState,
         mouse: Option<MouseState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(keyboard_pad, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -600,7 +611,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(keyboard_pad));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1383,6 +1394,17 @@ mod host {
     }
 
     impl Source for Host {
+        fn keyboard_pad(&self, keys: &[KeyState]) -> PadState {
+            if let Some(pad) = mnk::sample() {
+                return pad;
+            }
+            let mut pad = fallback(keys);
+            if victory_core::pad::stock_mouse_look() {
+                [pad.right_x, pad.right_y] = mnk::look(0.135).unwrap_or_default();
+            }
+            pad
+        }
+
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);

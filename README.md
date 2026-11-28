@@ -66,6 +66,13 @@
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
+With the built-in keyboard controls, use WASD to move and the mouse to look.
+On the supported Xbox Series build, the game shows the corresponding keyboard
+prompts by default. Animated hold prompts retain their original icons.
+Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts,
+or `--set VICTORY_MOUSE_LOOK=0` to restore IJKL for looking around.
+The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
+
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
   and are not part of this program; say no and the game still runs, with its

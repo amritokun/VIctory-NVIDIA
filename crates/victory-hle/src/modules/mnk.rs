@@ -146,6 +146,10 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
+pub(crate) fn owns_cursor() -> bool {
+    victory_core::pad::stock_mouse_look() || enabled()
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
@@ -220,20 +224,19 @@ impl Mouse {
         }
     }
 }
-pub(super) fn sample() -> Option<PadState> {
-    let b = config()?;
+pub(super) fn look(sensitivity: f32) -> Option<[f32; 2]> {
     let mut m = mouse();
     // F1 open: the mouse is left free and no key reaches the game.
     if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
         *m = Mouse::default();
-        return Some(PadState::default());
+        return None;
     }
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
-        return Some(PadState::default());
+        return None;
     }
     if m.window != hwnd as usize {
         *m = Mouse {
@@ -253,9 +256,17 @@ pub(super) fn sample() -> Option<PadState> {
             [0, 0]
         };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        m.update_look(delta, now, elapsed, sensitivity);
         m.last = Some(now);
     }
+    Some(m.stick)
+}
+
+pub(super) fn sample() -> Option<PadState> {
+    let b = config()?;
+    let Some([right_x, right_y]) = look(b.sensitivity) else {
+        return Some(PadState::default());
+    };
     let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
     let axes = b
         .axes
@@ -271,8 +282,8 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
+        right_x,
+        right_y,
     })
 }
 

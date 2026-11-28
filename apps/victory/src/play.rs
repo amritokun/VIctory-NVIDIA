@@ -142,6 +142,8 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_PROMPTS",
+    "VICTORY_MOUSE_LOOK",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];

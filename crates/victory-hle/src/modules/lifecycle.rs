@@ -289,7 +289,7 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    if !enabled("VICTORY_MOUSE_CAPTURE") || super::gameinput::mnk::owns_cursor() { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -322,7 +322,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if !enabled("VICTORY_MOUSE_CAPTURE") || super::gameinput::mnk::owns_cursor() { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -514,7 +514,7 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
-        && super::gameinput::mnk::enabled()
+        && super::gameinput::mnk::owns_cursor()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // F1 open: the arrow, for the mouse is free then.
