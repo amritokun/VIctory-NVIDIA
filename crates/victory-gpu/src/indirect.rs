@@ -891,9 +891,7 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
@@ -2095,9 +2093,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     ///     records into `dst_args` at offset `0`.
     #[test]
     fn warp_count_buffer_ignores_garbage_tail_and_preserves_source() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 24; // 6 dwords: 3 dispatch group counts + 3 extra payload dwords
         const MAX: u32 = 4096;
@@ -2306,9 +2302,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// to the most and spend the budget.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
@@ -2379,9 +2373,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
 
     #[test]
     fn warp_budget_saturates_without_wraparound_and_preserves_draw_fields() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         const KIND_INDEXED: u32 = 1;
         const STRIDE: u32 = 24; // 5 indexed-draw words + 1 trailing custom word
         const RECORDS: u32 = 128; // 2 waves of 64: old InterlockedAdd wrapped 2^32 at 64!
@@ -2603,7 +2595,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is
     /// left then, and the records as clamped.
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
-        let mut warp = WarpHarness::new()?;
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         let source = SOURCE.replace("REST ?", if rest { "true ?" } else { "false ?" });
         let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
@@ -2789,9 +2781,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// Every record runs once, with the group count it asked for.
     #[test]
     fn warp_window_executions_read_their_records_with_no_barrier_between() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         const KIND_DISPATCH: u32 = 2;
         // The title names 12 bytes and keeps its records 32 apart.
         const STRIDE: u32 = 12;
@@ -3070,9 +3060,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// was recorded; it charges each as often as it is read.
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
@@ -3151,9 +3139,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// executions is charged for each.
     #[test]
     fn warp_batch_charges_every_execution() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("no WARP adapter: the GPU tests did not run and must not read as passed");
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
