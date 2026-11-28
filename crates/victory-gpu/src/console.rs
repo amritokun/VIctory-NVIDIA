@@ -3,8 +3,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const GIB: usize = 1 << 30;
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Console {
     #[default]
@@ -22,16 +20,22 @@ impl Console {
         }
     }
 
-    /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration; Series S has one range, counted as standard
-    /// (7,776 MiB, the published console-mode figure).
-    // shortcut: later system updates gave Series S titles more (amount not
-    // published here); the title sizes nothing from this figure
-    // (it goes by the device type), so update it if a title does.
+    /// Title memory in bytes: (GPU-optimal, standard), from the console's
+    /// advanced configuration as documented in the GDK
+    /// (`features/console/memory/system-memory-overview.md` and
+    /// `features/graphics/whitepapers/series-s-optimizations.md` in
+    /// `GDKDocumentationMarkdown.zip`). These figures are verified, not estimates.
+    ///
+    /// Series S is **not** a single standard range: it has 8,032 MiB of
+    /// GPU-optimal memory at 224 GB/s plus 540 MiB of standard memory
+    /// (8,572 MiB in all). Reporting none made `XMemGetWorkingSetStatistics`
+    /// answer `gpu_optimal_limit = 0` and the DXGI adapter description
+    /// `DedicatedVideoMemory = 0`, which told a title budgeting from either
+    /// that it had no fast memory to allocate in.
     pub const fn title_memory(self) -> (usize, usize) {
         match self {
-            Console::SeriesX => (10 * GIB, 7 * GIB / 2),
-            Console::SeriesS => (0, 7_776 << 20),
+            Console::SeriesX => (10_208 << 20, 3_104 << 20),
+            Console::SeriesS => (8_032 << 20, 540 << 20),
         }
     }
 
@@ -55,5 +59,26 @@ pub fn current() -> Console {
         Console::SeriesS
     } else {
         Console::SeriesX
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_consoles_report_a_gpu_optimal_pool() {
+        // The GDK's advanced-configuration title budgets, in MiB.
+        let (fast, standard) = Console::SeriesX.title_memory();
+        assert_eq!((fast >> 20, standard >> 20), (10_208, 3_104));
+        let (fast, standard) = Console::SeriesS.title_memory();
+        assert_eq!((fast >> 20, standard >> 20), (8_032, 540));
+        // Neither adapter description nor working-set statistics may say the
+        // title has no fast memory.
+        for console in [Console::SeriesX, Console::SeriesS] {
+            let (fast, standard) = console.title_memory();
+            assert!(fast > 0 && standard > 0);
+            assert_eq!((fast + standard) >> 20, if console == Console::SeriesX { 13_312 } else { 8_572 });
+        }
     }
 }
