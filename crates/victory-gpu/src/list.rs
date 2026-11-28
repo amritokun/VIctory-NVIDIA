@@ -2427,12 +2427,20 @@ const _: () = {
 pub(super) struct BarrierPlan {
     /// Whether any barrier requires `state.synced()` (a non-trivial sync).
     pub(super) sync: bool,
+    /// Emit the original global UAV barrier through ResourceBarrier.
+    pub(super) legacy: bool,
     /// Deduplicated `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)` for
     /// global and buffer hazards.
     pub(super) globals: Vec<(u32, u32, u32, u32)>,
     /// Texture hazards `(resource, SyncBefore, SyncAfter, AccessBefore, AccessAfter)`
     /// that resolve to per-resource UAV barriers when a host texture exists.
     pub(super) textures: Vec<(usize, u32, u32, u32, u32)>,
+}
+
+impl BarrierPlan {
+    fn legacy() -> Self {
+        Self { sync: true, legacy: true, ..Self::default() }
+    }
 }
 
 fn barrier_groups_enabled() -> bool {
@@ -2473,7 +2481,17 @@ fn barrier_needs_sync(
     Some((sync_before, sync_after, access_before, access_after))
 }
 
-pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> BarrierPlan {
+fn barrier_group_plan(count: u32, groups: *const u8) -> BarrierPlan {
+    // Keep the two recording paths on the same diagnostic control.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if count > 0 && crate::copystat::barrier_test() & 1 != 0 {
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        return BarrierPlan::default();
+    }
+    classify_barrier_groups(count, groups, barrier_groups_enabled())
+}
+
+fn classify_barrier_groups(count: u32, groups: *const u8, enabled: bool) -> BarrierPlan {
     // Diagnostics: the title's barrier groups as they come, decoded as the
     // public PC layout (D3D12_BARRIER_GROUP), to check that layout against
     // what the title passes: group types 0-2, small counts, sync/access/
@@ -2513,10 +2531,8 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> BarrierP
     if count == 0 {
         return plan;
     }
-    if !barrier_groups_enabled() || groups.is_null() {
-        plan.sync = true;
-        plan.globals.push((1, 1, 0, 0));
-        return plan;
+    if !enabled || groups.is_null() {
+        return BarrierPlan::legacy();
     }
     let push_global = |globals: &mut Vec<(u32, u32, u32, u32)>, g: (u32, u32, u32, u32)| {
         if !globals.contains(&g) {
@@ -2593,18 +2609,20 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> BarrierP
 }
 
 #[cfg(windows)]
-pub(super) fn emit_barrier_plan(
-    this: This,
-    globals: &[(u32, u32, u32, u32)],
-    textures: &[(usize, u32, u32, u32, u32)],
-) {
+pub(super) fn emit_barrier_plan(this: This, plan: BarrierPlan) {
     let Some(list) = host_list(this) else {
         return;
     };
     with_state(this, |_, state| state.synced());
-    let mut globals = globals.to_vec();
+    if plan.legacy {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        emit_legacy_group_barrier(list);
+        return;
+    }
+    let mut globals = plan.globals;
     let mut uavs: Vec<Barrier> = Vec::new();
-    for &(res, sb, sa, ab, aa) in textures {
+    for (res, sb, sa, ab, aa) in plan.textures {
         use windows::core::Interface;
         let ptr = res as This;
         let host = crate::resource::twin_resource(ptr).or_else(|| crate::resource::host_resource(ptr));
@@ -2636,13 +2654,18 @@ pub(super) fn emit_barrier_plan(
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if !list.enhanced_barriers(&globals) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            emit_legacy_group_barrier(list);
         }
     }
+}
+
+#[cfg(windows)]
+fn emit_legacy_group_barrier(list: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    // SAFETY: the same layout and no resource named.
+    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    // SAFETY: an open list.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2652,17 +2675,11 @@ pub(super) fn emit_barrier_plan(
 /// read-only/split-begin barriers, narrow texture UAV hazards to their
 /// host textures, and forward buffer/global hazards via `List7::Barrier`.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    // Diagnostics: skipped under `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 && crate::copystat::barrier_test() & 1 != 0 {
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        return;
-    }
     #[cfg(windows)]
-    if count > 0 {
-        let plan = classify_barrier_groups(count, groups);
+    {
+        let plan = barrier_group_plan(count, groups);
         if plan.sync {
-            emit_barrier_plan(this, &plan.globals, &plan.textures);
+            emit_barrier_plan(this, plan);
         }
     }
     #[cfg(not(windows))]
@@ -2978,12 +2995,11 @@ mod tests {
         const ACCESS_UAV: u32 = 0x10;
         const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
-        let empty = classify_barrier_groups(0, std::ptr::null());
+        let empty = classify_barrier_groups(0, std::ptr::null(), true);
         assert_eq!(empty, BarrierPlan::default());
 
-        let null_ptr = classify_barrier_groups(1, std::ptr::null());
-        assert!(null_ptr.sync);
-        assert_eq!(null_ptr.globals, vec![(1, 1, 0, 0)]);
+        let legacy = BarrierPlan::legacy();
+        assert_eq!(classify_barrier_groups(1, std::ptr::null(), true), legacy);
 
         let noop_globals = [
             GlobalBarrier {
@@ -3017,7 +3033,7 @@ mod tests {
             barriers: noop_globals.as_ptr().cast::<u8>(),
         }];
         assert_eq!(
-            classify_barrier_groups(noop_groups.len() as u32, noop_groups.as_ptr().cast::<u8>()),
+            classify_barrier_groups(noop_groups.len() as u32, noop_groups.as_ptr().cast::<u8>(), true),
             BarrierPlan::default()
         );
 
@@ -3086,8 +3102,10 @@ mod tests {
                 barriers: buffers.as_ptr().cast::<u8>(),
             },
         ];
-        let plan = classify_barrier_groups(groups.len() as u32, groups.as_ptr().cast::<u8>());
-        assert!(plan.sync);
+        let count = groups.len() as u32;
+        assert_eq!(classify_barrier_groups(count, groups.as_ptr().cast::<u8>(), false), legacy);
+        let plan = classify_barrier_groups(count, groups.as_ptr().cast::<u8>(), true);
+        assert!(plan.sync && !plan.legacy);
         assert_eq!(
             plan.globals,
             vec![(SYNC_COMPUTE | SYNC_ALL, SYNC_ALL, ACCESS_UAV, ACCESS_SRV)]

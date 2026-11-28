@@ -567,6 +567,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 fn encode_barrier_plan(plan: &super::BarrierPlan) -> Vec<u64> {
+    // No payload denotes a legacy barrier. A sync-only enhanced plan
+    // still carries two zero counts.
+    if plan.legacy {
+        return Vec::new();
+    }
     let mut words = Vec::with_capacity(2 + plan.globals.len() * 2 + plan.textures.len() * 3);
     words.push(plan.globals.len() as u64);
     words.push(plan.textures.len() as u64);
@@ -582,52 +587,37 @@ fn encode_barrier_plan(plan: &super::BarrierPlan) -> Vec<u64> {
     words
 }
 
-fn decode_barrier_plan(w: &[u64]) -> (Vec<(u32, u32, u32, u32)>, Vec<(usize, u32, u32, u32, u32)>) {
-    if w.len() < 2 {
-        return (Vec::new(), Vec::new());
+fn decode_barrier_plan(w: &[u64]) -> super::BarrierPlan {
+    let [global_count, texture_count, payload @ ..] = w else {
+        return super::BarrierPlan::legacy();
+    };
+    let Some(global_words) = (*global_count as usize).checked_mul(2) else {
+        return super::BarrierPlan::legacy();
+    };
+    let Some((global_words, texture_words)) = payload.split_at_checked(global_words) else {
+        return super::BarrierPlan::legacy();
+    };
+    if (*texture_count as usize).checked_mul(3) != Some(texture_words.len()) {
+        return super::BarrierPlan::legacy();
     }
-    let ng = w[0] as usize;
-    let nt = w[1] as usize;
-    let mut globals = Vec::with_capacity(ng.min(w.len() / 2));
-    let mut at = 2;
-    for _ in 0..ng {
-        if at + 1 >= w.len() {
-            break;
-        }
-        globals.push((
-            w[at] as u32,
-            (w[at] >> 32) as u32,
-            w[at + 1] as u32,
-            (w[at + 1] >> 32) as u32,
-        ));
-        at += 2;
-    }
-    let mut textures = Vec::with_capacity(nt.min(w.len() / 3));
-    for _ in 0..nt {
-        if at + 2 >= w.len() {
-            break;
-        }
-        textures.push((
-            w[at] as usize,
-            w[at + 1] as u32,
-            (w[at + 1] >> 32) as u32,
-            w[at + 2] as u32,
-            (w[at + 2] >> 32) as u32,
-        ));
-        at += 3;
-    }
-    (globals, textures)
+    let globals = global_words.chunks_exact(2).map(|entry| (
+        entry[0] as u32,
+        (entry[0] >> 32) as u32,
+        entry[1] as u32,
+        (entry[1] >> 32) as u32,
+    )).collect();
+    let textures = texture_words.chunks_exact(3).map(|entry| (
+        entry[0] as usize,
+        entry[1] as u32,
+        (entry[1] >> 32) as u32,
+        entry[2] as u32,
+        (entry[2] >> 32) as u32,
+    )).collect();
+    super::BarrierPlan { sync: true, legacy: false, globals, textures }
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    if count == 0 {
-        return;
-    }
-    if !super::barrier_groups_enabled() {
-        front(this).put(BARRIER_GROUPS, &[1, 0, 1 | (1u64 << 32), 0]);
-        return;
-    }
-    let plan = super::classify_barrier_groups(count, groups);
+    let plan = super::barrier_group_plan(count, groups);
     if !plan.sync {
         return;
     }
@@ -812,8 +802,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                let (globals, textures) = decode_barrier_plan(w);
-                super::emit_barrier_plan(list, &globals, &textures);
+                let plan = decode_barrier_plan(w);
+                if plan.sync {
+                    super::emit_barrier_plan(list, plan);
+                }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
@@ -1049,20 +1041,25 @@ mod tests {
     fn barrier_plan_roundtrips_through_thin_stream() {
         let plan = super::BarrierPlan {
             sync: true,
+            legacy: false,
             globals: vec![(0x4, 0x1, 0x10, 0x40), (0x1, 0x2, 0x8, 0x20)],
             textures: vec![(0xdead_beef, 0x4, 0x1, 0x10, 0x40)],
         };
-        let encoded = encode_barrier_plan(&plan);
-        let (globals, textures) = decode_barrier_plan(&encoded);
-        assert_eq!(globals, plan.globals);
-        assert_eq!(textures, plan.textures);
-
-        let mut f = Front::default();
-        f.recording = Some(Arc::new(Recording::new(0)));
-        f.put(BARRIER_GROUPS, &encoded);
-        let words = std::mem::take(&mut f.words);
-        assert_eq!((words[0] & 0xffff, (words[0] >> 16) as usize), (BARRIER_GROUPS, encoded.len()));
-        assert_eq!(translate(std::ptr::null(), &words, || false), (1, false));
-        f.recording = None;
+        let legacy = super::BarrierPlan::legacy();
+        let sync_only = super::BarrierPlan { sync: true, ..super::BarrierPlan::default() };
+        for plan in [plan, legacy, sync_only] {
+            let encoded = encode_barrier_plan(&plan);
+            assert_eq!(decode_barrier_plan(&encoded), plan);
+            let mut f = Front::default();
+            f.recording = Some(Arc::new(Recording::new(0)));
+            f.put(BARRIER_GROUPS, &encoded);
+            let words = std::mem::take(&mut f.words);
+            assert_eq!((words[0] & 0xffff, (words[0] >> 16) as usize), (BARRIER_GROUPS, encoded.len()));
+            assert_eq!(translate(std::ptr::null(), &words, || false), (1, false));
+            f.recording = None;
+        }
+        for malformed in [&[1][..], &[1, 0], &[0, 1], &[0, 0, 0], &[u64::MAX, 0], &[0, u64::MAX]] {
+            assert_eq!(decode_barrier_plan(malformed), super::BarrierPlan::legacy());
+        }
     }
 }
