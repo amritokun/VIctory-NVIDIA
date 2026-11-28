@@ -149,8 +149,15 @@ pub(crate) enum C {
     GuardCalls,
     GuardFastHit,
     GuardFastHitBytes,
+    /// BULK_READ Stage 0 (diagnostics only): copy_mapped calls, bytes asked,
+    /// calls that fell back (a hole / read failed), and calls over a span
+    /// >64 KiB (the ones a bulk read would coalesce).
+    CopyCalls,
+    CopyCallBytes,
+    CopyFallbacks,
+    CopyCallBig,
 }
-const COUNTERS: usize = 90;
+const COUNTERS: usize = 94;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1286,6 +1293,16 @@ pub(crate) fn log(frames: f64) {
         c[C::GuardFastHit as usize],
         100.0 * c[C::GuardFastHit as usize] / c[C::GuardCalls as usize].max(1.0),
         mb(c[C::GuardFastHitBytes as usize]),
+    );
+    tracing::info!(
+        "copy_mapped per frame: {:.0} calls, {:.1} MB, {:.0} >64KiB spans ({:.1}%), {:.0} fallbacks; \
+         bytes/call med {:.1} KiB [BULK_READ Stage 0]",
+        c[C::CopyCalls as usize],
+        mb(c[C::CopyCallBytes as usize]),
+        c[C::CopyCallBig as usize],
+        100.0 * c[C::CopyCallBig as usize] / c[C::CopyCalls as usize].max(1.0),
+        c[C::CopyFallbacks as usize],
+        c[C::CopyCallBytes as usize] / c[C::CopyCalls as usize].max(1.0) / 1024.0,
     );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \

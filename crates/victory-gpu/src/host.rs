@@ -9245,6 +9245,22 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+/// BULK_READ: coalesce per-page copy_mapped calls into whole-span reads
+/// (`VICTORY_BULK_READ=1`; off unless given). Off = the per-page loop as before.
+pub(crate) fn bulk_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BULK_READ").is_some_and(|v| v == "1"))
+}
+
+/// BULK_READ span cap in bytes (`VICTORY_BULK_READ_MAX`, default 4 MiB): a hole
+/// near the end aborts one span of at most this, then the fallback re-reads it.
+pub(crate) fn bulk_read_max() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_BULK_READ_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 4096).unwrap_or(4 << 20)
+    })
+}
+
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -9258,6 +9274,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if len == 0 {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{add, C};
+        add(C::CopyCalls, 1);
+        add(C::CopyCallBytes, len as u64);
+        if len > (64 << 10) {
+            add(C::CopyCallBig, 1);
+        }
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -9286,6 +9311,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    if !whole {
+        crate::copystat::add(crate::copystat::C::CopyFallbacks, 1);
+    }
     if whole {
         return;
     }

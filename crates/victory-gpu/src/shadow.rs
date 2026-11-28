@@ -4470,7 +4470,59 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        // BULK_READ (VICTORY_BULK_READ=1): read the whole span in CAP-sized
+        // chunks with one copy_mapped each instead of one per 64 KiB page, then
+        // run the SAME per-page diff over the span. copy_mapped's read_plain is
+        // already one kernel/rep-movsb call for whatever len it is handed and is
+        // hole-safe (falls back and zeroes), so this only changes how many calls
+        // are made, not the bytes. Off: the per-page loop as before.
+        let bulk = crate::host::bulk_read();
         TITLE.with_borrow_mut(|title| {
+            if bulk {
+                let cap = crate::host::bulk_read_max().max(PAGE);
+                let mut at = from;
+                while at < to {
+                    // This chunk: whole pages from `at`, up to `cap` bytes.
+                    let first = (PAGE - at % PAGE).min(to - at);
+                    let mut n = first;
+                    while at + n < to && n + PAGE <= cap {
+                        n += PAGE.min(to - at - n);
+                    }
+                    let end = at + n;
+                    title.resize(n, 0);
+                    let buf = &mut title[..n];
+                    crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, n, false);
+                    // Per-page diff over the span buffer (identical bookkeeping).
+                    let mut p = at;
+                    while p < end {
+                        let off = p - at;
+                        let pn = (PAGE - p % PAGE).min(end - p);
+                        let page_buf = &buf[off..off + pn];
+                        // SAFETY: inside the CPU side's mapping of the copy (as the
+                        // per-page path has it): no shader's range holds it.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(p - start), pn) };
+                        let was = crate::host::upcheck::on().then(|| held.to_vec());
+                        let runs = if whole { vec![(0, pn)] } else { dword_runs(p, held, page_buf, 0) };
+                        for &(a, len) in &runs {
+                            held[a..a + len].copy_from_slice(&page_buf[a..a + len]);
+                            self.changed(p - start + a, p - start + a + len);
+                        }
+                        self.card_changed_runs(runs.iter().map(|&(a, len)| (p - start + a, p - start + a + len)));
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, p - start, &was, held);
+                        }
+                        SEND[0].fetch_add(pn as u64, Ordering::Relaxed);
+                        if runs.is_empty() {
+                            SEND[1].fetch_add(pn as u64, Ordering::Relaxed);
+                        }
+                        SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                        SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        p += pn;
+                    }
+                    at = end;
+                }
+                return;
+            }
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
