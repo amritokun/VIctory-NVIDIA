@@ -1456,7 +1456,28 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    let need = base_level(&r.desc, first);
+    // The title shows it from a smaller level now (its streaming keeps far
+    // textures from their smaller levels): while the card has no room, a
+    // copy whose larger levels no slot shows any more is made again
+    // without them, and its room goes to the textures near the player
+    // (`VICTORY_SHRINK_FAR=0`: copies only ever grow, as before).
+    if need > host.base && shrink_far() && !LAST_ROOM.load(Relaxed) {
+        let all = crate::descriptor::host::first_viewed(r.data() as u64).map_or(first, |v| v.min(first));
+        if base_level(&r.desc, all) > host.base {
+            r.host.wanted.store(all, Relaxed);
+            // Under the lock, as in `let_go_idle`.
+            crate::texture::unstage(this);
+            r.host.grown.store(true, Relaxed);
+            REDUCED_COUNTS[3].fetch_add(1, Relaxed);
+            REDUCED_COUNTS[4].fetch_add(host.bytes, Relaxed);
+            if let Some(old) = made.take() {
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            }
+            return;
+        }
+    }
+    if host.base == 0 || host.base <= need {
         return;
     }
     // A copy made without its largest levels for want of room
@@ -1510,9 +1531,19 @@ static LAST_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Since the start: first uploads made without their largest levels for
 /// want of room, copies given their levels back once the card had room,
-/// and times a view asked for the levels while the card still had none.
+/// times a view asked for the levels while the card still had none, copies
+/// made again without levels no slot shows any more ([`shrink_far`]) and
+/// the bytes those had.
 #[cfg(windows)]
-pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether a copy keeps only the levels its slots show while the card has
+/// no room (`VICTORY_SHRINK_FAR=0`: no, copies only grow).
+#[cfg(windows)]
+fn shrink_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHRINK_FAR").is_none_or(|v| v != "0"))
+}
 
 /// The texture placed at `address` with the description `desc` is to be
 /// made without its `levels` largest levels (the card has no room for it
@@ -1546,13 +1577,15 @@ fn clear_reduced(r: &Resource) {
 /// For the frame-rate line: textures now made without their largest
 /// levels, and [`REDUCED_COUNTS`].
 #[cfg(windows)]
-pub(crate) fn reduced_line() -> [u64; 4] {
+pub(crate) fn reduced_line() -> [u64; 6] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         REDUCED_ANY.load(Relaxed) as u64,
         REDUCED_COUNTS[0].load(Relaxed),
         REDUCED_COUNTS[1].load(Relaxed),
         REDUCED_COUNTS[2].load(Relaxed),
+        REDUCED_COUNTS[3].load(Relaxed),
+        REDUCED_COUNTS[4].load(Relaxed) >> 20,
     ]
 }
 

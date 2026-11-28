@@ -10472,11 +10472,12 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
-                let [reduced_now, reduced, regrown, kept] = crate::resource::reduced_line();
+                let [reduced_now, reduced, regrown, kept, shrunk, shrunk_mb] = crate::resource::reduced_line();
                 tracing::info!(
                     "textures made without their largest levels for want of room (VICTORY_PRESSURE_LEVELS={}): {reduced_now} now, \
                      {reduced} since the start, {regrown} given their levels back with room, {kept} times a view asked for them \
-                     while the card had none",
+                     while the card had none; copies made again without levels no slot shows any more (VICTORY_SHRINK_FAR): \
+                     {shrunk} since the start, of {shrunk_mb} MB",
                     crate::resource::pressure_levels()
                 );
                 let [looks, mapped, same, staged, all, made, views] =
