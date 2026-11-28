@@ -358,9 +358,10 @@ pub(crate) fn live_span_bytes() -> u64 {
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
-pub(crate) fn card_stats() -> [u64; 10] {
-    let mut out = [0u64; 10];
+/// bytes and their "before" twins' bytes, and the ranges [`send_batch`]
+/// gathered ([`CARD_RANGES_RAW`], before the gathering).
+pub(crate) fn card_stats() -> [u64; 11] {
+    let mut out = [0u64; 11];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
@@ -369,6 +370,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out[10] = CARD_RANGES_RAW.swap(0, Ordering::Relaxed);
     out
 }
 
@@ -663,10 +665,51 @@ impl SentRuns {
     }
 }
 
+/// Whether the changed ranges a submission sends up are gathered across
+/// small gaps into one range (`VICTORY_SEND_BATCH`; on, `=0` keeps every
+/// range that touches apart from the next, as before):
+/// `VICTORY_SEND_BATCH_GAP` bytes of unchanged bytes, 256 by default, at
+/// most 4096.
+///
+/// A range costs more than the bytes a gap adds: every range goes through
+/// the taking (`crate::host::send`), the sends' list, the hash runs and the
+/// statistics, some passes of 10 ns each, while the gap's bytes go up with
+/// the range at the speed of the copy (256 bytes are ~0.03 us of the
+/// submission's memory and the bus, against ~0.1 us for the range). The
+/// bytes between the ranges are unchanged on both sides (nothing names them,
+/// so the CPU's side and the card's are as they were), and they are sent
+/// with the range: nothing is lost, and the copy writes back what it reads.
+///
+/// The gap is not the card's, though: a range is also a `CopyBufferRegion`
+/// of the card's, and a whole copy's span would send the copy. 256 bytes is
+/// the report's own reading of the trade (`report-copies.md` R3), and the
+/// frame line prints the ranges before and after the gathering, so a run
+/// with `=0` says what it is worth.
+pub(crate) fn send_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// The gap, in bytes, that [`send_batch`] gathers ranges across
+/// (`VICTORY_SEND_BATCH_GAP`; 256 by default, at most 4096).
+fn send_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_SEND_BATCH_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(256, |g| g.min(4096))
+    })
+}
+
+/// The ranges that went up since the last frame-rate line, before
+/// [`send_batch`] gathered them, beside `CARD_STATS[1]`'s after.
+pub(crate) static CARD_RANGES_RAW: AtomicU64 = AtomicU64::new(0);
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
-/// they touch. The ranges are taken: the caller copies them to the card's
-/// side (`Host::card_before`).
+/// they touch (and across the gaps of [`send_batch`]). The ranges are taken:
+/// the caller copies them to the card's side (`Host::card_before`).
 ///
 /// With [`relay`], `sent_as` is the number of the send that takes them
 /// (`crate::host`'s order of the queue): each range is noted with it, in
@@ -675,6 +718,14 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let gap = if send_batch() { send_gap() } else { 0 };
+    thread_local! {
+        /// The ranges flights in the air may write (title addresses), for the
+        /// copy whose ranges are being gathered: let go of before the copy's
+        /// own lock is taken, since `pending`'s lock stands outside `dirty`'s
+        /// everywhere else, the refreshes included.
+        static BUSY: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
@@ -689,8 +740,32 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
+                // (The bytes between two ranges go up with them, but only
+                // where no flight in the air may be writing: the copy's side
+                // there is older than the card's, and sending it would lose
+                // what the shaders wrote.)
+                let start = shadow.start as usize;
+                if gap > 0 {
+                    let pending = shadow.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let end = start + shadow.len as usize;
+                    BUSY.with_borrow_mut(|busy| {
+                        busy.clear();
+                        busy.extend(
+                            pending.iter().filter_map(|&(a, b)| {
+                                let (a, b) = (a.max(start), b.min(end));
+                                (a < b).then_some((a - start, b - start))
+                            }),
+                        );
+                        // (In order and apart: the merge below walks it once.)
+                        let (apart, _) = gathered(std::mem::take(busy), 0, &[]);
+                        *busy = apart;
+                    });
+                }
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let (ranges, whole) = BUSY.with_borrow_mut(|busy| {
+                    gathered(std::mem::take(&mut *dirty), gap, &busy[..])
+                });
+                CARD_RANGES_RAW.fetch_add(whole as u64, Ordering::Relaxed);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -804,18 +879,66 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined_across(ranges, 0)
+}
+
+/// [`joined`] with a gap: ranges whose nearest bytes are no more than `gap`
+/// bytes apart are one too, and the bytes between them go with the range
+/// (`send_batch`). Every byte of the input is in the result and the result
+/// adds only the gaps; the merge is done in place, so a copy's ranges cost
+/// no allocation here.
+fn joined_across(ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
+    gathered(ranges, gap, &[]).0
+}
+
+/// [`joined_across`], where `busy` (in order and apart, offsets of the same
+/// copy) are the bytes that may not be written: a gap that meets one is not
+/// filled, since what is there is newer than the copy's side — a flight in
+/// the air is writing it. Also how many ranges [`joined`] would have made of
+/// the same: the gathers a gap is worth (`send_batch`, for the frame line).
+fn gathered(
+    mut ranges: Vec<(usize, usize)>,
+    gap: usize,
+    busy: &[(usize, usize)],
+) -> (Vec<(usize, usize)>, usize) {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let (mut out, mut end, mut whole) = (0usize, 0usize, 0usize);
+    // (`busy` is walked along with the ranges; an end only grows, so the
+    // walk is one pass over both.)
+    let mut next = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        // The ranges as they are when nothing is gathered: all that touch
+        // are one, and a byte's absence is a range of its own.
+        if i == 0 || from > end {
+            whole += 1;
+            end = to;
+        } else {
+            end = end.max(to);
+        }
+        let join = match out.checked_sub(1).map(|last| ranges[last].1) {
+            Some(last) if from <= last => true,
+            Some(last) if from <= last.saturating_add(gap) => {
+                while next < busy.len() && busy[next].1 <= last {
+                    next += 1;
+                }
+                busy.get(next).is_none_or(|&(x, _)| x >= from)
+            }
+            _ => false,
+        };
+        if join {
+            let last = out - 1;
+            ranges[last].1 = ranges[last].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    out
+    ranges.truncate(out);
+    (ranges, whole)
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), in order: every piece
@@ -896,7 +1019,9 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{
+        CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, gathered, joined, joined_across, joined_piece_runs,
+    };
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -1008,6 +1133,66 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+        // Touching is all a gap of 0 adds: 31 and 32 become one, 32 and 33 not.
+        assert_eq!(joined(vec![(30, 31), (31, 32)]), [(30, 32)]);
+        assert_eq!(joined(vec![(30, 31), (32, 33)]), [(30, 31), (32, 33)]);
+    }
+
+    /// A gathered range holds every byte of the ranges it took, and only
+    /// adds the gaps between them: no write is lost, and what is added is
+    /// bytes both sides already had (`send_batch`).
+    #[test]
+    fn a_gathered_range_holds_every_byte_of_the_ranges_it_took() {
+        let ranges = [(0, 4), (8, 16), (16, 20), (100, 104), (64, 68), (96, 100), (40, 41)];
+        for gap in [0usize, 4, 8, 32, 256, 4096] {
+            let merged = joined_across(ranges.to_vec(), gap);
+            // 1. Every byte of every range is in exactly one of the result's
+            //    ranges: nothing was dropped and nothing was counted twice.
+            for &(from, to) in &ranges {
+                for at in from..to {
+                    let holds = merged.iter().filter(|&&(a, b)| a <= at && at < b).count();
+                    assert_eq!(holds, 1, "byte {at} at gap {gap}: {merged:?}");
+                }
+            }
+            // 2. The result is in order, disjoint, and no two ranges are left
+            //    a gap the merge could have taken.
+            for two in merged.windows(2) {
+                assert!(two[0].1 <= two[1].0, "in order and apart at gap {gap}: {merged:?}");
+                assert!(two[1].0 - two[0].1 > gap, "a gap of {gap} left at {two:?} in {merged:?}");
+            }
+            // 3. Nothing outside the ranges' own span, and no empty range.
+            assert!(merged.iter().all(|&(a, b)| a < b));
+            if let (Some(first), Some(last)) = (merged.first(), merged.last()) {
+                assert_eq!(first.0, 0);
+                assert!(last.1 <= 104);
+            }
+            // 4. The bytes added are the gaps only, and the count the frame
+            //    line reports as "without VICTORY_SEND_BATCH" is the count of
+            //    the ranges that touch and nothing more.
+            let dirty: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+            let sent: usize = merged.iter().map(|&(a, b)| b - a).sum();
+            assert!(sent >= dirty);
+            assert!(sent - dirty <= gap * ranges.len(), "gap {gap} added {} bytes over {merged:?}", sent - dirty);
+            let (_, whole) = gathered(ranges.to_vec(), gap, &[]);
+            assert_eq!(whole, joined(ranges.to_vec()).len(), "the ranges at gap 0, gap {gap}");
+            assert!(merged.len() <= whole);
+        }
+        // The widest gap takes the whole copy as one range, in the copy's own
+        // bytes.
+        let merged = joined_across(ranges.to_vec(), 4096);
+        assert_eq!(merged, [(0, 104)]);
+        assert!(joined_across(Vec::new(), 256).is_empty());
+        // A gap that meets bytes a flight in the air may be writing is not
+        // filled, however small: the copy's bytes there are older than the
+        // card's. Bytes outside the gap leave it alone.
+        let two = vec![(0, 4), (8, 12)];
+        assert_eq!(gathered(two.clone(), 64, &[]).0, [(0, 12)]);
+        assert_eq!(gathered(two.clone(), 64, &[(4, 8)]).0, [(0, 4), (8, 12)]);
+        assert_eq!(gathered(two.clone(), 64, &[(5, 6)]).0, [(0, 4), (8, 12)]);
+        assert_eq!(gathered(two.clone(), 64, &[(0, 12)]).0, [(0, 4), (8, 12)]);
+        assert_eq!(gathered(two.clone(), 64, &[(100, 104)]).0, [(0, 12)]);
+        // …and a range that only touches needs no leave: no bytes are added.
+        assert_eq!(gathered(vec![(0, 4), (4, 8)], 64, &[(4, 8)]).0, [(0, 8)]);
     }
 }
 
@@ -4873,6 +5058,16 @@ impl Shadow {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((&card.staging, before, card.size))
+    }
+
+    /// Whether a copy in the card's memory has its "before" twin made: for
+    /// the callers that only ask (`card_sides` takes a reference to it, one
+    /// that the calling of a COM object's `AddRef` pays for).
+    pub(crate) fn card_has_before(&self) -> bool {
+        let Some(card) = self.card.as_ref() else {
+            return false;
+        };
+        card.before.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
