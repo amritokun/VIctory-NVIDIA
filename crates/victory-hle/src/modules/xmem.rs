@@ -2707,6 +2707,40 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
     all
 }
 
+/// The lowest page numbers a title can allocate, and where the GPU-optimal
+/// range begins. Titles compare the page numbers from `XMemAllocatePhysicalPages`
+/// with these two boundaries to tell the console's two bandwidth pools apart.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemoryLayout {
+    pub lowest_page_number: usize,
+    pub lowest_page_number_gpu_optimal_bandwidth: usize,
+}
+
+const _: () = assert!(size_of::<PhysicalMemoryLayout>() == 2 * size_of::<usize>());
+
+/// The console gives the standard range first and the GPU-optimal range
+/// above it. Our page numbers are synthetic, but the split between the two
+/// pools is the title's verified memory budget: that many pages from the
+/// first number are standard, the rest GPU-optimal. Constant for the life
+/// of the process, as on the console.
+fn physical_layout() -> PhysicalMemoryLayout {
+    let (_, standard) = victory_gpu::console::current().title_memory();
+    PhysicalMemoryLayout {
+        lowest_page_number: FIRST_PAGE,
+        lowest_page_number_gpu_optimal_bandwidth: FIRST_PAGE + standard / PAGE,
+    }
+}
+
+pub extern "system" fn XMemGetPhysicalMemoryLayout(out: *mut PhysicalMemoryLayout) -> BOOL {
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes room for the structure; we checked null.
+    unsafe { out.write(physical_layout()) };
+    1
+}
+
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
 /// 0x20000001) and read the same leading fields.
 #[repr(C)]
@@ -2851,6 +2885,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualAlloc),
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
+            hle_export!(XMemGetPhysicalMemoryLayout),
             hle_export!(XMemTransferMemory),
         ])
         .collect(),
@@ -2947,6 +2982,27 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn physical_layout_reports_the_two_bandwidth_pools() {
+        assert_eq!(size_of::<PhysicalMemoryLayout>(), 2 * size_of::<usize>());
+        assert_eq!(XMemGetPhysicalMemoryLayout(std::ptr::null_mut()), 0);
+        let mut out = PhysicalMemoryLayout {
+            lowest_page_number: 0,
+            lowest_page_number_gpu_optimal_bandwidth: 0,
+        };
+        assert_eq!(XMemGetPhysicalMemoryLayout(&mut out), 1);
+        assert_eq!(out, physical_layout());
+        assert_eq!(out.lowest_page_number, FIRST_PAGE);
+        let (_, standard) = victory_gpu::console::current().title_memory();
+        assert_eq!(
+            out.lowest_page_number_gpu_optimal_bandwidth - out.lowest_page_number,
+            standard / PAGE
+        );
+        // The boundary is a page number the title can hold and a 64 KiB page.
+        assert!(out.lowest_page_number_gpu_optimal_bandwidth <= PAGE_LIMIT);
+        assert_eq!(out.lowest_page_number_gpu_optimal_bandwidth % FRAMES, 0);
     }
 
     #[test]
