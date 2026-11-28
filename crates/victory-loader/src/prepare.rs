@@ -159,6 +159,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
+    title_pages(&mut bytes)?;
+
     Ok(PreparedImage {
         info,
         bytes,
@@ -166,6 +168,144 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         patched: None,
     })
 }
+
+/// The view heap the title declares in its image: `(A + B + C) + (R * P) / 32`
+/// descriptors, `A`, `B` and `C` the pools its allocator keeps (131,072,
+/// 196,608 and 32,768) and `R * P` the bytes of the page-backed part, a page
+/// `R` of 131,072 bytes and a descriptor 32 of them, by `P` pages (216 in the
+/// retail image, so 1,245,184 views; Marvisak/VIctory#1760).
+///
+/// Those five numbers are a record the title fills in once, at
+/// `title+0x43a3c46` in the 2026-11-24 image: `mov rdx, 0x0003_0000_0002_0000`
+/// writes A and B to `+0x184` and `+0x188`, `mov rcx, 0x0000_00d8_0002_0000`
+/// 0x18 bytes on writes R to `+0x158` and P to `+0x15c` (the high half of the
+/// immediate), and `mov dword [rbx + 0x18c], 32768` 0x22 bytes after that
+/// writes C. The first of them names the block, and the two others are found
+/// from it.
+pub struct TitleViews {
+    pages_at: usize,
+    pages: u32,
+    fixed: u32,
+    per_page: u32,
+}
+
+impl TitleViews {
+    /// Pages of the page-backed part of the heap.
+    pub fn pages(&self) -> u32 {
+        self.pages
+    }
+
+    /// Descriptors the title's heap asks the host for.
+    pub fn count(&self) -> u32 {
+        self.fixed + self.per_page * self.pages
+    }
+}
+
+/// `mov rdx, 0x0003_0000_0002_0000` (A in its low half, B in its high one).
+const POOLS_LOAD: [u8; 10] = [0x48, 0xBA, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00];
+/// From it, `mov rcx, 0x0000_00d8_0002_0000` (R in its low half, P high).
+const PAGES_LOAD: usize = 0x18;
+/// From it, `mov dword [rbx + 0x18c], 32768` (C).
+const POOL_C_LOAD: usize = 0x3A;
+
+/// Reads the record the title keeps its view heap's size in. It is not ours to
+/// know: an image that does not hold the block is an error, not a guess.
+pub fn title_views(bytes: &[u8]) -> Result<TitleViews, PrepareError> {
+    let mut found = None;
+    for (at, window) in bytes.windows(POOLS_LOAD.len()).enumerate() {
+        if window != POOLS_LOAD.as_slice() {
+            continue;
+        }
+        if found.is_some() {
+            return Err(PrepareError::Patch(
+                "the title's heap settings appear twice",
+            ));
+        }
+        found = Some(at);
+    }
+    let at = found.ok_or(PrepareError::Patch("no title heap settings in this image"))?;
+    let read = |at: usize| {
+        layout::read_u32(bytes, at).ok_or(PrepareError::Patch(
+            "the title's heap settings are cut short",
+        ))
+    };
+
+    let pages_load = at + PAGES_LOAD;
+    let (a, b) = (read(at + 2)?, read(at + 6)?);
+    let (r, pages) = match bytes.get(pages_load..pages_load + 2) {
+        Some([0x48, 0xB9]) => (read(pages_load + 2)?, read(pages_load + 6)?),
+        _ => return Err(PrepareError::Patch("the title's page count moved")),
+    };
+    let pool_c_load = at + POOL_C_LOAD;
+    let c = match bytes.get(pool_c_load..pool_c_load + 6) {
+        Some([0xC7, 0x83, 0x8C, 0x01, 0x00, 0x00]) => read(pool_c_load + 6)?,
+        _ => return Err(PrepareError::Patch("the title's third pool moved")),
+    };
+    Ok(TitleViews {
+        pages_at: pages_load + 6,
+        pages,
+        fixed: a.saturating_add(b).saturating_add(c),
+        per_page: r / 32,
+    })
+}
+
+/// `VICTORY_TITLE_PAGES=<n>`: the page count of the title's view heap, for a
+/// host whose shader-visible heap holds fewer views than the title asks for
+/// (#1760). At 140 the heap comes to 933,888, which a heap capped at 1,000,000
+/// views holds with its dynamic slots (934,464 left to the title). Off without
+/// the switch, and left alone when the heap the image declares already fits.
+fn title_pages(bytes: &mut [u8]) -> Result<(), PrepareError> {
+    let Some(pages) = std::env::var("VICTORY_TITLE_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    else {
+        return Ok(());
+    };
+    let views = title_views(bytes)?;
+    if views.count() <= TITLE_VIEWS {
+        tracing::info!(
+            pages = views.pages,
+            count = views.count(),
+            "the title's view heap fits a {PORTABLE_VIEWS}-view host heap; VICTORY_TITLE_PAGES left alone"
+        );
+        return Ok(());
+    }
+    let from = views.pages;
+    let was = views.count();
+    let count = set_pages(bytes, &views, pages)?;
+    if count <= TITLE_VIEWS {
+        tracing::info!(
+            from,
+            to = pages,
+            was,
+            count,
+            "title view heap pages lowered to fit the host's heap (VICTORY_TITLE_PAGES)"
+        );
+    } else {
+        tracing::warn!(
+            from,
+            to = pages,
+            was,
+            count,
+            "title view heap pages lowered, and the heap still does not fit the host's \
+             {TITLE_VIEWS} views (VICTORY_TITLE_PAGES)"
+        );
+    }
+    Ok(())
+}
+
+/// Writes a page count into the record, and answers the heap it then declares.
+fn set_pages(bytes: &mut [u8], views: &TitleViews, pages: u32) -> Result<u32, PrepareError> {
+    write_u32(bytes, views.pages_at, pages)?;
+    Ok(views.fixed + views.per_page * pages)
+}
+
+/// The most views a host that caps shader-visible heaps keeps for the title:
+/// `victory-gpu`'s `PORTABLE_VIEWS` less the `DYNAMIC` slots every list may
+/// need for tables of its own, below which its heap cannot grow.
+const PORTABLE_VIEWS: u32 = 1_000_000;
+const DYNAMIC: u32 = 1 << 18;
+const TITLE_VIEWS: u32 = PORTABLE_VIEWS - DYNAMIC;
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
@@ -415,6 +555,48 @@ mod tests {
             Some(0),
             "the callback pointer is cleared"
         );
+    }
+
+    /// The retail image's heap record, as the title fills it in: A and B in one
+    /// immediate, R and the page count in the next, C in a store of its own.
+    fn title_heap_record(at: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x1000];
+        bytes[at..at + 10].copy_from_slice(&POOLS_LOAD); // A = 131,072, B = 196,608
+        bytes[at + PAGES_LOAD..at + PAGES_LOAD + 10]
+            .copy_from_slice(&[0x48, 0xB9, 0x00, 0x00, 0x02, 0x00, 0xD8, 0x00, 0x00, 0x00]);
+        bytes[at + POOL_C_LOAD..at + POOL_C_LOAD + 10]
+            .copy_from_slice(&[0xC7, 0x83, 0x8C, 0x01, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn finds_the_view_heap_the_title_declares() {
+        let bytes = title_heap_record(0x100);
+        let views = title_views(&bytes).unwrap();
+        assert_eq!(views.pages(), 216);
+        assert_eq!(views.count(), 1_245_184);
+        assert_eq!((views.fixed, views.per_page), (360_448, 4096));
+    }
+
+    #[test]
+    fn lowers_the_page_count_to_what_a_capped_heap_holds() {
+        let mut bytes = title_heap_record(0x100);
+        let views = title_views(&bytes).unwrap();
+        let count = set_pages(&mut bytes, &views, 140).unwrap();
+        assert_eq!(count, 933_888);
+        assert!(count <= TITLE_VIEWS);
+        assert_eq!(title_views(&bytes).unwrap().pages(), 140);
+    }
+
+    #[test]
+    fn a_page_count_it_cannot_find_is_an_error_not_a_guess() {
+        let mut bytes = title_heap_record(0x100);
+        bytes[0x100 + POOL_C_LOAD + 2] = 0x8D;
+        assert!(title_views(&bytes).is_err());
+        // And a second block makes the one it means unknown.
+        let mut twice = title_heap_record(0x100);
+        twice[0x800..0x80A].copy_from_slice(&POOLS_LOAD);
+        assert!(title_views(&twice).is_err());
     }
 
     #[test]
