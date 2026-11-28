@@ -181,6 +181,9 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    /// Cached immutable refresh set for `directory.1` + `copies`, invalidated
+    /// whenever a new copy is pushed (`Step::RefreshSet`).
+    refresh_set: Option<Arc<crate::host::RefreshSet>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -319,6 +322,7 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            refresh_set: None,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -394,6 +398,7 @@ impl Memory {
             return None;
         }
         self.copies.push(shadow);
+        self.refresh_set = None;
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
@@ -936,7 +941,25 @@ impl Memory {
 
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
-    fn bring_up(&self, list: &HostList) {
+    fn bring_up(&mut self, list: &HostList) {
+        if crate::host::refresh_sets_on() {
+            let set = self.refresh_set.get_or_insert_with(|| {
+                let mut members = Vec::with_capacity(self.copies.len() + 1);
+                let (start, len) = self.directory.1.span();
+                if len > 0 {
+                    members.push((self.directory.1.clone(), start as usize, len as usize));
+                }
+                for shadow in &self.copies {
+                    let (start, len) = shadow.span();
+                    if len > 0 {
+                        members.push((shadow.clone(), start as usize, len as usize));
+                    }
+                }
+                Arc::new(crate::host::RefreshSet::new(members))
+            });
+            list.defer_refresh_set(set);
+            return;
+        }
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
         for shadow in &self.copies {

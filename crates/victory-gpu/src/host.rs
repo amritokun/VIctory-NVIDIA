@@ -2992,6 +2992,37 @@ struct CardPlan {
     upload_slot: Option<upq::Slot>,
 }
 
+/// One immutable batch of host-copy refreshes shared across command lists
+/// (`memory.rs::bring_up` pushes one `Step::RefreshSet` per list instead of
+/// ~245 individual `Step::Refresh` steps, cutting ~46,000 step entries/frame
+/// to ~191 and letting submission walks skip repeated sets in O(1)).
+pub(crate) struct RefreshSet {
+    pub(crate) members: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(crate) min_at: usize,
+    pub(crate) max_end: usize,
+}
+
+impl RefreshSet {
+    pub(crate) fn new(members: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Self {
+        let mut min_at = usize::MAX;
+        let mut max_end = 0usize;
+        for &(_, at, len) in &members {
+            if len > 0 {
+                min_at = min_at.min(at);
+                max_end = max_end.max(at.saturating_add(len));
+            }
+        }
+        Self { members, min_at, max_end }
+    }
+}
+
+/// Whether `Memory::bring_up` emits shared `Step::RefreshSet` steps
+/// (`VICTORY_REFRESH_SET=0` falls back to individual `Step::Refresh` steps).
+pub(crate) fn refresh_sets_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SET").is_none_or(|v| v != "0"))
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -3004,6 +3035,8 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shared immutable set of refreshes (e.g. `Memory::bring_up`'s ~245 copies).
+    RefreshSet(std::sync::Arc<RefreshSet>),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
@@ -3052,6 +3085,8 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Shared `RefreshSet` pointers already pushed since the last title/GPU write.
+    refreshed_sets: Vec<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3104,6 +3139,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refreshed_sets.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3828,7 +3864,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::RefreshSet(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
     }
@@ -3848,19 +3884,33 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut seen_sets: Vec<usize> = Vec::new();
+    let mut note = |shadow: &Arc<crate::shadow::Shadow>, address: usize, len: usize| {
+        let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+            shadow.writes_pending().then(|| {
+                spans.push((shadow.clone(), address, address + len));
+                spans.len() - 1
+            })
+        });
+        if let Some(i) = *place {
+            let s = &mut spans[i];
+            (s.1, s.2) = (s.1.min(address), s.2.max(address + len));
+        }
+    };
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+            match step {
+                Step::Refresh(shadow, address, len) => note(shadow, *address, *len),
+                Step::RefreshSet(set) => {
+                    let ptr = Arc::as_ptr(set) as usize;
+                    if !seen_sets.contains(&ptr) {
+                        seen_sets.push(ptr);
+                        for (shadow, address, len) in &set.members {
+                            note(shadow, *address, *len);
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -8435,6 +8485,17 @@ impl HostList {
         }
     }
 
+    /// Defers a shared immutable [`RefreshSet`] once per uninterrupted segment
+    /// of this list (1 lock + 1 `Arc::clone` instead of ~245 individual steps).
+    pub(crate) fn defer_refresh_set(&self, set: &std::sync::Arc<RefreshSet>) {
+        let mut deferred = self.deferred();
+        let ptr = std::sync::Arc::as_ptr(set) as usize;
+        if !deferred.refreshed_sets.contains(&ptr) {
+            deferred.refreshed_sets.push(ptr);
+            deferred.copies.push(Step::RefreshSet(set.clone()));
+        }
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     /// Declared once until the list next writes title memory (but with
@@ -8447,7 +8508,9 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        deferred.refreshed_sets.clear();
+        let key = (ptr, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
@@ -9002,6 +9065,21 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
+                Step::RefreshSet(set) => {
+                    let ptr = std::sync::Arc::as_ptr(set) as usize;
+                    if !batch.seen_sets.contains(&ptr) {
+                        batch.seen_sets.push(ptr);
+                        for (shadow, address, len) in &set.members {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                refreshes += 1;
+                                refreshed += *len as u64;
+                            }
+                            batch.add(shadow, *address, *len);
+                        }
+                    }
+                    continue;
+                }
                 Step::Run(work) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
@@ -9034,6 +9112,7 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
+                    batch.seen_sets.clear();
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
@@ -9371,6 +9450,9 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Shared `RefreshSet` pointers already expanded in this submission segment
+    /// (cleared on `title_written`, `GpuWrite`, and `give_back`).
+    seen_sets: Vec<usize>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9628,6 +9710,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.seen_sets.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -9647,28 +9730,41 @@ impl Batch {
         self.spans_at.clear();
         // (Most come several times on end.)
         let mut last = (0, 0);
+        let mut seen_sets: Vec<usize> = Vec::new();
+        let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
+            let (from, to) = (address, address + len);
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = if last.0 == key && key != 0 {
+                last.1
+            } else {
+                match self.spans_at.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert(self.spans.len());
+                        self.spans.push((shadow.clone(), from, to));
+                        self.spans.len() - 1
+                    }
+                }
+            };
+            last = (key, at);
+            let span = &mut self.spans[at];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        };
         for list in runs {
             for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
+                match step {
+                    Step::Refresh(shadow, address, len) => add(shadow, *address, *len),
+                    Step::RefreshSet(set) => {
+                        let ptr = std::sync::Arc::as_ptr(set) as usize;
+                        if !seen_sets.contains(&ptr) {
+                            seen_sets.push(ptr);
+                            for (shadow, address, len) in &set.members {
+                                add(shadow, *address, *len);
+                            }
                         }
                     }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    _ => {}
+                }
             }
         }
     }
@@ -9747,6 +9843,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.seen_sets.clear();
         self.textures.clear();
     }
 
@@ -9760,16 +9857,30 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
+        let mut seen_sets: Vec<usize> = Vec::new();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 self.touches.push(Touch::Part);
+                seen_sets.clear();
             }
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::RefreshSet(set) => {
+                        let ptr = std::sync::Arc::as_ptr(set) as usize;
+                        if !seen_sets.contains(&ptr) {
+                            seen_sets.push(ptr);
+                            for (shadow, at, len) in &set.members {
+                                self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                            }
+                        }
+                    }
+                    Step::GpuWrite(shadow, ..) => {
+                        seen_sets.clear();
+                        self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize));
+                    }
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
@@ -9840,19 +9951,34 @@ impl Batch {
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
+        let mut seen_sets: Vec<usize> = Vec::new();
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
-                touches.push(match step {
+                match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
-                        Touch::Refresh(key, *at, *at + *len)
+                        touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
-                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
+                    Step::RefreshSet(set) => {
+                        let ptr = std::sync::Arc::as_ptr(set) as usize;
+                        if !seen_sets.contains(&ptr) {
+                            seen_sets.push(ptr);
+                            for (shadow, at, len) in &set.members {
+                                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                                copies.entry(key).or_insert_with(|| shadow.clone());
+                                touches.push(Touch::Refresh(key, *at, *at + *len));
+                            }
+                        }
+                    }
+                    Step::GpuWrite(shadow, ..) => {
+                        seen_sets.clear();
+                        touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize));
+                    }
+                    Step::Copy(..) if taken(list, i) => touches.push(Touch::Nothing),
                     Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
-                    _ => Touch::Nothing,
-                });
+                    _ => touches.push(Touch::Nothing),
+                }
             }
         }
         let due: Vec<_> = written_spans(touches.into_iter())

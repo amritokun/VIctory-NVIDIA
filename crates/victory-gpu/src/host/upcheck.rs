@@ -347,18 +347,26 @@ pub(super) fn reads(runs: &[&HostList]) {
     let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
         for step in &list.deferred().copies {
-            let Step::Refresh(shadow, at, len) = step else {
-                continue;
-            };
-            let (from, to) = (*at, *at + *len);
-            if !touches(&all, from, to) {
-                continue;
-            }
-            for (writer, a, b) in &writes {
-                if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
-                    let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
-                    *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+            let mut check_one = |shadow: &std::sync::Arc<crate::shadow::Shadow>, at: usize, len: usize| {
+                let (from, to) = (at, at + len);
+                if !touches(&all, from, to) {
+                    return;
                 }
+                for (writer, a, b) in &writes {
+                    if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
+                        let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
+                        *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+                    }
+                }
+            };
+            match step {
+                Step::Refresh(shadow, at, len) => check_one(shadow, *at, *len),
+                Step::RefreshSet(set) => {
+                    for (shadow, at, len) in &set.members {
+                        check_one(shadow, *at, *len);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -396,6 +404,11 @@ pub(super) fn order(runs: &[&HostList]) {
         for step in &list.deferred().copies {
             match step {
                 Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
+                Step::RefreshSet(set) => {
+                    for &(_, at, len) in &set.members {
+                        read.push((at, at + len));
+                    }
+                }
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
                 &Step::Copy(dst, src, len) => {
                     let mut say = |what: &'static str, range: (usize, usize)| {
