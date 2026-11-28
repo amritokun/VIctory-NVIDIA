@@ -358,7 +358,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+    // FSR 3 frame generation is only made ready where DLSS *upscaling* will
+    // run: `dlaa` is a DLSS mode that leaves the title on its own FidelityFX
+    // upscaler, and made ready there the title stopped at +0x2219650 (#663 --
+    // the gate below asked "DLSS requested" when the comment above it says
+    // "DLSS's upscaling").
+    let dlss_upscaling = matches!(dlss, "quality" | "balanced" | "performance");
+    if dlss_on && dlss_upscaling && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -1099,6 +1105,28 @@ mod tests {
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+    }
+
+    #[test]
+    fn fsr_framegen_is_not_prepared_for_dlaa() {
+        // #663: DLAA is a DLSS mode that does no upscaling, so the title stays
+        // on its own FidelityFX upscaler, and FSR 3 frame generation made
+        // ready there stops the game at +0x2219650 -- the same break the
+        // DLSS-off case was gated for (#331, #459), whose gate asked "DLSS
+        // requested" when its own comment says "DLSS's upscaling".
+        // Run against the unfixed gate (2026-11-28): this test FAILED, with
+        // VICTORY_FSR_FRAMEGEN=1 set under dlaa. The mutation probe is the
+        // same revert.
+        let mut o = options();
+        o.dlss = "dlaa".to_owned();
+        o.framegen_ready = true;
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("dlaa"), "DLAA itself still runs");
+        assert!(
+            !s.contains_key("VICTORY_FSR_FRAMEGEN"),
+            "FSR 3 frame generation prepared under DLAA"
+        );
     }
 
     #[test]
