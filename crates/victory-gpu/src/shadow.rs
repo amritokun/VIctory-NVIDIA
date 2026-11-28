@@ -1838,6 +1838,41 @@ fn wide_threads() -> usize {
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
 }
 
+/// Copia +gerenc xbox (2026-11-28): helpers made at the start: as many as
+/// [`wide_threads`] says, and at least this many, so that the F1 menu can
+/// use more of them while the title runs ([`wide_active`]). Those not used
+/// sleep and are not woken.
+const WIDE_MOST: usize = 8;
+
+/// The helpers made ([`WIDE_MOST`]).
+fn wide_spawned() -> usize {
+    wide_threads().max(WIDE_MOST)
+}
+
+/// How many helpers [`wide`] uses now, set by the F1 menu (0: not set).
+static WIDE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many helpers [`wide`] uses: [`wide_threads`], or what F1 HELPER
+/// THREADS (TEST) says ([`set_wide_active`]). A profile of a heavy scene
+/// (2026-11-28) had the refresh's five threads (four helpers and the
+/// submitting one) each about 12.5 ms a frame in its work and on a
+/// processor a quarter of that time: more helpers hide that waiting where
+/// it is not for a lock.
+fn wide_active() -> usize {
+    match WIDE_ACTIVE.load(Ordering::Relaxed) {
+        0 => wide_threads(),
+        n => n.min(wide_spawned()),
+    }
+}
+
+/// The F1 menu's helper count ([`wide_active`]): a number, or empty for as
+/// the run started.
+pub(crate) fn set_wide_active(value: &str) {
+    let n = value.trim().parse::<usize>().ok().filter(|&n| n > 0).map_or(0, |n| n.clamp(1, 32));
+    WIDE_ACTIVE.store(n, Ordering::Relaxed);
+    tracing::info!("live switch: VICTORY_WIDE_THREADS = {} (helper threads of the refreshes)", wide_active());
+}
+
 /// Copia +gerenc xbox: whether a caller of [`wide`] runs only its own jobs
 /// while it waits for them (`VICTORY_WIDE_OWN=0`: any job in the kept
 /// threads' queue, as before).
@@ -1884,7 +1919,7 @@ impl WideBatch {
 fn wide_batch(workers: &'static Workers, jobs: Vec<Job>) -> std::time::Duration {
     let began = std::time::Instant::now();
     let n = jobs.len();
-    let tickets = (n - 1).min(wide_threads());
+    let tickets = (n - 1).min(wide_active());
     let batch = Arc::new(WideBatch {
         jobs: Mutex::new(jobs.into()),
         left: Mutex::new(n),
@@ -1898,7 +1933,7 @@ fn wide_batch(workers: &'static Workers, jobs: Vec<Job>) -> std::time::Duration 
             queue.push_back(Box::new(move || while batch.run_one() {}));
         }
     }
-    if tickets >= wide_threads() {
+    if tickets >= wide_spawned() {
         workers.more.notify_all();
     } else {
         (0..tickets).for_each(|_| workers.more.notify_one());
@@ -1924,7 +1959,11 @@ fn workers() -> &'static Workers {
         busy_at: AtomicU64::new(0),
     });
     STARTED.call_once(|| {
-        for i in 0..wide_threads() {
+        // The switches a comparison of these logs starts from.
+        tracing::info!("live switch: VICTORY_WIDE_THREADS = {} (helper threads of the refreshes)", wide_active());
+        tracing::info!("live switch: VICTORY_GUARDS_SPIN_US = {} (the guards' lock waited for awake, microseconds)", crate::watch::guards_spin_us());
+        tracing::info!("page hash skip: {} (VICTORY_PAGE_SKIP)", if page_skip() { "on" } else { "off" });
+        for i in 0..wide_spawned() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let mut priority = crate::cores::Priority::new();
@@ -2020,7 +2059,7 @@ fn wide(jobs: Vec<Job>) {
     // jobs), and those that found nothing went back to sleep; a helper busy
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
+    let wake = (jobs.len() - 1).min(wide_active());
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2037,7 +2076,7 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    if wake >= wide_threads() {
+    if wake >= wide_spawned() {
         workers.more.notify_all();
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
@@ -2077,7 +2116,7 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (wide_active() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
@@ -4024,6 +4063,25 @@ mod page_skip_tests {
         assert_eq!(copy.take_dirty(), []);
         assert_eq!(&side[..], &room[title - room.as_ptr() as usize..][..PIECES * KERNEL_PAGE]);
         drop(room);
+    }
+
+    /// The F1 menu's live tests: the helpers used, within those made, and
+    /// the guards' spin; empty goes back to as the run started.
+    #[test]
+    fn the_live_switches_take_and_give_back() {
+        super::set_wide_active("6");
+        assert_eq!(super::wide_active(), 6);
+        super::set_wide_active("99");
+        assert_eq!(super::wide_active(), super::wide_spawned());
+        super::set_wide_active("");
+        assert_eq!(super::wide_active(), super::wide_threads());
+        assert!(super::wide_spawned() >= super::WIDE_MOST);
+        crate::watch::set_guards_spin("100");
+        assert_eq!(crate::watch::guards_spin_us(), 100);
+        crate::watch::set_guards_spin("0");
+        assert_eq!(crate::watch::guards_spin_us(), 0);
+        crate::watch::set_guards_spin("");
+        assert_eq!(crate::watch::guards_spin_us(), 25);
     }
 
     /// What may be passed over: not a copy shaders write, nor one something

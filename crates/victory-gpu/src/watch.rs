@@ -1835,6 +1835,34 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     g
 }
 
+/// [`spin_for_guards`]' microseconds: `VICTORY_GUARDS_SPIN_US`, 25 unless
+/// given, or what F1 GUARDS LOCK SPIN (TEST) says ([`set_guards_spin`]).
+/// `u64::MAX`: not read yet.
+static GUARDS_SPIN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// [`GUARDS_SPIN_US`]. (First read in the write-fault handler, maybe:
+/// nothing logged here.)
+pub(crate) fn guards_spin_us() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GUARDS_SPIN_US.load(Relaxed) {
+        u64::MAX => {
+            let us = std::env::var("VICTORY_GUARDS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(25).min(u64::MAX - 1);
+            GUARDS_SPIN_US.store(us, Relaxed);
+            us
+        }
+        us => us,
+    }
+}
+
+/// Copia +gerenc xbox (2026-11-28): the F1 menu's [`guards_spin_us`]
+/// (empty: 25), from the next wait on: the refresh's threads stood some
+/// 7.4 ms a frame in line for this lock in a heavy scene.
+pub(crate) fn set_guards_spin(value: &str) {
+    let us: u64 = value.trim().parse().unwrap_or(25).min(u64::MAX - 1);
+    GUARDS_SPIN_US.store(us, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!("live switch: VICTORY_GUARDS_SPIN_US = {us} (the guards' lock waited for awake, microseconds)");
+}
+
 /// Copia +gerenc xbox (from the +proc imp copy): the guards' lock, tried
 /// again for a short while before the thread sleeps for it
 /// (`VICTORY_GUARDS_SPIN_US=<microseconds>`, 25 unless given; `0`: sleeps at
@@ -1846,11 +1874,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 /// busy. Most holders let go within the spin. There: each fault 59 -> 31-35
 /// µs, the waits for the lock 69 -> 22-36 ms of threads a frame.
 fn spin_for_guards() -> Option<std::sync::MutexGuard<'static, Guards>> {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    // (First read in the write-fault handler, maybe: nothing logged here.)
-    let us = *US.get_or_init(|| {
-        std::env::var("VICTORY_GUARDS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(25)
-    });
+    let us = guards_spin_us();
     if us == 0 {
         return None;
     }
