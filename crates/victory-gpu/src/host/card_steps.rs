@@ -262,29 +262,80 @@ struct Span {
     at: u64,
 }
 
+/// The most bytes of title memory one copy into the buffer between takes when
+/// places off 256 bytes are joined ([`lay_out`]): a run that would be longer
+/// starts another copy, so the gaps copied over between its places stay a
+/// small part of what a frame moves (`VICTORY_CARD_STEPS_ALIGN`).
+const SPAN_MOST: usize = 256 << 10;
+
+/// Whether a place a descriptor slot reads that is not on 256 bytes joins a
+/// run of places whose addresses agree with its own in the low eight bytes
+/// (`VICTORY_CARD_STEPS_ALIGN=1`; on by default, `=0` a copy of its own for
+/// each, as before).
+///
+/// Why: the title's constant buffers lie in a ring, a multiple of 256 bytes
+/// apart, from a base of its own choosing, and that base is not always on 256
+/// bytes (the console needs 16: `draw.rs` `constant_bytes`, and
+/// `descriptor::host` warns of the views the host would make off them). A
+/// copy a fill for each of them is what a frame does: 7,609 fills became
+/// 2,357 copies of 1.3 KB into the buffer between in the run of 2026-11-28
+/// 16:38 - 3 MB, so command time, not bytes. Joined, they are one copy per run
+/// of them, and the bytes land where they did: a place's offset from its run's
+/// start is a multiple of 256, so it is on 256 bytes here exactly when the
+/// run's first place is. What a slot shows is the same bytes as before; only
+/// the number of copies and the rows they read change.
+fn aligned_places() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("VICTORY_CARD_STEPS_ALIGN"))
+}
+
 /// Lays out the places in the buffer between (sets their `at`) and returns
 /// the copies that bring them there: the places of one host copy and level
 /// in address order, one copy for each run whose gaps are at most `gap`
 /// bytes. A place in a run lies as far from the run's start as its address
 /// does, and a run starts at an offset that is its address's modulo 256, so
-/// a place on 256 bytes in title memory is on 256 bytes here too. A place
-/// read by a slot whose address is not on 256 bytes gets a copy of its own
-/// at an offset on 256 bytes, as every place did with no joining (`gap` 0
-/// keeps that for all).
-fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
+/// a place on 256 bytes in title memory is on 256 bytes here too.
+///
+/// A place read by a slot must lie on 256 bytes here (the host makes a
+/// constant buffer view of it). With `aligned` ([`aligned_places`]) such a
+/// place joins a run of places whose addresses agree with its own in the low
+/// eight bytes: its offset from the run's start is then a multiple of 256,
+/// which is what a ring of constant buffers gives. Without it, such a place
+/// gets a copy of its own at an offset on 256 bytes, as every place did with
+/// no joining (`gap` 0 keeps that for all). A joined run takes at most
+/// [`SPAN_MOST`] bytes, and joining never takes the layout past [`BETWEEN`]
+/// (the caller refuses a layout that does not fit, and the places would have
+/// to be done on the CPU then).
+fn lay_out(places: &mut [Place], gap: usize, aligned: bool) -> Vec<Span> {
     let mut order: Vec<usize> = (0..places.len()).collect();
     order.sort_by_key(|&i| (places[i].from, places[i].level, places[i].src));
     let mut spans: Vec<Span> = Vec::new();
     // Whether the last span takes more places.
     let mut open = false;
     let mut end = 0u64;
+    // Where the last span's places land against their addresses: `at - src`
+    // modulo 256. A slot's place lands on 256 bytes when the two add to 0.
+    let mut edge = 0u32;
     for i in order {
         let p = places[i];
         let mirrored = gap > 0 && (!p.slot || p.src % 256 == 0);
+        let lands = if aligned {
+            gap > 0 && (!p.slot || edge.wrapping_add(p.src as u32).is_multiple_of(256))
+        } else {
+            mirrored
+        };
         let joins = open
-            && mirrored
+            && lands
             && spans.last().is_some_and(|s| {
-                places[s.first].from == p.from && s.level == p.level && p.src <= s.src + s.len + gap
+                // What joining adds to the end of the layout: the gap it copies
+                // over (the place would take its bytes anyway).
+                let gap_bytes = p.src.saturating_sub(s.src + s.len) as u64;
+                places[s.first].from == p.from
+                    && s.level == p.level
+                    && p.src <= s.src + s.len + gap
+                    && (!aligned
+                        || ((p.src - s.src) + p.len <= SPAN_MOST
+                            && end + gap_bytes + p.len as u64 <= BETWEEN))
             });
         if joins {
             let s = spans.last_mut().unwrap_or_else(|| unreachable!());
@@ -297,7 +348,8 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
             places[i].at = at;
             spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
             end = at + p.len as u64;
-            open = mirrored;
+            open = if aligned { gap > 0 } else { mirrored };
+            edge = (at as u32).wrapping_sub(p.src as u32) % 256;
         }
     }
     spans
@@ -989,7 +1041,7 @@ impl Host {
                 read_at[op.at as usize].slot = true;
             }
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
+        let read_spans = lay_out(&mut read_at, join_gap(), aligned_places());
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
         let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
         if end > BETWEEN {
@@ -1214,7 +1266,7 @@ mod tests {
     fn places_next_to_each_other_are_one_copy() {
         let mut places: Vec<Place> =
             (0..40).map(|n| place(7, 0x1000 + n * 0x300, if n % 2 == 0 { 0x290 } else { 0x1e0 }, 0, true)).collect();
-        let spans = lay_out(&mut places, 4096);
+        let spans = lay_out(&mut places, 4096, false);
         assert_eq!(spans.len(), 1);
         laid_out_right(&places, &spans);
     }
@@ -1230,7 +1282,7 @@ mod tests {
             place(9, 0x1300, 0x100, 0, true),
             place(7, 0x1400, 0x100, 1, false),
         ];
-        let spans = lay_out(&mut places, 4096);
+        let spans = lay_out(&mut places, 4096, false);
         assert_eq!(spans.len(), 4);
         laid_out_right(&places, &spans);
     }
@@ -1245,7 +1297,7 @@ mod tests {
             place(7, 0x1150, 0x40, 0, false),
             place(7, 0x1200, 0x100, 0, true),
         ];
-        let spans = lay_out(&mut places, 4096);
+        let spans = lay_out(&mut places, 4096, false);
         laid_out_right(&places, &spans);
         assert_eq!(places[1].at % 256, 0);
         assert_eq!(places[2].at % 256, 0x50);
@@ -1256,7 +1308,7 @@ mod tests {
     #[test]
     fn no_gap_is_a_copy_for_each_place() {
         let mut places: Vec<Place> = (0..5).map(|n| place(7, 0x1010 + n * 0x100, 0x80, 0, n % 2 == 0)).collect();
-        let spans = lay_out(&mut places, 0);
+        let spans = lay_out(&mut places, 0, false);
         assert_eq!(spans.len(), 5);
         assert!(places.iter().all(|p| p.at % 256 == 0));
         laid_out_right(&places, &spans);
@@ -1266,9 +1318,53 @@ mod tests {
     #[test]
     fn overlapping_places_share_bytes() {
         let mut places = vec![place(7, 0x2000, 0x200, 0, true), place(7, 0x2100, 0x200, 0, false), place(7, 0x2000, 0x40, 0, true)];
-        let spans = lay_out(&mut places, 4096);
+        let spans = lay_out(&mut places, 4096, false);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].len, 0x300);
+        laid_out_right(&places, &spans);
+    }
+
+    /// The title's ring of constant buffers, off 256 bytes from a base of its
+    /// own (0x1010 here): one copy with `VICTORY_CARD_STEPS_ALIGN`, and a copy
+    /// of its own for each of them without it, which is what a frame of 7,609
+    /// fills did (2,357 copies).
+    #[test]
+    fn places_off_256_bytes_of_one_ring_are_one_copy() {
+        let ring = || -> Vec<Place> { (0..40).map(|n| place(7, 0x1010 + n * 0x300, 0x290, 0, true)).collect() };
+        let mut places = ring();
+        let spans = lay_out(&mut places, 4096, true);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        laid_out_right(&places, &spans);
+        let mut apart = ring();
+        let spans = lay_out(&mut apart, 4096, false);
+        assert_eq!(spans.len(), 40);
+        laid_out_right(&apart, &spans);
+    }
+
+    /// A place off 256 bytes joins only the run of places that agree with it
+    /// in their low eight bits: one on 256 bytes is another class.
+    #[test]
+    fn places_off_256_bytes_of_another_class_stay_apart() {
+        let mut places =
+            vec![place(7, 0x1010, 0x100, 0, true), place(7, 0x1200, 0x100, 0, true), place(7, 0x1410, 0x100, 0, true)];
+        let spans = lay_out(&mut places, 4096, true);
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        laid_out_right(&places, &spans);
+        // An aligned place behind one of the same class as the first joins it.
+        let mut places = vec![place(7, 0x1010, 0x100, 0, true), place(7, 0x1310, 0x100, 0, true)];
+        let spans = lay_out(&mut places, 4096, true);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        laid_out_right(&places, &spans);
+    }
+
+    /// A run longer than [`SPAN_MOST`] starts another copy, so the gaps it
+    /// copies over stay small.
+    #[test]
+    fn a_run_stops_at_the_most() {
+        let mut places: Vec<Place> = (0..400).map(|n| place(7, 0x1010 + n * 0x300, 0x290, 0, true)).collect();
+        let spans = lay_out(&mut places, 4096, true);
+        assert!(spans.len() > 1, "{spans:?}");
+        assert!(spans.iter().all(|s| s.len <= SPAN_MOST), "{spans:?}");
         laid_out_right(&places, &spans);
     }
 
