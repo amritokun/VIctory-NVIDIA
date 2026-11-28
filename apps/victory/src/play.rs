@@ -75,8 +75,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
-    ("VICTORY_HELPER_PRIORITY", "1"),
+    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms).
+    // "on", not a number: a number is also given to the eight threads that translate lists (`cores::ask`),
+    // level with the submitting thread; "on" raises only the helpers (`cores::helpers_raised`).
+    ("VICTORY_HELPER_PRIORITY", "on"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
@@ -1785,7 +1787,7 @@ VICTORY_MENU_S_RES=360
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
+        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned(), "VICTORY_HELPER_PRIORITY=1".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
@@ -1793,6 +1795,8 @@ VICTORY_MENU_S_RES=360
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        // a value of the user's wins over the launcher's "on"
+        assert_eq!(get("VICTORY_HELPER_PRIORITY"), Some("1"));
     }
 
     #[test]
