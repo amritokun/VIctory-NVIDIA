@@ -102,6 +102,29 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// The folder of the translated shaders, with the pipelines beside it:
+/// `<VICTORY_SHADER_CACHE_DIR>\shaders` where that is set, else the cache's
+/// `shaders`.
+///
+/// A launcher that keeps the cache in a folder of its own may empty it: on
+/// an RTX 3070 Ti started by VILauncher, 7 of 11 sessions in a day began
+/// with no translation and no pipeline library (hits=0, about 2,250
+/// shaders translated and 800 pipelines made again, the first cutscene
+/// black for a minute), the sessions after a change of its launch options
+/// or an update. A folder it does not know of keeps them.
+#[cfg(windows)]
+fn shader_cache_dir(cfg: &victory_core::Config) -> Result<std::path::PathBuf> {
+    match std::env::var_os("VICTORY_SHADER_CACHE_DIR").filter(|v| !v.is_empty()) {
+        Some(root) => {
+            let dir = std::path::PathBuf::from(root).join("shaders");
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {} (VICTORY_SHADER_CACHE_DIR)", dir.display()))?;
+            println!("shaders        kept in {} (VICTORY_SHADER_CACHE_DIR)", dir.display());
+            Ok(dir)
+        }
+        None => cfg.cache_subdir("shaders"),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -226,7 +249,7 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_hle::modules::d3d12x::use_shader_cache(shader_cache_dir(&cfg)?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
