@@ -3841,6 +3841,72 @@ impl HostHeap {
         }
     }
 
+    /// Makes slot `index` the view `view` has, as `make_twinned` and `put`
+    /// do (a null where the host cannot make it), and returns what to keep.
+    /// Where the same record `key` was made earlier in this round, its
+    /// descriptor is copied over this slot instead of made again
+    /// (`VICTORY_SYNC_MAKE_CACHE`: the title copies one view into many
+    /// slots of a table, and every one of them was a `Create*View` of the
+    /// card's).
+    fn make_slot(&self, index: u32, key: u64, view: &View) -> Option<Kept> {
+        let cache = (self.raw == 0 && !self.sampler).then(make_cache).flatten();
+        let Some(cache) = cache else {
+            let kept = make_twinned(view, self.at(index), self.twin(index));
+            if kept.is_none() && !self.sampler {
+                null_for(view, self.at(index));
+            }
+            if kept.is_some() || !self.sampler {
+                self.put(index);
+            }
+            return kept;
+        };
+        // (Made for this record earlier in the round: one copy.)
+        if let Some((at, kept)) = cache.lookup(key) {
+            self.copy_handle(index, at);
+            MADE_CACHE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(kept);
+        }
+        let Some((slot, at)) = cache.take_slot() else {
+            // (The round's room for made descriptors is gone: as before.)
+            let kept = make_twinned(view, self.at(index), self.twin(index));
+            if kept.is_none() && !self.sampler {
+                null_for(view, self.at(index));
+            }
+            if kept.is_some() || !self.sampler {
+                self.put(index);
+            }
+            return kept;
+        };
+        // Made into the cache's own slot (the card does not see it), so that
+        // the next slot of this record has something to copy: the same one
+        // create and one copy a slot has always cost.
+        let Some(kept) = make_twinned(view, at, None) else {
+            // Nothing to cache: a null for this view is not the record's
+            // descriptor. Written into this thread's slot, as before.
+            null_for(view, self.at(index));
+            self.put(index);
+            cache.free_slot(slot);
+            return None;
+        };
+        self.copy_handle(index, at);
+        cache.remember(key, slot, &kept);
+        MADE_CACHE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(kept)
+    }
+
+    /// The descriptor at `at` (of a heap the card does not see) over slot
+    /// `index`.
+    fn copy_handle(&self, index: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let Some(host) = host() else { return };
+        let kind = if self.sampler {
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        } else {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        };
+        // SAFETY: a slot of our heap, and one of a heap of ours.
+        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(index), at, kind) };
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -4333,17 +4399,7 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
-            } else {
-                make_twinned(&view, self.at(index), self.twin(index))
-            };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
-                self.put(index);
-            }
+            let kept = if later { None } else { self.make_slot(index, key, &view) };
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
@@ -5894,6 +5950,170 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+/// The round of `crate::descriptor::sync_heaps` the descriptor cache below
+/// is for: bumped when one begins, so that a slot made for a record in an
+/// earlier round is not copied from.
+static MAKE_ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// A round of `crate::descriptor::sync_heaps` begins: the descriptors made
+/// for records since the last one are taken again (`VICTORY_SYNC_MAKE_CACHE`).
+pub(crate) fn make_round_next() {
+    MAKE_ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last frame line: descriptors made into the cache's own heap,
+/// and slots made by copying one of those (`VICTORY_SYNC_MAKE_CACHE`).
+pub(crate) static MADE_CACHE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A descriptor made for a record this round, in a heap of ours the card
+/// does not see: the next slot that record is written to copies it
+/// ([`HostHeap::make_slot`]). A title copies one view into many slots of a
+/// table: 10,738 slots a frame here, and each was a `Create*View` of the
+/// card's.
+struct MadeCache {
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: u32,
+    len: u32,
+    state: Mutex<CacheState>,
+    _heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: descriptor heaps are free-threaded, and this one is written only
+// under `state`.
+unsafe impl Send for MadeCache {}
+// SAFETY: as above.
+unsafe impl Sync for MadeCache {}
+
+struct CacheState {
+    round: u64,
+    next: u32,
+    made: std::collections::HashMap<u64, (u32, Option<ID3D12Resource>)>,
+}
+
+impl MadeCache {
+    fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.at.ptr + slot as usize * self.step as usize,
+        }
+    }
+
+    /// The state of this round (nothing of an earlier one is kept).
+    fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let round = MAKE_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        if state.round != round {
+            state.round = round;
+            state.next = 0;
+            state.made.clear();
+        }
+        state
+    }
+
+    /// Where the descriptor of record `key` was made this round, and what it
+    /// keeps.
+    fn lookup(&self, key: u64) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<ID3D12Resource>)> {
+        let state = self.state();
+        let &(slot, ref kept) = state.made.get(&key)?;
+        Some((self.at(slot), kept.clone()))
+    }
+
+    /// Room for one more descriptor this round.
+    fn take_slot(&self) -> Option<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+        let mut state = self.state();
+        let slot = state.next;
+        if slot >= self.len {
+            return None;
+        }
+        state.next += 1;
+        Some((slot, self.at(slot)))
+    }
+
+    /// A slot taken and not used (nothing was made to go in it).
+    fn free_slot(&self, slot: u32) {
+        let mut state = self.state();
+        if state.next == slot + 1 {
+            state.next = slot;
+        }
+    }
+
+    fn remember(&self, key: u64, slot: u32, kept: &Kept) {
+        self.state().made.entry(key).or_insert((slot, kept.clone()));
+    }
+}
+
+/// [`MadeCache`] once for the process (`VICTORY_SYNC_MAKE_CACHE`).
+fn make_cache() -> Option<&'static MadeCache> {
+    static CACHE: std::sync::OnceLock<Option<MadeCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            /// Records one round may hold the descriptor of: a round makes
+            /// some 10,000, and a round that asks for more just makes them.
+            const LEN: u32 = 1 << 14;
+            let host = host()?;
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain heap creation.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: LEN,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                Some(MadeCache {
+                    at: heap.GetCPUDescriptorHandleForHeapStart(),
+                    step: host.device.GetDescriptorHandleIncrementSize(kind),
+                    len: LEN,
+                    state: Mutex::new(CacheState { round: u64::MAX, next: 0, made: Default::default() }),
+                    _heap: heap,
+                })
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(test)]
+mod made_cache_tests {
+    use super::*;
+
+    /// A round keeps what was made in it and nothing of the round before:
+    /// a slot is never copied from after the round that made it, and a
+    /// round's slots run out rather than wrap onto another's.
+    #[test]
+    fn a_round_keeps_only_its_own() {
+        // (No device: the state alone, as `MadeCache` keeps it.)
+        fn begin(state: &mut CacheState, round: u64) {
+            if state.round != round {
+                state.round = round;
+                state.next = 0;
+                state.made.clear();
+            }
+        }
+        let mut state = CacheState { round: u64::MAX, next: 0, made: Default::default() };
+        let len = 8u32;
+        // Round 1: four descriptors made, one of them remembered twice.
+        begin(&mut state, 1);
+        for slot in 0..4 {
+            state.next += 1;
+            state.made.entry(u64::from(slot) + 100).or_insert((slot, None));
+        }
+        assert_eq!(state.next, 4);
+        assert!(state.made.contains_key(&101));
+        // Round 2: nothing of round 1 is there, and its slots start over.
+        begin(&mut state, 2);
+        assert!(state.made.is_empty() && state.next == 0);
+        // A round with more records than slots runs out.
+        let mut taken = 0;
+        while state.next < len {
+            state.next += 1;
+            taken += 1;
+        }
+        assert_eq!(taken, len);
+        assert!(state.next >= len);
+    }
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.

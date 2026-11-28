@@ -107,6 +107,10 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
+    /// A page of it could not be read when taken ([`Tracked::take`]): what
+    /// was noted as written there is not all of it, so the range is asked
+    /// about in full from then on ([`untouched`] cannot say it is clean).
+    short: std::sync::atomic::AtomicBool,
     /// The asking that last found each page of the range written
     /// ([`Tracked::take`]), one word a page, 0 for a page never taken: the
     /// range is one heap of descriptors of some 500 pages, and every round
@@ -126,6 +130,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
+        short: std::sync::atomic::AtomicBool::new(false),
         seen: Mutex::new(vec![0; end.div_ceil(PAGE) - start / PAGE]),
     })
 }
@@ -1015,12 +1020,49 @@ impl Snapshot {
     }
 }
 
+/// Whether nothing of `[start, end)` can have been written since it was last
+/// taken: every block of it is read-only by our hand and clean, none has had
+/// bytes put in beside its guard, and none is being opened or told
+/// ([`unsettled`]). A write to a block so guarded is a fault, which tells of
+/// it, so a range that is all of these has nothing new in it -- and asking
+/// the write watch about it (or the guards) would find nothing
+/// (`VICTORY_SYNC_ASK_CLEAN`, [`Tracked::take`]: the descriptor heaps' pages
+/// are written by the title as plain bytes, and every round asked about all
+/// of them again).
+fn untouched(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // (Memory we do not guard is written with no fault to tell of it: only a
+    // range of view memory, guarded, can be said to be clean.)
+    if first >= last || !guarded(start, end) {
+        return first >= last;
+    }
+    let g = guards();
+    g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last)
+}
+
 impl Tracked {
+    /// A page of what was taken could not be read (the pass over it counts
+    /// them in `SyncPart::short`): what the journal noted of that page is not
+    /// all that was written in it, so the range is asked about in full from
+    /// now on -- [`untouched`]'s shortcut stands down.
+    pub(crate) fn short_read(&self) {
+        self.short.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
+            return Vec::new();
+        }
+        // Nothing of it can have been written since the last asking (every
+        // block of it is read-only by our hand and clean): no asking at all.
+        // (`VICTORY_SYNC_ASK_CLEAN=0`: the write watch is asked every time.)
+        if crate::toggled!("VICTORY_SYNC_ASK_CLEAN")
+            && !self.short.load(std::sync::atomic::Ordering::Relaxed)
+            && untouched(from, to)
+        {
             return Vec::new();
         }
         let Some((_, pages)) = writes(from, to, true) else {
