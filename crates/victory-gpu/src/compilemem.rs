@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn unknown_figures_and_off_floors_admit() {
         assert_eq!(admit(None, floors(), 12, 6 * GB, false), Verdict::Allow);
-        let off = crate::memguard::floors_of(Some("0"), Some("0"));
+        let off = crate::memguard::floors_of_tiered(Some("0"), Some("0"), Some("0"), true);
         assert_eq!(admit(figures(0, 0), off, 12, 6 * GB, false), Verdict::Allow);
     }
 

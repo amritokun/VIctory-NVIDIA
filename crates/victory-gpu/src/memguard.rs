@@ -111,6 +111,10 @@ fn parse_mb_var(name: &str, value: Option<&str>, default_mb: u64) -> u64 {
 
 /// The floors the switches name (3-tier policy when `tiers_enabled` is true;
 /// `VICTORY_MEMGUARD_TIERS=0` restores the legacy binary commit floor).
+///
+/// Under 3-tier admission, `VICTORY_COMMIT_FLOOR_MB=0` disables only the soft
+/// throttle floor; disabling the critical hard floor requires a two-key
+/// override (`VICTORY_COMMIT_FLOOR_MB=0` AND `VICTORY_COMMIT_CRITICAL_MB=0`).
 pub(crate) fn floors_of_tiered(
     physical_mb: Option<&str>,
     commit_mb: Option<&str>,
@@ -119,12 +123,21 @@ pub(crate) fn floors_of_tiered(
 ) -> Floors {
     let physical = parse_mb_var("VICTORY_MEMORY_FLOOR_MB", physical_mb, PHYSICAL_FLOOR_MB);
     let commit = parse_mb_var("VICTORY_COMMIT_FLOOR_MB", commit_mb, COMMIT_FLOOR_MB);
-    let commit_critical = if commit == 0 {
-        0
-    } else if !tiers_enabled {
+    let commit_critical = if !tiers_enabled {
         commit
     } else {
-        parse_mb_var("VICTORY_COMMIT_CRITICAL_MB", commit_critical_mb, COMMIT_CRITICAL_MB).min(commit)
+        let parsed_critical =
+            parse_mb_var("VICTORY_COMMIT_CRITICAL_MB", commit_critical_mb, COMMIT_CRITICAL_MB);
+        if commit == 0 {
+            if parsed_critical == 0 {
+                tracing::warn!(
+                    "memory guard: both VICTORY_COMMIT_FLOOR_MB=0 and VICTORY_COMMIT_CRITICAL_MB=0 set; commit OOM guard is completely disabled"
+                );
+            }
+            parsed_critical
+        } else {
+            parsed_critical.min(commit)
+        }
     };
     Floors { physical, commit, commit_critical }
 }
@@ -154,10 +167,16 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     Verdict::Allow
 }
 
-/// The system's figures now (`crate::residency`'s own query).
+/// The system's figures now (`crate::residency`'s own query, including
+/// Windows managed-pagefile growth headroom via `available_commit` so the
+/// guard does not sever the OS pagefile-growth feedback loop, #2319 / #339).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: crate::residency::available_commit(&m),
+    })
 }
 
 /// The floors of this run.
@@ -292,8 +311,14 @@ mod tests {
     #[test]
     fn the_defaults_are_one_gb_of_memory_four_gb_soft_and_one_gb_critical_commit() {
         assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB, commit_critical: GB });
+        // Single-key VICTORY_COMMIT_FLOOR_MB=0 disables soft floor only; critical floor stays active.
         assert_eq!(
             floors_of(Some(" 1024 "), Some("0")),
+            Floors { physical: GB, commit: 0, commit_critical: GB }
+        );
+        // Two-key override (both = 0) disables both soft and critical commit floors.
+        assert_eq!(
+            super::floors_of_tiered(Some("1024"), Some("0"), Some("0"), true),
             Floors { physical: GB, commit: 0, commit_critical: 0 }
         );
         assert_eq!(floors_of(Some("many"), Some("")), floors(), "what is not a number is the default");
@@ -302,7 +327,7 @@ mod tests {
             super::floors_of_tiered(None, None, None, false),
             Floors { physical: GB, commit: 4 * GB, commit_critical: 4 * GB }
         );
-        // Critical floor is clamped <= soft floor.
+        // Critical floor is clamped <= soft floor when soft > 0.
         assert_eq!(
             super::floors_of_tiered(None, Some("2048"), Some("4096"), true),
             Floors { physical: GB, commit: 2 * GB, commit_critical: 2 * GB }
@@ -381,9 +406,13 @@ mod tests {
 
     #[test]
     fn a_floor_of_zero_is_not_checked_and_unknown_figures_let_it_through() {
-        let off = floors_of(Some("0"), Some("0"));
+        let off = super::floors_of_tiered(Some("0"), Some("0"), Some("0"), true);
         assert_eq!(decide(40 * GB, figures(0, 0), off), Verdict::Allow);
         assert_eq!(decide(40 * GB, None, floors()), Verdict::Allow);
+        // Single-key VICTORY_COMMIT_FLOOR_MB=0 turns off soft throttle but keeps critical floor.
+        let soft_off = floors_of(Some("0"), Some("0"));
+        assert_eq!(decide(0, figures(0, 2 * GB), soft_off), Verdict::Allow);
+        assert_eq!(decide(0, figures(0, 800 * MB), soft_off), Verdict::Commit);
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
