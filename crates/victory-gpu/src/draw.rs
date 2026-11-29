@@ -4792,12 +4792,14 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
-    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before; [`miss_layer_left_out`]).
+    /// is left out while the title's targets have memory of their own
+    /// (`VICTORY_ALIAS_TARGETS=0`; `VICTORY_RAYMISS_KEEP=1`: run, as before;
+    /// [`miss_layer_left_out`]).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && miss_layer_left_out(self.miss_layer(p))
+            && miss_layer_left_out(self.miss_layer(p), crate::alias_rt::on())
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7874,7 +7876,9 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 }
 
 /// Whether the reflections' miss program (`CS_RayMiss`) is left out for the surfaces of
-/// `layer`, its first root constant: for opaque ones only.
+/// `layer`, its first root constant, with the title's targets on shared physical pages or not
+/// (`aliased`, `crate::alias_rt`): for opaque ones only, and only while targets have memory of
+/// their own.
 ///
 /// Without the ray-tracing structures nearly every ray the screen-space march does not resolve
 /// reaches it, and it gives each the sky's light: on floors seen at a grazing angle, a white
@@ -7891,8 +7895,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 /// targets out (`crate::alias_rt`), read as floats. That `VICTORY_NAN_SCRUB` does not clean.
 /// Water's are not left out either, for the same reason: without them its reflections hold
 /// earlier frames' bytes.
-fn miss_layer_left_out(layer: u32) -> bool {
-    layer == crate::ambient::MISS_OPAQUE
+///
+/// Nor for opaque ones while the targets share physical pages, as they do by default: the
+/// leaving out (e2d7854, 2026-11-27) came a day before `crate::alias_rt` (6ba7fa8), when the
+/// reflected light had memory of its own and a texel nothing wrote kept the frame before's
+/// reflection, which is why the interiors looked clean. On shared pages the same texels hold
+/// other passes' bytes: the reflections on car paint and every other surface became speckled
+/// noise that looked like no reflection at all, while drawn they are the sky's light (RTX 5070,
+/// Series X, without the structure builder, 2026-11-29). The white grain on floors at grazing
+/// angles comes back with them; `VICTORY_AMBIENT_SPECULAR` puts an estimate along the reflected
+/// direction in place of the sky's light, and `VICTORY_ALIAS_TARGETS=0` brings back both the
+/// memory of its own and the leaving out.
+fn miss_layer_left_out(layer: u32, aliased: bool) -> bool {
+    !aliased && layer == crate::ambient::MISS_OPAQUE
 }
 
 #[cfg(test)]
@@ -7901,12 +7916,17 @@ mod tests {
 
     #[test]
     fn only_opaque_surfaces_lose_the_reflections_miss_program() {
-        assert!(miss_layer_left_out(crate::ambient::MISS_OPAQUE));
+        // Targets with memory of their own (`VICTORY_ALIAS_TARGETS=0`): opaque surfaces only.
+        assert!(miss_layer_left_out(crate::ambient::MISS_OPAQUE, false));
         // Glass, lenses and shop windows: their unresolved texels have no other writer.
-        assert!(!miss_layer_left_out(crate::ambient::MISS_ALPHA));
+        assert!(!miss_layer_left_out(crate::ambient::MISS_ALPHA, false));
         // Water's (2), and a layer not known (no root constant read).
-        assert!(!miss_layer_left_out(2));
-        assert!(!miss_layer_left_out(u32::MAX));
+        assert!(!miss_layer_left_out(2, false));
+        assert!(!miss_layer_left_out(u32::MAX, false));
+        // Targets on shared pages (the default): none, opaque surfaces too.
+        for layer in [crate::ambient::MISS_OPAQUE, crate::ambient::MISS_ALPHA, 2, u32::MAX] {
+            assert!(!miss_layer_left_out(layer, true), "{layer}");
+        }
     }
 
     #[test]
