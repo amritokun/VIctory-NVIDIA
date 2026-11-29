@@ -2740,6 +2740,21 @@ fn gpu_times() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMES"))
 }
 
+/// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
+/// queue as one ExecuteCommandLists per N of its runs (each run with its
+/// prelude) instead of one call for all, still followed by one signal.
+/// Ported from `readmet3xt-lab/foxhound@6c67166` (PR #30, Ingenioeren).
+fn split_submit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SPLIT_SUBMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(runs_per_call = n, "submissions split into one ExecuteCommandLists per {n} runs (VICTORY_SPLIT_SUBMIT)");
+        }
+        n
+    })
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
@@ -9169,7 +9184,13 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if let n @ 1.. = split_submit() {
+                cuts.extend(firsts.iter().copied().skip(n).step_by(n));
+                cuts.retain(|&c| c > 0 && c < lists.len());
+                cuts.sort_unstable();
+                cuts.dedup();
+            }
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -9237,13 +9258,27 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        let split_cuts: Vec<usize> = match split_submit() {
+            0 => Vec::new(),
+            _ if groups.len() != 1 => Vec::new(),
+            n => firsts.iter().copied().skip(n).step_by(n).filter(|&c| c > 0 && c < lists.len()).collect(),
+        };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                if split_cuts.is_empty() || group.len() != lists.len() {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(group);
+                } else {
+                    let mut from = 0;
+                    for to in split_cuts.iter().copied().chain([group.len()]) {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&group[from..to]);
+                        from = to;
+                    }
+                }
                 self.card_sent();
                 let waited = self
                     .queue
