@@ -59,6 +59,8 @@ pub(super) fn item(var: &str) -> [&'static str; 2] {
         super::HELP => [
             "AN: dieser Bereich unter der Liste erklärt die gewählte Zeile in einfachen Worten, in der gewählten Sprache, mit Standard und jetzigem Wert. Wie ein Audioguide im Museum: einschalten, wenn du mehr wissen willst. Das Fenster wird dafür nach unten größer. AUS: die kurzen Zeilen wie bisher. Wirkt sofort.",
             "ON: this area under the list explains the line picked in plain words, in the language picked, with its default and its value now. Like a museum's audio guide: turn it on when you want to know more. The box grows downwards for it. OFF: the short lines as before. Applies at once."],
+        super::x3d::VAR => super::x3d::HELP_ITEM,
+        super::vram::VAR => super::vram::HELP_ITEM,
         super::GAME => [
             "Enter öffnet die Bild- und Toneinstellungen des Spiels selbst (settings.xml im Datenordner dieses Starts), auch solche, die das Spielmenü nicht zeigt. Wie die Motorhaube öffnen: mehr Regler, also immer nur einen ändern. SPEICHERN schreibt sie, zuerst mit einer Sicherung; sie wirken beim nächsten Spielstart.",
             "Enter opens the game's own picture and sound options (settings.xml in this start's data folder), also some its own menu does not show. Like opening a car's bonnet: more knobs, so change one at a time. SAVE there writes them, keeping a backup first; they apply at the next start of the game."],

@@ -84,6 +84,8 @@ const WORDS: &[(&str, &str)] = &[
     ("SERIES S PICTURE", "SERIES S BILDGRÖSSE"),
     ("HELP", "HILFE"),
     ("GAME SETTINGS", "SPIEL-EINSTELLUNGEN"),
+    ("X3D OPTION", "X3D-OPTION"),
+    ("VRAM PRESETS", "VRAM-VOREINSTELLUNGEN"),
     ("RENDER PATH (RESTART)", "RENDERWEG (NEUSTART)"),
     ("LOGGING (RESTART)", "PROTOKOLL (NEUSTART)"),
     ("RESHADE/RENODX LOG (FEEDER)", "RESHADE/RENODX-LOG (FEEDER)"),
@@ -543,11 +545,14 @@ struct Table {
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let exact = WORDS.iter().copied().filter(|(en, _)| !en.contains("{}")).collect();
+        // The pages X3D OPTION and VRAM PRESETS keep their own words beside these.
+        let words = || WORDS.iter().chain(super::x3d::WORDS).chain(super::vram::WORDS);
+        let exact = words().copied().filter(|(en, _)| !en.contains("{}")).collect();
         let mut patterns: Vec<(Vec<&str>, &str)> =
-            WORDS.iter().filter(|(en, _)| en.contains("{}")).map(|(en, de)| (en.split("{}").collect(), *de)).collect();
+            words().filter(|(en, _)| en.contains("{}")).map(|(en, de)| (en.split("{}").collect(), *de)).collect();
         patterns.sort_by_key(|(parts, _)| std::cmp::Reverse(parts.iter().map(|p| p.len()).sum::<usize>()));
-        Table { exact, patterns, about: ABOUT.iter().copied().collect() }
+        let about = ABOUT.iter().chain(super::x3d::ABOUT).chain(super::vram::ABOUT).copied().collect();
+        Table { exact, patterns, about }
     })
 }
 
