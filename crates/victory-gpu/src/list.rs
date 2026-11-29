@@ -1365,6 +1365,19 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // A whole copy is of two host copies laid out alike: one made of the
+        // levels views show ([`held_sub`]) is asked to hold them all first,
+        // and a copy still between two that begin at other levels is left
+        // out (the host refuses it, and the list would not close).
+        for texture in [dst, src] {
+            if held_base(texture) > 0 {
+                crate::resource::want_level(texture, 0);
+            }
+        }
+        if held_base(dst) != held_base(src) {
+            held_left_out("a whole texture copy", dst, src);
+            return;
+        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1406,6 +1419,29 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                         "a copy between two title textures that share one host texture is left out: the first one"
                     );
                 });
+                return;
+            }
+            // A whole copy only between host textures of one shape: the host
+            // refuses any other, and the list would not close ([`fit_copy`]
+            // is the same for region copies).
+            // SAFETY: live textures.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels)
+                != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels)
+            {
+                static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    let title = |r: This| crate::resource::texture_memory(r).map(|(_, d)| format!("{d:?}"));
+                    tracing::warn!(
+                        times = n,
+                        host_dst = ?(a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format.0),
+                        host_src = ?(b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format.0),
+                        title_dst = ?title(dst),
+                        title_src = ?title(src),
+                        "a whole texture copy between host textures of two shapes: left out"
+                    );
+                }
                 return;
             }
             ensure_state(list, dst, COPY_DEST);
@@ -1464,6 +1500,155 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// The title's level a texture's host copy begins at: a copy made of the
+/// levels its views show (`crate::resource::held_only`); 0 for every other
+/// (and for buffers).
+#[cfg(windows)]
+fn held_base(resource: This) -> u32 {
+    crate::resource::host_copy(resource).map_or(0, |copy| copy.base)
+}
+
+/// The host copy's subresource for the title's subresource `sub` of
+/// texture `resource`. A host copy made of the levels views show begins at
+/// the title's level `base` (a 2D texture of one slice, whose subresources
+/// are its levels), so the title's indices are `base` too high for it and
+/// its larger levels are not in it. A copy that names one of those asks for
+/// a copy that holds every level first, as the placed twins' copies do;
+/// `None` if the host copy still lacks it (one the host wrote is kept as it
+/// is). Recorded with the title's index, the title's box ran past the host
+/// level's edges and the list did not close (`CopyTextureRegion`: source
+/// box right 784 on a 736x538 level, E_INVALIDARG, 2026-11-29).
+#[cfg(windows)]
+pub(crate) fn held_sub(resource: This, sub: u32) -> Option<u32> {
+    if let Some(sub) = sub.checked_sub(held_base(resource)) {
+        return Some(sub);
+    }
+    crate::resource::want_level(resource, 0);
+    sub.checked_sub(held_base(resource))
+}
+
+/// What [`fit_copy`] found of a copy's region against the host's two sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// In both, as the title asked.
+    AsAsked,
+    /// Cut to what both have: the box to record instead, (left, top,
+    /// front, right, bottom, back).
+    Cut([u32; 6]),
+    /// Nothing of it is in both.
+    Nothing,
+}
+
+/// A copy's region fitted to the host's subresources: `src` and `dst` are
+/// their sizes in texels with their block sizes (rounded up to whole
+/// blocks), `at` the destination corner (destination texels), `asked` the
+/// title's source box (none: all of the source). A host side smaller than
+/// the title's (a host copy that is not laid out as the title's texture)
+/// made the copy invalid: the list did not close and the run stopped
+/// (`CopyTextureRegion` "source box extends past", E_INVALIDARG,
+/// 2026-11-29). A cut copy takes what both have.
+fn fit_copy(src: ([u32; 3], u32), dst: ([u32; 3], u32), at: [u32; 3], asked: Option<[u32; 6]>) -> Fit {
+    let ((src, src_block), (dst, dst_block)) = (src, dst);
+    let b = asked.unwrap_or([0, 0, 0, src[0], src[1], src[2]]);
+    let (lo, mut hi) = ([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
+    for i in 0..3 {
+        hi[i] = hi[i].min(src[i]);
+        // The destination's room from the corner on, in source texels
+        // (a copy between block-compressed and plain formats of one size
+        // takes a block for a texel).
+        let room = u64::from(dst[i].saturating_sub(at[i]));
+        let room = if i < 2 { room * u64::from(src_block) / u64::from(dst_block.max(1)) } else { room };
+        hi[i] = u64::from(hi[i]).min(u64::from(lo[i]) + room) as u32;
+        if hi[i] <= lo[i] {
+            return Fit::Nothing;
+        }
+    }
+    let cut = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
+    if cut == b { Fit::AsAsked } else { Fit::Cut(cut) }
+}
+
+/// The size of subresource `sub` of a host texture of `desc` in texels
+/// (width, height, depth; rounded up to whole blocks) and its block size;
+/// `None` for a format whose blocks are not known here (a planar one):
+/// such a copy is recorded as asked.
+#[cfg(windows)]
+fn sub_extent(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, sub: u32) -> Option<([u32; 3], u32)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let (_, block) = crate::resource::element(desc.Format.0 as u32)?;
+    let block = block as u32;
+    let level = sub % u32::from(desc.MipLevels.max(1));
+    let side = |n: u64| ((n >> level).max(1) as u32).next_multiple_of(block);
+    let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(desc.DepthOrArraySize) >> level).max(1)
+    } else {
+        1
+    };
+    Some(([side(desc.Width), side(u64::from(desc.Height)), depth], block))
+}
+
+/// [`sub_extent`] of a title footprint (a buffer laid out as a texture).
+#[cfg(windows)]
+fn footprint_extent(footprint: &crate::resource::PlacedFootprint) -> Option<([u32; 3], u32)> {
+    let (format, extent) = footprint.extent();
+    let (_, block) = crate::resource::element(format)?;
+    Some((extent, block as u32))
+}
+
+/// A copy whose region did not fit the host's sides ([`fit_copy`]): told
+/// with both textures as the title and the host have them, the first times
+/// and then at powers of two.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn copy_did_not_fit(
+    what: &str,
+    fit: Fit,
+    dst: This,
+    dst_sub: u64,
+    src: This,
+    src_sub: u64,
+    host: [Option<([u32; 3], u32)>; 2],
+    asked: Option<[u32; 6]>,
+    at: [u32; 3],
+) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    let title = |r: This| crate::resource::texture_memory(r).map(|(_, d)| format!("{d:?}"));
+    tracing::warn!(
+        times = n,
+        ?fit,
+        ?asked,
+        ?at,
+        host_dst = ?host[1],
+        host_src = ?host[0],
+        dst_sub,
+        src_sub,
+        dst_held_from = held_base(dst),
+        src_held_from = held_base(src),
+        title_dst = ?title(dst),
+        title_src = ?title(src),
+        "{what}: the region does not fit the host's textures (recorded cut to what both have, or left out)"
+    );
+}
+
+/// Copies left out for naming a level a host copy does not hold
+/// ([`held_sub`]), told once and counted.
+#[cfg(windows)]
+fn held_left_out(what: &str, dst: This, src: This) {
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::warn!(
+            ?dst,
+            ?src,
+            left_out = n,
+            "{what} names a level a texture's host copy does not hold (made of the levels its views show): left out"
+        );
+    }
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1491,6 +1676,21 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // The host copies' subresources ([`held_sub`]); `dst` and `src` keep
+        // the title's, which the placed twins and the bakes below read.
+        let host_at = |l: &CopyLocation| {
+            if l.kind == FOOTPRINT {
+                Some(l.footprint.offset)
+            } else {
+                held_sub(l.resource, l.footprint.offset as u32).map(u64::from)
+            }
+        };
+        let (Some(src_at), Some(dst_at)) = (host_at(&src), host_at(&dst)) else {
+            held_left_out("a texture region copy", dst.resource, src.resource);
+            return;
+        };
+        let mut src_host = src;
+        src_host.footprint.offset = src_at;
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
         let Some(to) = crate::resource::host_resource(dst.resource) else {
@@ -1503,7 +1703,7 @@ extern "system" fn copy_texture_region(
             // before.
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let made = read_back(list, dst, x, y, z, src, source_box);
+            let made = read_back(list, dst, x, y, z, src_host, source_box);
             #[cfg(feature = "diagnostics")]
             {
                 laps.lap(0);
@@ -1535,7 +1735,7 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
-        let mut from = src;
+        let mut from = src_host;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
@@ -1647,7 +1847,47 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = dst_at;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // The region against the host's two sides ([`fit_copy`]).
+        // SAFETY: the title's box, when there is one, is six words.
+        let asked = (!source_box.is_null()).then(|| unsafe { source_box.read_unaligned() });
+        let src_extent = if src.kind == FOOTPRINT {
+            footprint_extent(&src.footprint)
+        } else {
+            // SAFETY: a live texture.
+            crate::resource::host_resource(src.resource).and_then(|t| sub_extent(&unsafe { t.GetDesc() }, src_at as u32))
+        };
+        // SAFETY: a live texture.
+        let dst_extent = sub_extent(&unsafe { to.GetDesc() }, dst_at as u32);
+        let fitted = match (src_extent, dst_extent) {
+            (Some(s), Some(d)) => fit_copy(s, d, [x, y, z], asked),
+            _ => Fit::AsAsked,
+        };
+        if fitted != Fit::AsAsked {
+            copy_did_not_fit(
+                "a texture region copy",
+                fitted,
+                dst.resource,
+                dst_at,
+                src.resource,
+                src_at,
+                [src_extent, dst_extent],
+                asked,
+                [x, y, z],
+            );
+        }
+        let cut_box = match fitted {
+            Fit::AsAsked => None,
+            Fit::Cut(b) => Some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] }),
+            Fit::Nothing => return,
+        };
+        let host_box = cut_box.as_ref().map(std::ptr::from_ref).or(host_box);
+        // The box the twins' copies start from: the one recorded here.
+        let asked = match fitted {
+            Fit::Cut(b) => Some(b),
+            _ => asked,
+        };
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
@@ -1709,7 +1949,25 @@ extern "system" fn copy_texture_region(
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
-            // SAFETY: as above; the twin is laid out as the destination.
+            // The twin's own room ([`fit_copy`]): it may have fewer levels
+            // or another size than the destination's host copy.
+            // SAFETY: a live texture.
+            let twin_extent = sub_extent(&unsafe { other.GetDesc() }, location.footprint.offset as u32);
+            let twin_fit = match (src_extent, twin_extent) {
+                (Some(s), Some(d)) => fit_copy(s, d, [x, y, z], asked),
+                _ => Fit::AsAsked,
+            };
+            let twin_box = match twin_fit {
+                Fit::AsAsked => None,
+                Fit::Cut(b) => Some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] }),
+                Fit::Nothing => {
+                    copy_did_not_fit("a copy into a placed twin", twin_fit, twin, location.footprint.offset, src.resource, src_at, [src_extent, twin_extent], asked, [x, y, z]);
+                    continue;
+                }
+            };
+            let twin_host_box = twin_box.as_ref().map(std::ptr::from_ref).or(host_box);
+            // SAFETY: as above; the twin is laid out as the destination, the
+            // box fitted to it.
             unsafe {
                 list.list.CopyTextureRegion(
                     (&raw const location).cast(),
@@ -1717,7 +1975,7 @@ extern "system" fn copy_texture_region(
                     y,
                     z,
                     (&raw const from).cast(),
-                    host_box,
+                    twin_host_box,
                 )
             };
         }
@@ -1777,6 +2035,24 @@ fn read_back(
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    // The region against the host texture and our buffer ([`fit_copy`]).
+    // SAFETY: the title's box, when there is one, is six words; a live texture.
+    let asked = (!source_box.is_null()).then(|| unsafe { source_box.read_unaligned() });
+    let src_extent = sub_extent(&unsafe { texture.GetDesc() }, src.footprint.offset as u32);
+    let dst_extent = footprint_extent(&footprint);
+    let fitted = match (src_extent, dst_extent) {
+        (Some(s), Some(d)) => fit_copy(s, d, [0, 0, 0], asked),
+        _ => Fit::AsAsked,
+    };
+    if fitted != Fit::AsAsked {
+        copy_did_not_fit("a read back", fitted, dst.resource, 0, src.resource, src.footprint.offset, [src_extent, dst_extent], asked, [0, 0, 0]);
+    }
+    let cut_box = match fitted {
+        Fit::AsAsked => None,
+        Fit::Cut(b) => Some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] }),
+        Fit::Nothing => return Err("a region the host texture does not have"),
+    };
+    let host_box = cut_box.as_ref().map(std::ptr::from_ref).or(host_box);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
@@ -4426,5 +4702,37 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{Fit, fit_copy};
+
+    /// The copy that stopped the first runs: a box 784 wide from a host
+    /// level of 736x538 is cut to the level, not recorded past it.
+    #[test]
+    fn a_box_past_the_source_is_cut_to_it() {
+        let src = ([736, 538, 1], 1);
+        let dst = ([1024, 1024, 1], 1);
+        assert_eq!(fit_copy(src, dst, [0, 0, 0], Some([0, 0, 0, 784, 34, 1])), Fit::Cut([0, 0, 0, 736, 34, 1]));
+        // Wholly past it: nothing.
+        assert_eq!(fit_copy(src, dst, [0, 0, 0], Some([740, 0, 0, 784, 34, 1])), Fit::Nothing);
+        // Inside: as asked.
+        assert_eq!(fit_copy(src, dst, [0, 0, 0], Some([0, 0, 0, 736, 34, 1])), Fit::AsAsked);
+    }
+
+    /// No box: all of the source, cut to the destination's room from the
+    /// corner; whole blocks count a texel each on the other side.
+    #[test]
+    fn the_destination_room_and_blocks_count() {
+        let dst = ([256, 256, 1], 1);
+        assert_eq!(fit_copy(([256, 256, 1], 1), dst, [0, 0, 0], None), Fit::AsAsked);
+        assert_eq!(fit_copy(([256, 256, 1], 1), dst, [128, 0, 0], None), Fit::Cut([0, 0, 0, 128, 256, 1]));
+        assert_eq!(fit_copy(([256, 256, 1], 1), dst, [256, 0, 0], None), Fit::Nothing);
+        // A block-compressed 1024x1024 into a plain 256x256 of one block's
+        // size a texel: all of it fits.
+        assert_eq!(fit_copy(([1024, 1024, 1], 4), dst, [0, 0, 0], None), Fit::AsAsked);
+        assert_eq!(fit_copy(([1024, 1024, 1], 4), ([128, 256, 1], 1), [0, 0, 0], None), Fit::Cut([0, 0, 0, 512, 1024, 1]));
     }
 }

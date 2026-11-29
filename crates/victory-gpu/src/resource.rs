@@ -812,6 +812,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its format and its size in texels (width, height, depth).
+    pub(crate) fn extent(&self) -> (u32, [u32; 3]) {
+        (self.format, [self.width, self.height, self.depth])
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -6793,6 +6798,37 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A title copy names its texture's subresources as the title has
+    /// them: on a host copy kept from level 2 they are 2 lower, and a copy
+    /// of level 0 or 1 gets a host copy of every level first, never an index
+    /// the host copy does not have (`crate::list::held_sub`; the game's
+    /// 736x538 level copied with its 784-wide box closed no list).
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_names_the_levels_a_held_copy_has() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels, as above.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        assert_eq!(host_copy(texture).unwrap().base, 2);
+        assert_eq!(crate::list::held_sub(texture, 2), Some(0));
+        assert_eq!(crate::list::held_sub(texture, 8), Some(6));
+        assert_eq!(host_copy(texture).unwrap().base, 2, "levels it holds keep the copy");
+        // Level 0: a copy of every level, and the title's index as it is.
+        assert_eq!(crate::list::held_sub(texture, 0), Some(0));
+        let copy = host_copy(texture).unwrap();
+        // SAFETY: a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        assert_eq!((copy.base, d.Width, d.MipLevels), (0, 256, 9));
     }
 
     /// Once render targets settle, their reserve must stop vetoing the first
