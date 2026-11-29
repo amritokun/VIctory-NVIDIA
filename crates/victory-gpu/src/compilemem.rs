@@ -115,6 +115,61 @@ pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, ex
     if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
 }
 
+/// Under the commit floor, with no compile running, one compile still starts
+/// while the commit left is over this (`VICTORY_COMMIT_SINGLE_FLOOR_MB`, 1024;
+/// a figure at or over the commit floor turns it off: put off, as before).
+///
+/// Why: with a page file Windows manages, the commit limit grows only once
+/// the commit comes near it. A gate that keeps every compile from starting
+/// while the commit left is under 4 GB kept the commit away from the limit,
+/// so the page file never grew and the gate never opened: on 32 GB PCs the
+/// commit left sat at 2.0 to 2.9 GB, 4,096 to 16,384 compiles were put off,
+/// 1,250 to 2,551 pipelines never made, and every frame waited 10 s for a
+/// pass over the screen (0.1 to 0.7 fps). One compile at a time takes a few
+/// hundred MB (256 MB measured), far from the commit left.
+fn single_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| single_floor_of(std::env::var("VICTORY_COMMIT_SINGLE_FLOOR_MB").ok().as_deref()))
+}
+
+/// [`single_floor`]'s figure from the switch's text, in bytes.
+fn single_floor_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).saturating_mul(MB)
+}
+
+/// Whether one compile may start alone under the commit floor: the commit
+/// left stays over `single` with the least a compile takes on top.
+pub(crate) fn single_fits(figures: Option<Figures>, floors: Floors, single: u64) -> bool {
+    let Some(f) = figures else { return false };
+    single > 0 && single < floors.commit && f.free_commit >= single.saturating_add(LEAST)
+}
+
+/// When a compile was last put off ([`crate::host::now_ms`], 0: never).
+static LAST_PUT_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a compile was put off for memory in the last two seconds: the
+/// PC is short of commit, and a draw that waits for a pipeline not made
+/// yet may wait for nothing (`pipeline::make`'s screen waits).
+pub(crate) fn starved() -> bool {
+    let at = LAST_PUT_OFF.load(Ordering::Relaxed);
+    at != 0 && crate::host::now_ms().saturating_sub(at) < 2_000
+}
+
+/// The gate's counts, for `procmem`'s line.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stats {
+    pub(crate) running: u64,
+    pub(crate) most_at_once: u64,
+    pub(crate) deferred: u64,
+    pub(crate) single: u64,
+}
+
+/// See [`Stats`].
+pub(crate) fn stats() -> Stats {
+    let s = gate().state.lock().unwrap_or_else(|e| e.into_inner());
+    Stats { running: s.running.len() as u64, most_at_once: s.most_at_once, deferred: s.deferred, single: s.single }
+}
+
 /// One compile in progress.
 struct Running {
     id: u64,
@@ -141,6 +196,10 @@ struct State {
     /// The biggest compiles measured: (bytes, program name).
     biggest: Vec<(u64, String)>,
     started_since_line: u64,
+    /// [`single_floor`] (0: off, as in the tests unless they set it).
+    single_floor: u64,
+    /// Compiles let start alone under the commit floor ([`single_floor`]).
+    single: u64,
 }
 
 impl State {
@@ -164,6 +223,13 @@ impl State {
         // time, never refused for that alone.
         if verdict == Verdict::Throttle && self.running.is_empty() {
             verdict = Verdict::Allow;
+        }
+        // Short of commit with none running: one at a time while the commit
+        // left is over the single floor, so the commit can reach the limit
+        // a managed page file grows at ([`single_floor`]).
+        if verdict == Verdict::Commit && self.running.is_empty() && single_fits(figures, floors, self.single_floor) {
+            verdict = Verdict::Allow;
+            self.single += 1;
         }
         let id = self.next_id;
         if verdict == Verdict::Allow {
@@ -209,7 +275,10 @@ struct Gate {
 fn gate() -> &'static Gate {
     static GATE: OnceLock<Gate> = OnceLock::new();
     static SAMPLER: Once = Once::new();
-    let g = GATE.get_or_init(|| Gate { state: Mutex::new(State::default()), changed: Condvar::new() });
+    let g = GATE.get_or_init(|| Gate {
+        state: Mutex::new(State { single_floor: single_floor(), ..State::default() }),
+        changed: Condvar::new(),
+    });
     SAMPLER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-compile-memory".into()).spawn(sampler) {
             tracing::warn!(error = %e, "no compile memory sampler");
@@ -274,6 +343,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             state.deferred += 1;
             drop(state);
+            LAST_PUT_OFF.store(crate::host::now_ms().max(1), Ordering::Relaxed);
             crate::memguard::refuse_compile(name, verdict, figures);
             return None;
         }
@@ -492,6 +562,36 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(off.try_start("p", figures(GB, GB), floors(), 0, false, false).0, Verdict::Allow);
         }
+    }
+
+    #[test]
+    fn under_the_commit_floor_one_compile_still_runs_alone() {
+        // The 32 GB PC of the freeze: 2.5 GB of commit left, 4.4 GB free.
+        let short = figures(4 * GB + 400 * MB, 2 * GB + 512 * MB);
+        let mut s = State { single_floor: single_floor_of(None), ..State::default() };
+        assert_eq!(start(&mut s, "a", short, 0), Verdict::Allow, "alone, over the single floor");
+        assert_eq!(s.single, 1);
+        let second = start(&mut s, "b", short, 0);
+        assert!(second.refuses(), "a second waits for the first: {second:?}");
+        let id = s.running[0].id;
+        s.finish(id, 0);
+        assert_eq!(start(&mut s, "b", short, 0), Verdict::Allow, "and goes once the first is over");
+        // Under the single floor (and the least a compile takes) it is put off.
+        let mut bare = State { single_floor: single_floor_of(None), ..State::default() };
+        assert!(start(&mut bare, "c", figures(8 * GB, GB + 255 * MB), 0).refuses());
+        assert!(start(&mut bare, "c", figures(8 * GB, GB + 256 * MB), 0) == Verdict::Allow);
+        // Off: a floor at or over the commit floor, or 0, puts it off as before.
+        for off in [Some("0"), Some("4096"), Some("9000")] {
+            let mut s = State { single_floor: single_floor_of(off), ..State::default() };
+            assert!(start(&mut s, "d", short, 0).refuses(), "{off:?}");
+            assert_eq!(s.single, 0);
+        }
+        assert_eq!(single_floor_of(Some(" 512 ")), 512 * MB);
+        assert_eq!(single_floor_of(Some("lots")), GB, "what is not a number is the default");
+        // Over the commit floor nothing changes: no single admission counted.
+        let mut plenty = State { single_floor: single_floor_of(None), ..State::default() };
+        assert_eq!(start(&mut plenty, "e", figures(20 * GB, 30 * GB), 0), Verdict::Allow);
+        assert_eq!(plenty.single, 0);
     }
 
     #[test]

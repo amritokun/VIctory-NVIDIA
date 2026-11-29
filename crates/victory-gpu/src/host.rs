@@ -792,10 +792,23 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// The card's own memory in use and the PC's memory shared with the card in
+/// use, in bytes, as [`memory_now`] last read them (zero before).
+static VIDEO_NOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// See [`VIDEO_NOW`] (for `procmem`'s line).
+pub(crate) fn video_now() -> [u64; 2] {
+    [VIDEO_NOW[0].load(Ordering::Relaxed), VIDEO_NOW[1].load(Ordering::Relaxed)]
+}
+
 /// Once a second at info: the process's committed memory and the card's
 /// memory in use (for the scene-change benchmark's table): whether they
 /// climb at scene changes, where residency waits pile up.
 fn memory_now(video: Option<[u64; 4]>) {
+    if let Some([_, used, _, shared]) = video {
+        VIDEO_NOW[0].store(used, Ordering::Relaxed);
+        VIDEO_NOW[1].store(shared, Ordering::Relaxed);
+    }
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };

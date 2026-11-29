@@ -84,7 +84,16 @@ pub(crate) struct Census {
     pub(crate) image: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
+    /// Committed regions at host addresses (private and mapped).
+    pub(crate) host_regions: u64,
+    /// Private regions at host addresses under [`SMALL`]: how many, and
+    /// their bytes (many small ones are the driver's per-allocation pages or
+    /// small heaps, not one big pool).
+    pub(crate) host_small: [u64; 2],
 }
+
+/// A host region under this is counted as small ([`Census::host_small`]).
+const SMALL: u64 = 1 << 20;
 
 /// Sorts committed `regions` by owner; `in_title` says whether an address
 /// is the title's (a console address).
@@ -101,6 +110,11 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
             (Kind::Image, _) => c.image += r.size,
         }
         if !title && r.kind != Kind::Image {
+            c.host_regions += 1;
+            if r.kind == Kind::Private && r.size < SMALL {
+                c.host_small[0] += 1;
+                c.host_small[1] += r.size;
+            }
             let at = c.biggest.partition_point(|&(_, b, _)| b >= r.size);
             if at < BIGGEST {
                 c.biggest.insert(at, (r.base, r.size, r.kind));
@@ -251,6 +265,29 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
+    let [card_used, card_shared] = crate::host::video_now();
+    let gate = crate::compilemem::stats();
+    // The card's own memory and the memory it shares with the PC are backed
+    // by the process's commit (WDDM keeps room to page them out), and the
+    // driver's pages for them lie at host addresses: what is left of the
+    // host private is the layer's heaps, stacks and the compiler.
+    let host_rest = census.private[1].saturating_sub(card_used + card_shared);
+    let attribution = format!(
+        " | of the host private, the card's own memory in use {} MB and the PC's shared with the card {} MB (WDDM backs \
+         both by commit), the rest {} MB; {} regions at host addresses, {} private ones under 1 MiB ({} MB) | driver \
+         compiles {} running (most at once {}), {} put off for memory, {} let through one at a time under the commit \
+         floor",
+        mb(card_used),
+        mb(card_shared),
+        mb(host_rest),
+        census.host_regions,
+        census.host_small[0],
+        mb(census.host_small[1]),
+        gate.running,
+        gate.most_at_once,
+        gate.deferred,
+        gate.single,
+    );
     tracing::info!(
         n = N.fetch_add(1, Relaxed) + 1,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
@@ -260,7 +297,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}{attribution}",
         mb(private),
         mb(working),
         mb(seen),
@@ -332,6 +369,22 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    #[test]
+    fn small_private_regions_at_host_addresses_are_counted() {
+        let c = tally(
+            [
+                region(0x1000, 4096, Kind::Private),
+                region(0x10_0000, 64 << 10, Kind::Private),
+                region(0x20_0000, 64 << 10, Kind::Mapped),
+                region(0x30_0000, 8 << 20, Kind::Private),
+                region(0x40_0000, 4096, Kind::Image),
+            ],
+            |at| at < 0x10_0000,
+        );
+        assert_eq!(c.host_regions, 3, "the title's and the images are not host regions");
+        assert_eq!(c.host_small, [1, 64 << 10], "only private ones under 1 MiB");
     }
 
     #[test]
