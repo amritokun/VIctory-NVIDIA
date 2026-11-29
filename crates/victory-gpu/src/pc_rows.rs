@@ -1,8 +1,12 @@
 //! The host half of the Resolution, Refresh Rate, Window Mode, VSync, Triple
 //! Buffering, DLSS Frame Generation, Frame Generation Type and DLSS Model
-//! rows of the game's Settings > DISPLAY page — the last three the
-//! launcher's own choices ([`graphics_choices`]), on the members the
-//! console build leaves unused (outputIndex, frameRateLimit, uiOverlay).
+//! rows of the game's Settings > DISPLAY page, and of VIctory's five more:
+//! Console, Series X Picture, Series S Render Resolution, Upscaler and DLSS
+//! Quality. The last three of the game's and the five are the launcher's
+//! own choices ([`graphics_choices`]), on members the console build leaves
+//! unused — outputIndex, frameRateLimit and uiOverlay — or hides: its
+//! quality preset, two hidden enums of the graphics settings and two hidden
+//! bools of the Display structure.
 //! The widgets are the title's u32 steppers with VIctory's vtables
 //! (`apps/victory/src/pc_settings.rs`, cave C2): the count, get and set
 //! slots are stubs in VIctory's near page that call the four functions here
@@ -22,10 +26,12 @@
 //! The Refresh Rate, Window Mode, VSync and Triple Buffering rows never
 //! write their members (`field`: refreshRate's `{num, den}`, adapterIndex's
 //! u32, vSync's and tripleBuffered's). A row that writes no title member
-//! never hands the title a changed setting. (2 of 3 observed title device
-//! resets at a 3840x2160 output hung, both same-size; the field that
-//! triggers the reset is not identified — the title's settings apply never
-//! reads vSync.) Each row keeps its choice host-side until the menu is
+//! never hands the title a changed setting. (The reset is triggered by the
+//! title's settings-change detector — vSync, refreshRate, tripleBuffered,
+//! outputIndex, resolution and graphics fields; 2 of 3 observed resets at
+//! a 3840x2160 output hung, both same-size; the hang's own cause is not
+//! identified — the title's settings apply never reads vSync.) Each row
+//! keeps its choice host-side until the menu is
 //! left, which saves it ([`victory_settings_closed`]) and the layer applies
 //! from its next look ([`display_settings`]), or reverts its changes, which
 //! drops it ([`victory_settings_reverted`]). Refresh Rate and Window Mode
@@ -38,14 +44,35 @@
 //! first key plus the index), under which its name is registered with
 //! [`pc_text::register`] at the first call.
 //!
+//! Eight rows are the launcher's own choices: the three above and Console,
+//! Series X Picture, Series S Render Resolution, Upscaler and DLSS Quality.
+//! None writes its member: each keeps its choice until the menu is left,
+//! which writes it to the launcher's settings file — the F1 menu's, which
+//! shows the same values ([`save_launcher_rows`], [`launcher_settings`]) —
+//! or drops it ([`victory_settings_reverted`]). Frame generation and the DLSS
+//! model are asked of the run at once ([`apply_launcher`]); the rest run at
+//! the next start, as their descriptions say: the title reads the console
+//! type once, at its start, and the renderer and Streamline are set up
+//! before it. One choice the session takes as well: where the output follows
+//! the Resolution row live, the Series X picture's 2560x1440 or 3840x2160
+//! goes into the menu's working copy as a Resolution pick does, and the
+//! menu's apply makes it the output ([`step_series_x_picture`]). A row whose
+//! conditions do not hold — the Series X picture on Series S, the Series S
+//! render resolution anywhere else, or with the title's upscaler — shows its
+//! value and ignores its steps.
+//!
 //! None of them panics or unwinds into the title: every index is bounded,
 //! every lookup checked, a file that cannot be written logged.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, Once};
 
 use crate::display_settings::{self, WINDOW_MODE_NAMES};
-use crate::graphics_choices::{self, DlssModel, FrameGenProvider, FrameGeneration};
+use crate::graphics_choices::{
+    self, ConsoleProfile, DlssModel, DlssQuality, FrameGenProvider, FrameGeneration, GraphicsChoice, GraphicsUpscaler,
+    SeriesSResolution, SeriesXResolution,
+};
 use crate::launcher_settings;
 use crate::pc_text;
 use victory_core::settings::Choice;
@@ -67,6 +94,19 @@ pub const FRAMEGEN: u32 = 0xe666_7002;
 pub const FG_TYPE: u32 = 0x72a4_5e99;
 /// uiOverlay's: the DLSS Model row (likewise).
 pub const DLSS_MODEL: u32 = 0x091f_9f90;
+
+/// quality's name hash: the Console profile row (the video group's quality
+/// preset, relabelled — its value is never read or written).
+pub const CONSOLE: u32 = 0x0ba0_0192e;
+/// 1D87D273's: the Series X picture row (a hidden enum of the graphics
+/// settings, likewise).
+pub const X_PICTURE: u32 = 0x1d87_d273;
+/// 1B79FB20's: the Series S render resolution row (the enum beside it).
+pub const S_PICTURE: u32 = 0x1b79_fb20;
+/// 074C2278's: the Upscaler row (a hidden bool of the Display structure).
+pub const UPSCALER: u32 = 0x074c_2278;
+/// 3854FFE5's: the DLSS quality row (the bool beside it).
+pub const DLSS_QUALITY: u32 = 0x3854_ffe5;
 
 /// The VSync row's values, the game's vSync 0..=2.
 const VSYNC_NAMES: [&str; 3] = ["Off", "Every Refresh", "Every Second Refresh"];
@@ -93,6 +133,30 @@ static REFRESH_CHOSEN: Pending = Pending::new();
 static WINDOW_CHOSEN: Pending = Pending::new();
 /// The Triple Buffering row's, 0 or 1.
 static TRIPLE_CHOSEN: Pending = Pending::new();
+
+/// The Resolution row's member as its stubs last passed it (`[widget+0x50]`:
+/// resolutionFullscreen in the menu's working copy), or null: what the
+/// Series X picture row writes its output size through, as the Resolution
+/// row writes its pick. Set at each of the Resolution row's count and get
+/// (the page's walk builds the Video section's rows before the graphics
+/// settings' own, where the picture rows are) and cleared when the menu is
+/// left ([`victory_settings_closed`]), so it is null or the working copy's
+/// for as long as a picture row can be stepped. Only the title's UI thread
+/// touches it.
+static RESOLUTION_FIELD: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+
+/// The output sizes of the Series X picture's values that a session takes
+/// where it follows the Resolution row live: 2560x1440 and 3840x2160. The
+/// third, 1080p to 1440p, changes what the title draws, at the next start.
+const X_PICTURE_LIVE: [(&str, (u32, u32)); 2] = [("1440", (2560, 1440)), ("4k", (3840, 2160))];
+/// The rows that are offered under a condition ([`offered`]), in the order
+/// [`IGNORED`] and [`NOT_OFFERED`] speak of them.
+const PICTURE_ROWS: [Row; 2] = [Row::SeriesXPicture, Row::SeriesSPicture];
+/// Why each of [`PICTURE_ROWS`] is not offered, for its line in the log.
+const NOT_OFFERED: [&str; 2] =
+    ["the Console row is Series S", "the Console row is not Series S, or the Upscaler row is Title"];
+/// Whether the step each of [`PICTURE_ROWS`] ignored was logged: once a run.
+static IGNORED: [AtomicBool; PICTURE_ROWS.len()] = [const { AtomicBool::new(false) }; PICTURE_ROWS.len()];
 
 impl Pending {
     const fn new() -> Pending {
@@ -172,14 +236,23 @@ fn choice<C: Choice>(index: usize) -> Option<(&'static str, &'static str)> {
 }
 
 /// The launcher rows, in the order [`PENDING`] holds their choices.
-const LAUNCHER_ROWS: [Row; 3] = [Row::FrameGen, Row::FgType, Row::DlssModel];
+const LAUNCHER_ROWS: [Row; 8] = [
+    Row::FrameGen,
+    Row::FgType,
+    Row::DlssModel,
+    Row::Console,
+    Row::SeriesXPicture,
+    Row::SeriesSPicture,
+    Row::Upscaler,
+    Row::DlssQuality,
+];
 
 /// The choice made in one of the launcher's rows and not saved yet, as the
 /// value the launcher takes (`None`: none): saved when the menu is left
 /// ([`save_launcher_rows`]) or dropped when the menu reverts its changes
 /// ([`victory_settings_reverted`]). Only the title's UI thread touches it,
 /// from the row stubs and the menu's close and revert hooks.
-static PENDING: [Mutex<Option<String>>; 3] = [Mutex::new(None), Mutex::new(None), Mutex::new(None)];
+static PENDING: [Mutex<Option<String>>; LAUNCHER_ROWS.len()] = [const { Mutex::new(None) }; LAUNCHER_ROWS.len()];
 
 /// The choice pending in `row`, if it is one of the launcher's.
 fn pending(row: Row) -> Option<String> {
@@ -210,10 +283,16 @@ enum Row {
     FrameGen = FRAMEGEN,
     FgType = FG_TYPE,
     DlssModel = DLSS_MODEL,
+    Console = CONSOLE,
+    SeriesXPicture = X_PICTURE,
+    SeriesSPicture = S_PICTURE,
+    Upscaler = UPSCALER,
+    DlssQuality = DLSS_QUALITY,
 }
 
 impl Row {
-    const ALL: [Row; 8] = [Row::Resolution, Row::RefreshRate, Row::WindowMode, Row::VSync, Row::TripleBuffering, Row::FrameGen, Row::FgType, Row::DlssModel];
+    const ALL: [Row; LAUNCHER_ROWS.len() + 5] =
+        [Row::Resolution, Row::RefreshRate, Row::WindowMode, Row::VSync, Row::TripleBuffering, Row::FrameGen, Row::FgType, Row::DlssModel, Row::Console, Row::SeriesXPicture, Row::SeriesSPicture, Row::Upscaler, Row::DlssQuality];
 
     /// The launcher setting this row is, with the values it takes and the
     /// names the row shows for them ([`Values`]); None for the game's own rows.
@@ -222,6 +301,11 @@ impl Row {
             Row::FrameGen => Some((FrameGeneration::KEY, Values::of::<FrameGeneration>())),
             Row::FgType => Some((FrameGenProvider::KEY, Values::of::<FrameGenProvider>())),
             Row::DlssModel => Some((DlssModel::KEY, Values::of::<DlssModel>())),
+            Row::Console => Some((ConsoleProfile::KEY, Values::of::<ConsoleProfile>())),
+            Row::SeriesXPicture => Some((SeriesXResolution::KEY, Values::of::<SeriesXResolution>())),
+            Row::SeriesSPicture => Some((SeriesSResolution::KEY, Values::of::<SeriesSResolution>())),
+            Row::Upscaler => Some((GraphicsUpscaler::KEY, Values::of::<GraphicsUpscaler>())),
+            Row::DlssQuality => Some((DlssQuality::KEY, Values::of::<DlssQuality>())),
             _ => None,
         }
     }
@@ -231,11 +315,13 @@ impl Row {
         Row::ALL.into_iter().find(|row| *row as u32 == name_hash)
     }
 
-    /// How many values it steps through: the offered sizes and rates
-    /// ([`display_settings::modes`], [`display_settings::refresh_rates`]),
-    /// the three window modes, the three vSyncs, two buffer counts, the
-    /// launcher rows' choices ([`Values`]) — no more than a row's keys
-    /// leave room for ([`pc_text::ROW_VALUES`]).
+    /// How many values the stepper steps through: the offered sizes and
+    /// rates ([`display_settings::modes`],
+    /// [`display_settings::refresh_rates`]), the three window modes, the
+    /// three vSyncs, two buffer counts, the launcher rows' choices
+    /// ([`Values`]) — but DLSS Frame Generation's as many as the run offers
+    /// ([`frame_generation_options`]) — and no more than a row's keys leave
+    /// room for ([`pc_text::ROW_VALUES`]).
     fn count(self) -> usize {
         let count = match self {
             Row::Resolution => display_settings::modes().len(),
@@ -243,9 +329,17 @@ impl Row {
             Row::WindowMode => WINDOW_MODE_NAMES.len(),
             Row::VSync => VSYNC_NAMES.len(),
             Row::TripleBuffering => TRIPLE_NAMES.len(),
+            Row::FrameGen => frame_generation_options(),
             row => row.launcher().map_or(1, |(_, values)| values.len),
         };
         count.min(pc_text::ROW_VALUES as usize)
+    }
+
+    /// How many values it has, offered or not: as many as it steps through,
+    /// but DLSS Frame Generation's all, since a value stored past the ones
+    /// the run offers stays what it is and is shown by its name.
+    fn values(self) -> usize {
+        if self == Row::FrameGen { graphics_choices::option_count::<FrameGeneration>() } else { self.count() }
     }
 
     /// The name of its value at `index` ("2560 x 1440", "120 Hz",
@@ -272,6 +366,11 @@ impl Row {
             Row::FrameGen => "DLSS Frame Generation",
             Row::FgType => "Frame Generation Type",
             Row::DlssModel => "DLSS Model",
+            Row::Console => "Console",
+            Row::SeriesXPicture => "Series X Picture",
+            Row::SeriesSPicture => "Series S Render Resolution",
+            Row::Upscaler => "Upscaler",
+            Row::DlssQuality => "DLSS Quality",
         }
     }
 
@@ -334,10 +433,11 @@ impl Row {
             Row::TripleBuffering => triple_now(chosen_triple(), display_settings::triple_buffered()) as usize,
             // The choice pending, else the launcher setting's value; a
             // value it does not take (a run started without the launcher's
-            // choices) shows as the first.
-            Row::FrameGen | Row::FgType | Row::DlssModel => {
-                let (var, values) = self.launcher().expect("a launcher row");
-                let value = pending(self).unwrap_or_else(|| launcher_settings::value(var));
+            // choices) shows as the first. DLSS Frame Generation's stored
+            // value can be past the ones the run offers: shown as it is.
+            row => {
+                let (var, values) = row.launcher().expect("a launcher row");
+                let value = pending(row).unwrap_or_else(|| launcher_settings::value(var));
                 values.iter().position(|(v, _)| v == value.as_str()).unwrap_or(0)
             }
         }
@@ -347,7 +447,9 @@ impl Row {
 /// The count slot (main slot 7): how many values the row named
 /// `name_hash` steps through, `n`: the stepper's range becomes the row's
 /// first key to that plus `n - 1` ([`victory_row_text`]). At least 1; 1
-/// for a row that is not ours.
+/// for a row that is not ours. DLSS Frame Generation's is as many as the
+/// run offers; a value of its stored past them is still shown
+/// ([`Row::shown`]).
 pub extern "win64" fn victory_row_count(name_hash: u32) -> u32 {
     let count = Row::of(name_hash).map_or(1, |row| {
         register_names();
@@ -368,6 +470,11 @@ pub extern "win64" fn victory_row_count(name_hash: u32) -> u32 {
 /// Buffering and the launcher's rows read nothing of it.
 pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8, field: *const u8) -> u32 {
     let row = Row::of(name_hash).filter(|_| !field.is_null());
+    if row == Some(Row::Resolution) {
+        // A cast only: the member is kept for the Series X picture row's
+        // writes, not read here.
+        RESOLUTION_FIELD.store(field.cast_mut(), Ordering::Relaxed);
+    }
     // SAFETY: the caller's promise. The index is below the row's count.
     let index = row.map_or(0, |row| unsafe { row.shown(field) as u32 });
     #[cfg(feature = "diagnostics")]
@@ -385,8 +492,12 @@ pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8,
 /// [`choose_window_mode`], [`choose_vsync`], [`choose_triple_buffering`]);
 /// Refresh Rate and Window Mode read the member, to weigh the choice
 /// against what the row shows. Resolution elsewhere and the launcher's rows
-/// keep theirs ([`choose_resolution`], [`choose`]) and leave the settings
-/// alone. Nothing for a row that is not ours. `widget` is only logged.
+/// keep theirs ([`choose_resolution`], [`choose`],
+/// [`step_series_x_picture`]) and leave the settings alone; on Series S the
+/// render resolution and the DLSS mode follow each other
+/// ([`pair_series_s`]), and a picture row not offered ignores the step
+/// ([`offered`]). Nothing for a row that is not ours. `widget` is only
+/// logged.
 ///
 /// # Safety
 ///
@@ -398,6 +509,9 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
     };
     if field.is_null() {
         return;
+    }
+    if row == Row::Resolution {
+        RESOLUTION_FIELD.store(field, Ordering::Relaxed);
     }
     let index = (index as usize).min(row.count().saturating_sub(1));
     match row {
@@ -432,10 +546,19 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
         Row::TripleBuffering => choose_triple_buffering(index as u32),
         // The launcher's rows keep their choice host-side: the members they
         // came with are the game's own (an output index, a frame-rate
-        // limit, a UI flag) and are never written.
-        Row::FrameGen | Row::FgType | Row::DlssModel => {
+        // limit, a UI flag, a quality preset, two enums, two bools) and are
+        // never written. A picture row the console or the upscaler does not
+        // offer shows its value and ignores the step.
+        Row::SeriesXPicture if !offered::<SeriesXResolution>() => ignored(Row::SeriesXPicture),
+        Row::SeriesSPicture if !offered::<SeriesSResolution>() => ignored(Row::SeriesSPicture),
+        Row::FrameGen | Row::FgType | Row::DlssModel | Row::Console | Row::Upscaler | Row::DlssQuality | Row::SeriesXPicture | Row::SeriesSPicture => {
             if let Some(value) = row.launcher().and_then(|(_, values)| values.get(index).map(|(v, _)| v)) {
-                choose(row, value);
+                if row == Row::SeriesXPicture {
+                    step_series_x_picture(value);
+                } else {
+                    choose(row, value);
+                }
+                pair_series_s(row, value);
             }
         }
     }
@@ -447,13 +570,14 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
 }
 
 /// The count slot's first key and the stepper's values: the text key under
-/// which [`pc_text::victory_text`] answers the name of the row's value at
-/// `index` — the row's first key plus the index — or 0 for a row or an
-/// index that is not ours.
+/// which [`pc_text::victory_text`] answers the name of the value at
+/// `index` of the row `name_hash` — the row's first key plus the index, for
+/// every value the row has ([`Row::values`]), offered or not — or 0 for a
+/// row or an index that is not ours.
 pub extern "win64" fn victory_row_text(name_hash: u32, index: u32) -> u32 {
     let key = Row::of(name_hash).map_or(0, |row| {
         register_names();
-        if (index as usize) < row.count() { pc_text::value_key(name_hash, index) } else { 0 }
+        if (index as usize) < row.values() { pc_text::value_key(name_hash, index) } else { 0 }
     });
     #[cfg(feature = "diagnostics")]
     trace("text", name_hash, key);
@@ -478,13 +602,14 @@ fn trace(call: &'static str, name_hash: u32, answer: u32) {
     tracing::info!("settings rows: {call} for {name_hash:#010x} ({:?}): {answer:#x}", Row::of(name_hash));
 }
 
-/// Registers every row value's name with [`pc_text`] under its
-/// [`pc_text::value_key`], once: the rows' lists are fixed for the session.
+/// Registers the name of every value every row has with [`pc_text`] under
+/// its [`pc_text::value_key`], once: the rows' lists are fixed for the
+/// session.
 fn register_names() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         for row in Row::ALL {
-            for index in 0..row.count() {
+            for index in 0..row.values() {
                 if let Some(name) = row.value_name(index) {
                     pc_text::register(pc_text::value_key(row as u32, index as u32), name);
                 }
@@ -755,7 +880,7 @@ fn save_launcher_rows() {
 /// the DLSS model, which Streamline takes from the next upscaling on. What a
 /// run cannot take holds for its next start, which the file says.
 fn apply_launcher(saved: &[(&'static str, String)]) {
-    if saved.iter().any(|(var, _)| *var != launcher_settings::DLSS_PRESET) {
+    if saved.iter().any(|(var, _)| *var == launcher_settings::FRAMEGEN || *var == launcher_settings::FG_TYPE) {
         let times = launcher_settings::value(launcher_settings::FRAMEGEN).parse().unwrap_or(0);
         let kind = crate::streamline::fg_kind_for(&launcher_settings::value(launcher_settings::FG_TYPE));
         crate::streamline::request_framegen(times, kind);
@@ -764,6 +889,101 @@ fn apply_launcher(saved: &[(&'static str, String)]) {
         && let Some(preset) = crate::streamline::plan::preset(&launcher_settings::value(launcher_settings::DLSS_PRESET))
     {
         crate::streamline::set_dlss_preset(preset);
+    }
+}
+
+/// How many of the DLSS Frame Generation row's values are offered, as the
+/// F1 menu offers them (`host::menu`'s `offered`): from Off, two at the
+/// least, up to what the frame generation this run's swap chain is made for
+/// can change and to the most frames the card's driver reported for each
+/// one rendered ([`FrameGenProvider::option_count`]; #1382). The type is
+/// the row's choice pending, else the launcher setting's.
+fn frame_generation_options() -> usize {
+    let all = graphics_choices::option_count::<FrameGeneration>();
+    let kind = FrameGenProvider::from_stored(&held_now(launcher_settings::FG_TYPE)).unwrap_or_default();
+    kind.option_count(crate::streamline::framegen_kind(), crate::streamline::dlss_framegen_multiplier_limit()).clamp(2, all)
+}
+
+/// The launcher setting `key` as this menu holds it now: the choice pending
+/// in its row, else what the launcher setting holds.
+fn held_now(key: &str) -> String {
+    LAUNCHER_ROWS
+        .into_iter()
+        .find(|row| row.launcher().is_some_and(|(var, _)| var == key))
+        .and_then(pending)
+        .unwrap_or_else(|| launcher_settings::value(key))
+}
+
+/// Whether the row of `C` is offered now, as the F1 menu offers the choice:
+/// its conditions ([`graphics_choices::requirements_met`]) hold of the
+/// launcher settings as this menu holds them ([`held_now`]), a choice
+/// pending in a row counting at once — Console picked Series S, and the
+/// Series X picture is not offered from then on, the Series S render
+/// resolution is.
+fn offered<C: GraphicsChoice>() -> bool {
+    let held: Vec<(&'static str, String)> = LAUNCHER_ROWS
+        .iter()
+        .filter_map(|row| row.launcher().map(|(var, _)| (var, pending(*row).unwrap_or_else(|| launcher_settings::value(var)))))
+        .collect();
+    graphics_choices::requirements_met::<C>(&|key| held.iter().find(|(var, _)| *var == key).map_or("", |(_, value)| value.as_str()))
+}
+
+/// The row is one [`offered`] does not offer now: its step is ignored, said
+/// once a run.
+fn ignored(row: Row) {
+    let at = PICTURE_ROWS.iter().position(|r| *r == row).expect("a picture row");
+    if !IGNORED[at].swap(true, Ordering::Relaxed) {
+        tracing::info!("settings rows: {} is not offered now, {}: the step is ignored", row.title(), NOT_OFFERED[at]);
+    }
+}
+
+/// Keeps `value` as the Series X picture row's choice ([`choose`]) and,
+/// where the session's output follows the Resolution row live
+/// ([`follow_output_live`]), puts the output size of the 1440 and 4k
+/// pictures ([`X_PICTURE_LIVE`]) into the menu's working copy as the
+/// Resolution row puts its pick, through the member the Resolution row's
+/// stubs passed ([`RESOLUTION_FIELD`]): the menu counts it as a change, and
+/// its apply makes it the output ([`output_applied`], which saves it for
+/// the next start too). 1080p to 1440p changes what the title draws, and is
+/// the next start's — as every choice is where the output does not follow
+/// live, or the Resolution row's member is not known.
+fn step_series_x_picture(value: &str) {
+    choose(Row::SeriesXPicture, value);
+    let Some(&(_, size)) = X_PICTURE_LIVE.iter().find(|(stored, _)| *stored == value) else {
+        return;
+    };
+    if !LIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let field = RESOLUTION_FIELD.load(Ordering::Relaxed);
+    if !field.is_null() {
+        // SAFETY: the Resolution row's member, as its stubs passed it while
+        // the menu is open: 8 writable bytes.
+        unsafe { write_pair(field, size) };
+    }
+}
+
+/// On Series S the scene's size and the DLSS mode are one choice, as the F1
+/// menu keeps them (`host::menu`'s `match_series_s`): once a launcher row
+/// kept `value` as its choice, with the console Series S as held now, the
+/// other of the two follows it — the size of the DLSS mode, the mode of the
+/// size ([`graphics_choices::series_s_companion`]) — and DLAA, which the
+/// Series S title cannot run, is the game's 720 at quality with it.
+fn pair_series_s(changed: Row, value: &str) {
+    if held_now(graphics_choices::CONSOLE) != "series-s" {
+        return;
+    }
+    if held_now(graphics_choices::DLSS) == "dlaa" {
+        choose(Row::DlssQuality, "quality");
+        choose(Row::SeriesSPicture, "720");
+        return;
+    }
+    let Some((key, _)) = changed.launcher() else { return };
+    let Some((key, value)) = graphics_choices::series_s_companion(key, value, &held_now(graphics_choices::DLSS)) else {
+        return;
+    };
+    if let Some(row) = LAUNCHER_ROWS.into_iter().find(|row| row.launcher().is_some_and(|(var, _)| var == key)) {
+        choose(row, value);
     }
 }
 
@@ -798,7 +1018,8 @@ pub extern "win64" fn victory_settings_reverted() {
 /// The menu closes: a choice still pending — the Resolution row's, the
 /// Refresh Rate, Window Mode, VSync or Triple Buffering row's, or one of the
 /// launcher's — is saved, as the game saves its own settings when the menu
-/// is left (and a NO has dropped it already).
+/// is left (and a NO has dropped it already); and the Resolution row's
+/// member, which the Series X picture row wrote through, is forgotten.
 pub extern "win64" fn victory_settings_closed() {
     save_resolution();
     save_refresh();
@@ -806,6 +1027,7 @@ pub extern "win64" fn victory_settings_closed() {
     save_vsync();
     save_triple_buffering();
     save_launcher_rows();
+    RESOLUTION_FIELD.store(ptr::null_mut(), Ordering::Relaxed);
 }
 
 /// `(w, h)` as one qword, `w | h << 32`.
@@ -890,6 +1112,11 @@ mod tests {
         assert_eq!(Row::of(FRAMEGEN), Some(Row::FrameGen));
         assert_eq!(Row::of(FG_TYPE), Some(Row::FgType));
         assert_eq!(Row::of(DLSS_MODEL), Some(Row::DlssModel));
+        assert_eq!(Row::of(CONSOLE), Some(Row::Console));
+        assert_eq!(Row::of(X_PICTURE), Some(Row::SeriesXPicture));
+        assert_eq!(Row::of(S_PICTURE), Some(Row::SeriesSPicture));
+        assert_eq!(Row::of(UPSCALER), Some(Row::Upscaler));
+        assert_eq!(Row::of(DLSS_QUALITY), Some(Row::DlssQuality));
         assert_eq!(Row::of(0x1388_07b2), None, "uiResolution");
         assert_eq!(victory_row_count(0x1388_07b2), 1);
         assert_eq!(victory_row_text(0x1388_07b2, 0), 0);
@@ -1053,16 +1280,18 @@ mod tests {
     }
 
     /// The launcher's rows never touch their members and keep a choice
-    /// until the menu is left or reverts its changes; what they show is the
+    /// until the menu is left or reverts their changes; what they show is the
     /// choice, else what the launcher setting holds. Leaving the menu takes
     /// the choices as [`take_launcher_choices`] does here, then writes the
     /// launcher's file and asks the layer for them: neither is done in the
-    /// tests.
+    /// tests. (The type is DLSS's, whose level row offers all six whatever
+    /// the card: its range is `frame_generation_range_follows_the_run...`'s.)
     #[test]
     fn launcher_rows_keep_their_choice_and_write_nothing() {
         let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let held = |var: &str| launcher_settings::value(var);
         let was = [held(launcher_settings::FRAMEGEN), held(launcher_settings::FG_TYPE), held(launcher_settings::DLSS_PRESET)];
+        launcher_settings::set(launcher_settings::FG_TYPE, "dlss");
         let member = [0x1234_5678u32, 0x9abc_def0];
         let field = member.as_ptr().cast::<u8>();
         let shown = |row: u32| {
@@ -1125,6 +1354,177 @@ mod tests {
         assert_eq!(taken(Row::FgType, false, true, true), next);
         assert_eq!(taken(Row::DlssModel, false, false, true), upscaling);
         assert_eq!(taken(Row::DlssModel, true, true, false), next, "no DLSS in this run");
+        for row in [Row::Console, Row::SeriesXPicture, Row::SeriesSPicture, Row::Upscaler, Row::DlssQuality] {
+            assert_eq!(taken(row, true, true, true), next, "{row:?}: the next start reads it");
+        }
+    }
+
+    /// DLSS Frame Generation's range is what the run offers, as the F1
+    /// menu's ([`frame_generation_options`]): with FSR 3 as the type, Off
+    /// and 2X. A value stored past them — 5X — stays what it is and is shown
+    /// by its name, and a step lands among the offered. A type pending in
+    /// its row counts at once.
+    #[test]
+    fn frame_generation_range_follows_the_run_and_keeps_a_value_past_it() {
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let held = |var: &str| launcher_settings::value(var);
+        let was = [held(launcher_settings::FRAMEGEN), held(launcher_settings::FG_TYPE)];
+        let member = [0x1234_5678u32, 0x9abc_def0];
+        let field = member.as_ptr().cast::<u8>();
+        let shown = || {
+            // SAFETY: `member` is 8 bytes, readable; the row reads nothing
+            // of it.
+            unsafe { victory_row_get(FRAMEGEN, null(), field) }
+        };
+        let set = |row: u32, index: u32| {
+            // SAFETY: as above, and writable; nothing is written.
+            unsafe { victory_row_set(row, null_mut(), index, field.cast_mut()) }
+        };
+        launcher_settings::set(launcher_settings::FG_TYPE, "fsr");
+        launcher_settings::set(launcher_settings::FRAMEGEN, "5");
+        assert_eq!(victory_row_count(FRAMEGEN), 2, "FSR 3: Off and 2X");
+        assert_eq!(shown(), 4, "5X stored: shown as it is, past the two offered");
+        assert_ne!(victory_row_text(FRAMEGEN, 4), 0, "its name is answered");
+        set(FRAMEGEN, 3);
+        assert_eq!((shown(), pending(Row::FrameGen).as_deref()), (1, Some("2")), "a step back lands on the last offered");
+        victory_settings_reverted();
+        set(FRAMEGEN, 5);
+        assert_eq!((shown(), pending(Row::FrameGen).as_deref()), (1, Some("2")), "a step on lands on the last offered");
+        victory_settings_reverted();
+        set(FG_TYPE, 1);
+        assert_eq!(victory_row_count(FRAMEGEN), 6, "DLSS as the type, pending: all six");
+        victory_settings_reverted();
+        assert_eq!(victory_row_count(FRAMEGEN), 2, "reverted: FSR 3's two again");
+        assert_eq!(member, [0x1234_5678, 0x9abc_def0], "the member is never written");
+        for (var, value) in [launcher_settings::FRAMEGEN, launcher_settings::FG_TYPE].into_iter().zip(was) {
+            launcher_settings::set(var, &value);
+        }
+    }
+
+    /// The five rows of VIctory's own are the launcher's too: they never
+    /// touch their members, show the choice pending, else what the launcher
+    /// setting holds, and keep a choice until the menu is left or reverts
+    /// its changes. The Series X picture is not offered on Series S, the
+    /// Series S render resolution only on Series S and not with the title's
+    /// upscaler: such a row shows its value and ignores the step. On Series S
+    /// the render resolution and the DLSS mode are one choice. Where the
+    /// output follows the Resolution row live, the Series X picture's 1440
+    /// and 4k go into the Resolution row's member, as its pick does.
+    #[test]
+    fn victory_rows_keep_their_choice_and_write_nothing() {
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let held = |var: &str| launcher_settings::value(var);
+        let rows = [CONSOLE, X_PICTURE, S_PICTURE, UPSCALER, DLSS_QUALITY];
+        let keys = [
+            graphics_choices::CONSOLE,
+            graphics_choices::X_RES,
+            graphics_choices::S_RES,
+            graphics_choices::UPSCALER,
+            graphics_choices::DLSS,
+        ];
+        let was: Vec<String> = keys.iter().map(|key| held(key)).collect();
+        let member = [0x1234_5678u32, 0x9abc_def0];
+        let field = member.as_ptr().cast::<u8>();
+        let shown = |row: u32| {
+            // SAFETY: `member` is 8 bytes, readable; these rows read nothing
+            // of it.
+            unsafe { victory_row_get(row, null(), field) }
+        };
+        let set = |row: u32, index: u32| {
+            // SAFETY: as above, and writable; nothing is written.
+            unsafe { victory_row_set(row, null_mut(), index, field.cast_mut()) }
+        };
+        let pending_rows = || LAUNCHER_ROWS.iter().filter(|row| pending(**row).is_some()).count();
+        for &key in &keys {
+            launcher_settings::set(key, "");
+        }
+        assert_eq!(rows.map(|row| victory_row_count(row)), [2, 3, 4, 3, 6]);
+        assert_eq!(rows.map(shown), [0; 5], "nothing held: each shows its first value");
+        assert_eq!(pending_rows(), 0);
+        // Series X: the Series X picture is offered, the Series S render
+        // resolution is not.
+        launcher_settings::set(graphics_choices::CONSOLE, "series-x");
+        set(X_PICTURE, 2);
+        assert_eq!((shown(X_PICTURE), pending(Row::SeriesXPicture).as_deref()), (2, Some("4k")));
+        set(S_PICTURE, 3);
+        assert_eq!((shown(S_PICTURE), pending(Row::SeriesSPicture)), (0, None), "not offered on Series X: ignored");
+        assert_eq!(pending_rows(), 1);
+        // Series S picked in the row: it counts at once, and the two pair.
+        set(CONSOLE, 1);
+        set(X_PICTURE, 1);
+        assert_eq!((shown(X_PICTURE), pending(Row::SeriesXPicture).as_deref()), (2, Some("4k")), "not offered once Series S is picked: ignored, the choice kept");
+        set(S_PICTURE, 3);
+        assert_eq!(
+            (pending(Row::SeriesSPicture).as_deref(), pending(Row::DlssQuality).as_deref(), shown(DLSS_QUALITY)),
+            (Some("360"), Some("ultraperformance"), 3),
+            "360 is ultra performance's size"
+        );
+        set(DLSS_QUALITY, 2);
+        assert_eq!(
+            (pending(Row::DlssQuality).as_deref(), pending(Row::SeriesSPicture).as_deref(), shown(S_PICTURE)),
+            (Some("performance"), Some("540"), 2),
+            "performance is 540's mode"
+        );
+        victory_settings_reverted();
+        assert_eq!((pending_rows(), shown(S_PICTURE)), (0, 0), "reverted: dropped");
+        // The title's upscaler: no DLSS, so no Series S render resolution
+        // to pair; DLSS's, and it is offered.
+        set(CONSOLE, 1);
+        launcher_settings::set(graphics_choices::UPSCALER, "title");
+        set(S_PICTURE, 2);
+        assert_eq!(pending(Row::SeriesSPicture), None, "not offered with the title's upscaler: ignored");
+        set(UPSCALER, 2);
+        assert_eq!((shown(UPSCALER), pending(Row::Upscaler).as_deref()), (2, Some("dlss")));
+        set(S_PICTURE, 2);
+        assert_eq!(pending(Row::SeriesSPicture).as_deref(), Some("540"));
+        victory_settings_reverted();
+        // DLAA picked on Series X, then Series S in the row: quality, the
+        // game's 720, as the F1 menu keeps them.
+        launcher_settings::set(graphics_choices::UPSCALER, "");
+        launcher_settings::set(graphics_choices::DLSS, "dlaa");
+        set(CONSOLE, 1);
+        assert_eq!((pending(Row::DlssQuality).as_deref(), pending(Row::SeriesSPicture).as_deref()), (Some("quality"), Some("720")));
+        assert_eq!(
+            take_launcher_choices(),
+            [
+                (graphics_choices::CONSOLE, "series-s".to_owned()),
+                (graphics_choices::S_RES, "720".to_owned()),
+                (graphics_choices::DLSS, "quality".to_owned()),
+            ]
+        );
+        assert_eq!((shown(CONSOLE), shown(S_PICTURE), shown(DLSS_QUALITY)), (1, 0, 0), "taken: shown as the launcher settings' values");
+        assert_eq!(pending_rows(), 0, "taken");
+        // Where the output follows the Resolution row live, the picture's
+        // 1440 and 4k go into the Resolution row's member as its pick does;
+        // 1080p to 1440p, and every choice where it does not, do not.
+        launcher_settings::set(graphics_choices::CONSOLE, "series-x");
+        let mut resolution = [2560u32, 1440];
+        let resolution_field = resolution.as_mut_ptr().cast::<u8>();
+        // SAFETY: `resolution` is 8 bytes, readable and writable.
+        unsafe { victory_row_get(RESOLUTION, null(), resolution_field) };
+        LIVE.store(true, Ordering::Relaxed);
+        set(X_PICTURE, 2);
+        assert_eq!((resolution, pending(Row::SeriesXPicture).as_deref()), ([3840, 2160], Some("4k")));
+        set(X_PICTURE, 0);
+        assert_eq!(resolution, [2560, 1440]);
+        set(X_PICTURE, 1);
+        assert_eq!((resolution, pending(Row::SeriesXPicture).as_deref()), ([2560, 1440], Some("1080to1440")), "1080p to 1440p is the next start's");
+        LIVE.store(false, Ordering::Relaxed);
+        set(X_PICTURE, 2);
+        assert_eq!(resolution, [2560, 1440], "the output does not follow live: the member stays");
+        victory_settings_reverted();
+        // Leaving the menu forgets the member: a live session then keeps
+        // the choice for the next start.
+        victory_settings_closed();
+        LIVE.store(true, Ordering::Relaxed);
+        set(X_PICTURE, 0);
+        LIVE.store(false, Ordering::Relaxed);
+        assert_eq!((resolution, pending(Row::SeriesXPicture).as_deref()), ([2560, 1440], Some("1440")));
+        victory_settings_reverted();
+        assert_eq!(member, [0x1234_5678, 0x9abc_def0], "the members are never written");
+        for (key, value) in keys.into_iter().zip(was) {
+            launcher_settings::set(key, &value);
+        }
     }
 
     /// Refresh Rate offers 60 Hz and the host's higher rates, whatever the
@@ -1233,9 +1633,14 @@ mod tests {
         assert_eq!(member, [2560, 1440]);
     }
 
-    /// Every value's name is answered under the key the stub binds.
+    /// Every value's name is answered under the key the stub binds. (The
+    /// frame generation type is DLSS's, whose level row offers all six
+    /// whatever the card.)
     #[test]
     fn value_names_are_registered_under_their_keys() {
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = launcher_settings::value(launcher_settings::FG_TYPE);
+        launcher_settings::set(launcher_settings::FG_TYPE, "dlss");
         let name = |row: u32, index: u32| {
             let key = victory_row_text(row, index);
             assert_ne!(key, 0);
@@ -1261,6 +1666,11 @@ mod tests {
             (FRAMEGEN, graphics_choices::values::<FrameGeneration>().collect::<Vec<_>>()),
             (FG_TYPE, graphics_choices::values::<FrameGenProvider>().collect::<Vec<_>>()),
             (DLSS_MODEL, graphics_choices::values::<DlssModel>().collect::<Vec<_>>()),
+            (CONSOLE, graphics_choices::values::<ConsoleProfile>().collect::<Vec<_>>()),
+            (X_PICTURE, graphics_choices::values::<SeriesXResolution>().collect::<Vec<_>>()),
+            (S_PICTURE, graphics_choices::values::<SeriesSResolution>().collect::<Vec<_>>()),
+            (UPSCALER, graphics_choices::values::<GraphicsUpscaler>().collect::<Vec<_>>()),
+            (DLSS_QUALITY, graphics_choices::values::<DlssQuality>().collect::<Vec<_>>()),
         ];
         for (row, values) in rows {
             assert_eq!(victory_row_count(row) as usize, values.len(), "{row:#x}");
@@ -1271,5 +1681,6 @@ mod tests {
         }
         assert_eq!(victory_row_text(WINDOW_MODE, 3), 0, "past the values");
         assert_eq!(victory_row_text(TRIPLE_BUFFERED, 2), 0, "past the values");
+        launcher_settings::set(launcher_settings::FG_TYPE, &was);
     }
 }

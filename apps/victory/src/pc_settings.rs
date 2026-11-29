@@ -1,14 +1,17 @@
 //! The game-side half of the PC Settings > DISPLAY rows: the data patches
-//! that move the video rows onto the Display tab and make the adapterIndex
-//! row Window Mode's, the near-page caves that make Accept apply the
-//! graphics and video rows, register the ninth (Graphics) tab and build
-//! the two bool rows as steppers (BOOL_GATE), and the two patches that keep
-//! the game itself from acting on adapterIndex. The Resolution, Refresh
-//! Rate, Window Mode, VSync, Triple Buffering, DLSS Frame Generation,
-//! Frame Generation Type and DLSS Model rows are the title's u32 stepper
-//! with VIctory's vtables: C1 lets the widget factory build one for the two
-//! struct members, BOOL_GATE for the two bools (the DLSS Model row's member
-//! and the Triple Buffering row's), C2 swaps the vtables in (and the plain
+//! that move the video rows and VIctory's five onto the Display tab and
+//! make the adapterIndex row Window Mode's, the near-page caves that make
+//! Accept apply the graphics and video rows, register the ninth (Graphics)
+//! tab and build the bool and enum rows as steppers (BOOL_GATE, the enum
+//! gate), and the two patches that keep the game itself from acting on
+//! adapterIndex. The Resolution, Refresh Rate, Window Mode, VSync, Triple
+//! Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model,
+//! Console, Series X Picture, Series S Render Resolution, Upscaler and DLSS
+//! Quality rows are the title's u32 stepper with VIctory's vtables: C1 lets
+//! the widget factory build one for the two struct members, BOOL_GATE for
+//! the four bools (the DLSS Model, Triple Buffering, Upscaler and DLSS
+//! Quality rows' members), the enum gate for the three enums (the Console
+//! and the two picture rows'), C2 swaps the vtables in (and the plain
 //! Stepper template) as the u32 builder finishes, and their count, get and
 //! set slots are value stubs calling
 //! `victory_gpu::pc_rows`. The stepper shows its Value looked up as a text
@@ -32,11 +35,14 @@
 //! Buffering rows' and the launcher rows', saved when the menu is left and
 //! dropped by a NO.
 //!
-//! Before Accept hands its object to SetSettings, VIctory looks at it
-//! (`victory_gpu::settings_accept`, which the ACCEPT cave calls through the
-//! GUARD cave): every field the working copy changes is logged, the stock
-//! Graphics tab's rows are put back while the output is 3840x2160, and the
-//! render-scaling row is never applied with a scene past 2560x1440.
+//! Before SetSettings is handed anything, VIctory looks at it
+//! (`victory_gpu::settings_accept`): at Accept, through the GUARD cave the
+//! ACCEPT cave calls, and at the menu's apply — which hands the working copy
+//! itself over when the menu is left and the copy still differs from the
+//! current settings — through the APPLY_GUARD cave the APPLY cave calls.
+//! Every field the working copy changes is logged, the stock Graphics tab's
+//! rows are put back while the output is 3840x2160, and the render-scaling
+//! row is never handed over with a scene past 2560x1440.
 //!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
@@ -79,11 +85,12 @@ const ADAPTER_SETTER: u32 = 0x0224_34d6;
 const ADAPTER_COPY: u32 = 0x01e0_fb3c;
 /// The widget factory's (`0x23A1050`) default path — the parser types it
 /// builds no widget class for, bools among them: `test eax, eax; jnz` the
-/// NULL return (`eax` the type). uiOverlay (the DLSS Model row's member)
-/// and tripleBuffered (the Triple Buffering row's) are sent to the u32
-/// widget builder instead, as C1 sends the two struct members; every other
-/// bool is built as the toggle it was. Past the test is the toggle's build
-/// (`0x23A12E0`).
+/// NULL return (`eax` the type). uiOverlay (the DLSS Model row's member),
+/// tripleBuffered (the Triple Buffering row's) and the two hidden bools of
+/// the Display structure (the Upscaler and DLSS Quality rows') are sent to
+/// the u32 widget builder instead, as C1 sends the two struct members;
+/// every other bool is built as the toggle it was. Past the test is the
+/// toggle's build (`0x23A12E0`).
 const BOOL_GATE_SITE: u32 = 0x023a_12d8;
 const BOOL_GATE_NEXT: u32 = 0x023a_12e0;
 /// The tab component values of frameRateLimit (the Frame Generation Type
@@ -92,6 +99,29 @@ const BOOL_GATE_NEXT: u32 = 0x023a_12e0;
 /// belong to the video group, which the VIDEO_TAB patch already moves.
 const FG_TYPE_TAB: u32 = 0x06c5_a2e0;
 const MODEL_TAB: u32 = 0x06c5_a24c;
+/// The tab component values of VIctory's five rows' members and of the two
+/// groups two pairs of them sit in, the same joaat_cs "Internal": the video
+/// group's quality preset (the Console row's member), the graphics
+/// settings' group D7DA0CC0 (the two picture rows' enums) and the Display
+/// structure's group 1B683F81 (the Upscaler and DLSS Quality rows' bools).
+/// A struct member with a tab of its own is walked on that tab only, so the
+/// groups' tabs move with the leaves'.
+const CONSOLE_TAB: u32 = 0x06c5_a31c;
+const PICTURES_TAB: u32 = 0x06c5_a384;
+const UPSCALING_TAB: u32 = 0x06c5_9814;
+/// Their label and description attribute values, which become the five
+/// rows' keys (VID_CONSOLE, ..._DESC, VID_SERIES_X_PICTURE, ...), as
+/// adapterIndex's became Window Mode's.
+const CONSOLE_LABEL: u32 = 0x06c5_a30c;
+const CONSOLE_DESC: u32 = 0x06c5_a314;
+const X_PICTURE_LABEL: u32 = 0x06c5_762c;
+const X_PICTURE_DESC: u32 = 0x06c5_7634;
+const S_PICTURE_LABEL: u32 = 0x06c5_7640;
+const S_PICTURE_DESC: u32 = 0x06c5_7648;
+const UPSCALER_LABEL: u32 = 0x06c5_95c8;
+const UPSCALER_DESC: u32 = 0x06c5_95d0;
+const DLSS_QUALITY_LABEL: u32 = 0x06c5_95dc;
+const DLSS_QUALITY_DESC: u32 = 0x06c5_95e4;
 /// outputIndex's label and description attribute values (VID_MONITOR,
 /// VID_MONITOR_DESC), which become the DLSS Frame Generation row's keys,
 /// and frameRateLimit's (VID_FRAMERATE_LIMIT, ..._DESC), the Frame
@@ -128,10 +158,14 @@ const REFRESH_COND: u32 = 0x06c5_a294;
 const REFRESH_KIND: u32 = 0x06c5_a28c;
 /// The widget factory's (`0x23A1050`) jump table, indexed by the parser
 /// type minus 5 (`lea rax, [table]; movsxd rcx, [rax+rcx*4]; add rcx, rax;
-/// jmp rcx`: its entries are i32 offsets from the table itself), and its
-/// entry for type 12 (struct), stock the factory's NULL return.
+/// jmp rcx`: its entries are i32 offsets from the table itself), its entry
+/// for type 12 (struct), stock the factory's NULL return, and its entry for
+/// type 14 (enum), stock the factory's enum builder (`0x23A13A0`, the
+/// quality rows' dropdowns).
 const FACTORY_TABLE: u32 = 0x0674_d3ac;
 const FACTORY_STRUCT_ENTRY: u32 = 0x0674_d3c8;
+const FACTORY_ENUM_ENTRY: u32 = 0x0674_d3d0;
+const ENUM_BUILDER: u32 = 0x023a_13a0;
 /// The factory's u32 (type 6) widget builder, and its return of `rdi` (0
 /// on the type-12 path: no widget).
 const U32_BUILDER: u32 = 0x023a_1686;
@@ -183,15 +217,20 @@ const MENU_REVERT_NEXT: u32 = 0x023a_7189;
 const MENU_CLOSE_TAIL: u32 = 0x023a_5a46;
 const MENU_CLOSE_NEXT: u32 = 0x023a_5a90;
 /// The menu's apply of its working copy (`0x23A5A50`, the controller in
-/// `rcx`), and where the controller keeps that working copy.
+/// `rcx`), and where the controller keeps that working copy. The apply is
+/// what hands SetSettings the copy itself: the menu's close calls it when
+/// the copy still differs from the current settings (`0x23A59EB`), and it
+/// ends in `0x23A5B40`, which puts five fields of the current settings back
+/// into the copy and jumps to the service's SetSettings.
 const MENU_APPLY: u32 = 0x023a_5a50;
 const CTRL_WORKING: u8 = 0x10;
 
 // The live output's places (the native output path with the rows).
 /// Past the menu's apply's prologue (`MENU_APPLY`: `push rsi; push rdi;
-/// sub rsp, 0x28`, 6 bytes). Every apply of the menu's working copy goes
-/// through it — SAVE SETTINGS? YES, leaving the menu, and a NO's revert —
-/// and hands the copy (the controller `+0x10`) to SetSettings.
+/// sub rsp, 0x28`, 6 bytes). The apply — the menu's close calls it when the
+/// copy still differs from the current settings, and so does the Apply
+/// command — hands the copy (the controller `+0x10`) to SetSettings. (A
+/// NO's revert calls SetSettings itself, with the snapshot put back.)
 const MENU_APPLY_NEXT: u32 = 0x023a_5a56;
 /// resolutionFullscreen (`{w, h}`) in a settings object.
 const RES_FS: usize = 0x654;
@@ -256,11 +295,27 @@ const SCALE: usize = 0x608; // a dword: the temporal scene scale (f32)
 const TEMPORAL: usize = 0x610; // the temporal pass's scale setter: the scale from SCALE
 const APPLY: usize = 0x630; // the menu's apply: the Resolution row's size made the output
 const TARGETS: usize = 0x660; // the device reset's output targets: made again for another size
+/// The rows' member name hashes as dwords, [`WIDGET_ROWS`] then a zero:
+/// what C2, BOOL_GATE and the enum gate look a widget's member up in.
+const ROW_TABLE: usize = 0x6a0;
+/// One entry of [`ROW_TABLE`]: a member name hash.
+const ROW_ENTRY: usize = 4;
+/// The entries [`ROW_TABLE`] has room for, the ending zero aside; with it
+/// the table fills the 64 bytes the Accept's guard had.
+const ROW_ROOM: usize = 15;
+/// The widget factory's type-14 (enum) name gate, after the table.
+const ENUM_GATE: usize = 0x6e0;
 /// The Accept's guard, the rows' with them: the host's look at what Accept
-/// applies, after the live output's caves.
-const GUARD: usize = 0x6a0;
-const PAGE_USED: usize = GUARD + 0x40;
-const _: () = assert!(TARGETS + 0x40 <= GUARD, "the output targets cave runs into the Accept's guard");
+/// applies, after the live output's caves and the rows' table and gate.
+const GUARD: usize = 0x720;
+/// The menu's apply's guard, the rows' with them too: the host's look at
+/// what the apply hands SetSettings, the working copy in place.
+const APPLY_GUARD: usize = 0x760;
+const PAGE_USED: usize = APPLY_GUARD + 0x60;
+const _: () = assert!(TARGETS + 0x40 <= ROW_TABLE, "the output targets cave runs into the rows' table");
+const _: () = assert!(GUARD + 0x40 <= APPLY_GUARD, "the Accept's guard runs into the apply's");
+const _: () = assert!(ROW_TABLE + (ROW_ROOM + 1) * ROW_ENTRY <= ENUM_GATE, "the rows' table runs into the enum gate");
+const _: () = assert!(WIDGET_ROWS.len() <= ROW_ROOM, "the rows' table has no room for every row");
 const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live output's");
 const _: () = assert!(LABEL_TABLE_END <= REVERT, "the label table runs into the menu's revert and close caves");
 const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS, "the rows' vtables run into the labels cave");
@@ -297,6 +352,20 @@ const ROWS: &[Stock] = &[
     Stock { rva: FG_TYPE_DESC, len: 4, hash: "10d7cd22d6aa104056a83d8fc055b6d608dca7b3f8ad1648636cb6ba06b16dc7" },
     Stock { rva: FG_TYPE_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
     Stock { rva: MODEL_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
+    Stock { rva: CONSOLE_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
+    Stock { rva: CONSOLE_LABEL, len: 4, hash: "ea4071a8b08dc2c3ac7e24a3e06b3c1ec5173ff722586b356fb96e58569b1ec6" },
+    Stock { rva: CONSOLE_DESC, len: 4, hash: "a5f69659eb0f93aba9fc054d102049afd84d7620d66df6b44ee67e9345384044" },
+    Stock { rva: PICTURES_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
+    Stock { rva: X_PICTURE_LABEL, len: 4, hash: "1d72363bdf06974991c1d40856cf78ab82407cc62f58b1b8d7501fe1073a80d6" },
+    Stock { rva: X_PICTURE_DESC, len: 4, hash: "17b821247647aec99c1f3dce1b52772d14ae1b1d62f2ea688eead439295f7e8c" },
+    Stock { rva: S_PICTURE_LABEL, len: 4, hash: "55362ac8ab3459a7daf41f1872fd8116f97f521bef34ee01ca829f7b1331b940" },
+    Stock { rva: S_PICTURE_DESC, len: 4, hash: "a8b3c00f78835d71cb68f65f6850d8df3ab940501b327bc8f78e7bcf3e024741" },
+    Stock { rva: UPSCALING_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
+    Stock { rva: UPSCALER_LABEL, len: 4, hash: "9767c12aacd5972b87cdb12ce8226ecb08ca41578dc185a8c4ee665b626f2420" },
+    Stock { rva: UPSCALER_DESC, len: 4, hash: "7f5c0a0d513dc0e2c61191cb8c71c6fd0ff1750d18a01ba3e1daad80a2d8abc7" },
+    Stock { rva: DLSS_QUALITY_LABEL, len: 4, hash: "da4699ca0b92bcae56a0d17e911e7dbe44e4f874ea1976840aa63b4be8141102" },
+    Stock { rva: DLSS_QUALITY_DESC, len: 4, hash: "075c1d0e1fec29fbd51b722b2fd3d7a6f3efac1bae076611cb11a4f3b2cdf19b" },
+    Stock { rva: FACTORY_ENUM_ENTRY, len: 4, hash: "a8a5f102c273102d09cc9f60ac92de570f3127e01ac5f44e9c74f1c48feb63d9" },
     Stock { rva: BUILDER_EXIT, len: 5, hash: "413090130a3576dd0d7686ecfa0d3cde1a04dc2328154cb06276d736e86ebb0b" },
     Stock { rva: WIDGET_CTOR_TAIL, len: 9, hash: "e04be83d35ccc460435e5ce851d7ad9a5f5568d6126f95c37f4d41fcc67a0c59" },
     Stock {
@@ -328,6 +397,14 @@ const SETTINGS_STORE: Stock =
 const TRIPLE_MEMBER: Stock =
     Stock { rva: 0x06c3_8a9d, len: 5, hash: "377d353e609efdf0d6b58ddf27704f2fb4975193c09008f92339a8b2b82da465" };
 
+/// The header key of the Display structure's group 1B683F81 as the retail
+/// build holds it: the one [`pc_text::UPSCALING_HEADER`] answers, so the
+/// section the Upscaler and DLSS Quality rows make is named. Not patched;
+/// the stock test named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` checks it.
+#[cfg(test)]
+const UPSCALING_HEADER_SITE: Stock =
+    Stock { rva: 0x06c5_980c, len: 4, hash: "90c52ca3971449953f748e2f1a666db98c4d2937cd98d827318de3f4a059a6b9" };
+
 /// The retail build's descriptors of the three settings structs the Accept
 /// copies — the graphics one, the advanced graphics one and the video one:
 /// each its members' pointer, name hash, size, and every member's offset
@@ -347,12 +424,19 @@ const LAYOUT: &[Stock] = &[
     Stock { rva: 0x06c3_7e15, len: 0x1e, hash: "953e2a7d8374db1d20286b26347586f1ef08b34721c6f422b8bb0b2040a7c286" },
 ];
 
+/// The menu's apply's prologue as the retail build has it (`push rsi; push
+/// rdi; sub rsp, 0x28`): the site of the apply's guard, hooked with the rows
+/// wherever it is the retail bytes, so checked on its own; and one of the
+/// live output's sites.
+const APPLY_SITE: Stock =
+    Stock { rva: MENU_APPLY, len: 6, hash: "f66cd1c11b5a3cd775838060b59ad9ad32ab5b989b885dc10615c1ae28800a22" };
+
 /// The live output's sites: the menu's apply's prologue, the temporal
 /// scale's store up to its immediate (which `native_1440p` patched before
 /// mapping: the session's starting scale), the output-target callback's
 /// copy and load, and its skip of the legacy surfaces' freeing.
 const LIVE_SITES: &[Stock] = &[
-    Stock { rva: MENU_APPLY, len: 6, hash: "f66cd1c11b5a3cd775838060b59ad9ad32ab5b989b885dc10615c1ae28800a22" },
+    APPLY_SITE,
     Stock { rva: SCALE_STORE, len: 6, hash: "2d1732df2dcd8489b8f03fd983cd090251aa9f30a660a85d044f0aeef7e535f3" },
     Stock { rva: TARGETS_SITE, len: 12, hash: "2f353043a01da862bcb6451f0bb3afb31abf5113368667f2f83f322a436ed9f8" },
     Stock { rva: LEGACY_FREE, len: 9, hash: "92f8e765d0fd568e203ab055e5c9efa3367df46e5e5528cb89d1d2daf63af808" },
@@ -392,6 +476,9 @@ struct Host {
     /// The Accept's guard:
     /// `victory_gpu::settings_accept::victory_settings_accept`.
     settings_accept: usize,
+    /// The menu's apply's guard:
+    /// `victory_gpu::settings_accept::victory_settings_apply`.
+    settings_apply: usize,
 }
 
 impl Host {
@@ -406,6 +493,7 @@ impl Host {
             settings_reverted: pc_rows::victory_settings_reverted as *const () as usize,
             settings_closed: pc_rows::victory_settings_closed as *const () as usize,
             settings_accept: settings_accept::victory_settings_accept as *const () as usize,
+            settings_apply: settings_accept::victory_settings_apply as *const () as usize,
         }
     }
 }
@@ -418,6 +506,9 @@ struct Rows {
     host: Host,
     /// The u32 widget's vtable slots as mapped ([`stock_vtables`]).
     vtables: [u64; VT_SLOTS],
+    /// Whether the menu's apply ([`MENU_APPLY`], [`APPLY_SITE`]) is hooked,
+    /// for its guard: without it the guard runs at Accept only.
+    apply_hook: bool,
 }
 
 /// What [`apply`] writes.
@@ -610,19 +701,47 @@ fn cave_c1(image_base: usize, cave: usize) -> Vec<u8> {
     c
 }
 
+/// The lookup the row caves and LABELS share ([`cave_c2`],
+/// [`cave_bool_gate`], [`cave_enum_gate`], [`cave_labels`]): the member's
+/// name hash is in `eax`. Appends a loop over the table of `entry`-byte
+/// records at `table`, whose first dword is a name hash and whose end is a
+/// zero (`rcx` walks it, `edx` the record), and answers the offsets of its
+/// two jumps out: the one taken at the table's end — the member is none of
+/// the table's — and the one taken on a match; the caller aims both
+/// (`short`). Clobbers `rcx` and `edx`, which no place the caves jump to
+/// reads: the factory's builders and its return set them before they read
+/// them, and the enum builder reads `rbx` only.
+fn table_lookup(c: &mut Vec<u8>, cave: usize, table: usize, entry: u8) -> (usize, usize) {
+    c.extend([0x48, 0x8d, 0x0d]); // lea rcx, [rip+table]
+    c.extend(rel32(cave + c.len() + 4, table).expect("cave out of rel32 reach"));
+    let next = c.len();
+    c.extend([0x8b, 0x11, 0x85, 0xd2]); // .next: mov edx, [rcx]; test edx, edx
+    let end = c.len();
+    c.extend([0x74, 0x00, 0x39, 0xc2]); // jz .end  ; the table's end; cmp edx, eax
+    let found = c.len();
+    c.extend([0x74, 0x00]); // je .found
+    c.extend([0x48, 0x83, 0xc1, entry]); // add rcx, entry
+    let back = i8::try_from(next as isize - (c.len() + 2) as isize).expect("short jump out of reach");
+    c.extend([0xeb, back as u8]); // jmp .next
+    (end, found)
+}
+
 /// BOOL_GATE: the widget factory's default path, at the `test eax, eax`
 /// that ends it (`eax` the parser type, `rsi` the factory's argument,
 /// `rdi` 0 for the NULL return; the flags of the site's test are dead —
-/// the cave makes its own). uiOverlay — the DLSS Model row's member — and
-/// tripleBuffered — the Triple Buffering row's, a bool the console build
-/// shows as a toggle — go to the u32 widget builder (`U32_BUILDER`, as C1
-/// sends the two struct members there), so their rows are the steppers the
-/// row stubs serve; everything else is built as it was, the type saved in
-/// `r11d` for the replay (dead at both places the gate jumps to). Clobbers
-/// `rax` and the flags, which the paths it jumps to do not read.
-fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
+/// the cave makes its own). The bools among the rows — uiOverlay (the DLSS
+/// Model row's member), tripleBuffered (the Triple Buffering row's) and the
+/// Display structure's two hidden ones (the Upscaler and DLSS Quality
+/// rows'), bools the console build shows as toggles — go to the u32 widget
+/// builder (`U32_BUILDER`, as C1 sends the two struct members there), so
+/// their rows are the steppers the row stubs serve; they are found in the
+/// table of [`WIDGET_ROWS`] at `table` ([`table_lookup`]). Everything else
+/// is built as it was, the type saved in `r11d` for the replay (dead at
+/// both places the gate jumps to). Clobbers `rax`, `rcx`, `rdx` and the
+/// flags, which the paths it jumps to do not read.
+fn cave_bool_gate(image_base: usize, cave: usize, table: usize) -> Vec<u8> {
     let mut c = vec![
-        0x44, 0x89, 0xc3, // mov r11d, eax     ; the parser type, for the replay
+        0x41, 0x89, 0xc3, // mov r11d, eax     ; the parser type, for the replay
         0x48, 0x8b, 0x06, // mov rax, [rsi]    ; parMember
         0x48, 0x85, 0xc0, // test rax, rax
     ];
@@ -631,17 +750,8 @@ fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     c.extend([
         0x48, 0x8b, 0x40, 0x08, // mov rax, [rax+8]   ; its data record
         0x8b, 0x40, 0x18, // mov eax, [rax+0x18]       ; name hash
-        0x3d, // cmp eax, uiOverlay
     ]);
-    c.extend(pc_rows::DLSS_MODEL.to_le_bytes());
-    let je = c.len();
-    c.extend([0x74, 0x00]); // je .build
-    c.extend([
-        0x3d, // cmp eax, tripleBuffered
-    ]);
-    c.extend(pc_rows::TRIPLE_BUFFERED.to_le_bytes());
-    let je_triple = c.len();
-    c.extend([0x74, 0x00]); // je .build
+    let (end, found) = table_lookup(&mut c, cave, table, ROW_ENTRY as u8);
     let replay = c.len();
     c.extend([0x45, 0x85, 0xdb, 0x0f, 0x85]); // test r11d, r11d; jnz .null
     c.extend(rel32(cave + replay + 9, image_base + FACTORY_RETURN as usize).expect("cave out of rel32 reach"));
@@ -649,9 +759,47 @@ fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     let build = c.len();
     c.extend(jmp(cave + build, image_base + U32_BUILDER as usize).expect("cave out of rel32 reach"));
     short(&mut c, jz, replay);
-    short(&mut c, je, build);
-    short(&mut c, je_triple, build);
+    short(&mut c, end, replay);
+    short(&mut c, found, build);
     c
+}
+
+/// The enum gate: the widget factory's type-14 jump-table target, stock the
+/// enum builder (`ENUM_BUILDER`: the quality rows' dropdowns). The enums
+/// among the rows — the video group's quality preset (the Console row's
+/// member) and the graphics settings' two hidden enums (the picture rows') —
+/// go to the u32 widget builder instead, found in the table of
+/// [`WIDGET_ROWS`] at `table` as BOOL_GATE finds its bools; every other
+/// type-14 node, a NULL parMember among them, goes to the enum builder as
+/// before. `[rsi]` is the parMember, read as C1 reads it. Clobbers `rax`,
+/// `rcx`, `rdx` and the flags, which neither builder reads (the enum
+/// builder's parMember is in `rbx`, untouched).
+fn cave_enum_gate(image_base: usize, cave: usize, table: usize) -> Vec<u8> {
+    let mut c = vec![
+        0x48, 0x8b, 0x06, // mov rax, [rsi]        ; parMember
+        0x48, 0x85, 0xc0, // test rax, rax
+    ];
+    let jz = c.len();
+    c.extend([0x74, 0x00]); // jz .stock
+    c.extend([
+        0x48, 0x8b, 0x40, 0x08, // mov rax, [rax+8]   ; its data record
+        0x8b, 0x40, 0x18, // mov eax, [rax+0x18]       ; name hash
+    ]);
+    let (end, found) = table_lookup(&mut c, cave, table, ROW_ENTRY as u8);
+    let build = c.len();
+    c.extend(jmp(cave + build, image_base + U32_BUILDER as usize).expect("cave out of rel32 reach"));
+    let stock = c.len();
+    c.extend(jmp(cave + stock, image_base + ENUM_BUILDER as usize).expect("cave out of rel32 reach"));
+    short(&mut c, jz, stock);
+    short(&mut c, end, stock);
+    short(&mut c, found, build);
+    c
+}
+
+/// [`ROW_TABLE`]'s bytes: [`WIDGET_ROWS`] as dwords, then the zero that
+/// ends them.
+fn row_table() -> Vec<u8> {
+    WIDGET_ROWS.iter().copied().chain([0]).flat_map(u32::to_le_bytes).collect()
 }
 
 /// ACCEPT: makes Accept apply the graphics, advanced graphics and video
@@ -714,10 +862,10 @@ fn cave_guard(cave: usize, host: usize, output: Option<usize>) -> Vec<u8> {
     let mut c = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 0x28
     c.extend([0x48, 0x8d, 0x4e, 0x10]); // lea rcx, [rsi+0x10]  ; the working copy
     c.extend([0x48, 0x89, 0xda]); // mov rdx, rbx             ; the current settings
-    c.extend([0x49, 0x8d, 0x86, 0x98, 0xf9, 0xff, 0xff]); // lea r8, [r14-0x668]  ; newobj
+    c.extend([0x4d, 0x8d, 0x86, 0x98, 0xf9, 0xff, 0xff]); // lea r8, [r14-0x668]  ; newobj
     match output {
         Some(word) => branch(&mut c, cave, &[0x4c, 0x8b, 0x0d], word), // mov r9, [rip+output]
-        None => c.extend([0x49, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00]), // mov r9, [rbx+0x654]
+        None => c.extend([0x4c, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00]), // mov r9, [rbx+0x654]
     }
     call_abs(&mut c, host);
     c.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28; ret
@@ -768,11 +916,14 @@ fn cave_tab(image_base: usize, cave: usize) -> Vec<u8> {
 }
 
 /// The rows C2 finishes, by their members' name hashes: Resolution and
-/// Refresh Rate (built through C1), Window Mode (adapterIndex), VSync,
-/// Triple Buffering and DLSS Model (the two bools, through BOOL_GATE), and
-/// the launcher's — DLSS Frame Generation (outputIndex) and Frame
-/// Generation Type (frameRateLimit).
-const WIDGET_ROWS: [u32; 8] = [
+/// Refresh Rate (built through C1), Window Mode (adapterIndex), VSync, the
+/// bools (through BOOL_GATE): Triple Buffering, DLSS Model (uiOverlay) and
+/// the Display structure's two (Upscaler, DLSS Quality); the enums (through
+/// the enum gate): Console (the video group's quality preset) and the two
+/// pictures (the graphics settings' hidden enums); and the launcher's DLSS
+/// Frame Generation (outputIndex) and Frame Generation Type
+/// (frameRateLimit). [`ROW_TABLE`] holds them for the caves' lookups.
+const WIDGET_ROWS: [u32; 13] = [
     pc_rows::RESOLUTION,
     pc_rows::REFRESH_RATE,
     pc_rows::WINDOW_MODE,
@@ -781,6 +932,11 @@ const WIDGET_ROWS: [u32; 8] = [
     pc_rows::FRAMEGEN,
     pc_rows::FG_TYPE,
     pc_rows::DLSS_MODEL,
+    pc_rows::CONSOLE,
+    pc_rows::X_PICTURE,
+    pc_rows::S_PICTURE,
+    pc_rows::UPSCALER,
+    pc_rows::DLSS_QUALITY,
 ];
 
 /// C2: the u32 builder's exit (`jmp` to the factory's return of `rdi`, the
@@ -789,9 +945,11 @@ const WIDGET_ROWS: [u32; 8] = [
 /// set slots are the value stubs, and the Stepper template (`+0x34`) with
 /// its param (`+0x58`) cleared: the ctor gave the struct members the
 /// struct template and VSync its kind's. The name hash is read as C1
-/// reads it, a NULL parMember left as built. Clobbers `rax` and the flags,
-/// which the factory's return does not read.
-fn cave_c2(image_base: usize, cave: usize, vtables: usize) -> Vec<u8> {
+/// reads it and looked up in the table at `table` ([`table_lookup`]); a
+/// NULL parMember, or a member that is none of the rows', is left as built.
+/// Clobbers `rax`, `rcx`, `rdx` and the flags, which the factory's return
+/// does not read.
+fn cave_c2(image_base: usize, cave: usize, vtables: usize, table: usize) -> Vec<u8> {
     let mut c = vec![
         0x48, 0x8b, 0x47, 0x40, // mov rax, [rdi+0x40]   ; parMember
         0x48, 0x85, 0xc0, // test rax, rax
@@ -802,18 +960,7 @@ fn cave_c2(image_base: usize, cave: usize, vtables: usize) -> Vec<u8> {
         0x48, 0x8b, 0x40, 0x08, // mov rax, [rax+8]      ; its data record
         0x8b, 0x40, 0x18, // mov eax, [rax+0x18]          ; name hash
     ]);
-    // cmp eax, row; je .swap — after the last row's cmp, jne .done.
-    let mut to_swap: Vec<usize> = WIDGET_ROWS
-        .iter()
-        .map(|row| {
-            c.push(0x3d);
-            c.extend(row.to_le_bytes());
-            c.extend([0x74, 0x00]);
-            c.len() - 2
-        })
-        .collect();
-    let jne = to_swap.pop().expect("C2 has rows");
-    c[jne] = 0x75;
+    let (end, found) = table_lookup(&mut c, cave, table, ROW_ENTRY as u8);
     let swap = c.len();
     c.extend([0x48, 0x8d, 0x05]); // lea rax, [rip+main vtable]
     c.extend(rel32(cave + c.len() + 4, vtables).expect("cave out of rel32 reach"));
@@ -827,10 +974,8 @@ fn cave_c2(image_base: usize, cave: usize, vtables: usize) -> Vec<u8> {
     let done = c.len();
     c.extend(jmp(cave + done, image_base + FACTORY_RETURN as usize).expect("cave out of rel32 reach"));
     short(&mut c, jz, done);
-    for je in to_swap {
-        short(&mut c, je, swap);
-    }
-    short(&mut c, jne, done);
+    short(&mut c, end, done);
+    short(&mut c, found, swap);
     c
 }
 
@@ -862,7 +1007,8 @@ const GET_ARGS: [u8; 9] = [0x4c, 0x8b, 0x43, 0x50, 0x89, 0xf9, 0x48, 0x89, 0xda]
 /// follow each other from the first (`victory_row_text` of index 0):
 /// Minimum is the first key, Maximum the last, Step 1. Value is the key of
 /// the value shown (`victory_row_get`), Index that value's index and
-/// RangeSize `n - 1`, which the stepper shows as `Index + 1 / n`.
+/// RangeSize `n - 1`, which the stepper shows as `Index + 1 / n` (the get
+/// widens it where the value shown is past the ones the row offers).
 fn stub_count(host: &Host) -> Vec<u8> {
     let mut c = STUB_ENTER.to_vec();
     c.extend([0x48, 0x89, 0xcb]); // mov rbx, rcx  ; the widget
@@ -887,8 +1033,10 @@ fn stub_count(host: &Host) -> Vec<u8> {
 /// The get slot (main slot 9; `rcx` the widget, `rdx` the binding
 /// context), binding as the stock get does: the widget's enabled/state
 /// binds, then the value shown (`victory_row_get`) as Value — its key,
-/// Minimum plus the index — its index and RangeSize. The binder stores each
-/// field itself, so a change is announced.
+/// Minimum plus the index — its index and RangeSize: the range the count
+/// set, or the index where the value shown is past the ones the row offers
+/// (DLSS Frame Generation's stored value can be), so the stepper counts it
+/// too. The binder stores each field itself, so a change is announced.
 fn stub_get(image_base: usize, host: &Host) -> Vec<u8> {
     let bind = image_base + BIND as usize;
     // lea rcx, [rbx+field]; mov r8, rsi; mov r9d, property; call the binder
@@ -910,6 +1058,7 @@ fn stub_get(image_base: usize, host: &Host) -> Vec<u8> {
     c.extend([0x89, 0xfa]); // mov edx, edi
     bind_to(&mut c, INDEX_FIELD, INDEX);
     c.extend([0x8b, 0x53, MAX_FIELD, 0x2b, 0x53, MIN_FIELD]); // mov edx, [rbx+max]; sub edx, [rbx+min]
+    c.extend([0x39, 0xd7, 0x0f, 0x47, 0xd7]); // cmp edi, edx; cmova edx, edi  ; the larger of index and range
     bind_to(&mut c, RANGE_FIELD, RANGE_SIZE);
     c.extend(STUB_LEAVE);
     c
@@ -964,18 +1113,8 @@ fn cave_labels(cave: usize, table: usize) -> Vec<u8> {
     c.extend([
         0x48, 0x8b, 0x40, 0x08, // mov rax, [rax+8]               ; its data record
         0x8b, 0x40, 0x18, // mov eax, [rax+0x18]                   ; name hash
-        0x48, 0x8d, 0x0d, // lea rcx, [rip+table]
     ]);
-    c.extend(rel32(cave + c.len() + 4, table).expect("cave out of rel32 reach"));
-    let next = c.len();
-    c.extend([0x8b, 0x11, 0x85, 0xd2]); // .next: mov edx, [rcx]; test edx, edx
-    let end = c.len();
-    c.extend([0x74, 0x00, 0x39, 0xc2]); // jz .done  ; the table's end; cmp edx, eax
-    let found = c.len();
-    c.extend([0x74, 0x00]); // je .found
-    c.extend([0x48, 0x83, 0xc1, LABEL_ENTRY as u8]); // add rcx, 12
-    let back = i8::try_from(next as isize - (c.len() + 2) as isize).expect("short jump out of reach");
-    c.extend([0xeb, back as u8]); // jmp .next
+    let (end, found) = table_lookup(&mut c, cave, table, LABEL_ENTRY as u8);
     let set = c.len();
     c.extend([
         0x8b, 0x51, 0x04, 0x89, 0x56, 0x1c, // mov edx, [rcx+4]; mov [rsi+0x1c], edx  ; the label key
@@ -1041,15 +1180,54 @@ fn cave_temporal(image_base: usize, cave: usize, scale: usize) -> Vec<u8> {
 }
 
 /// APPLY: the menu's apply, at its entry (`rcx` the controller, its working
-/// copy at `+0x10`): `apply` ([`victory_output_apply`]) takes the copy's
-/// resolutionFullscreen as the output before the apply hands the copy to
-/// SetSettings. Then the prologue the jump displaced and on past it.
-fn cave_apply(image_base: usize, cave: usize, apply: usize) -> Vec<u8> {
-    let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x49, CTRL_WORKING]; // push rcx; sub rsp, 0x20; lea rcx, [rcx+working]
-    call_abs(&mut c, apply);
+/// copy at `+0x10`), which hands the copy itself to SetSettings (`0x23A5B40`,
+/// the service's SetSettings): where the session's output follows the
+/// Resolution row, `apply` ([`victory_output_apply`]) first takes the copy's
+/// resolutionFullscreen as the output; then the guard ([`cave_apply_guard`])
+/// looks at the copy, in place. Then the prologue the jump displaced and on
+/// past it. `rsp` at the entry is as at any function's (the return address on
+/// top); the frame taken leaves both calls 16-aligned with their shadow
+/// space, and only `rcx` is live at the entry, saved.
+fn cave_apply(image_base: usize, cave: usize, apply: Option<usize>, guard: usize) -> Vec<u8> {
+    let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20]; // push rcx; sub rsp, 0x20
+    if let Some(apply) = apply {
+        c.extend([0x48, 0x8d, 0x49, CTRL_WORKING]); // lea rcx, [rcx+working]
+        call_abs(&mut c, apply);
+    }
+    c.extend(call(cave + c.len(), guard).expect("guard out of rel32 reach")); // call the guard
     c.extend([0x48, 0x83, 0xc4, 0x20, 0x59]); // add rsp, 0x20; pop rcx
     c.extend([0x56, 0x57, 0x48, 0x83, 0xec, 0x28]); // push rsi; push rdi; sub rsp, 0x28 (displaced)
     branch(&mut c, cave, &[0xe9], image_base + MENU_APPLY_NEXT as usize);
+    c
+}
+
+/// APPLY_GUARD: the menu's apply's guard, called from APPLY (`call rel32`,
+/// so `rsp` is as at a callee's entry) with the controller where APPLY saved
+/// it, `[rsp+0x50]` here. The current settings are had as the apply has them
+/// first — `GetCurrent`, the holder's vtable's ninth slot, through the
+/// holder ([`SETTINGS_HOLDER`]) — then `victory_settings_apply` gets the
+/// working copy (`ctrl+0x10`), the current settings and the output,
+/// `w | h << 32` ([`cave_guard`]'s two sources), and puts what it puts back
+/// into the copy itself. Both calls find `rsp` 16-aligned with their shadow
+/// space; the volatile registers are dead at the apply's entry, which reads
+/// `rcx` only, and APPLY saved it.
+fn cave_apply_guard(image_base: usize, cave: usize, host: usize, output: Option<usize>) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 0x28
+    branch(&mut c, cave, &[0x48, 0x8b, 0x05], image_base + SETTINGS_HOLDER as usize); // mov rax, [rip+holder]
+    c.extend([
+        0x48, 0x89, 0xc1, // mov rcx, rax          ; the holder
+        0x48, 0x8b, 0x01, // mov rax, [rcx]        ; its vtable
+        0xff, 0x50, 0x48, // call qword [rax+0x48] ; GetCurrent() -> the current settings
+        0x48, 0x89, 0xc2, // mov rdx, rax          ; the current settings
+        0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx, [rsp+0x50]  ; the controller, APPLY's push
+        0x48, 0x8d, 0x49, CTRL_WORKING, // lea rcx, [rcx+working] ; the working copy
+    ]);
+    match output {
+        Some(word) => branch(&mut c, cave, &[0x4c, 0x8b, 0x05], word), // mov r8, [rip+output]
+        None => c.extend([0x4c, 0x8b, 0x82, 0x54, 0x06, 0x00, 0x00]), // mov r8, [rdx+0x654]
+    }
+    call_abs(&mut c, host);
+    c.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28; ret
     c
 }
 
@@ -1111,16 +1289,18 @@ struct Live {
 /// page before any jump to them, the text hook, the widgets' vtable swap
 /// and their labels come before the rows that need them, the factory's
 /// entry after the rows it builds, and the menu's apply that changes the
-/// output after what carries a change; the Accept's guard takes the page's
-/// output word where the native output path writes one. Pure: the tests call
-/// it with chosen addresses.
+/// output after what carries a change; the two guards take the page's output
+/// word where the native output path writes one. The apply is hooked with
+/// the rows ([`Rows::apply_hook`]) for its guard, and calls the output apply
+/// only where the output changes live. Pure: the tests call it with chosen
+/// addresses.
 fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Native>) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     let mut caves = vec![0xcc; PAGE_USED];
     let mut patches = Vec::new();
     let hook = |rva: u32, cave: usize, len: usize| (rva, jump_patch(image_base + rva as usize, page + cave, len));
     if let Some(rows) = rows {
         let text_site = image_base + pc_text::TEXT_SITE_RVA as usize;
-        put(&mut caves, BOOL_GATE, &cave_bool_gate(image_base, page + BOOL_GATE));
+        put(&mut caves, BOOL_GATE, &cave_bool_gate(image_base, page + BOOL_GATE, page + ROW_TABLE));
         put(&mut caves, ACCEPT, &cave_accept(image_base, page + ACCEPT, page + GUARD));
         put(
             &mut caves,
@@ -1128,7 +1308,7 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             &cave_guard(page + GUARD, rows.host.settings_accept, native.map(|_| page + OUTPUT)),
         );
         put(&mut caves, TAB, &cave_tab(image_base, page + TAB));
-        put(&mut caves, C2, &cave_c2(image_base, page + C2, page + VTABLES));
+        put(&mut caves, C2, &cave_c2(image_base, page + C2, page + VTABLES, page + ROW_TABLE));
         put(&mut caves, TEXT, &pc_text::text_cave(page + TEXT, text_site, rows.host.text));
         put(&mut caves, STUB_COUNT, &stub_count(&rows.host));
         put(&mut caves, STUB_GET, &stub_get(image_base, &rows.host));
@@ -1138,6 +1318,23 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         put(&mut caves, LABEL_TABLE, &label_table());
         put(&mut caves, REVERT, &cave_revert(image_base, page + REVERT, rows.host.settings_reverted));
         put(&mut caves, CLOSE, &cave_close(image_base, page + CLOSE, rows.host.settings_closed));
+        if rows.apply_hook {
+            // The apply's guard, on the working copy the apply hands
+            // SetSettings; the output apply only where the output changes
+            // live.
+            put(
+                &mut caves,
+                APPLY,
+                &cave_apply(image_base, page + APPLY, native.and_then(|native| native.live).map(|live| live.apply), page + APPLY_GUARD),
+            );
+            put(
+                &mut caves,
+                APPLY_GUARD,
+                &cave_apply_guard(image_base, page + APPLY_GUARD, rows.host.settings_apply, native.map(|_| page + OUTPUT)),
+            );
+        }
+        put(&mut caves, ROW_TABLE, &row_table());
+        put(&mut caves, ENUM_GATE, &cave_enum_gate(image_base, page + ENUM_GATE, page + ROW_TABLE));
         patches.extend([
             // The game must not act on the Window Mode value: the
             // apply-time setter becomes `xor ecx, ecx`, the packed
@@ -1148,8 +1345,9 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             (ADAPTER_COPY, vec![0x48, 0x31, 0xc0, 0x90, 0x90, 0x90, 0x90]),
             // The rows' text, and their widgets (Window Mode's, VSync's and
             // the launcher rows' u32 members are built as the u32s they are,
-            // the two bools through the gate; the rows built without a label
-            // get keys of VIctory's).
+            // the bools through BOOL_GATE and the enums through the enum
+            // gate, both looking their members up in ROW_TABLE; the rows
+            // built without a label get keys of VIctory's).
             hook(pc_text::TEXT_SITE_RVA, TEXT, pc_text::TEXT_SITE_STOCK.len()),
             hook(BUILDER_EXIT, C2, 5),
             hook(BOOL_GATE_SITE, BOOL_GATE, 8),
@@ -1171,11 +1369,32 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             (FG_TYPE_DESC, pc_text::joaat("vid_fg_type_desc").to_le_bytes().to_vec()),
             (FG_TYPE_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
             (MODEL_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
+            // VIctory's five rows: their members' tabs, and their two
+            // groups', the Display tab; their labels and descriptions
+            // Console, Series X Picture, Series S Render Resolution,
+            // Upscaler and DLSS Quality (joaat "vid_console", ...).
+            (CONSOLE_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
+            (PICTURES_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
+            (UPSCALING_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
+            (CONSOLE_LABEL, pc_text::joaat("vid_console").to_le_bytes().to_vec()),
+            (CONSOLE_DESC, pc_text::joaat("vid_console_desc").to_le_bytes().to_vec()),
+            (X_PICTURE_LABEL, pc_text::joaat("vid_series_x_picture").to_le_bytes().to_vec()),
+            (X_PICTURE_DESC, pc_text::joaat("vid_series_x_picture_desc").to_le_bytes().to_vec()),
+            (S_PICTURE_LABEL, pc_text::joaat("vid_series_s_resolution").to_le_bytes().to_vec()),
+            (S_PICTURE_DESC, pc_text::joaat("vid_series_s_resolution_desc").to_le_bytes().to_vec()),
+            (UPSCALER_LABEL, pc_text::joaat("vid_upscaler").to_le_bytes().to_vec()),
+            (UPSCALER_DESC, pc_text::joaat("vid_upscaler_desc").to_le_bytes().to_vec()),
+            (DLSS_QUALITY_LABEL, pc_text::joaat("vid_dlss_quality").to_le_bytes().to_vec()),
+            (DLSS_QUALITY_DESC, pc_text::joaat("vid_dlss_quality_desc").to_le_bytes().to_vec()),
             // The choices the rows keep host-side follow the menu's revert
             // and close.
             hook(MENU_REVERT, REVERT, 9),
             hook(MENU_CLOSE_TAIL, CLOSE, 5),
         ]);
+        // The menu's apply: its guard, where its site is the retail bytes.
+        if rows.apply_hook {
+            patches.push(hook(MENU_APPLY, APPLY, 6));
+        }
         if rows.struct_rows {
             put(&mut caves, C1, &cave_c1(image_base, page + C1));
             let entry = i32::try_from((page + C1) as i64 - (image_base + FACTORY_TABLE as usize) as i64)
@@ -1189,26 +1408,26 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
                 (FACTORY_STRUCT_ENTRY, entry.to_le_bytes().to_vec()),
             ]);
         }
+        // The factory's enum entry is an offset from the jump table too.
+        let enum_entry = i32::try_from((page + ENUM_GATE) as i64 - (image_base + FACTORY_TABLE as usize) as i64)
+            .expect("cave out of jump-table reach");
+        patches.push((FACTORY_ENUM_ENTRY, enum_entry.to_le_bytes().to_vec()));
     }
     if let Some(native) = native {
         put(&mut caves, OUTPUT, &pair(native.size.0, native.size.1));
         put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, page + OUTPUT));
         patches.push(hook(SETTINGS_STORE_SITE, SETTINGS, 11));
-        if let Some(live) = native.live {
+        // The live change is the Resolution row's: it exists with the rows
+        // only (the apply's `live` is had so), whatever the test's `Native`
+        // says.
+        if let (Some(live), true) = (native.live, rows.is_some()) {
             put(&mut caves, SCALE, &live.scale.to_le_bytes());
             put(&mut caves, TEMPORAL, &cave_temporal(image_base, page + TEMPORAL, page + SCALE));
             put(&mut caves, TARGETS, &cave_targets(image_base, page + TARGETS));
-            put(&mut caves, APPLY, &cave_apply(image_base, page + APPLY, live.apply));
-            patches.extend([
-                // The scene's scale from the page; the output targets made
-                // again for a new size, the legacy surfaces (and the pool
-                // with the first of them) freed for it too; last the apply
-                // that sets a new size.
-                hook(SCALE_STORE, TEMPORAL, 10),
-                (LEGACY_FREE, NOP9.to_vec()),
-                hook(TARGETS_SITE, TARGETS, 12),
-                hook(MENU_APPLY, APPLY, 6),
-            ]);
+            // The scene's scale from the page; the output targets made
+            // again for a new size, the legacy surfaces (and the pool
+            // with the first of them) freed for it too.
+            patches.extend([hook(SCALE_STORE, TEMPORAL, 10), (LEGACY_FREE, NOP9.to_vec()), hook(TARGETS_SITE, TARGETS, 12)]);
         }
     }
     (caves, patches)
@@ -1263,6 +1482,9 @@ fn stock_vtables<'a>(
 /// bytes, or when the scene is DLAA's full-size one, which the title has no
 /// room for past its own 2560x1440: the output then stays the one the
 /// session starts at, and a Resolution pick waits for the next start.
+/// The menu's apply is hooked with the rows wherever its own site is the
+/// retail bytes, so its guard runs; else one log line, and the guard runs at
+/// Accept only.
 #[cfg(windows)]
 pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Result<bool> {
     let bytes_at = |rva: u32, len: usize| -> Option<&'static [u8]> {
@@ -1275,7 +1497,16 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
     let rows = if parts.rows {
         let sites = ROWS.iter().chain(STRUCT_ROW_SITES.iter().filter(|_| STRUCT_ROWS));
         match check_stock(bytes_at, sites).and_then(|()| stock_vtables(bytes_at, image_base)) {
-            Ok(vtables) => Some(Rows { struct_rows: STRUCT_ROWS, host: Host::victory(), vtables }),
+            Ok(vtables) => {
+                let apply_hook = match check_stock(bytes_at, [&APPLY_SITE]) {
+                    Ok(()) => true,
+                    Err(why) => {
+                        println!("display        the menu's apply is not hooked, its guard runs at Accept only: {why}");
+                        false
+                    }
+                };
+                Some(Rows { struct_rows: STRUCT_ROWS, host: Host::victory(), vtables, apply_hook })
+            }
             Err(why) => {
                 println!("pc settings    skipped: {why}");
                 None
@@ -1330,9 +1561,9 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
     }
     if let Some(rows) = &rows {
         let names = if rows.struct_rows {
-            "Resolution, Refresh Rate, Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+            "Resolution, Refresh Rate, Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model, Console, Series X Picture, Series S Render Resolution, Upscaler, DLSS Quality"
         } else {
-            "Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+            "Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model, Console, Series X Picture, Series S Render Resolution, Upscaler, DLSS Quality"
         };
         println!("pc settings    Display rows ({names}) and their text, Graphics tab (caves at {page:#x})");
     }
@@ -1366,6 +1597,7 @@ mod tests {
         settings_reverted: 0x7ff6_1000_0060,
         settings_closed: 0x7ff6_1000_0070,
         settings_accept: 0x7ff6_1000_0080,
+        settings_apply: 0x7ff6_1000_0090,
     };
 
     /// The menu's revert and close caves are this code (checked by a
@@ -1470,14 +1702,14 @@ mod tests {
         assert_eq!(rel_target(&guard_word, 21, 25, TEST_PAGE + GUARD), TEST_PAGE + OUTPUT, "the page's output word");
         zeroed[21..25].fill(0);
         let guard_current = cave_guard(TEST_PAGE + GUARD, host, None);
-        assert_eq!(&guard_current[18..25], &[0x49, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00], "mov r9, [rbx+0x654]: the current settings' resolutionFullscreen");
+        assert_eq!(&guard_current[18..25], &[0x4c, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00], "mov r9, [rbx+0x654]: the current settings' resolutionFullscreen");
         assert_eq!(&guard_current[..18], &guard_word[..18], "the frame and the first three arguments");
         assert_eq!(&guard_current[25..], &guard_word[25..], "the call and the return");
         assert_eq!((guard_word.len(), guard_current.len()), (42, 42));
         assert!(guard_word.len() <= PAGE_USED - GUARD);
         assert_eq!((imm64(&guard_word, 27), imm64(&guard_current, 27)), (host, host));
         zeroed[27..35].fill(0);
-        let design: Vec<u8> = "48 83 ec 28 48 8d 4e 10 48 89 da 49 8d 86 98 f9 ff ff 4c 8b 0d 00 00 00 00 \
+        let design: Vec<u8> = "48 83 ec 28 48 8d 4e 10 48 89 da 4d 8d 86 98 f9 ff ff 4c 8b 0d 00 00 00 00 \
              48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 28 c3"
             .split_whitespace()
             .map(|b| u8::from_str_radix(b, 16).unwrap())
@@ -1506,9 +1738,9 @@ mod tests {
                     "ACCEPT calls the guard"
                 );
             } else {
-                assert!(caves[GUARD..].iter().all(|b| *b == 0xcc), "no guard without the rows");
+                assert!(caves[GUARD..APPLY_GUARD].iter().all(|b| *b == 0xcc), "no guard without the rows");
             }
-            assert!(caves[GUARD + want.len()..].iter().all(|b| *b == 0xcc), "nothing past the guard");
+            assert!(caves[GUARD + want.len()..APPLY_GUARD].iter().all(|b| *b == 0xcc), "nothing past the guard in its room");
         }
     }
 
@@ -1537,7 +1769,7 @@ mod tests {
 
     /// The rows' part with the chosen addresses.
     fn rows(struct_rows: bool) -> Rows {
-        Rows { struct_rows, host: TEST_HOST, vtables: mapped(TEST_BASE) }
+        Rows { struct_rows, host: TEST_HOST, vtables: mapped(TEST_BASE), apply_hook: true }
     }
 
     /// The target of the rel32 whose four bytes are at `code[at]`, in an
@@ -1606,21 +1838,40 @@ mod tests {
         assert_eq!(branch_target(&c1, c1.len() - 5, TEST_PAGE + C1), at(FACTORY_RETURN));
         assert!(c1.len() <= BOOL_GATE - C1);
 
-        let gate = cave_bool_gate(base, TEST_PAGE + BOOL_GATE);
-        assert_eq!(&gate[..9], &[0x44, 0x89, 0xc3, 0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0], "the type saved, then the name hash read");
+        let gate = cave_bool_gate(base, TEST_PAGE + BOOL_GATE, TEST_PAGE + ROW_TABLE);
+        assert_eq!(&gate[..9], &[0x41, 0x89, 0xc3, 0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0], "the type saved in r11d, then the name hash read");
         assert_eq!(&gate[11..18], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
-        assert_eq!((gate[18], &gate[19..23]), (0x3d, &pc_rows::DLSS_MODEL.to_le_bytes()[..]));
-        assert_eq!((gate[25], &gate[26..30]), (0x3d, &pc_rows::TRIPLE_BUFFERED.to_le_bytes()[..]));
+        assert_eq!(rel_target(&gate, 21, 25, TEST_PAGE + BOOL_GATE), TEST_PAGE + ROW_TABLE, "the rows' table");
+        let (end, found, replay) = (29, 33, 41);
+        let as_u32 = gate.len() - 5;
         assert_eq!(
-            [short_target(&gate, 9), short_target(&gate, 23), short_target(&gate, 30)],
-            [32, gate.len() - 5, gate.len() - 5],
-            "NULL parMember replays; uiOverlay and tripleBuffered build"
+            [short_target(&gate, 9), short_target(&gate, end)],
+            [replay, replay],
+            "NULL parMember, or a member that is none of the rows': replayed"
         );
-        assert_eq!(&gate[32..37], &[0x45, 0x85, 0xdb, 0x0f, 0x85], "the replayed test, then jnz");
-        assert_eq!(rel_target(&gate, 37, 41, TEST_PAGE + BOOL_GATE), at(FACTORY_RETURN), "a non-zero type: the NULL return");
-        assert_eq!(branch_target(&gate, 41, TEST_PAGE + BOOL_GATE), at(BOOL_GATE_NEXT), "the toggle's build goes on");
-        assert_eq!(branch_target(&gate, gate.len() - 5, TEST_PAGE + BOOL_GATE), at(U32_BUILDER), "the two bools: the u32 widget builder");
+        assert_eq!(short_target(&gate, found), as_u32, "one of the rows': built as a u32");
+        assert_eq!(
+            &gate[25..replay],
+            &[0x8b, 0x11, 0x85, 0xd2, 0x74, 0x0a, 0x39, 0xc2, 0x74, 0x14, 0x48, 0x83, 0xc1, 0x04, 0xeb, 0xf0],
+            "the walk down the table, 4 bytes a row, back to the next"
+        );
+        assert_eq!(&gate[replay..replay + 5], &[0x45, 0x85, 0xdb, 0x0f, 0x85], "the replayed test, then jnz");
+        assert_eq!(rel_target(&gate, replay + 5, replay + 9, TEST_PAGE + BOOL_GATE), at(FACTORY_RETURN), "a non-zero type: the NULL return");
+        assert_eq!(branch_target(&gate, replay + 9, TEST_PAGE + BOOL_GATE), at(BOOL_GATE_NEXT), "the toggle's build goes on");
+        assert_eq!(branch_target(&gate, as_u32, TEST_PAGE + BOOL_GATE), at(U32_BUILDER), "the bools among the rows: the u32 widget builder");
         assert!(gate.len() <= ACCEPT - BOOL_GATE);
+
+        let enum_gate = cave_enum_gate(base, TEST_PAGE + ENUM_GATE, TEST_PAGE + ROW_TABLE);
+        let stock = enum_gate.len() - 5;
+        assert_eq!(&enum_gate[..8], &[0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0, 0x74, (stock - 8) as u8], "NULL parMember: the enum builder's, as before");
+        assert_eq!(&enum_gate[8..15], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
+        assert_eq!(rel_target(&enum_gate, 18, 22, TEST_PAGE + ENUM_GATE), TEST_PAGE + ROW_TABLE, "the rows' table");
+        assert_eq!(short_target(&enum_gate, 26), stock, "the table's end: the enum builder");
+        assert_eq!(short_target(&enum_gate, 30), 38, "one of the rows': built as a u32");
+        assert_eq!(&enum_gate[32..38], &[0x48, 0x83, 0xc1, 0x04, 0xeb, 0xf0], "the walk down the table, 4 bytes a row, back to the next");
+        assert_eq!(branch_target(&enum_gate, 38, TEST_PAGE + ENUM_GATE), at(U32_BUILDER), "the enums among the rows: the u32 widget builder");
+        assert_eq!(branch_target(&enum_gate, stock, TEST_PAGE + ENUM_GATE), at(ENUM_BUILDER), "every other: the enum builder");
+        assert!(enum_gate.len() <= GUARD - ENUM_GATE);
 
         let t = cave_tab(base, TEST_PAGE + TAB);
         let call_at = 34; // 3+5+6+6+6+8 bytes before it
@@ -1629,29 +1880,16 @@ mod tests {
         assert_eq!(&t[t.len() - 7..], &[0x48, 0x83, 0xc4, 0x58, 0x5f, 0x5e, 0xc3]);
         assert!(t.len() <= C2 - TAB);
 
-        let c2 = cave_c2(base, TEST_PAGE + C2, TEST_PAGE + VTABLES);
+        let c2 = cave_c2(base, TEST_PAGE + C2, TEST_PAGE + VTABLES, TEST_PAGE + ROW_TABLE);
         let done = c2.len() - 5;
         assert_eq!(&c2[..7], &[0x48, 0x8b, 0x47, 0x40, 0x48, 0x85, 0xc0]);
         assert_eq!((c2[7], short_target(&c2, 7)), (0x74, done), "NULL parMember: left as built");
         assert_eq!(&c2[9..16], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
-        let compares = [
-            (16, pc_rows::RESOLUTION),
-            (23, pc_rows::REFRESH_RATE),
-            (30, pc_rows::WINDOW_MODE),
-            (37, pc_rows::VSYNC),
-            (44, pc_rows::TRIPLE_BUFFERED),
-            (51, pc_rows::FRAMEGEN),
-            (58, pc_rows::FG_TYPE),
-            (65, pc_rows::DLSS_MODEL),
-        ];
-        for (cmp, hash) in compares {
-            assert_eq!((c2[cmp], &c2[cmp + 1..cmp + 5]), (0x3d, &hash.to_le_bytes()[..]));
-        }
-        let swap = 72;
-        assert_eq!([c2[21], c2[28], c2[35], c2[42], c2[49], c2[56], c2[63]], [0x74; 7]);
-        assert_eq!(c2[70], 0x75, "the last row's je is the jne out");
-        let targets = [21, 28, 35, 42, 49, 56, 63, 70].map(|at| short_target(&c2, at));
-        assert_eq!(targets, [swap, swap, swap, swap, swap, swap, swap, done]);
+        assert_eq!(rel_target(&c2, 19, 23, TEST_PAGE + C2), TEST_PAGE + ROW_TABLE, "the rows' table");
+        let swap = 39;
+        assert_eq!((c2[27], short_target(&c2, 27)), (0x74, done), "the table's end, a member that is none of the rows': left as built");
+        assert_eq!((c2[31], short_target(&c2, 31)), (0x74, swap), "one of the rows': its vtables swapped in");
+        assert_eq!(&c2[33..39], &[0x48, 0x83, 0xc1, 0x04, 0xeb, 0xf0], "the walk down the table, 4 bytes a row, back to the next");
         assert_eq!(&c2[swap..swap + 3], &[0x48, 0x8d, 0x05]);
         assert_eq!(rel_target(&c2, swap + 3, swap + 7, TEST_PAGE + C2), TEST_PAGE + VTABLES);
         assert_eq!(&c2[swap + 7..swap + 13], &[0x48, 0x89, 0x07, 0x48, 0x8d, 0x05], "the main vtable stored");
@@ -1664,11 +1902,30 @@ mod tests {
         assert_eq!(branch_target(&c2, done, TEST_PAGE + C2), at(FACTORY_RETURN));
         assert!(c2.len() <= TEXT - C2);
 
-        // The factory's entry is an offset from the jump table itself.
+        // The factory's entries are offsets from the jump table itself.
         let (_, patches) = build(base, TEST_PAGE, Some(&rows(true)), Some(native(false)));
-        let (_, entry) = patches.iter().find(|(rva, _)| *rva == FACTORY_STRUCT_ENTRY).unwrap();
-        let entry = i32::from_le_bytes(entry[..].try_into().unwrap());
-        assert_eq!(at(FACTORY_TABLE).wrapping_add_signed(entry as isize), TEST_PAGE + C1);
+        for (entry, cave) in [(FACTORY_STRUCT_ENTRY, C1), (FACTORY_ENUM_ENTRY, ENUM_GATE)] {
+            let (_, bytes) = patches.iter().find(|(rva, _)| *rva == entry).unwrap();
+            let offset = i32::from_le_bytes(bytes[..].try_into().unwrap());
+            assert_eq!(at(FACTORY_TABLE).wrapping_add_signed(offset as isize), TEST_PAGE + cave, "{entry:#x}");
+        }
+    }
+
+    /// The rows' table is the rows' members' name hashes, then the zero that
+    /// ends it, where the caves' lookups read it, and comes with the rows only.
+    #[test]
+    fn the_rows_table_lists_the_rows_and_ends() {
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None);
+        let table: Vec<u32> = caves[ROW_TABLE..ROW_TABLE + (WIDGET_ROWS.len() + 1) * ROW_ENTRY]
+            .chunks_exact(ROW_ENTRY)
+            .map(|entry| u32::from_le_bytes(entry.try_into().unwrap()))
+            .collect();
+        assert_eq!(table, WIDGET_ROWS.iter().copied().chain([0]).collect::<Vec<_>>());
+        assert_eq!(row_table().len(), (WIDGET_ROWS.len() + 1) * ROW_ENTRY);
+        assert!(caves[ROW_TABLE + table.len() * ROW_ENTRY..ENUM_GATE].iter().all(|b| *b == 0xcc), "the table's spare room");
+        assert!(WIDGET_ROWS.iter().all(|row| *row != 0), "a zero name hash would end the table early");
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        assert!(caves[ROW_TABLE..GUARD].iter().all(|b| *b == 0xcc), "no rows' table or enum gate without the rows");
     }
 
     /// The value stubs are this code (checked by a disassembler round
@@ -1701,14 +1958,14 @@ mod tests {
             "53 56 57 48 83 ec 20 48 89 cb 48 89 d6 48 b8 00 00 00 00 00 00 00 00 ff d0 48 8b 43 40 48 8b 40 08 \
              8b 78 18 4c 8b 43 50 89 f9 48 89 da 48 b8 00 00 00 00 00 00 00 00 ff d0 89 c7 89 c2 03 53 6c 48 8d \
              4b 68 49 89 f0 41 b9 11 30 e5 f4 48 b8 00 00 00 00 00 00 00 00 ff d0 89 fa 48 8d 4b 78 49 89 f0 41 \
-             b9 f4 f2 bc 3d 48 b8 00 00 00 00 00 00 00 00 ff d0 8b 53 70 2b 53 6c 48 8d 4b 7c 49 89 f0 41 b9 f2 \
-             f4 90 37 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 5f 5e 5b c3",
+             b9 f4 f2 bc 3d 48 b8 00 00 00 00 00 00 00 00 ff d0 8b 53 70 2b 53 6c 39 d7 0f 47 d7 48 8d 4b 7c 49 \
+             89 f0 41 b9 f2 f4 90 37 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 5f 5e 5b c3",
             &[
                 (0x0f, game(WIDGET_STATE)),
                 (0x2f, TEST_HOST.row_get),
                 (0x4f, game(BIND)),
                 (0x6a, game(BIND)),
-                (0x89, game(BIND)),
+                (0x8e, game(BIND)),
             ],
             STUB_SET - STUB_GET,
         );
@@ -1871,17 +2128,29 @@ mod tests {
         assert_eq!(check_site(stock(SCALE_STORE), Some(&[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00])), Ok(()));
         assert_eq!((SCALE_STORE + 6, SCALE_STORE_NEXT), (native_1440p::TEMPORAL_SCALE, SCALE_STORE + 10));
 
-        let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, 0x7ff6_1000_00a0);
+        let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, Some(0x7ff6_1000_00a0), TEST_PAGE + APPLY_GUARD);
         check(
             &apply,
             APPLY,
-            &[(33, 37, game(MENU_APPLY_NEXT))],
+            &[(22, 26, TEST_PAGE + APPLY_GUARD), (38, 42, game(MENU_APPLY_NEXT))],
             &[(11, 0x7ff6_1000_00a0)],
-            "51 48 83 ec 20 48 8d 49 10 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 56 57 48 83 ec 28 e9 00 00 00 00",
+            "51 48 83 ec 20 48 8d 49 10 48 b8 00 00 00 00 00 00 00 00 ff d0 e8 00 00 00 00 48 83 c4 20 59 \
+             56 57 48 83 ec 28 e9 00 00 00 00",
             TARGETS - APPLY,
         );
-        assert_eq!(check_site(stock(MENU_APPLY), Some(&apply[26..32])), Ok(()), "the prologue it displaces");
+        assert_eq!(check_site(stock(MENU_APPLY), Some(&apply[31..37])), Ok(()), "the prologue it displaces");
         assert_eq!(MENU_APPLY_NEXT, MENU_APPLY + 6);
+        // Without the live change, the guard alone.
+        let plain = cave_apply(TEST_BASE, TEST_PAGE + APPLY, None, TEST_PAGE + APPLY_GUARD);
+        check(
+            &plain,
+            APPLY,
+            &[(6, 10, TEST_PAGE + APPLY_GUARD), (22, 26, game(MENU_APPLY_NEXT))],
+            &[],
+            "51 48 83 ec 20 e8 00 00 00 00 48 83 c4 20 59 56 57 48 83 ec 28 e9 00 00 00 00",
+            TARGETS - APPLY,
+        );
+        assert_eq!(check_site(stock(MENU_APPLY), Some(&plain[15..21])), Ok(()), "the prologue it displaces");
 
         let targets = cave_targets(TEST_BASE, TEST_PAGE + TARGETS);
         check(
@@ -1898,7 +2167,7 @@ mod tests {
             &[],
             "48 8b 05 00 00 00 00 31 ff 48 3b 05 00 00 00 00 40 0f 95 c7 e8 00 00 00 00 85 ff 75 0c \
              48 8b 05 00 00 00 00 e9 00 00 00 00 e9 00 00 00 00",
-            PAGE_USED - TARGETS,
+            ROW_TABLE - TARGETS,
         );
         // The call and the load it displaces, rebuilt from where they reach.
         let site = [
@@ -1920,6 +2189,73 @@ mod tests {
         assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
         assert_eq!(caves[SCALE..SCALE + 4], 1.0f32.to_le_bytes());
         assert_eq!(OUTPUT % 8 + SCALE % 4, 0, "the words are aligned for the atomics that write them");
+    }
+
+    /// The apply's guard is this code (checked by a disassembler round trip):
+    /// the current settings had through the holder as the apply has them,
+    /// then the host called with the working copy, the current settings and
+    /// the output — the page's word, or on the stock output path the current
+    /// settings' resolutionFullscreen — on a 16-aligned `rsp` with its shadow
+    /// space. The builder writes it and the apply's hook with the rows only
+    /// and where the apply's site is the retail bytes, the page's word where
+    /// the native output path is, the output-apply call in APPLY only with
+    /// the live change, and APPLY calls it.
+    #[test]
+    fn the_apply_guard_calls_the_host() {
+        let game = |rva: u32| TEST_BASE + rva as usize;
+        let host = TEST_HOST.settings_apply;
+        let guard_word = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, Some(TEST_PAGE + OUTPUT));
+        let mut zeroed = guard_word.clone();
+        for (at, end, target) in [(7, 11, game(SETTINGS_HOLDER)), (35, 39, TEST_PAGE + OUTPUT)] {
+            assert_eq!(rel_target(&guard_word, at, end, TEST_PAGE + APPLY_GUARD), target, "the rel32 at {at:#x}");
+            zeroed[at..at + 4].fill(0);
+        }
+        assert_eq!(imm64(&guard_word, 41), host);
+        zeroed[41..49].fill(0);
+        let design: Vec<u8> = "48 83 ec 28 48 8b 05 00 00 00 00 48 89 c1 48 8b 01 ff 50 48 48 89 c2 48 8b 4c 24 50 \
+             48 8d 49 10 4c 8b 05 00 00 00 00 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 28 c3"
+            .split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        assert_eq!(zeroed, design);
+        assert_eq!(guard_word.len(), 56);
+        assert!(guard_word.len() <= PAGE_USED - APPLY_GUARD);
+        // The controller APPLY pushed sits at [rsp+0x50] once the frame is
+        // taken: APPLY's `push rcx; sub rsp, 0x20`, the call, then 0x28. And
+        // 0x28 at a callee's entry (rsp 8 past 16-alignment there) leaves
+        // both calls 16-aligned, with 32 bytes of shadow space.
+        assert_eq!((&guard_word[23..28], &guard_word[51..56]), (&[0x48, 0x8b, 0x4c, 0x24, 0x50][..], &[0x48, 0x83, 0xc4, 0x28, 0xc3][..]));
+        assert_eq!([guard_word[3], guard_word[54]], [0x28, 0x28]);
+        let guard_current = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, None);
+        assert_eq!(&guard_current[32..39], &[0x4c, 0x8b, 0x82, 0x54, 0x06, 0x00, 0x00], "mov r8, [rdx+0x654]: the current settings' resolutionFullscreen");
+        assert_eq!((&guard_current[..32], &guard_current[39..]), (&guard_word[..32], &guard_word[39..]));
+
+        let with_struct_rows = rows(true);
+        for (with_native, live, page_word) in [(false, false, false), (true, false, true), (true, true, true)] {
+            let native = Native { size: (2560, 1440), live: live.then_some(Live { scale: 1.0f32.to_bits(), apply: 0x7ff6_1000_00a0 }) };
+            let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&with_struct_rows), with_native.then_some(native));
+            let want = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
+            assert_eq!(caves[APPLY_GUARD..APPLY_GUARD + want.len()], want[..]);
+            assert!(caves[APPLY_GUARD + want.len()..].iter().all(|b| *b == 0xcc), "nothing past the apply's guard");
+            let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, live.then_some(0x7ff6_1000_00a0), TEST_PAGE + APPLY_GUARD);
+            assert_eq!(caves[APPLY..APPLY + apply.len()], apply[..]);
+            assert!(caves[APPLY + apply.len()..TARGETS].iter().all(|b| *b == 0xcc), "nothing past the apply cave");
+            let (_, hook) = patches.iter().find(|(rva, _)| *rva == MENU_APPLY).expect("the apply is hooked with the rows");
+            assert_eq!(branch_target(hook, 0, game(MENU_APPLY)), TEST_PAGE + APPLY);
+            assert_eq!(branch_target(&caves[APPLY..TARGETS], if live { 21 } else { 5 }, TEST_PAGE + APPLY), TEST_PAGE + APPLY_GUARD, "APPLY calls its guard");
+        }
+        // Without the rows, or where the apply's site is not the retail
+        // bytes: no hook and no guard; Accept's guard is written still.
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY));
+        let bad: Vec<(usize, u8)> = caves[APPLY..].iter().enumerate().filter(|(_, b)| **b != 0xcc).map(|(i, b)| (APPLY + i, *b)).collect();
+        assert!(bad.is_empty(), "no apply cave without the rows: {bad:?}");
+        let mut unhooked = rows(true);
+        unhooked.apply_hook = false;
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&unhooked), Some(native(true)));
+        assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY), "the apply is hooked only where its site is the retail bytes");
+        assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc) && caves[APPLY_GUARD..].iter().all(|b| *b == 0xcc));
+        assert_ne!(caves[GUARD], 0xcc, "Accept's guard is written still");
     }
 
     /// The page's caves sit where the hooks jump.
@@ -1950,21 +2286,30 @@ mod tests {
     /// The stock output path leaves the settings copy alone (its stub's
     /// legacy UI values would overflow the stock UI pool), with the rows off
     /// only the native path's stub (and its output word) is written, and
-    /// the live change only with it asked for.
+    /// the live change only with it asked for. With the rows and no native
+    /// output the apply is hooked still, for its guard, without the output
+    /// apply.
     #[test]
     fn the_settings_store_goes_with_the_native_output_only() {
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != SETTINGS_STORE_SITE));
         assert!(caves[SETTINGS..TAB].iter().all(|b| *b == 0xcc));
+        let plain = cave_apply(TEST_BASE, TEST_PAGE + APPLY, None, TEST_PAGE + APPLY_GUARD);
+        assert!(patches.contains(&(MENU_APPLY, jump_patch(TEST_BASE + MENU_APPLY as usize, TEST_PAGE + APPLY, 6))));
+        assert_eq!(caves[APPLY..APPLY + plain.len()], plain[..], "the apply's guard, no output apply");
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(false)));
         assert_eq!(patches.iter().map(|(rva, _)| *rva).collect::<Vec<_>>(), [SETTINGS_STORE_SITE]);
         assert!(caves[C2..OUTPUT].iter().all(|b| *b == 0xcc), "no widget, text, vtables or labels without the rows");
-        assert!(caves[GUARD..].iter().all(|b| *b == 0xcc), "no guard without the rows");
+        assert!(caves[ROW_TABLE..].iter().all(|b| *b == 0xcc), "no rows' table, enum gate or guard without the rows");
         assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
         assert!(caves[SCALE..].iter().all(|b| *b == 0xcc), "no live change without it");
-        let (_, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        // The live change is the Resolution row's: `apply` hads it with the
+        // rows only, so a `Native` that says otherwise writes nothing past
+        // the settings stub.
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
         let live: Vec<u32> = patches.iter().map(|(rva, _)| *rva).filter(|rva| *rva != SETTINGS_STORE_SITE).collect();
-        assert_eq!(live, [SCALE_STORE, LEGACY_FREE, TARGETS_SITE, MENU_APPLY], "the menu's apply last");
+        assert_eq!(live, [] as [u32; 0], "the live change is the rows' only");
+        assert!(caves[APPLY..].iter().all(|b| *b == 0xcc), "no apply cave without the rows");
     }
 
     /// The struct rows are written with their switch only; Window Mode's
@@ -1978,6 +2323,8 @@ mod tests {
             }
             assert_eq!(caves[C1..BOOL_GATE].iter().any(|b| *b != 0xcc), struct_rows);
             assert_ne!(caves[BOOL_GATE], 0xcc, "the uiOverlay gate is written either way");
+            assert_ne!(caves[ENUM_GATE], 0xcc, "the enum gate is written either way");
+            assert!(patches.iter().any(|(rva, _)| *rva == FACTORY_ENUM_ENTRY), "the enum entry is aimed at it either way");
             for rva in [BUILDER_EXIT, WIDGET_CTOR_TAIL, pc_text::TEXT_SITE_RVA] {
                 assert!(patches.iter().any(|(r, _)| *r == rva), "site {rva:#x}");
             }
@@ -2029,6 +2376,13 @@ mod tests {
         // the retail build.
         check_stock(bytes_at, [&TRIPLE_MEMBER]).unwrap();
         check_stock(bytes_at, LAYOUT).unwrap();
+        // The section the Upscaler and DLSS Quality rows make shows the key
+        // pc_text answers.
+        check_stock(bytes_at, [&UPSCALING_HEADER_SITE]).unwrap();
+        assert_eq!(
+            bytes_at(UPSCALING_HEADER_SITE.rva, 4),
+            Some(&pc_text::UPSCALING_HEADER.to_le_bytes()[..])
+        );
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
     }

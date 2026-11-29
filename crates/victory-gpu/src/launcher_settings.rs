@@ -2,10 +2,11 @@
 //! over the play settings at every start (`victory play` reads the file;
 //! `scripts\play-foxhound.ps1` applies it). The F1 menu saves it
 //! (`crate::host::menu`), and so do the game's Settings > DISPLAY rows that
-//! are the launcher's own — DLSS Frame Generation, Frame Generation Type
-//! and DLSS Model (`crate::pc_rows`): both menus change the same values,
-//! which this module keeps for the process ([`value`], [`set`]), so they
-//! always agree, whatever menu changed one last.
+//! are the launcher's own — DLSS Frame Generation, Frame Generation Type,
+//! DLSS Model, Console, Series X Picture, Series S Render Resolution,
+//! Upscaler and DLSS Quality (`crate::pc_rows`): both menus change the same
+//! values, which this module keeps for the process ([`value`], [`set`]), so
+//! they always agree, whatever menu changed one last.
 
 /// Frame generation: `0` off, `2` to `6` the frames shown for each one
 /// rendered.
@@ -17,9 +18,20 @@ pub(crate) const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 /// `l`.
 pub(crate) const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
 
-/// The settings the two menus share ([`FRAMEGEN`], [`FG_TYPE`],
-/// [`DLSS_PRESET`]).
-pub(crate) const SHARED: [&str; 3] = [FRAMEGEN, FG_TYPE, DLSS_PRESET];
+/// The settings the two menus share: [`FRAMEGEN`], [`FG_TYPE`] and
+/// [`DLSS_PRESET`], and the typed choices of [`crate::graphics_choices`] the
+/// game's rows are (the console, the two pictures, the upscaler and the DLSS
+/// mode, by their keys).
+pub(crate) const SHARED: [&str; 8] = [
+    FRAMEGEN,
+    FG_TYPE,
+    DLSS_PRESET,
+    crate::graphics_choices::CONSOLE,
+    crate::graphics_choices::X_RES,
+    crate::graphics_choices::S_RES,
+    crate::graphics_choices::UPSCALER,
+    crate::graphics_choices::DLSS,
+];
 
 /// Tests that change the shared values ([`set`]) hold this: the values are
 /// the process's, and tests run side by side.

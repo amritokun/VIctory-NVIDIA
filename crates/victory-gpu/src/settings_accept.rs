@@ -1,8 +1,11 @@
 //! The Accept's guard: VIctory's look at what the game's Settings menu hands
-//! its SetSettings when it is left with SAVE SETTINGS? YES, before the
-//! settings service sees it (`apps/victory/src/pc_settings.rs`: its ACCEPT
-//! cave copies the working copy and its GUARD cave calls
-//! [`victory_settings_accept`]).
+//! its SetSettings, before the settings service sees it
+//! (`apps/victory/src/pc_settings.rs`). Two paths hand it something, and a
+//! cave before each calls here: Accept builds an object from the current
+//! settings and the working copy (its GUARD cave calls
+//! [`victory_settings_accept`]), and the menu's apply hands the working copy
+//! itself — the menu's close does so whenever the copy still differs from the
+//! current settings (its cave calls [`victory_settings_apply`]).
 //!
 //! Accept copies the menu's working copy's video settings — the settings
 //! collection `crate::display_settings` reads, the object's
@@ -17,8 +20,10 @@
 //!   title was asked to change when its device resets;
 //! - puts the stock Graphics tab's rows back as the current settings have
 //!   them while the output is 3840x2160 ([`GRAPHICS_ROWS`],
-//!   [`ADVANCED_ROWS`]): 2 of 3 observed title device resets at that output
-//!   hung, both same-size, the field that triggers the reset is not
+//!   [`ADVANCED_ROWS`]): the reset is triggered by the title's
+//!   settings-change detector (vSync, refreshRate, tripleBuffered,
+//!   outputIndex, resolution and graphics fields); 2 of 3 observed resets
+//!   at 3840x2160 output hung, both same-size; the hang's own cause is not
 //!   identified, and #2862 reports an out-of-memory crash when a stock
 //!   Graphics change is confirmed — unless `VICTORY_STOCK_GRAPHICS_4K=1`;
 //! - never hands SetSettings a render-scaling row ([`SCALING_MODE`]) drawing
@@ -335,10 +340,11 @@ fn share(ratio: (u32, u32)) -> String {
     format!("{}/{}", ratio.0, ratio.1)
 }
 
-/// Says what the guard found and did: a line per changed field, their count,
-/// then what was put back or set (or, with `VICTORY_STOCK_GRAPHICS_4K=1` at
-/// a 3840x2160 output, that the stock Graphics rows went through, once).
-fn log(report: &Report, output: (u32, u32)) {
+/// Says what the guard found and did for `which` of the two paths: a line per
+/// changed field, their count, then what was put back or set (or, with
+/// `VICTORY_STOCK_GRAPHICS_4K=1` at a 3840x2160 output, that the stock
+/// Graphics rows went through, once).
+fn log(report: &Report, output: (u32, u32), which: &'static str) {
     for Changed { offset, old, new } in &report.changes {
         let name = field(*offset).map_or(String::new(), |name| format!(" ({name})"));
         tracing::info!("settings rows: the working copy changes {offset:#x}{name}: {old:#x} -> {new:#x}");
@@ -347,7 +353,7 @@ fn log(report: &Report, output: (u32, u32)) {
     let count = report.changes.len();
     tracing::info!(
         count,
-        "settings rows: Accept hands SetSettings {count} changed field(s) of the video settings at {w}x{h} output"
+        "settings rows: {which} hands SetSettings {count} changed field(s) of the video settings at {w}x{h} output"
     );
     if report.graphics_kept {
         if !report.graphics.is_empty() {
@@ -382,31 +388,35 @@ fn log(report: &Report, output: (u32, u32)) {
     }
 }
 
-/// The GUARD cave's call, on the title's UI thread, before Accept's
-/// SetSettings: `working` is the menu's working copy (the controller's
-/// `+0x10`), `current` the current settings the object was built from,
-/// `applied` that object, its copied range already the working copy's, and
-/// `output` the session's output, `w | h << 32`: the page's word on the
+/// The caves' call, on the title's UI thread, before SetSettings: `working`
+/// is the menu's working copy (the controller's `+0x10`), `current` the
+/// current settings, `applied` what SetSettings is handed — Accept's object,
+/// its copied range already the working copy's, or the working copy itself —
+/// and `output` the session's output, `w | h << 32`: the page's word on the
 /// native output path, else `current`'s resolutionFullscreen. [`guard`]
 /// decides over the three collections; what it puts back is written into
-/// `applied`, and [`log`] says what happened.
+/// `applied`, and [`log`] says what happened, naming `which`. `through_4k`
+/// is `VICTORY_STOCK_GRAPHICS_4K`'s value, a parameter so the two paths
+/// can be exercised without the process's environment.
 ///
 /// # Safety
 ///
 /// `working`, `current` and `applied` are settings objects, this thread's:
 /// their members ([`MEMBERS`], from [`VIDEO`]) readable, and `applied`'s
 /// [`GRAPHICS_ROWS`] and [`ADVANCED_ROWS`] writable.
-pub unsafe extern "win64" fn victory_settings_accept(
+unsafe fn guard_call(
     working: *const u8,
     current: *const u8,
     applied: *mut u8,
     output: u64,
+    which: &'static str,
+    through_4k: bool,
 ) {
     // SAFETY: the caller's promise.
     let (working, current) = unsafe { (stage(working), stage(current)) };
     let mut object = working;
     let output = (output as u32, (output >> 32) as u32);
-    let report = guard(&working, &current, &mut object, output, *THROUGH_4K);
+    let report = guard(&working, &current, &mut object, output, through_4k);
     // What the guard put back, written into the object; nothing else of it
     // is touched.
     let put_back: &[Range<usize>] = if report.graphics_kept {
@@ -417,16 +427,48 @@ pub unsafe extern "win64" fn victory_settings_accept(
         &[]
     };
     for range in put_back {
-        // SAFETY: the caller's promise.
+        // SAFETY: the caller's promise; `applied` may be `working` itself
+        // (the apply's in-place guard), so the ranges may overlap —
+        // `ptr::copy` is what overlapping allows.
         unsafe {
-            std::ptr::copy_nonoverlapping(
+            std::ptr::copy(
                 object[range.clone()].as_ptr(),
                 applied.add(VIDEO + range.start),
                 range.len(),
             );
         }
     }
-    log(&report, output);
+    log(&report, output, which);
+}
+
+/// [`guard_call`] for Accept's object: the GUARD cave's call, before Accept's
+/// SetSettings.
+///
+/// # Safety
+///
+/// As [`guard_call`]'s.
+pub unsafe extern "win64" fn victory_settings_accept(
+    working: *const u8,
+    current: *const u8,
+    applied: *mut u8,
+    output: u64,
+) {
+    // SAFETY: the caller's promise.
+    unsafe { guard_call(working, current, applied, output, "Accept", *THROUGH_4K) };
+}
+
+/// [`guard_call`] for the menu's apply, which hands SetSettings the working
+/// copy itself: the guard's put-backs go into it, in place. The cave at the
+/// apply's entry calls it.
+///
+/// # Safety
+///
+/// `working` and `current` are settings objects, this thread's: their members
+/// ([`MEMBERS`], from [`VIDEO`]) readable, and `working`'s [`GRAPHICS_ROWS`]
+/// and [`ADVANCED_ROWS`] writable.
+pub unsafe extern "win64" fn victory_settings_apply(working: *mut u8, current: *const u8, output: u64) {
+    // SAFETY: the caller's promise.
+    unsafe { guard_call(working, current, working, output, "the menu's apply", *THROUGH_4K) };
 }
 
 #[cfg(test)]
@@ -448,6 +490,19 @@ mod tests {
     /// `value` as a u32 at `at`.
     fn put(range: &mut [u8; RANGE], at: usize, value: u32) {
         range[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// A settings object whose [`VIDEO`]..[`VIDEO + RANGE`] is
+    /// [`collection`]'s, the rest `seed`.
+    fn object(seed: u8) -> Vec<u8> {
+        let mut object = vec![seed; VIDEO + RANGE];
+        object[VIDEO..].copy_from_slice(&collection(seed));
+        object
+    }
+
+    /// `output` as the caves pack it, `w | h << 32`.
+    fn packed((w, h): (u32, u32)) -> u64 {
+        u64::from(w) | u64::from(h) << 32
     }
 
     /// Every field the working copy changes is listed, in offset order, with
@@ -729,14 +784,6 @@ mod tests {
     /// handed, the rest of the object's range is as the cave copied it.
     #[test]
     fn the_caves_call_writes_what_the_guard_puts_back() {
-        fn object(seed: u8) -> Vec<u8> {
-            let mut object = vec![seed; VIDEO + RANGE];
-            object[VIDEO..].copy_from_slice(&collection(seed));
-            object
-        }
-        fn packed((w, h): (u32, u32)) -> u64 {
-            u64::from(w) | u64::from(h) << 32
-        }
         let (mut current, mut working) = (object(0x10), object(0x30));
         current[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&STOCK_MODE.to_le_bytes());
         working[VIDEO + 0x44..VIDEO + 0x48].copy_from_slice(&7u32.to_le_bytes());
@@ -775,5 +822,102 @@ mod tests {
         assert_eq!(&applied[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4], &STOCK_MODE.to_le_bytes());
         applied[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(applied, working, "nothing else is touched");
+
+        // The menu's apply, in place: the working copy itself is what SetSettings is handed.
+        let mut held = working.clone();
+        held[VIDEO + 0x44..VIDEO + 0x48].copy_from_slice(&7u32.to_le_bytes());
+        // SAFETY: as above.
+        unsafe { victory_settings_apply(held.as_mut_ptr(), current.as_ptr(), packed((3840, 2160))) };
+        assert_eq!(&held[VIDEO + 0x44..VIDEO + 0x48], &current[VIDEO + 0x44..VIDEO + 0x48], "the stock row is put back in the working copy");
+        assert_eq!(&held[..VIDEO + 0x44], &working[..VIDEO + 0x44]);
+        assert_eq!(&held[VIDEO + 0x1e8..], &working[VIDEO + 0x1e8..], "the video struct goes through");
+    }
+
+    /// Accept's object and the menu's apply enforce the two rules the same
+    /// way: the stock Graphics rows read-only at 3840x2160 output (or
+    /// through, as `VICTORY_STOCK_GRAPHICS_4K` has it) and the
+    /// render-scaling row never past a 2560x1440-pixel scene. `guard_call`
+    /// takes the switch as a parameter so both paths can be run without the
+    /// process's environment; here `through_4k` is tried both ways.
+    #[test]
+    fn accept_and_apply_enforce_the_same_rules() {
+        for (output, through_4k) in
+            [((3840, 2160), false), ((3840, 2160), true), ((2560, 1440), false), ((3840, 1600), true)]
+        {
+            let mut current = object(0x10);
+            // The scaling row as the settings keep it: one that does not
+            // fit the output, so a change that is put back sets a fitting
+            // one.
+            current[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&0u32.to_le_bytes());
+            let mut working = object(0x30);
+            working[VIDEO + 0x44..VIDEO + 0x48].copy_from_slice(&7u32.to_le_bytes());
+            working[VIDEO + 0xa0..VIDEO + 0xa4].copy_from_slice(&9u32.to_le_bytes());
+            working[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&14u32.to_le_bytes());
+            working[VIDEO + 0x204..VIDEO + 0x208].copy_from_slice(&3840u32.to_le_bytes());
+
+            // Accept: its object, the working copy's range already in it.
+            let mut applied = working.clone();
+            // SAFETY: three settings objects' worth of bytes, this thread's.
+            unsafe {
+                guard_call(
+                    working.as_ptr(),
+                    current.as_ptr(),
+                    applied.as_mut_ptr(),
+                    packed(output),
+                    "Accept",
+                    through_4k,
+                );
+            }
+            // The apply: the working copy itself, in place.
+            let mut held = working.clone();
+            // SAFETY: as above.
+            unsafe {
+                guard_call(held.as_mut_ptr(), current.as_ptr(), held.as_mut_ptr(), packed(output), "the menu's apply", through_4k);
+            }
+            assert_eq!(
+                &applied[VIDEO..VIDEO + RANGE],
+                &held[VIDEO..VIDEO + RANGE],
+                "{output:?} through_4k={through_4k}: Accept's object and the apply's working copy agree"
+            );
+            let applied_range = &applied[VIDEO..VIDEO + RANGE];
+            let kept = u32::from_le_bytes(applied_range[SCALING_MODE..SCALING_MODE + 4].try_into().unwrap());
+            // The stock blocks as the current settings have them where the
+            // 3840x2160 rule puts them back (else the working copy's), the
+            // video struct as the working copy's, and the scaling row as
+            // the fitting value set where the kept scene is too large.
+            let mut want = working[VIDEO..VIDEO + RANGE].to_vec();
+            if output == (3840, 2160) && !through_4k {
+                let at = |range: &Range<usize>| VIDEO + range.start..VIDEO + range.end;
+                want[GRAPHICS_ROWS.clone()].copy_from_slice(&current[at(&GRAPHICS_ROWS)]);
+                want[ADVANCED_ROWS.clone()].copy_from_slice(&current[at(&ADVANCED_ROWS)]);
+            }
+            // The row as the object holds it after the put-backs — the
+            // current settings' where its change was put back — is set to
+            // the fitting value where its scene is too large.
+            let at_mode = |object: &[u8]| {
+                u32::from_le_bytes(object[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].try_into().unwrap())
+            };
+            let mut want_mode = at_mode(&working);
+            if output != (3840, 2160) || through_4k {
+                if want_mode != at_mode(&current) && too_large(scene(output, want_mode)) {
+                    want_mode = at_mode(&current);
+                }
+            } else {
+                want_mode = at_mode(&current);
+            }
+            if too_large(scene(output, want_mode)) {
+                want_mode = fitting(output);
+            }
+            want[SCALING_MODE..SCALING_MODE + 4].copy_from_slice(&want_mode.to_le_bytes());
+            assert_eq!(kept, want_mode, "{output:?} through_4k={through_4k}");
+            assert_eq!(applied_range, &want[..], "{output:?} through_4k={through_4k}");
+            if output != (3840, 2160) || through_4k {
+                assert_eq!(u32::from_le_bytes(applied_range[0x44..0x48].try_into().unwrap()), 7, "{output:?}");
+            }
+            // Nothing outside the collection is touched on either path.
+            assert_eq!(&applied[..VIDEO], &working[..VIDEO]);
+            assert_eq!(&held[..VIDEO], &working[..VIDEO]);
+            assert_eq!(&held[VIDEO + 0x1e8..VIDEO + RANGE], &working[VIDEO + 0x1e8..VIDEO + RANGE], "the video struct goes through");
+        }
     }
 }

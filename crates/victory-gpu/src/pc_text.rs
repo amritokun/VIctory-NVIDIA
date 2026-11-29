@@ -6,11 +6,13 @@
 //! UTF-8, or null when none of its loaded dictionaries has the key). The rows
 //! VIctory shows (`apps/victory/src/pc_settings.rs`: the Graphics tab, the
 //! Video section on the Display tab, Window Mode in adapterIndex's place,
-//! the launcher rows in outputIndex's, frameRateLimit's and uiOverlay's)
+//! the launcher rows in outputIndex's, frameRateLimit's and uiOverlay's, and
+//! VIctory's five rows in the hidden members: the console's quality preset,
+//! the graphics settings' two hidden enums and the Display structure's two
+//! hidden bools)
 //! name keys that the console dictionaries lack, so their labels,
 //! descriptions and headers would be blank. The patch at that function's
 //! first instruction
-//! enters [`text_cave`], which asks [`victory_text`] first and returns its
 //! answer as the title's own. When VIctory has no text for the key, the cave
 //! runs the title's lookup as before.
 //!
@@ -131,9 +133,16 @@ const fn by_hash<const N: usize>(mut entries: [(u32, &'static CStr); N]) -> [(u3
     entries
 }
 
+/// The header key of the section the Display structure's two hidden bools
+/// make on the Display tab (the Upscaler and DLSS Quality rows',
+/// `apps/victory/src/pc_settings.rs`): the retail image holds the key's
+/// hash only (the group's header attribute), not its name.
+pub const UPSCALING_HEADER: u32 = 0x6deb_707c;
+
 /// The English for the keys of VIctory's own that the rows name, each hashed
-/// from the key's name. The stock Graphics rows' English is [`WORDING`]'s and
-/// `stock_labels`'s.
+/// from the key's name but the one whose name the retail image does not
+/// hold ([`UPSCALING_HEADER`]). The stock Graphics rows' English is
+/// [`WORDING`]'s and `stock_labels`'s.
 static TEXT: &[(u32, &CStr)] = &by_hash([
     // The Graphics tab's title, and the header of its Graphics section.
     (joaat("pm_scr_graphics"), c"Graphics"),
@@ -177,6 +186,36 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
         joaat("vid_dlss_model_desc"),
         c"The DLSS upscaler's model: Default leaves the choice to the driver; Auto picks it by the DLSS mode (M for Performance, L for Ultra Performance, K for the rest); K, J, M and L name one. Applies when Settings is left, at once while DLSS runs, else at the next start.",
     ),
+    // VIctory's five rows on the hidden members: the console's quality
+    // preset, the graphics settings' two hidden enums and the Display
+    // structure's two hidden bools (`apps/victory/src/pc_settings.rs`).
+    (joaat("vid_console"), c"Console"),
+    (
+        joaat("vid_console_desc"),
+        c"Which console the game runs as: Series X, the fuller picture, or Series S, faster and softer. The game reads the console type once, at the start, to choose its renderer, memory heaps and pools, so a change is saved when Settings is left and applies at the next start.",
+    ),
+    (joaat("vid_series_x_picture"), c"Series X Picture"),
+    (
+        joaat("vid_series_x_picture_desc"),
+        c"The Series X picture: 2560x1440, 3840x2160, or 1080p to 1440p, a 1920x1080 scene the game upscales to 1440p. 1440 and 4k take effect when Settings is left, as the Resolution row's size does, where the output can change while you play; 1080p to 1440p, and any choice on a Series S session, is saved when Settings is left and applies at the next start.",
+    ),
+    (joaat("vid_series_s_resolution"), c"Series S Render Resolution"),
+    (
+        joaat("vid_series_s_resolution_desc"),
+        c"The size of the scene the Series S profile draws, upscaled to its 1920x1080 picture: the game's own 1280x720, or smaller, faster and softer. Each size is a DLSS mode, which changes with it. Saved when Settings is left; applies at the next start.",
+    ),
+    (joaat("vid_upscaler"), c"Upscaler"),
+    (
+        joaat("vid_upscaler_desc"),
+        c"What upscales the scene to the picture: DLSS, whose mode is the DLSS Quality row's; Title, the game's own upscaler; or Auto. The renderer and NVIDIA's Streamline are set up before the game starts, so a change is saved when Settings is left and applies at the next start.",
+    ),
+    (joaat("vid_dlss_quality"), c"DLSS Quality"),
+    (
+        joaat("vid_dlss_quality_desc"),
+        c"The DLSS mode: how large a scene DLSS builds the picture from. Quality looks best and Ultra Performance is fastest; DLAA draws the scene at the picture's full size. Saved when Settings is left; applies at the next start. On Series S it is the render resolution's mode, and changes with that row.",
+    ),
+    // The header of the section the two bools make on the Display tab.
+    (UPSCALING_HEADER, c"Upscaling"),
     // The Advanced Graphics rows the title builds without a label ([`LABELS`]).
     (joaat("vx_texture_streaming_quality"), c"Texture Streaming Quality"),
     (
@@ -758,7 +797,7 @@ mod tests {
     }
 
     /// A row's value keys follow each other from its first, which its name
-    /// hashes to. The keys of the seven rows' values are told apart, are
+    /// hashes to. The keys of the thirteen rows' values are told apart, are
     /// never 0, never shadow a table key and stay below `0x8000_0000`.
     #[test]
     fn value_keys_follow_each_other_per_row() {
@@ -766,7 +805,10 @@ mod tests {
         assert_eq!(value_key(0xd556_d2ea, 0), first);
         assert_eq!(value_key(0xd556_d2ea, 3), first + 3);
         let mut keys = std::collections::HashSet::new();
-        for row in [0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25, 0x492f_95e8, 0xe666_7002, 0x72a4_5e99, 0x091f_9f90] {
+        for row in [
+            0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25, 0x492f_95e8, 0xe666_7002, 0x72a4_5e99, 0x091f_9f90, 0x0ba0_192e,
+            0x1d87_d273, 0x1b79_fb20, 0x074c_2278, 0x3854_ffe5,
+        ] {
             for index in 0..ROW_VALUES {
                 let key = value_key(row, index);
                 assert!((0x4000_0000..0x8000_0000).contains(&key), "{row:#x} {index}");

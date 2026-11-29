@@ -2184,8 +2184,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed (the PC upscaler's too, `victory_hle`'s
-/// `fidelityfx::pc`): the title resets its graphics device (the Settings rows: Resolution, Refresh
-/// Rate, Window Mode, the graphics settings) or stops upscaling. Once what was sent has run, frame
+/// `fidelityfx::pc`): the title resets its graphics device (a Resolution change, or a stock graphics
+/// setting applied from its Settings) or stops upscaling. Once what was sent has run, frame
 /// generation's swap chain is put away: ours is made our own again, frame generation off
 /// ([`crate::host::Host::put_away_framegen`]), until the title upscales again
 /// ([`upscaling_again`]). Streamline's guide requires it (DLSS-G guide, section 12): "when the

@@ -24,6 +24,10 @@ own Settings: the **Graphics** tab, added after the console's tabs, and a
   — the launcher's own choices of the same names, whose values come from
   and go to `victory-settings.txt`, the file the F1 menu saves (see
   [The launcher's rows](#the-launchers-rows)).
+- **Console**, **Series X Picture**, **Series S Render Resolution**,
+  **Upscaler** and **DLSS Quality** — the launcher's console and picture
+  choices, on members the console build never shows (see
+  [The VIctory rows](#the-victory-rows)).
 
 Three more members of the console build's video settings carry the
 launcher's rows: the Monitor row's (`outputIndex`) is DLSS Frame
@@ -36,7 +40,10 @@ console build has no text for any of it: VIctory supplies the labels,
 descriptions and value names, in English (see [Text](#text)).
 
 The Triple Buffering row is a bool, which the console build shows as a
-toggle; the same gate sends it to the stepper, with Off and On.
+toggle; the same gate sends it to the stepper, with Off and On, and the
+Upscaler and DLSS Quality rows' bools too. The Console and the two picture
+rows are enums, which the factory builds as dropdowns: a gate of their
+own sends them to the stepper.
 
 Refresh Rate, Window Mode, VSync and Triple Buffering are VIctory's own
 rows: their choices are kept by VIctory and applied by the layer a few
@@ -45,9 +52,10 @@ the Refresh Rate and Window Mode rows are chosen, the layer goes by what
 the game committed for them (read, never written), so that an earlier
 session's value stays. The feature only runs on the retail build it was
 verified against; on any other build, or with `VICTORY_PC_SETTINGS=0`,
-nothing changes. Of the rows here, only the launcher's three are in
-VIctory's F1 menu as well (FRAME GENERATION, FRAME GEN TYPE and DLSS
-MODEL there).
+nothing changes. Of the rows here, the launcher's three and four of the
+VIctory rows are in VIctory's F1 menu as well (FRAME GENERATION, FRAME
+GEN TYPE and DLSS MODEL; CONSOLE, SERIES X PICTURE, SERIES S PICTURE and
+DLSS there).
 
 VIctory keeps the choices the game cannot keep for it in
 `pc-settings.txt` in its home folder (`VICTORY_HOME`, else
@@ -66,17 +74,22 @@ where the output follows the row live (see [Resolution](#resolution)).
 Elsewhere VIctory keeps it: saved when the menu is left, dropped by that
 NO, through hooks at the menu's close (`0x23A59A0`) and revert
 (`0x23A7180`). The Refresh Rate, Window Mode, VSync and Triple Buffering
-rows and the launcher's keep their choices the same way, and never write
-the game's settings: a row that writes no title member never hands the
-title a changed setting. Left with the menu, a choice is saved and the
-layer takes it within a quarter of a second (see [VSync](#vsync),
+rows, the launcher's and VIctory's rows keep their choices the same way,
+and never write the game's settings: a row that writes no title member
+never hands the title a changed setting. Left with the menu, a choice is
+saved and the layer takes it within a quarter of a second (see
+[VSync](#vsync),
 [Window Mode](#window-mode), [Refresh Rate](#refresh-rate),
-[Triple Buffering](#triple-buffering) and
-[The launcher's rows](#the-launchers-rows)).
+[Triple Buffering](#triple-buffering),
+[The launcher's rows](#the-launchers-rows) and
+[The VIctory rows](#the-victory-rows)).
 
-Before SetSettings runs, VIctory looks at what Accept hands it
-(`crates/victory-gpu/src/settings_accept.rs`, called from the Accept
-cave). It logs every field of the video settings the working copy
+Before SetSettings runs, VIctory looks at what it is handed
+(`crates/victory-gpu/src/settings_accept.rs`, from the caves at Accept and
+at the menu's apply): the object Accept builds from the current settings,
+and the working copy itself, which the menu's apply hands over when the
+menu is left and the copy still differs from the current settings. It
+logs every field of the video settings the working copy
 changes — its offset, old and new value, the member where VIctory knows
 it — and their count, so a run says what the title was asked to change
 when it resets its device. Two rules keep changes from the title (see
@@ -102,12 +115,20 @@ to the game's own dictionaries, as before. VIctory answers:
   Advanced Graphics rows, except the descriptions of five rows whose
   attributes name no description key (see below);
 - the Video section's header, and the labels and descriptions of its rows;
+- the Upscaling section's header, and the labels and descriptions of the
+  Console, Series X Picture, Series S Render Resolution, Upscaler and DLSS
+  Quality rows;
 - the names of the Resolution (`2560 x 1440`), Refresh Rate (`120 Hz`),
   Window Mode (`Windowed`, `Borderless`, `Fullscreen`), VSync (`Off`,
   `Every Refresh`, `Every Second Refresh`), Triple Buffering (`Off`,
   `On`), DLSS Frame Generation (`Off`, `2X` to `6X`), Frame Generation
-  Type (`Auto`, `DLSS`, `FSR 3`, `FSR 4 (Experimental)`) and DLSS Model
-  (`Default`, `Auto`, `K`, `J`, `M`, `L`) values.
+  Type (`Auto`, `DLSS`, `FSR 3`, `FSR 4 (Experimental)`), DLSS Model
+  (`Default`, `Auto`, `K`, `J`, `M`, `L`), Console (`Series X`, `Series S
+  (Faster)`), Series X Picture (`2560X1440`, `1080P TO 1440P`,
+  `3840X2160`), Series S Render Resolution (`1280X720 (The Game)`,
+  `1113X626`, `960X540`, `640X360 (Fastest)`), Upscaler (`Auto`, `Title`,
+  `DLSS`) and DLSS Quality (`Quality`, `Balanced`, `Performance`,
+  `Ultra Performance`, `DLAA (Native)`, `Off`) values.
 
 The game knows these rows only by hashes: their label and description
 keys and the names of the settings they change. A row's English is
@@ -191,10 +212,12 @@ is then not followed.
 ## VSync
 
 The VSync row is VIctory's alone: it never writes the game's vSync
-setting, so never hands the title a changed setting. Of 3 title device
-resets observed at a 3840x2160 output, 2 hung, both same-size; the field
-that triggers the reset is not identified (the title's settings apply
-never reads vSync). VIctory's presents are all the row sets. Its choice
+setting, so never hands the title a changed setting. The reset is
+triggered by the title's settings-change detector (vSync, refreshRate,
+tripleBuffered, outputIndex, resolution and graphics fields); 2 of 3
+observed resets at a 3840x2160 output hung, both same-size; the hang's
+own cause is not identified (the title's settings apply never reads
+vSync). VIctory's presents are all the row sets. Its choice
 is kept as the Resolution row's is (see
 [When a change applies](#when-a-change-applies)): left with it, the menu
 saves it as `vsync=` in `pc-settings.txt`, and the presents take it
@@ -386,8 +409,8 @@ which keeps its own. The row is then not followed, which is logged once
 
 ## The launcher's rows
 
-The three rows at the end of the section's list above are the launcher's
-own choices, shown where the player changes the rest of the picture's
+The three rows the list above names together are the launcher's own
+choices, shown where the player changes the rest of the picture's
 settings:
 
 | row | member | values |
@@ -404,6 +427,13 @@ looks at every frame; `crates/victory-gpu/src/launcher_settings.rs` keeps
 the values for the process). The values the launcher set at the start
 are what the rows show first; a run started another way (no launcher)
 shows each row's first value until a choice is made.
+
+DLSS Frame Generation's range follows the run, as the F1 menu's: from Off
+and 2X up to what the card's driver says it makes for each frame rendered
+(2X on an RTX 40, up to 6X on an RTX 50), and what the Frame Generation
+Type picked can change (FSR 3 shows 2X only). A value stored past the ones
+offered — a 5X saved on an RTX 50, read on an RTX 40 — stays what it is
+and is shown by its name; a step lands among the offered ones.
 
 A choice is pending until the menu is left, and the menu's NO drops it,
 as it does the Resolution row's (see
@@ -441,14 +471,83 @@ are (an output index, a frame-rate limit, a UI flag; Restore Defaults
 resets them in the menu's working copy as it always did, and the rows do
 not read them back).
 
+## The VIctory rows
+
+Five rows of the Display page are VIctory's own: the launcher's console
+and picture choices, on members the console build keeps on its Internal
+tab, never shown. In the page's order, the Console row ends the Video
+section, the two picture rows follow it, and the Upscaler and DLSS Quality
+rows make an **Upscaling** section of their own, ahead of the console's
+Display rows:
+
+| row | member | values |
+|-----|--------|--------|
+| Console | `quality` (the video group's quality preset, an enum) | Series X, Series S (Faster) |
+| Series X Picture | `1D87D273` (a hidden enum of the graphics settings) | 2560x1440, 1080p to 1440p, 3840x2160 |
+| Series S Render Resolution | `1B79FB20` (the enum beside it) | 1280x720 (the game), 1113x626, 960x540, 640x360 (fastest) |
+| Upscaler | `074C2278` (a hidden bool of the Display structure) | Auto, Title, DLSS |
+| DLSS Quality | `3854FFE5` (the bool beside it) | Quality, Balanced, Performance, Ultra Performance, DLAA (native), Off |
+
+Their values are the launcher's (`VICTORY_MENU_CONSOLE`,
+`VICTORY_MENU_RES`, `VICTORY_MENU_S_RES`, `VICTORY_MENU_UPSCALER` and
+`VICTORY_MENU_DLSS` in `victory-settings.txt`): the typed choices of
+`crates/victory-gpu/src/graphics_choices.rs`, four of them the F1 menu's
+too (CONSOLE, SERIES X PICTURE, SERIES S PICTURE and DLSS there). Both
+menus show the same values, and a value changed in either is written to
+that file, as for the launcher's rows.
+
+The widgets are made as the launcher's rows', with one gate more: the
+factory builds enums as dropdowns, so its jump-table entry for them is
+aimed at a cave that sends the Console and picture rows' enums to the u32
+widget builder and every other enum on to the factory's own enum builder.
+The bools go through the bool gate, which with the vtable swap looks its
+member up in a table of all the rows' members (`ROW_TABLE` in
+`apps/victory/src/pc_settings.rs`). The five members' tabs, and their two
+groups', are patched to the Display tab, and their label and description
+attributes to keys of VIctory's (see [Text](#text)); the Upscaling
+section's header is answered under the key the retail build names. Every
+site is checked against the retail build's bytes first, as the rest are,
+and a mismatch skips the rows with the one line.
+
+The members are never written. A choice is pending until the menu is left,
+and the menu's NO drops it, as the launcher's rows'. Left with the menu,
+it is written to `victory-settings.txt` and applies at the next start —
+the rows' descriptions say so, and why: the title reads the console type
+once, at its start, to choose its renderer, memory heaps and pools, and
+the renderer and NVIDIA's Streamline are set up before the title starts.
+Two things a session takes at once:
+
+- **Series X Picture**, 2560x1440 or 3840x2160, where the output follows
+  the Resolution row live (see [Resolution](#resolution)): the size goes
+  into the menu's working copy as a Resolution pick does, written through
+  the Resolution row's member, so the menu counts it as a change and its
+  apply makes it the output, saved as `resolution=WxH` with it. 1080p to
+  1440p changes what the title draws, and is the next start's; so is
+  every choice on a Series S session, where the output does not change.
+- On Series S, **Series S Render Resolution** and **DLSS Quality** are one
+  choice: each size is a DLSS mode, and a change of either sets the other
+  (1280x720 is Quality's size, and DLSS off leaves it there), as the F1
+  menu keeps them. DLAA, which the Series S title cannot run, picked
+  while the console was Series X, goes back to Quality at 720 when the
+  Console row becomes Series S.
+
+The picture rows are offered under their conditions, as the F1 menu
+offers them: Series X Picture only when the Console row is Series X;
+Series S Render Resolution only on Series S, and not with the Title
+upscaler. A row built cannot be hidden after the fact, so one that is not
+offered shows its value and ignores its steps, logged once
+(`settings rows: Series X Picture is not offered now, ...`).
+
 ## Stock Graphics rows
 
 The Graphics tab's rows other than the launcher's are the title's own:
 confirmed, the game applies them itself, with the device reset that
-makes the render targets again for the new settings. Of 3 title device
-resets observed at a 3840x2160 output, 2 hung, both same-size; the
-field that triggers the reset is not identified (the title's settings
-apply never reads vSync). #2862 (Marvisak/VIctory) reports an
+makes the render targets again for the new settings. The reset is
+triggered by the title's settings-change detector (vSync, refreshRate,
+tripleBuffered, outputIndex, resolution and graphics fields); 2 of 3
+observed resets at a 3840x2160 output hung, both same-size; the hang's
+own cause is not identified (the title's settings apply never reads
+vSync). #2862 (Marvisak/VIctory) reports an
 out-of-memory crash when a stock Graphics change is confirmed
 (render-target reconfiguration).
 
