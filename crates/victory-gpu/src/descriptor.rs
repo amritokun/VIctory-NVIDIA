@@ -1233,15 +1233,15 @@ impl RtvRecord {
     #[cfg(windows)]
     pub(crate) fn depth_desc(
         &self,
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
         if self.described != 0 {
             return self.host_desc(TEXTURE_2D);
         }
-        let format = crate::resource::view_format(self.resource)?;
-        let texture = crate::resource::host_resource(self.resource)?;
         // SAFETY: the resource is live.
         let desc = unsafe { texture.GetDesc() };
+        let format = crate::resource::view_format_of(self.resource, desc.Format.0 as u32)?;
         default_depth_view(crate::resource::target_format(format), &desc)
     }
 
