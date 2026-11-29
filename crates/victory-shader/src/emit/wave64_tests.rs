@@ -1075,22 +1075,42 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     eprintln!("ran on the hardware device: both console waves' loops, as the console runs them");
 }
 
-/// Runs `shader` (one 64-thread group, one raw UAV of `out_dwords` dwords, root constant `s0`)
-/// on both the hardware SM 6.6 device (when waves are 32) and WARP, returning `(label, words)`.
+fn supports_wave_size(host: &Host, width: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature, output type and size agree.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(),
+            size_of_val(&waves) as u32,
+        ).expect("D3D12 wave capabilities");
+    }
+    waves.WaveOps.as_bool() && (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&width)
+}
+
+/// Runs one 64-thread group on each SM 6.6 adapter supporting 32-lane waves.
+/// The callers always check lowering and validate the emitted shader when a validator is available.
 fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&'static str, Vec<u32>)> {
+    let warp_only = std::env::var("VICTORY_WARP").is_ok_and(|value| value == "1");
     let mut ran = Vec::new();
     for (label, warp) in [("hardware", false), ("warp", true)] {
+        if warp_only && !warp {
+            continue;
+        }
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
         };
-        let (root, pso) = match host.compute_pipeline(shader) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("{label} device rejected compute pipeline (WaveSize(32)?): {e}; skipped");
-                continue;
-            }
-        };
+        if !supports_wave_size(&host, 32) {
+            eprintln!("{label} does not support 32-lane waves; skipped dispatch");
+            continue;
+        }
+        let (root, pso) = host.compute_pipeline(shader)
+            .unwrap_or_else(|e| panic!("{label}: create the 32-lane wave pipeline: {e}"));
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
             if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
@@ -1111,7 +1131,10 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         ran.push((label, out[0][..out_dwords as usize].to_vec()));
     }
-    assert!(!ran.is_empty(), "neither hardware nor WARP SM 6.6 device available");
+    if std::env::var("VICTORY_REQUIRE_HW_GPU").is_ok_and(|value| value == "1") {
+        assert!(ran.iter().any(|(label, _)| *label == "hardware"),
+            "a hardware SM 6.6 device with 32-lane waves is required");
+    }
     ran
 }
 
@@ -2623,23 +2646,8 @@ fn nv05d1_lane_read_program(
 
 #[test]
 fn nv05d1_native_readlane_gpu_reference() {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    };
-
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let host = Host::new(false).ok().filter(|host| {
-        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        // SAFETY: the feature, output type and size agree.
-        unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS1,
-                (&raw mut waves).cast(),
-                size_of_val(&waves) as u32,
-            ).expect("D3D12 wave capabilities");
-        }
-        waves.WaveOps.as_bool() && (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32)
-    });
+    let host = Host::new(false).ok().filter(|host| supports_wave_size(host, 32));
     if host.is_none() {
         eprintln!("no SM 6.6 device with 32-lane waves; running lowering checks only");
     }
