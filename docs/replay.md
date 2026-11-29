@@ -76,6 +76,7 @@ with the presented one.
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
+| `--timeout-seconds <n>` | stop the replay process after `n` seconds, including loading and GPU waits (120 by default, exit code 124) |
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
