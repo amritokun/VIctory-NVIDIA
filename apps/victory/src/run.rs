@@ -473,6 +473,9 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
+        if let Some(note) = native_1440p::shape_note() {
+            println!("{note}");
+        }
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
