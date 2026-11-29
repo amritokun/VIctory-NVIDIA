@@ -774,7 +774,17 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    let mut emitted = emit::emit(container, &p, &program, &s, &i, &r);
+                    // The retry `emit::translate` makes after this refusal, so that the list says
+                    // what a run does (`structure::with_loaded_joins_data`).
+                    if matches!(&emitted, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask holding lanes elsewhere read as data")
+                        && let Ok(shader) = structure::with_loaded_joins_data(|| {
+                            structure::structure(&program).and_then(|s| emit::emit(container, &p, &program, &s, &i, &r))
+                        })
+                    {
+                        emitted = Ok(shader);
+                    }
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`

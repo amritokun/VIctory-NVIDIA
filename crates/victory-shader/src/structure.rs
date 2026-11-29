@@ -1054,18 +1054,30 @@ impl<'a> Lanes<'a> {
             .collect();
         let id = lo.map_or(k.1, |_| k.0);
         let mut derived = self.derived_phis.contains(&id);
+        // ([`with_loaded_joins_data`]) A join fed straight from a scalar memory load.
+        let loaded_data = LOADED_JOINS_DATA.get();
+        let mut loaded = false;
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
         for (n, &a) in args.iter().enumerate() {
             let (q, taken) = self.incoming[block][n];
             if self.index[q] < self.index[block] {
                 let (m, d) = self.mask(a);
+                if loaded_data {
+                    loaded |= self.defs.get(&a.0).is_some_and(|&(b, i)| {
+                        let name = p.blocks[b].insts[i].name();
+                        name.starts_with("s_load_") || name.starts_with("s_buffer_load_")
+                    });
+                }
                 derived |= d;
                 let e = self.edge(self.first[q], q, taken);
                 forward.push((e, m));
             } else {
                 self.seen.push(a);
             }
+        }
+        if loaded {
+            derived = false;
         }
         if forward.len() == args.len()
             && let Some(&(_, m)) = forward.first()
@@ -2013,4 +2025,24 @@ mod tests {
             "{edges:?}"
         );
     }
+}
+
+thread_local! {
+    /// [`with_loaded_joins_data`] is running.
+    static LOADED_JOINS_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with joins of which one value comes straight from a scalar memory load
+/// (`s_load_*`, `s_buffer_load_*`) taken as data, not as a lane mask. Lane masks come from
+/// compares and EXEC, never from a constant buffer, but the console compiler reuses a register
+/// that held a saved EXEC on one path for a loaded value on another; taken as a mask, the
+/// joined value's numeric uses (a compare against each lane's data) are refused where not every
+/// lane runs. Only the translation's retry after that refusal ([`crate::emit::translate`]) uses
+/// it, so no program that translated before changes (CS_TraceShadowRays_FullAdaptive,
+/// `dbdbf36298727135`: "a lane mask holding lanes elsewhere read as data" at 0xae80).
+pub fn with_loaded_joins_data<T>(f: impl FnOnce() -> T) -> T {
+    let was = LOADED_JOINS_DATA.replace(true);
+    let r = f();
+    LOADED_JOINS_DATA.set(was);
+    r
 }

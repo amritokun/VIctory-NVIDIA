@@ -576,6 +576,11 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
+        // A value joined from a loaded number and a saved EXEC, read as a number where not every
+        // lane runs: once more with such joins taken as data ([`structure::with_loaded_joins_data`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            structure::with_loaded_joins_data(|| translate_plain(container))
+        }
         other => other,
     }
 }
