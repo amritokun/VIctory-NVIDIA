@@ -304,6 +304,14 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Identity of a heap texture slot for [`Lower::mark_sampled`] deduplication:
+/// either a uniform descriptor load `(load_site, first_dword)` or an SSA index.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MarkKey {
+    Loaded(Site, u8),
+    Val(V),
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -357,9 +365,18 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
-    /// The title's heap index of each texture handle made from the heap,
-    /// for [`Lower::mark_sampled`].
-    heap_indices: HashMap<V, (V, bool)>,
+    /// Linear-spine handles keyed by IR block `cur_ir` so [`Lower::mark_sampled`]
+    /// splitting `self.cur` never invalidates handle reuse in the same IR block.
+    ir_handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Nesting depth inside conditional sub-blocks (e.g. `begin_guarded` or
+    /// `s_buffer_load` diamond arms); `0` means on the unconditional spine of `cur_ir`.
+    guard_depth: u32,
+    /// The title's heap index, per-lane flag, and dedup key of each texture
+    /// handle made from the heap, for [`Lower::mark_sampled`].
+    heap_indices: HashMap<V, (V, bool, MarkKey)>,
+    /// IR blocks that unconditionally (`guard_depth == 0`) already emitted a
+    /// `SLOT_SAMPLED` mark for `MarkKey`; any dominated IR block skips re-marking.
+    marked_at: HashMap<MarkKey, Vec<usize>>,
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
@@ -1561,7 +1578,10 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            ir_handles: HashMap::new(),
+            guard_depth: 0,
             heap_indices: HashMap::new(),
+            marked_at: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -3439,6 +3459,11 @@ impl<'a> Lower<'a> {
         if self.idom.is_none() {
             let p = self.x.p;
             let order = crate::ir::reverse_postorder(&p.blocks);
+            if self.rpo.first() == Some(&usize::MAX) {
+                for (i, &bb) in order.iter().enumerate() {
+                    self.rpo[bb] = i;
+                }
+            }
             self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
         }
         let idom = self.idom.as_ref().expect("made above");
@@ -5392,6 +5417,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
+        self.guard_depth += 1;
         Some((head, join))
     }
 
@@ -5403,6 +5429,7 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        self.guard_depth -= 1;
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -7557,6 +7584,7 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(self.cur, Term::CondBr(is_buffer, raw_bb, cbuf_bb));
 
             self.cur = raw_bb;
+            self.guard_depth += 1;
             let h_raw = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::with_capacity(count as usize);
             if Self::wide_loads() {
@@ -7595,6 +7623,7 @@ impl<'a> Lower<'a> {
             let cbuf_end = self.cur;
             self.s.m.terminate(cbuf_end, Term::Br(join_bb));
 
+            self.guard_depth -= 1;
             self.cur = join_bb;
             let i32t = self.s.t.i32;
             for (k, (r_val, c_val)) in raw.into_iter().zip(cbuf).enumerate() {
@@ -8290,29 +8319,75 @@ impl<'a> Lower<'a> {
     }
 
     /// [`super::shader::Shader::heap_handle_at`] in the current block; with
-    /// [`sampled_marks_on`], a texture's heap index is kept for
+    /// [`sampled_marks_on`], a texture's heap index and dedup key are kept for
     /// [`Lower::mark_sampled`].
-    fn heap_handle_noted(&mut self, index: V, sampler: bool, per_lane: bool, props: (u32, u32), bounded: bool) -> V {
+    fn heap_handle_noted(
+        &mut self,
+        index: V,
+        sampler: bool,
+        per_lane: bool,
+        props: (u32, u32),
+        bounded: bool,
+        mark_key: Option<MarkKey>,
+    ) -> V {
         let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
         if !sampler && !bounded && texture && sampled_marks_on() {
-            self.heap_indices.insert(h, (index, per_lane));
+            self.heap_indices
+                .insert(h, (index, per_lane, mark_key.unwrap_or(MarkKey::Val(index))));
         }
         h
     }
 
+    /// Whether IR block `d` dominates `b`.
+    fn ir_dominates(&mut self, d: usize, b: usize) -> bool {
+        if d == b {
+            return true;
+        }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            if self.rpo.first() == Some(&usize::MAX) {
+                for (i, &bb) in order.iter().enumerate() {
+                    self.rpo[bb] = i;
+                }
+            }
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+        let idom = self.idom.as_ref().expect("made above");
+        let mut q = b;
+        loop {
+            if q == d {
+                return true;
+            }
+            if idom[q] == q || idom[q] == usize::MAX {
+                return false;
+            }
+            q = idom[q];
+        }
+    }
+
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
-    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. For
-    /// wave-uniform handles (`!per_lane`, the vast majority of texture
-    /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
-    /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
+    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. Skips
+    /// re-marking when an unconditionally executed dominating IR block already
+    /// marked the same descriptor/index. For wave-uniform handles (`!per_lane`),
+    /// only `WaveIsFirstLane` runs, cutting wave traffic by 32x while leaving
+    /// `per_lane` waterfall handles free of wave ops. The dword is read first,
     /// and the atomic OR runs only for a bit not set yet.
     fn mark_sampled(&mut self, h: V) {
         use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
-        let Some(&(index, per_lane)) = self.heap_indices.get(&h) else {
+        let Some(&(index, per_lane, key)) = self.heap_indices.get(&h) else {
             return;
         };
+        if let Some(prev) = self.marked_at.get(&key).cloned()
+            && prev.iter().any(|&d| self.ir_dominates(d, self.cur_ir))
+        {
+            return;
+        }
+        if self.guard_depth == 0 {
+            self.marked_at.entry(key).or_default().push(self.cur_ir);
+        }
         let wave_at = if !per_lane {
             let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
             self.s.flags |= flags::WAVE_OPS;
@@ -8359,6 +8434,10 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                let ir_key = (self.cur_ir, *load, *first, sampler, props);
+                if let Some(&h) = self.ir_handles.get(&ir_key) {
+                    return Ok(h);
+                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
@@ -8368,8 +8447,13 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
-                self.handles.insert(key, h);
+                let mark_key = (!per_lane).then_some(MarkKey::Loaded(*load, *first));
+                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded, mark_key);
+                if self.guard_depth == 0 {
+                    self.ir_handles.insert(ir_key, h);
+                } else {
+                    self.handles.insert(key, h);
+                }
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -8416,7 +8500,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded, None))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8435,7 +8519,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded, None))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -8443,7 +8527,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, true, props, bounded, None))
             }
         }
     }
