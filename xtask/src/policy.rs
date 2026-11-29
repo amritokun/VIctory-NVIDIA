@@ -18,11 +18,13 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "ts", "tsx", "css", "html",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
+    ".env.example",
     ".victory-root",
     "pre-commit",
     "LICENSE",
@@ -133,7 +135,7 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
     // Not a git repository: walk everything except build output.
     Ok(walkdir::WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git")))
+        .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git" | "node_modules")))
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
