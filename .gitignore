@@ -13,6 +13,8 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+# What scripts\play-foxhound.exe is given when started with no arguments (Steam's "Play")
+/scripts/play-args.txt
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -108,3 +110,5 @@ game_scarlett_master.exe
 extracted/
 run-home/
 run-scene/
+# A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
+/imgui.ini
