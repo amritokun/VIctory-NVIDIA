@@ -70,7 +70,11 @@ param(
     # cannot be written — Steam's launch options hand every argument over as it was typed, and
     # anything else starting this with -File does too, and no parameter can be given twice —
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
-    [object[]]$More = @()
+    [object[]]$More = @(),
+    # A saved build to run instead of target\<Build>ictory.exe (a checkpoint's copy; never rebuilt here).
+    [string]$Victory = '',
+    # A settings file to read (and the F1 menu to save to) instead of the repository's victory-settings.txt.
+    [string]$SettingsFile = ''
 )
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'preload-window.ps1')
@@ -85,7 +89,7 @@ $clearShaders = $env:VICTORY_CLEAR_SHADERS -eq '1'
 # switches go over the settings below. An empty value unsets a switch.
 $homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 $menuDir = if ($env:VICTORY_HOME) { $homeDir } else { $repo }
-$menuFile = Join-Path $menuDir 'victory-settings.txt'
+$menuFile = if ($SettingsFile) { (Resolve-Path -LiteralPath $SettingsFile).ProviderPath } else { Join-Path $menuDir 'victory-settings.txt' }
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
@@ -310,9 +314,12 @@ $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
 $settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
-    $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
+    $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' }) +
+    $(if ($Victory) { " -Victory '$($Victory -replace "'", "''")'" }) + $(if ($SettingsFile) { " -SettingsFile '$($menuFile -replace "'", "''")'" })
 
-$victory = Join-Path $repo "target\$Build\victory.exe"
+$victory = if ($Victory) { $Victory } else { Join-Path $repo "target\$Build\victory.exe" }
+if ($Victory -and -not (Test-Path -LiteralPath $Victory)) { Write-Host "No $Victory."; exit 1 }
+if ($Victory) { $victory = (Resolve-Path -LiteralPath $Victory).ProviderPath; Write-Host "Layer: $victory" }
 if (-not (Test-Path $victory)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }

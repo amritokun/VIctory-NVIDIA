@@ -1015,12 +1015,109 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
+/// The hang probe: what the line holds, for a log line. For each queue, the
+/// first thing of it in the line (what it stands at: a fence wait with the
+/// fence's value now, a memory value wait and whether it is met now), then
+/// every fence wait and signal in the line, in order, at most `most`.
+fn snapshot(most: usize) -> String {
+    use std::fmt::Write;
+    let state = LANE.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = format!(
+        "{} in the line (next number {}), running {:?}, presents {}, runs {}; at the front of each queue:",
+        state.items.len(),
+        state.next,
+        state.running.map(|q| format!("{q:#x}")),
+        state.presents,
+        state.runs
+    );
+    let describe = |what: &Job| -> String {
+        match what {
+            Job::Wait(fence, value) => {
+                let fence = fence.as_this();
+                format!("WAIT fence {:#x} for {value} (now {})", fence as usize, crate::fence::completed(fence))
+            }
+            Job::Value(_, wait) => format!("VALUE {wait:?} met now: {}", wait.met()),
+            Job::Run(..) => "a submission".to_owned(),
+            Job::Lists(..) => "lists being translated".to_owned(),
+            Job::Joined(..) => "joined parts".to_owned(),
+            Job::Signal(fence, value) => format!("SIGNAL fence {:#x} to {value}", fence.as_this() as usize),
+            Job::Present(..) => "a present".to_owned(),
+        }
+    };
+    let mut seen = Vec::new();
+    for e in &state.items {
+        if !seen.contains(&e.queue) {
+            seen.push(e.queue);
+            let _ = write!(out, " [queue {:#x}: #{} {}]", e.queue, e.number, describe(&e.what));
+        }
+    }
+    out.push_str("; fence waits and signals in the line:");
+    for e in state.items.iter().filter(|e| matches!(e.what, Job::Wait(..) | Job::Signal(..))).take(most) {
+        let _ = write!(out, " q{:#x}#{} {};", e.queue, e.number, describe(&e.what));
+    }
+    out
+}
+
+/// Starts the hang probe once (`VICTORY_HANG_PROBE=0`: not): a thread that,
+/// when no frame was presented for 3 s, logs [`snapshot`] and the card's
+/// submissions (begun, finished), again every 5 s of the same hang, at most
+/// 6 times a hang. The title's own watchdog ends it about 30 s into one
+/// ("Unsignaled CrossQueueBarrier", 2026-11-29); this says what stood still.
+fn hang_probe() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_HANG_PROBE").is_some_and(|v| v == "0") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("victory-hang-probe".into()).spawn(|| {
+            let mut last = crate::frame::current();
+            let mut since = Instant::now();
+            let mut told = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let now = crate::frame::current();
+                if now != last {
+                    if told > 0 {
+                        tracing::warn!(frame = now, "hang probe: frames are presented again");
+                    }
+                    last = now;
+                    since = Instant::now();
+                    told = 0;
+                    continue;
+                }
+                let still = since.elapsed();
+                if still >= Duration::from_secs(3 + 5 * u64::from(told)) && told < 6 {
+                    told += 1;
+                    // Every thread's stack, at the first look and two later
+                    // (`crate::hangdump`; `VICTORY_HANG_DUMP=0`: not).
+                    if (told == 1 || told == 3) && std::env::var_os("VICTORY_HANG_DUMP").is_none_or(|v| v != "0") {
+                        let why = format!("no frame presented for {} ms (frame {now})", still.as_millis());
+                        match crate::hangdump::dump(&why) {
+                            Some(path) => tracing::warn!(path = %path.display(), "hang probe: every thread's stack written"),
+                            None => tracing::warn!("hang probe: the threads' stacks could not be written"),
+                        }
+                    }
+                    tracing::warn!(
+                        frame = now,
+                        still_ms = still.as_millis() as u64,
+                        submissions = ?crate::host::submissions(),
+                        queued = super::queued(),
+                        "hang probe: no frame presented: {}",
+                        snapshot(48)
+                    );
+                }
+            }
+        });
+    });
+}
+
 pub(super) fn present(
     this: This,
     texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     shown: super::Shown,
 ) {
+    hang_probe();
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);

@@ -11,7 +11,7 @@
 //! `VICTORY_SAMPLED_EVICT=1` it lets them go ([`evict_on`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use victory_shader::emit::SAMPLED_MARKS;
+use victory_shader::emit::{SAMPLED_COMPUTE, SAMPLED_MARKS};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -39,6 +39,9 @@ struct Marks {
     pending_frame: AtomicU64,
     /// Last frame on which a readback copy was scheduled.
     last_copy_frame: AtomicU64,
+    /// By slot, a bit: a compute program read it at some time since the
+    /// start (the buffer's upper half, `SAMPLED_COMPUTE`). Never cleared.
+    compute: Box<[AtomicU32]>,
 }
 
 // SAFETY: the buffers and mapping live as long as the process; `readback_ptr`
@@ -96,10 +99,11 @@ fn marks() -> Option<&'static Marks> {
                 readback_ptr: readback_raw.cast(),
                 zero,
                 gpu,
-                seen: (0..SAMPLED_MARKS as usize * 32).map(|_| AtomicU32::new(0)).collect(),
+                seen: (0..SAMPLED_COMPUTE as usize * 32).map(|_| AtomicU32::new(0)).collect(),
                 pending_fence: AtomicU64::new(0),
                 pending_frame: AtomicU64::new(0),
                 last_copy_frame: AtomicU64::new(0),
+                compute: (0..SAMPLED_COMPUTE as usize).map(|_| AtomicU32::new(0)).collect(),
             })
         })
         .as_ref()
@@ -121,10 +125,10 @@ fn used_words() -> usize {
 /// [`used_words`] for a heap whose null slot is `null` (0: no limit).
 fn used_words_for(null: u32) -> usize {
     let slots = match null {
-        0 => SAMPLED_MARKS as usize * 32,
+        0 => SAMPLED_COMPUTE as usize * 32,
         null => null as usize + 1,
     };
-    slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_MARKS as usize)
+    slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_COMPUTE as usize)
 }
 
 /// With `VICTORY_SAMPLED_EVICT=1` (and the marks): slot eviction lets go
@@ -273,6 +277,20 @@ fn consume_readback(m: &Marks, frame: u64) {
             bits &= bits - 1;
         }
     }
+    // The compute half (`SAMPLED_COMPUTE` dwords on), over the same slots:
+    // sticky bits, as the buffer is cleared after every copy.
+    // SAFETY: as above; the upper half is inside the readback too.
+    let upper = unsafe { std::slice::from_raw_parts(m.readback_ptr.add(SAMPLED_COMPUTE as usize), used_words()) };
+    let mut compute_new = 0u64;
+    for (w, &word) in upper.iter().enumerate() {
+        if word != 0 {
+            let was = m.compute[w].fetch_or(word, Relaxed);
+            compute_new += u64::from((word & !was).count_ones());
+        }
+    }
+    if compute_new != 0 {
+        COMPUTE_READ.fetch_add(compute_new, Relaxed);
+    }
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,8 +319,11 @@ fn consume_readback(m: &Marks, frame: u64) {
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
-             {cold} were marked by no shader within its idle time ({} MB){}",
+             {cold} were marked by no shader within its idle time ({} MB); slots compute programs read since the start: {}, \
+             textures kept for that in the last pass: {}{}",
             bytes >> 20,
+            COMPUTE_READ.load(Relaxed),
+            COMPUTE_KEPT.load(Relaxed),
             if evict_on() {
                 format!(
                     "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
@@ -335,6 +356,20 @@ pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
 
+/// Slots a compute program has read since the start (counted once each).
+pub(crate) static COMPUTE_READ: AtomicU64 = AtomicU64::new(0);
+/// Of slot eviction's last pass: the textures it kept as a compute program
+/// read one of their slots.
+pub(crate) static COMPUTE_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a compute program ever read slot `index` (`None`: no marks).
+/// Slot eviction never lets go of such a slot's texture.
+pub(crate) fn read_by_compute(index: u32) -> Option<bool> {
+    let m = MARKS.get()?.as_ref()?;
+    let word = m.compute.get(index as usize / 32)?.load(Relaxed);
+    Some(word >> (index % 32) & 1 != 0)
+}
+
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
 /// 32 bits; 0: never marked).
 fn seen_since(stamp: u32, cutoff: u64) -> bool {
@@ -345,13 +380,15 @@ fn seen_since(stamp: u32, cutoff: u64) -> bool {
 mod tests {
     #[test]
     fn the_used_words_cover_the_heap_in_whole_parts() {
-        use super::{PARTS, SAMPLED_MARKS, used_words_for};
-        for null in [0, 999_999, (1 << 21) - 1, (1 << 22) - 1, 31] {
+        use super::{PARTS, SAMPLED_COMPUTE, used_words_for};
+        // The lower half holds 2^21 slots (the upper is compute's): a host
+        // view heap is 1,000,000 on NVIDIA's cards.
+        for null in [0, 999_999, (1 << 21) - 1, 31] {
             let w = used_words_for(null);
-            assert!(w.is_multiple_of(4 * PARTS) && w <= SAMPLED_MARKS as usize, "{null}");
+            assert!(w.is_multiple_of(4 * PARTS) && w <= SAMPLED_COMPUTE as usize, "{null}");
             assert!(null == 0 || w * 32 > null as usize, "{null}");
         }
-        assert_eq!(used_words_for(0), SAMPLED_MARKS as usize);
+        assert_eq!(used_words_for(0), SAMPLED_COMPUTE as usize);
     }
 
     #[test]

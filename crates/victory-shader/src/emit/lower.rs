@@ -844,6 +844,14 @@ thread_local! {
 /// `VICTORY_SAMPLED_MARKS=1` (off by default): texture reads and samples
 /// through a slot picked from the heap set that slot's bit in
 /// [`super::shader::SLOT_SAMPLED`].
+/// `VICTORY_SAMPLED_PROTECT=nonpixel`: with the marks, slots read by any
+/// stage but the pixel stage are marked as compute's are, so slot eviction
+/// never lets go of their textures (unset or `compute`: compute only).
+pub fn sampled_protect_nonpixel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SAMPLED_PROTECT").is_ok_and(|v| v.trim() == "nonpixel"))
+}
+
 pub fn sampled_marks_on() -> bool {
     #[cfg(test)]
     if let Some(on) = SAMPLED_MARKS_HERE.get() {
@@ -8160,9 +8168,29 @@ impl<'a> Lower<'a> {
         let marks = self.s.root_uav_handle(SLOT_SAMPLED);
         let c = self.cur;
         let (k5, k31, k2, one) = (self.s.m.i32(5), self.s.m.i32(31), self.s.m.i32(2), self.s.m.i32(1));
-        let last = self.s.m.i32(SAMPLED_MARKS - 1);
+        // Compute programs mark in the upper half of the buffer
+        // ([`super::shader::SAMPLED_COMPUTE`]): slot eviction never lets go
+        // of what one read, as the title's own GPU jobs (streaming,
+        // defragmenting, culling) that its watchdog times are compute, and
+        // one of them that read a slot put back to null never finished
+        // (2026-11-29). The view heap's slots fit the lower half.
+        // `VICTORY_SAMPLED_PROTECT=nonpixel`: every stage but the pixel
+        // stage marks there (vertex, mesh, geometry, hull and domain too).
+        let compute = match self.x.native.stage {
+            HwStage::Cs => true,
+            HwStage::Ps => false,
+            _ => sampled_protect_nonpixel(),
+        };
+        let half = super::shader::SAMPLED_COMPUTE;
+        let last = self.s.m.i32(if compute { half - 1 } else { SAMPLED_MARKS - 1 });
         let word = self.s.m.bin(c, Bin::LShr, index, k5);
         let word = self.s.m.bin(c, Bin::And, word, last);
+        let word = if compute {
+            let upper = self.s.m.i32(half);
+            self.s.m.bin(c, Bin::Or, word, upper)
+        } else {
+            word
+        };
         let byte = self.s.m.bin(c, Bin::Shl, word, k2);
         let shift = self.s.m.bin(c, Bin::And, index, k31);
         let bit = self.s.m.bin(c, Bin::Shl, one, shift);
