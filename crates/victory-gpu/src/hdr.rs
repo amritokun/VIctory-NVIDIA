@@ -1,5 +1,5 @@
-//! HDR10 output. With `VICTORY_HDR=1` and HDR on for the primary display in
-//! Windows, the title is told HDR is enabled and the swap chain presents
+//! HDR10 output. With HDR on for the primary display in Windows (and not
+//! `VICTORY_HDR=0`)//! Windows, the title is told HDR is enabled and the swap chain presents
 //! HDR10.
 
 use std::sync::OnceLock;
@@ -50,11 +50,11 @@ pub(crate) fn output() -> Output {
     }
 }
 
-/// Whether HDR is asked for: `VICTORY_HDR=1` at the start, then the F1 menu.
+/// Whether HDR is asked for: unless `VICTORY_HDR=0` at the start, then the F1
+/// menu.
 fn wanted() -> &'static AtomicBool {
     static WANTED: OnceLock<AtomicBool> = OnceLock::new();
-    WANTED
-        .get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")))
+    WANTED.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_HDR").is_none_or(|v| v != "0")))
 }
 
 pub fn on_ask_again(ask: fn()) {

@@ -14425,7 +14425,19 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        // The game's HDR planes: the SDR interface first, the HDR10 scene
+        // second. The output takes the scene's size, the picture size that is
+        // set, and the composer scales the interface into it.
+        let hdr_scene = overlay.filter(|_| {
+            let [first, second] = crate::hdr::PLANE_SPACES
+                .each_ref()
+                .map(|s| s.load(Ordering::Relaxed));
+            let pq = |s| s == 12 || s == 14;
+            crate::hdr::output() != crate::hdr::Output::Sdr && pq(second) && !pq(first)
+        });
+        // SAFETY: a live overlay resource.
+        let size = hdr_scene.map_or(desc, |(scene, _)| unsafe { scene.GetDesc() });
+        let (width, height) = (size.Width as u32, size.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
@@ -14749,6 +14761,10 @@ impl Host {
             }
             // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
             let sampled_copied = crate::sampled::on_present(self, list, frame);
+            // With HDR10 output, the game's HDR10 scene plane is the scene without
+            // the interface, in the back buffer's size and format.
+            let hudless =
+                hdr_scene.filter(|_| composed && crate::hdr::output() == crate::hdr::Output::Hdr10);
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps). `video`
             // is the class decided at this title present, not one sampled
@@ -14759,10 +14775,9 @@ impl Host {
                 list,
                 [width, height],
                 format,
-                (texture, state_u32),
-                // The game's HDR planes fit no tag: the interface plane is SDR
-                // and the HDR10 scene plane is smaller than the back buffer.
-                composed && overlay.is_some() && crate::hdr::output() == crate::hdr::Output::Sdr,
+                hudless.unwrap_or((texture, state_u32)),
+                (composed && overlay.is_some() && crate::hdr::output() == crate::hdr::Output::Sdr)
+                    || hudless.is_some(),
                 video,
             );
             copy.close();
@@ -14807,6 +14822,7 @@ impl Host {
                 crate::streamline::Planes {
                     base: (texture, state_u32),
                     overlay: overlay.filter(|_| composed && crate::hdr::output() == crate::hdr::Output::Sdr),
+                    hudless,
                     size: [width, height],
                 },
                 video,
