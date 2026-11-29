@@ -17,8 +17,8 @@ two regimes: compare them band by band from the log instead.
 
 The frame rates are of frames the title renders (presents): the frame line's
 fps and the frame log's lengths count the title's own presents, so frames
-made by DLSS frame generation are not in them (the summary says how many it
-showed, and -FrameGen off, the default, keeps it off). The frame log
+made by frame generation are excluded. The summary counts presents with it
+on and off. DLSS also reports frames shown. The frame log
 (`victory_gpu::framelog: frame times`) is a line every 5 s with every frame's
 length in tenths of a millisecond, written by diagnostics builds only.
 
@@ -180,8 +180,9 @@ $worldDraws = 500
 $timesRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
 # DLSS and frame generation, once a second (streamline.rs `line`): to check the run had what was asked.
 $dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
-$fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
-    '(?<off>\d+) off, (?<shown>\d+) frames shown by it')
+$fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: (?<backend>DLSS|FSR [34]) [Ff]rame [Gg]eneration: (?<on>\d+) presents with it on' +
+    '(?: \(\d+ with the colour without the interface\))?, ' +
+    '(?<off>\d+) off, (?:(?<shown>\d+) frames shown by it|\d+ prepare dispatches failed)')
 # Frame lines are grouped by draws: scenes of different weight differ more
 # than switches do, so runs are compared band by band.
 $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [int]::MaxValue))
@@ -296,7 +297,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 at    = [datetime]::Parse($g.Groups['ts'].Value, $invariant).ToUniversalTime()
                 on    = [double]$g.Groups['on'].Value
                 off   = [double]$g.Groups['off'].Value
-                shown = [double]$g.Groups['shown'].Value
+                backend = $g.Groups['backend'].Value
+                shown = if ($g.Groups['shown'].Success) { [double]$g.Groups['shown'].Value } else { $null }
             })
             continue
         }
@@ -327,6 +329,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         # of frame times; the 5-second lines average the long frames away).
         $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        # An FSR swap chain owns the presents. Streamline can also log its inactive DLSS counters.
+        if ($fgLines | Where-Object { $_.backend -like 'FSR *' } | Select-Object -First 1) {
+            $fgLines = @($fgLines | Where-Object { $_.backend -like 'FSR *' })
+        }
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $samplesPath = Join-Path $dir 'samples.csv'
         if (Test-Path -LiteralPath $samplesPath) {
@@ -386,12 +392,18 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $dlssUp = Get-Median ([double[]]@($dlssWin | ForEach-Object { $_.up }))
     $fgOn = ($fgWin | Measure-Object -Property on -Sum).Sum
     $fgOff = ($fgWin | Measure-Object -Property off -Sum).Sum
-    $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    $fgShown = $null
+    if ($fgWin.Count -and $fgWin[0].backend -eq 'DLSS') {
+        $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    }
     $asked = $facts.config
     if ($asked -and $window.Count) {
         if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add('DLSS was asked off but the log shows it upscaling') }
         if ($asked.dlss -ne 'off' -and -not ($dlssUp -gt 0.5)) { $notes.Add('DLSS was asked on but the log shows (almost) no upscalings by it') }
-        if ($asked.frame_generation -match '^[2-6]$' -and -not ($fgOn -gt 0)) { $notes.Add('frame generation was asked on but never presented with it on') }
+        if ($asked.frame_generation -match '^[2-6]$' -and -not ($fgOn -gt 0)) {
+            if ($fgWin.Count) { $notes.Add('frame generation was asked on but never presented with it on') }
+            else { $notes.Add('no frame generation counters in the measurement window') }
+        }
         if ($asked.frame_generation -notmatch '^[2-6]$' -and $fgOn -gt 0) { $notes.Add('frame generation was asked off but presented with it on: the fps are rendered frames, the frames shown are more') }
     }
     $bandRows = foreach ($b in $bands) {
@@ -462,12 +474,13 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
             ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
-        if ($fgWin.Count) {
-            $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
-                (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
-        }
     } else {
         $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+    }
+    if ($fgWin.Count) {
+        $shownText = if ($null -ne $fgShown) { ', ' + (Format-Number $fgShown) + ' frames shown by it' }
+        $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; ' + $fgWin[0].backend + ' frame generation: ' +
+            (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off' + $shownText)
     }
     $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
         (($bandRows | Where-Object { $_.lines } | ForEach-Object {
