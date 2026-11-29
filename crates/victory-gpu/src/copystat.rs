@@ -1337,6 +1337,15 @@ pub(crate) fn log(frames: f64) {
             );
         }
     }
+    {
+        let dg = crate::directgpu::take_diag();
+        if dg[0] > 0 || dg[1] > 0 {
+            tracing::info!(
+                "DIRECT_GPU_ALLOC per frame: {} direct allocs ({} MB), {} shadow binds, {} lookups missed, {} fallbacks                  [VICTORY_DIRECT_GPU_ALLOC=1]",
+                dg[0] as f64, dg[4] as f64 / 1e6, dg[1] as f64, dg[2] as f64, dg[3] as f64,
+            );
+        }
+    }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
          {:.1} MB; [VICTORY_GUARD_FASTPATH=1 to actually return early]",
