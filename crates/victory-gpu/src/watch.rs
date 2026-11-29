@@ -540,29 +540,86 @@ fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
 }
 
 /// `ranges` in order, those that overlap or touch made one, empty ones
-/// left out.
-fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+/// left out, appended into `out`.
+fn merged_into(ranges: &mut Vec<(usize, usize)>, out: &mut Vec<(usize, usize)>) {
+    out.clear();
     ranges.retain(|r| r.0 < r.1);
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
+    out.reserve(ranges.len());
+    for &(a, b) in ranges.iter() {
         match out.last_mut() {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => out.push((a, b)),
         }
     }
+}
+
+/// `ranges` in order, those that overlap or touch made one, empty ones
+/// left out.
+#[cfg(test)]
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    merged_into(&mut ranges, &mut out);
     out
+}
+
+#[derive(Default)]
+struct AskScratch {
+    pieces: Vec<(usize, usize)>,
+    runs: Vec<(usize, usize, usize, usize)>,
+    asked: Vec<(usize, usize)>,
+    written: Vec<(usize, u16)>,
+    ahead: Vec<(usize, usize)>,
+    added: Vec<(usize, usize)>,
+    hold: Vec<(usize, usize)>,
+}
+
+impl AskScratch {
+    fn clear_and_cap(&mut self) {
+        const CAP: usize = 8192;
+        for v in [&mut self.pieces, &mut self.asked, &mut self.ahead, &mut self.added, &mut self.hold] {
+            v.clear();
+            if v.capacity() > CAP {
+                v.shrink_to(CAP);
+            }
+        }
+        self.runs.clear();
+        if self.runs.capacity() > CAP {
+            self.runs.shrink_to(CAP);
+        }
+        self.written.clear();
+        if self.written.capacity() > CAP {
+            self.written.shrink_to(CAP);
+        }
+    }
 }
 
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-thread scratch across `ask_ahead` and `ask_rest`.
+    static ASK_SCRATCH: std::cell::RefCell<AskScratch> = std::cell::RefCell::new(AskScratch::default());
+}
+
+fn with_ask_scratch<R>(f: impl FnOnce(&mut AskScratch) -> R) -> R {
+    ASK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            let res = f(&mut scratch);
+            scratch.clear_and_cap();
+            res
+        }
+        Err(_) => {
+            let mut scratch = AskScratch::default();
+            f(&mut scratch)
+        }
+    })
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was
-/// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
-/// memory of one reservation. The caller holds the range ([`Asking`]).
-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+/// last asked, appended in order with their written parts; `false` if the
+/// range is not write-watched memory of one reservation. The caller holds
+/// the range ([`Asking`]).
+fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -591,7 +648,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
-            return None;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -603,15 +660,15 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
+        let start_len = out.len();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
+            match out[start_len..].last_mut() {
                 Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
+                _ => out.push((page, part)),
             }
         }
-        Some(pages)
+        true
     })
 }
 
@@ -630,56 +687,67 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        // Nor memory whose owner tells its writes.
-        .filter(|&(first, last)| !owned(first, last))
-        .collect();
-    if pieces.len() < 2 {
-        return;
-    }
-    pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
-    // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+    with_ask_scratch(|s| {
+        s.pieces.clear();
+        for &(start, end) in ranges {
+            // Not view memory known by its bits: the kernel would refuse the
+            // asking (and, asked together with others, theirs).
+            if start < end && !published(start, end) {
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                // Nor memory whose owner tells its writes.
+                if !owned(first, last) {
+                    s.pieces.push((first, last));
+                }
+            }
         }
-        runs.push((i, k, first, last));
-        i = k;
-    }
-    // Those pages held ([`hold_pages`]) until the answers are in the journal.
-    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-    }
-    note_hot(&written);
-    let mut j = journal_mut();
-    j.ahead_asked = next_asking();
-    j.ahead = merged(asked);
-    let now = j.ahead_asked;
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
+        if s.pieces.len() < 2 {
+            return;
+        }
+        s.pieces.sort_unstable();
+        // The submission's one asking stands ([`ask_once`]): what it does not
+        // hold is left to `writes`.
+        if journal().kept {
+            return;
+        }
+        // The runs asked about: pieces close together, with the pages between
+        // them, which the kernel's asking walks and resets too.
+        s.runs.clear();
+        s.hold.clear();
+        let mut i = 0;
+        while i < s.pieces.len() {
+            let first = s.pieces[i].0;
+            let mut last = s.pieces[i].1;
+            let mut k = i + 1;
+            while k < s.pieces.len()
+                && s.pieces[k].0 <= last + AHEAD_GAP
+                && last.max(s.pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(s.pieces[k].1);
+                k += 1;
+            }
+            s.runs.push((i, k, first, last));
+            s.hold.push((first, last));
+            i = k;
+        }
+        // Those pages held ([`hold_pages`]) until the answers are in the journal.
+        merged_into(&mut s.hold, &mut s.ahead);
+        let _held = Askings::hold_or_all(std::mem::take(&mut s.ahead));
+        s.asked.clear();
+        s.written.clear();
+        for &(i, k, ..) in &s.runs {
+            ask_run(&s.pieces[i..k], &mut s.asked, &mut s.written);
+        }
+        note_hot(&s.written);
+        merged_into(&mut s.asked, &mut s.ahead);
+        let mut j = journal_mut();
+        j.ahead_asked = next_asking();
+        j.ahead.clear();
+        j.ahead.extend_from_slice(&s.ahead);
+        let now = j.ahead_asked;
+        for &(page, parts) in &s.written {
+            j.note(page, parts, now);
+        }
+    });
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -973,65 +1041,71 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
-    // (Read, not taken: holding only its own pages ([`hold_pages`]), this
-    // asking lets other threads ask meanwhile, and the journal goes on
-    // answering them for what `ask_ahead` asked.)
-    let mut ahead = journal().ahead.clone();
-    // The ranges it asks about: those `ask_ahead` left, held until the
-    // answers are in the journal.
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|&&(start, end)| start < end && !published(start, end))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !ahead_contains(&ahead, first, last) && !owned(first, last))
-        .collect();
-    pieces.sort_unstable();
-    pieces.dedup();
-    let alone = merged(pieces.clone());
-    let _held = Askings::hold_or_all(alone.clone());
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    // (Those held, and no others: a range's bits found since are no reason
-    // to ask about a range not held.)
-    let mut written = Vec::new();
-    let mut added = Vec::new();
-    for (first, last) in alone {
-        if let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            added.push((first, last));
-            continue;
-        }
-        // Not one write-watched reservation: ask each piece on its own.
-        for &(a, b) in pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
-            if !added.iter().any(|&(x, y)| x <= a && b <= y)
-                && let Some(pages) = kernel_written(a, b)
-            {
-                written.extend(pages);
-                added.push((a, b));
+    with_ask_scratch(|s| {
+        // (Read, not taken: holding only its own pages ([`hold_pages`]), this
+        // asking lets other threads ask meanwhile, and the journal goes on
+        // answering them for what `ask_ahead` asked.)
+        s.ahead.clear();
+        s.ahead.extend_from_slice(&journal().ahead);
+        // The ranges it asks about: those `ask_ahead` left, held until the
+        // answers are in the journal.
+        s.pieces.clear();
+        for &(start, end) in ranges {
+            if start < end && !published(start, end) {
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                if !ahead_contains(&s.ahead, first, last) && !owned(first, last) {
+                    s.pieces.push((first, last));
+                }
             }
         }
-    }
-    if !added.is_empty() {
-        ahead.extend(added);
-        ahead = merged(ahead);
-    }
-    note_hot(&written);
-    let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
-    j.kept = !ahead.is_empty();
-    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+        s.pieces.sort_unstable();
+        s.pieces.dedup();
+        s.hold.clear();
+        s.hold.extend_from_slice(&s.pieces);
+        merged_into(&mut s.hold, &mut s.asked);
+        let _held = Askings::hold_or_all(s.asked.clone());
+        // `ask_ahead` leaves a range that lies alone to `writes`, which asks
+        // once per flush: with one asking for the submission that was every
+        // such range asked again at each of its 70 flushes (run 76: 2,300
+        // askings a frame with the switch on, as without it). They are asked
+        // here, once; what is not write-watched stays with `writes`.
+        // (Those held, and no others: a range's bits found since are no reason
+        // to ask about a range not held.)
+        s.written.clear();
+        s.added.clear();
+        for &(first, last) in &s.asked {
+            if kernel_written_into(first, last, &mut s.written) {
+                s.added.push((first, last));
+                continue;
+            }
+            // Not one write-watched reservation: ask each piece on its own.
+            for &(a, b) in s.pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
+                if !s.added.iter().any(|&(x, y)| x <= a && b <= y) && kernel_written_into(a, b, &mut s.written) {
+                    s.added.push((a, b));
+                }
+            }
+        }
+        if !s.added.is_empty() {
+            s.ahead.extend_from_slice(&s.added);
+            merged_into(&mut s.ahead, &mut s.hold);
+            std::mem::swap(&mut s.ahead, &mut s.hold);
+        }
+        note_hot(&s.written);
+        let mut j = journal_mut();
+        // A number of its own, and the one this asking stands under: between
+        // the two parts another thread may have asked about a range of the
+        // second, copied it, and the title written it since. Under the first
+        // part's number that write was older than the copy, and never copied.
+        let now = next_asking();
+        j.ahead_asked = now;
+        for &(page, parts) in &s.written {
+            j.note(page, parts, now);
+        }
+        j.kept = !s.ahead.is_empty();
+        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        j.ahead.clear();
+        j.ahead.extend_from_slice(&s.ahead);
+    });
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1098,8 +1172,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
+    if kernel_written_into(first, last, written) {
         asked.push((first, last));
         return;
     }
@@ -1190,30 +1263,29 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
-        None => {
-            guards_asked = true;
-            if !guarded {
-                return None;
-            }
-            #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                let us = guarding.elapsed().as_micros() as u64;
-                add(C::GuardUs, us);
-                if written.is_some() {
-                    add(C::Watches, 1);
-                    add(C::WatchUs, us);
-                    slow(us);
-                }
-            }
-            written?
+    let mut pages = Vec::new();
+    let got_kernel = !refused && kernel_written_into(first, last, &mut pages);
+    if !got_kernel {
+        guards_asked = true;
+        if !guarded {
+            return None;
         }
-    };
+        #[cfg(feature = "diagnostics")]
+        let guarding = std::time::Instant::now();
+        let written = guard(first * PAGE, last * PAGE);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            let us = guarding.elapsed().as_micros() as u64;
+            add(C::GuardUs, us);
+            if written.is_some() {
+                add(C::Watches, 1);
+                add(C::WatchUs, us);
+                slow(us);
+            }
+        }
+        pages.extend(written?.into_iter().map(|p| (p, WHOLE)));
+    }
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
