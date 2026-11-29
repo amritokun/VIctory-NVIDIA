@@ -12,6 +12,12 @@
 //!   timecycle modifier `PhotoMode_LensFlaresMin` (its photo mode's "lens flares at the least")
 //!   is applied at full strength every frame, beside the modifiers the title applies there.
 //!
+//! - UNLOCK HIDDEN SETTINGS (`VICTORY_HIDDEN_SETTINGS=1`: on; else off, the game's): the rows of
+//!   the game's own settings menu that the console build hides (Camera, first person; Controller,
+//!   first person aim and look) are shown, by the place in the title's data that hides them
+//!   (`victory_hle::hiddenrows`). The game keeps what is set there itself; nothing of ours is
+//!   written into its settings.
+//!
 //! VIGNETTE and DEPTH OF FIELD are not offered: no place in the title's code was found that
 //! switches them for certain (the change that brought these says what was looked at).
 //!
@@ -26,6 +32,8 @@ use crate::game_settings::{self as gs, Kind};
 /// The factor's switch, and the lens flares'.
 pub const FOV_VAR: &str = "VICTORY_FOV";
 pub const LENS_FLARE_VAR: &str = "VICTORY_LENS_FLARE";
+/// The hidden settings rows' switch (`1`: shown).
+pub const HIDDEN_VAR: &str = "VICTORY_HIDDEN_SETTINGS";
 /// The factor's range, the slider's step, and the game's own (no change).
 pub const FOV_MIN: f64 = 0.70;
 pub const FOV_MAX: f64 = 1.50;
@@ -64,7 +72,13 @@ struct Live {
     lens_flare_off: AtomicBool,
     fov_state: AtomicU8,
     lens_state: AtomicU8,
+    hidden_on: AtomicBool,
+    hidden_state: AtomicU8,
 }
+
+/// What puts the hidden rows' switch into the title (`victory_hle::hiddenrows`), once it has
+/// found the place: called with each change from the menu.
+static HIDDEN_APPLY: OnceLock<fn(bool)> = OnceLock::new();
 
 fn live() -> &'static Live {
     static LIVE: OnceLock<Live> = OnceLock::new();
@@ -81,8 +95,36 @@ fn live() -> &'static Live {
             lens_flare_off: AtomicBool::new(std::env::var(LENS_FLARE_VAR).as_deref() == Ok("0")),
             fov_state: AtomicU8::new(State::NotInstalled as u8),
             lens_state: AtomicU8::new(State::NotInstalled as u8),
+            hidden_on: AtomicBool::new(std::env::var(HIDDEN_VAR).as_deref() == Ok("1")),
+            hidden_state: AtomicU8::new(State::NotInstalled as u8),
         }
     })
+}
+
+/// Whether the hidden settings rows are asked shown.
+pub fn hidden_on() -> bool {
+    live().hidden_on.load(Ordering::Relaxed)
+}
+
+/// The hidden rows shown or not from now on, and put into the title if the place was found.
+pub fn set_hidden(on: bool) {
+    live().hidden_on.store(on, Ordering::Relaxed);
+    if let Some(apply) = HIDDEN_APPLY.get() {
+        apply(on);
+    }
+}
+
+/// `apply` puts each change of the switch into the title (the first one given stays).
+pub fn on_hidden_change(apply: fn(bool)) {
+    let _ = HIDDEN_APPLY.set(apply);
+}
+
+pub fn hidden_state() -> State {
+    State::of(live().hidden_state.load(Ordering::Relaxed))
+}
+
+pub fn set_hidden_state(s: State) {
+    live().hidden_state.store(s as u8, Ordering::Relaxed);
 }
 
 /// A factor typed or saved (empty: the game's own), checked as the GAME SETTINGS input checks a

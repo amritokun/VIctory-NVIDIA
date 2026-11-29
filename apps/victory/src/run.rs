@@ -789,6 +789,10 @@ pub fn run(
     let output_aspect = if native_1440p { native_1440p::width() as f32 / native_1440p::height() as f32 } else { 16.0 / 9.0 };
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::viewhook::install(image.base(), image.info().size_of_image as usize, output_aspect) };
+    // GAME SETTINGS' UNLOCK HIDDEN SETTINGS: the game's own first-person rows its console build
+    // hides, found now and shown when asked (also later, from the menu).
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::hiddenrows::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

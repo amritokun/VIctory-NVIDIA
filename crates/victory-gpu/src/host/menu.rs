@@ -2878,7 +2878,7 @@ mod tests {
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
             game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
-            game::ABOUT_NOT_ACTIVE,
+            game::ABOUT_HIDDEN, game::ABOUT_NOT_ACTIVE,
         ]);
         all
     }
@@ -3045,7 +3045,8 @@ mod tests {
         for state in [State::NotInstalled, State::Active, State::Missing, State::Refused] {
             crate::view_fx::set_fov_state(state);
             crate::view_fx::set_lens_flare_state(state);
-            for at in 0..2 + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
+            crate::view_fx::set_hidden_state(state);
+            for at in 0..3 + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
                 page.at = at;
                 for help in [false, true] {
                     seen.extend(page.lines(Lang::De, help, "", ROWS));
@@ -3054,6 +3055,7 @@ mod tests {
         }
         crate::view_fx::set_fov_state(State::NotInstalled);
         crate::view_fx::set_lens_flare_state(State::NotInstalled);
+        crate::view_fx::set_hidden_state(State::NotInstalled);
         page.at = 0;
         use crate::game_settings::{Kind, Reject};
         let mut refusals: Vec<String> = Vec::new();
@@ -3069,6 +3071,7 @@ mod tests {
             "COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT", "NOT SAVED: BACK AGAIN DROPS THE CHANGES",
             "SAVED, APPLIES AT ONCE", "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE",
             "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "ONLY 0.7 TO 1.5",
+            "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT",
         ];
         for note in refusals.iter().map(String::as_str).chain(game_notes) {
             seen.extend(page.lines(Lang::De, false, note, ROWS));
@@ -3223,6 +3226,7 @@ mod tests {
         // Our VIEW lines at the top, the file's options after them.
         assert!(lines.iter().any(|l| l.starts_with("> FIELD OF VIEW (FOV)")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("  LENS FLARES")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  UNLOCK HIDDEN SETTINGS")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("  GAMMA (BRIGHTNESS)") && l.contains("[=====-----] 15")), "{lines:?}");
     }
 

@@ -18,6 +18,9 @@
 //! hooks in the title's code (`victory_hle::viewhook`), and is saved at once into the settings
 //! file (`VICTORY_FOV`, `VICTORY_LENS_FLARE`), as the main page saves; SAVE and BACK do not touch
 //! them. A line whose hook is not in says so (NOT ACTIVE, MISSING) instead of seeming to work.
+//! UNLOCK HIDDEN SETTINGS (on or off, `VICTORY_HIDDEN_SETTINGS`) is the third: it shows the game's
+//! own first-person rows its console build hides (`victory_hle::hiddenrows`), in the game's menu
+//! from the next time that lists them; their values are the game's, saved by the game.
 //! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
 use std::path::PathBuf;
@@ -34,12 +37,16 @@ use crate::view_fx::{self as vfx, State};
 /// Our own lines at the top (VIEW), before the file's options.
 const FOV: usize = 0;
 const LENS: usize = 1;
-const OWN: usize = 2;
+const HIDDEN: usize = 2;
+const OWN: usize = 3;
 const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
 const LENS_LABEL: &str = "LENS FLARES";
+const HIDDEN_LABEL: &str = "UNLOCK HIDDEN SETTINGS";
 /// Said after each change of them.
 const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
+/// Said after the hidden rows are switched: the game lists its rows when its menu opens.
+const HIDDEN_SAVED: &str = "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT";
 #[rustfmt::skip]
 const HELP_FOV: [&str; 2] = [
     "Wie weit die Kamera sieht, als Faktor: 1 ist das Spiel selbst, über 1 zeigt mehr Umgebung (wie ein Weitwinkelobjektiv), unter 1 weniger (wie ein leichtes Tele). 0.70 bis 1.50, mit Punkt tippen. Wirkt sofort auf jede Kamera mit der Bildform der Ausgabe, auch Ego-Sicht und Zwischensequenzen. Sehr weit: Ränder verzerren, entfernte Dinge können später nachladen (nicht gemessen).",
@@ -48,6 +55,15 @@ const HELP_FOV: [&str; 2] = [
 const HELP_LENS: [&str; 2] = [
     "AUS: die Lichtreflexe von Sonne und Lampen im Bild, wie bei einer Kamera ohne Streulichtblende, werden auf das Mindeste gedreht, mit der Einstellung des Fotomodus des Spiels, jedes Bild. AN: wie das Spiel es hat. Wirkt sofort. FEHLT: das Spiel hat diese Einstellung (noch) nicht geladen, dann wirkt AUS nicht.",
     "OFF: the flares of the sun and lamps in the picture, like a camera without a lens hood, are turned down to the least, with the game's own photo mode setting, every frame. ON: as the game has it. Applies at once. MISSING: the game has not loaded that setting (yet), and OFF does nothing then."];
+#[rustfmt::skip]
+const HELP_HIDDEN: [&str; 2] = [
+    "AN: das Spielmenü zeigt Zeilen, die die Konsolenfassung versteckt, wie eine zugeklebte Schublade, die immer da war. Kamera > Ego-Perspektive: Sichtfeld zu Fuß und im Fahrzeug, Ausrichten, Kopfwippen, Ego-Sicht bei Sturz, in Deckung, im Fahrzeug, Haubenkamera, unter Wasser. Steuerung > Ego-Zielen und Umsehen: Empfindlichkeit, Beschleunigung. Maus bleibt versteckt. Das Spiel speichert die Werte selbst. Kamerazeilen evtl. ohne Namen. Ab nächstem Öffnen des Spielmenüs, sonst Neustart. Ungetestet.",
+    "ON: the game's menu shows rows its console build hides, like a drawer that was always there, only taped shut. Camera > First Person: field of view on foot and in vehicles, auto level, head bob, first person in ragdoll, cover, vehicles, hood camera, underwater. Controller > First Person Aim and Look: sensitivity, acceleration. Mouse rows stay hidden. The game saves the values itself. Camera rows may lack names. From the next opening of the game's menu, else a restart. Not tested."];
+pub(super) const ABOUT_HIDDEN: [&str; 3] = [
+    "ON: THE GAME'S MENU SHOWS ITS HIDDEN FIRST PERSON ROWS",
+    "(CAMERA, CONTROLLER). THE GAME SAVES THEIR VALUES ITSELF.",
+    "NEXT TIME ITS MENU OPENS, ELSE AFTER A RESTART.",
+];
 pub(super) const ABOUT_FOV: [&str; 3] = [
     "THE CAMERA'S FIELD OF VIEW AS A FACTOR: 1 IS THE GAME'S.",
     "LEFT/RIGHT MOVES THE SLIDER, ENTER TYPES ONE (0.70 TO",
@@ -192,6 +208,7 @@ pub(super) struct Page {
     /// Our VIEW lines' values ([`vfx`]), as they work now.
     fov: f64,
     lens_off: bool,
+    hidden_on: bool,
     /// Why the game's file is not there (the page shows only the VIEW lines' work then).
     no_file: Option<&'static str>,
 }
@@ -276,6 +293,7 @@ impl Page {
             adv_read,
             fov: f64::from(vfx::fov_factor()),
             lens_off: vfx::lens_flare_off(),
+            hidden_on: vfx::hidden_on(),
             no_file: None,
         }
     }
@@ -301,6 +319,15 @@ impl Page {
         self.lens_off = !self.lens_off;
         vfx::set_lens_flare_off(self.lens_off);
         Done::say(self.saved(vfx::LENS_FLARE_VAR, if self.lens_off { "0" } else { "" }))
+    }
+
+    /// The game's hidden settings rows shown or not from now on, and saved (`1`: shown, `0`: the
+    /// game's).
+    fn toggle_hidden(&mut self) -> Done {
+        self.hidden_on = !self.hidden_on;
+        vfx::set_hidden(self.hidden_on);
+        let saved = self.saved(vfx::HIDDEN_VAR, if self.hidden_on { "1" } else { "0" });
+        Done::say(if saved == OWN_SAVED { HIDDEN_SAVED } else { saved })
     }
 
     /// `var` set to `value` in this run's environment and in the settings file; the note.
@@ -434,6 +461,7 @@ impl Page {
                 return Done::say("TYPE A VALUE, ENTER SETS IT, ESC CANCELS");
             }
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == LENS => return self.toggle_lens(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == HIDDEN => return self.toggle_hidden(),
             VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
                 return Done::say(self.no_file.unwrap_or_default());
             }
@@ -564,6 +592,10 @@ impl Page {
             let mark = state_mark(vfx::lens_flare_state());
             return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, LENS_LABEL), tr(lang, if self.lens_off { "OFF" } else { "ON" }), tr(lang, mark));
         }
+        if row == HIDDEN {
+            let mark = state_mark(vfx::hidden_state());
+            return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, HIDDEN_LABEL), tr(lang, if self.hidden_on { "ON" } else { "OFF" }), tr(lang, mark));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -652,6 +684,7 @@ impl Page {
         let fixed = match self.action() {
             None if self.at == FOV => HELP_FOV,
             None if self.at == LENS => HELP_LENS,
+            None if self.at == HIDDEN => HELP_HIDDEN,
             None if self.at == self.header() => HELP_ADVANCED,
             None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
@@ -676,6 +709,7 @@ impl Page {
             Some(_) => fixed(ABOUT_BACK),
             None if self.at == FOV => own(vfx::fov_state(), ABOUT_FOV),
             None if self.at == LENS => own(vfx::lens_flare_state(), ABOUT_LENS),
+            None if self.at == HIDDEN => own(vfx::hidden_state(), ABOUT_HIDDEN),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let i = self.spec().unwrap_or_default();
@@ -718,6 +752,7 @@ impl Page {
                     Some(format!("DEFAULT: {}  NOW: {}", two(vfx::FOV_DEFAULT), two(self.fov)))
                 }
                 None if self.at == LENS => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.lens_off { "OFF" } else { "ON" })),
+                None if self.at == HIDDEN => Some(format!("DEFAULT: {}  NOW: {}", "OFF", if self.hidden_on { "ON" } else { "OFF" })),
                 None => self.spec().map(|i| (self.specs[i], i)).map(|(spec, i)| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[i]))),
             }
             .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
@@ -873,11 +908,24 @@ pub(super) mod tests {
         assert_eq!(vfx::lens_flare_off(), !was);
         p.key(VK_LEFT);
         assert_eq!(p.lens_off, was);
+        // The hidden rows: switched, live into `view_fx`, said where it applies.
+        p.at = HIDDEN;
+        let was = p.hidden_on;
+        assert!(p.row(Lang::En, HIDDEN).starts_with("> UNLOCK HIDDEN SETTINGS"), "{}", p.row(Lang::En, HIDDEN));
+        assert!(p.row(Lang::De, HIDDEN).starts_with("> VERSTECKTE EINSTELLUNGEN"), "{}", p.row(Lang::De, HIDDEN));
+        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(HIDDEN_SAVED));
+        assert_eq!((p.hidden_on, vfx::hidden_on()), (!was, !was));
+        assert!(p.row(Lang::En, HIDDEN).contains(if was { "< OFF >" } else { "< ON >" }), "{}", p.row(Lang::En, HIDDEN));
+        p.key(VK_RETURN);
+        assert_eq!((p.hidden_on, vfx::hidden_on()), (was, was));
+        let lines = p.lines(Lang::En, true, "", 20);
+        assert!(lines.iter().any(|l| l == &format!("DEFAULT: OFF  NOW: {}", if was { "ON" } else { "OFF" })), "{lines:?}");
         // Not the file's: nothing to save, leaving does not ask.
         assert!(p.changes().is_empty());
         assert!(p.key(VK_ESCAPE).back);
         vfx::set_fov(1.0);
         vfx::set_lens_flare_off(false);
+        vfx::set_hidden(false);
     }
 
     /// Without settings.xml the page opens for the VIEW lines; SAVE says why it cannot.
