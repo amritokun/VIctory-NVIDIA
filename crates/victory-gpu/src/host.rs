@@ -3224,6 +3224,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Buffer views whose range `draw::readable` refreshed (and declared
+    /// written: 2) since the last title copy (`VICTORY_LAZY_READS`): the
+    /// same view again would find the same copy and the same range.
+    read_views: std::collections::HashSet<(crate::descriptor::View, u8), std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3276,6 +3280,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.read_views.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -9275,6 +9280,12 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// Whether buffer view `view` is read (`how`: 0 read, 1 unordered access
+    /// left out, 2 written) for the first time since the last title copy.
+    pub(crate) fn first_read(&self, view: &crate::descriptor::View, how: u8) -> bool {
+        self.deferred().read_views.insert((view.clone(), how))
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

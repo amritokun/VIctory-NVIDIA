@@ -6424,7 +6424,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    // `VICTORY_LAZY_READS=1`: once per view and list until a title copy (the
+    // lookup of its copy was most of this function).
+    let how = match kind {
+        ResourceType::Uav if STORES.get() || !write_skip() => 2,
+        ResourceType::Uav => 1,
+        _ => 0,
+    };
+    let lazy = crate::asked_for!("VICTORY_LAZY_READS")
+        && crate::descriptor::host::buffer_range(view).is_some_and(|(_, len)| len > 0)
+        && !list.first_read(view, how);
+    if !lazy && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
