@@ -57,6 +57,12 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
+    # As -Preload, warming every pipeline the title has ever declared (`victory preload --all`), not only those
+    # earlier runs used: scenes not seen yet then have theirs too. Long the first time (tens of thousands).
+    [switch]$PreloadAll,
+    # Without ray tracing: skip BVH-skinning, probe-trace, and probe-gather compute passes that only feed ray
+    # tracing when VICTORY_BVH_BUILDER != '1' (sets VICTORY_RT_SKIP_DEAD=1 and VICTORY_RT_SKIP_GATHER_COPY=1).
+    [switch]$SkipRayWork,
     # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
     # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
     # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
@@ -77,7 +83,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 $preloadWindow = $null
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
-$preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
+$preload = $Preload -or $PreloadAll -or $env:VICTORY_PRELOAD -eq '1'
 # Its "CLEAR SHADER CACHE" restarts this with VICTORY_CLEAR_SHADERS=1 (read here too): the shaders and pipelines
 # made so far are deleted before the game starts (`victory clear-shaders`).
 $clearShaders = $env:VICTORY_CLEAR_SHADERS -eq '1'
@@ -244,6 +250,10 @@ foreach ($k in $menu.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
+if ($SkipRayWork -and $settings.VICTORY_BVH_BUILDER -ne '1') {
+    $settings.VICTORY_RT_SKIP_DEAD = '1'
+    $settings.VICTORY_RT_SKIP_GATHER_COPY = '1'
+}
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over
 # as they were typed).
@@ -396,7 +406,9 @@ try {
                 -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
+        $preloadArgs = @('preload')
+        if ($PreloadAll) { $preloadArgs += '--all' }
+        & $victory @preloadArgs ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
             $line = "$_"; $writer.WriteLine("# preload: $line"); Update-PreloadWindow $preloadWindow $line; $line
         }
         $code = $LASTEXITCODE
