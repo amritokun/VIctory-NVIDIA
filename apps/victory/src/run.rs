@@ -783,6 +783,12 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    // The view settings of GAME SETTINGS (FOV, lens flares), live from the menu. The factor
+    // widens the perspectives of the output's shape: `native_1440p`'s size when that is on
+    // (21:9 and the like follow the monitor), else the title's own 16:9 (Series X 4K, Series S).
+    let output_aspect = if native_1440p { native_1440p::width() as f32 / native_1440p::height() as f32 } else { 16.0 / 9.0 };
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::viewhook::install(image.base(), output_aspect) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

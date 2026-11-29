@@ -125,6 +125,7 @@ mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod game_settings;
+pub mod view_fx;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
