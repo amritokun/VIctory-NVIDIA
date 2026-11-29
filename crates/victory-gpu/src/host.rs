@@ -2963,6 +2963,7 @@ fn scratch_wb(host: &Host) -> bool {
 /// Picks a kept chunk of `size` bytes from `spare`: write-combined callers
 /// (`wb == false`) only take write-combined chunks; write-back callers prefer
 /// write-back chunks and reuse write-combined fallback chunks when none exist.
+#[cfg(test)]
 fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
     spare
         .take_if(size, |t| is_wb(t) == wb)
@@ -8670,10 +8671,10 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut submit_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
+            if let Some(timing) = &mut submit_timing {
                 timing.next(name);
             }
         };
@@ -12524,7 +12525,6 @@ impl Batch {
         if ahead {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12665,7 +12665,6 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
-        const MANY_CHUNK: usize = 8;
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
@@ -14549,8 +14548,7 @@ impl Host {
                         list,
                         (texture, base_fmt, placement[0]),
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
-                        &back,
-                        (width, height),
+                        (&back, (width, height)),
                     ) {
                         copy.close();
                         drop(back);
@@ -14604,8 +14602,7 @@ impl Host {
                     list,
                     (texture, view, crate::compose::Placement::WHOLE),
                     None,
-                    &back,
-                    (width, height),
+                    (&back, (width, height)),
                 ) {
                     copy.close();
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
@@ -14640,13 +14637,13 @@ impl Host {
             let capture = read_now
                 .then(|| {
                     if composed {
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -15518,6 +15515,7 @@ impl Host {
     /// least after a moment (the card retires what it holds meanwhile).
     /// `None` only when not even the least fits: the caller skips the fetch
     /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
+    #[expect(dead_code, reason = "the current readback paths still use a full-sized buffer")]
     fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
         crate::fetchmem::buffer(
             total,

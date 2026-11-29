@@ -371,6 +371,7 @@ mod timing {
 
 /// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
 /// free at once.
+#[expect(dead_code, reason = "the current address-directory path takes the mutex directly")]
 fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     match MEMORY.try_lock() {
         Ok(guard) => guard,
