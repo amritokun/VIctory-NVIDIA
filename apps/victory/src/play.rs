@@ -502,11 +502,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
-        // play.rs computes these from VICTORY_MENU_FRAMEGEN (and the DLSS/FSR
-        // state) and writes them itself; a stale plain value left in the
-        // settings file (e.g. 4 from an earlier run) must not override it
-        // (#966: frame generation stuck at 4x despite 2x saved).
-        if k == "VICTORY_FRAMEGEN" || k == "VICTORY_FRAMEGEN_X" {
+        // #966 narrow: a stale plain VICTORY_FRAMEGEN_X in victory-settings.txt
+        // must not override the value computed from VICTORY_MENU_FRAMEGEN.
+        if k == "VICTORY_FRAMEGEN_X" {
             continue;
         }
         if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
@@ -1212,10 +1210,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    let had_plain_framegen = menu.iter().any(|(k, _)| k == "VICTORY_FRAMEGEN" || k == "VICTORY_FRAMEGEN_X");
+    let had_plain_fg_x = menu.iter().any(|(k, _)| k == "VICTORY_FRAMEGEN_X");
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
-    if had_plain_framegen {
-        println!("VICTORY_FRAMEGEN / VICTORY_FRAMEGEN_X in victory-settings.txt is ignored; F1 sets frame generation (and avoids the boot-screen crash without DLSS).");
+    if had_plain_fg_x {
+        println!("VICTORY_FRAMEGEN_X in victory-settings.txt is ignored; set frame generation in F1.");
     }
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
@@ -1627,27 +1625,6 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"));
         assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"));
-    }
-
-    #[test]
-    fn a_plain_framegen_line_does_not_enable_frame_generation_without_dlss() {
-        // Side effect of #966: a leftover plain VICTORY_FRAMEGEN=1 in
-        // victory-settings.txt (no DLSS / no streamline) must not turn frame
-        // generation on by itself (avoids the #331/#459 boot-screen crash).
-        let dir = Path::new(r"C:\nvidia");
-        let menu = parse_menu(
-            "VICTORY_MENU_CONSOLE=series-x\n\
-             VICTORY_MENU_DLSS=off\n\
-             VICTORY_MENU_FRAMEGEN=0\n\
-             VICTORY_MENU_FG_TYPE=auto\n\
-             VICTORY_MENU_FPS=1000\n\
-             VICTORY_FRAMEGEN=1\n",
-        );
-        let (s, _) = settings(&options(), &menu, None);
-        let get = |k: &str| s.get(k).map(String::as_str);
-        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
-        assert!(!s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("0"));
     }
 
     #[test]
