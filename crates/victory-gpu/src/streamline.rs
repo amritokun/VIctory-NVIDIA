@@ -33,11 +33,13 @@
 
 pub(crate) mod abi;
 pub mod plan;
+mod reflex;
 mod probe;
 pub use probe::verified_check;
 pub use probe::fg::{framegen_check, combined_check};
 
 pub use plan::Mode;
+pub use reflex::Reflex;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -93,6 +95,10 @@ pub struct Asked {
     /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
     /// generation, which needs that upscaling, runs on Series X with DLSS only.
     pub series_s: bool,
+    /// `VICTORY_REFLEX=on|1|boost`: Reflex by itself (the sleep before each
+    /// frame's simulation, the markers at their times); `None`: as without
+    /// the switch.
+    pub reflex: Option<Reflex>,
 }
 
 impl Asked {
@@ -116,6 +122,7 @@ impl Asked {
             // `auto` names the model per the mode the upscaling actually takes.
             None => 0,
         };
+        let reflex = Reflex::from_switch(var("VICTORY_REFLEX").as_deref())?;
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
@@ -131,6 +138,7 @@ impl Asked {
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
+            reflex,
         })
     }
 
@@ -258,6 +266,9 @@ struct Plan {
     asked: Asked,
     dlss: bool,
     framegen: bool,
+    /// Reflex by itself: asked for (`VICTORY_REFLEX`) and, with the latency
+    /// markers, supported here.
+    reflex: Option<Reflex>,
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
@@ -271,11 +282,42 @@ struct Functions {
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    /// Looked up with `VICTORY_REFLEX` only.
+    reflex_sleep: Option<abi::SlReflexSleep>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Reflex by itself runs (`VICTORY_REFLEX`, its functions found, its options
+/// set): the sleep before each frame's simulation and the markers at their
+/// times. While it is false every call made of Streamline is as without the
+/// switch.
+static REFLEX_READY: AtomicBool = AtomicBool::new(false);
+/// The frames Reflex by itself has markers for, shared by the title's
+/// threads and the presenting one.
+static REFLEX_FRAMES: Mutex<reflex::Frames> = Mutex::new(reflex::Frames::new());
+/// With Reflex by itself: one frame token is made and in use at a time
+/// ([`Token`] holds this from where the token is made until the call that
+/// reads it has returned).
+static TOKENS: Mutex<()> = Mutex::new(());
+/// Since the last Reflex line, by where the sleep was made ([`AT_READING`],
+/// [`AT_ORIGIN`]): the sleeps, the microseconds they took in all, and the
+/// longest of them.
+static REFLEX_SLEEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REFLEX_SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REFLEX_SLEPT_LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const AT_READING: usize = 0;
+const AT_ORIGIN: usize = 1;
+/// A Reflex sleep took longer than [`reflex::SLEEP_TOO_LONG_US`]: none is
+/// asked for any more ([`reflex_sleep`]); the markers go on.
+static REFLEX_SLEEP_OFF: AtomicBool = AtomicBool::new(false);
+/// Since the last Reflex line, microseconds: what the threads waited for
+/// [`TOKENS`] in all, and the longest wait.
+static REFLEX_TOKEN_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// When the last Reflex line was made (the presenting thread's alone).
+static REFLEX_LINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -418,6 +460,12 @@ fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool 
 pub fn init(asked: &Asked) -> Available {
     let mfg_loaded = mfg_loaded();
     let outcome = if !asked.any() {
+        if let Some(reflex) = asked.reflex {
+            tracing::warn!(
+                "VICTORY_REFLEX={}: Streamline is not loaded (neither VICTORY_DLSS=1 nor VICTORY_FRAMEGEN=1); Reflex stays off",
+                reflex.name()
+            );
+        }
         InitOutcome::default()
     } else {
         match load_and_init(asked, true, mfg_loaded) {
@@ -706,6 +754,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    } else if asked.reflex.is_some() {
+        // Reflex by itself: it and the latency markers without frame generation.
+        features.extend([abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -784,6 +835,23 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
             },
         }
     };
+    let reflex_supported = framegen
+        || (asked.reflex.is_some()
+            && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl).is_ok());
+    let reflex = asked.reflex.filter(|_| {
+        reflex_supported
+            && report("PC latency markers (PCL)", abi::FEATURE_PCL, supported(abi::FEATURE_PCL), sl).is_ok()
+    });
+    match (asked.reflex, reflex) {
+        (Some(mode), Some(_)) => {
+            tracing::info!(mode = mode.name(), "Streamline: Reflex by itself is asked for (VICTORY_REFLEX) and supported")
+        }
+        (Some(mode), None) => tracing::warn!(
+            "VICTORY_REFLEX={}: Reflex or its latency markers are not supported here; Reflex by itself stays off",
+            mode.name()
+        ),
+        (None, _) => {}
+    }
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
@@ -795,7 +863,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         preset = plan::preset_name(asked.preset),
         "Streamline loaded (manual hooking, no downloads)"
     );
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
+    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex });
     Ok(InitOutcome { available: Available { dlss, framegen, fsr_framegen: false }, no_dlss, no_dlss_fg })
 }
 
@@ -1254,6 +1322,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         DLSS_READY.store(ready, Release);
     }
     let mut queue = None;
+    let mut reflex_set = false;
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
@@ -1266,12 +1335,28 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            // Only while frame generation is on: ready but off, Reflex's
-            // pacing put our submitting thread to sleep in the present
-            // (about a sixth of its time), with the card idle behind it.
-            if framegen_times() != 0 {
-                set_reflex(&functions, true);
+            // Only while frame generation is on (or VICTORY_REFLEX asks for it):
+            // ready but off, Reflex's pacing put our submitting thread to sleep in
+            // the present, with the card idle behind it.
+            if (framegen_times() != 0 || plan.reflex.is_some())
+                && let Some(reflex) = functions.reflex_set_options
+            {
+                let options = reflex_options(plan.reflex.map_or(abi::REFLEX_LOW_LATENCY, Reflex::sl_mode));
+                // SAFETY: filled options.
+                let code = unsafe { reflex(&options) };
+                match plan.reflex {
+                    None => {
+                        tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)")
+                    }
+                    Some(mode) => tracing::info!(
+                        code,
+                        result = abi::result_name(code),
+                        mode = mode.name(),
+                        "Streamline: Reflex options set (VICTORY_REFLEX; frame generation needs low latency as well)"
+                    ),
+                }
                 calls().reflex_on = true;
+                reflex_set = true;
             }
             queue = proxied_queue(sl, device);
         }
@@ -1280,21 +1365,70 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
     }
+    // Reflex by itself (`VICTORY_REFLEX`): its functions whenever Streamline
+    // is loaded, with or without frame generation.
+    let mut reflex_ready = false;
+    if let Some(mode) = plan.reflex {
+        functions.reflex_set_options =
+            functions.reflex_set_options.or_else(|| f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions));
+        functions.pcl_set_marker = functions.pcl_set_marker.or_else(|| f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker));
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
+        functions.reflex_get_state = f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState);
+        if !plan.framegen {
+            log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+        }
+        match (functions.reflex_set_options, functions.reflex_sleep, functions.pcl_set_marker) {
+            (Some(set_options), Some(_), Some(_)) => {
+                if !reflex_set {
+                    let options = reflex_options(mode.sl_mode());
+                    // SAFETY: filled options; nothing else calls the library yet.
+                    let code = unsafe { set_options(&options) };
+                    tracing::info!(code, result = abi::result_name(code), mode = mode.name(), "Streamline: Reflex options set (VICTORY_REFLEX)");
+                }
+                reflex_ready = true;
+                tracing::info!(
+                    mode = mode.name(),
+                    frame_generation = plan.framegen,
+                    state_line = functions.reflex_get_state.is_some(),
+                    "Reflex by itself is on: slReflexSleep at input/origin, each latency marker at its own time, state line every 10s"
+                );
+            }
+            _ => tracing::warn!(
+                "VICTORY_REFLEX={}: a Reflex or latency-marker function is missing; Reflex by itself stays off",
+                mode.name()
+            ),
+        }
+    }
     let _ = FUNCTIONS.set(functions);
+    if reflex_ready {
+        REFLEX_READY.store(true, Release);
+    }
     queue
+}
+
+/// `sl::ReflexOptions` for `mode`: no frame limit, markers not used to optimize.
+fn reflex_options(mode: u32) -> abi::ReflexOptions {
+    abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode,
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    }
 }
 
 /// Reflex low latency on (frame generation needs it) or off.
 fn set_reflex(functions: &Functions, on: bool) {
     let Some(reflex) = functions.reflex_set_options else { return };
-    let options = abi::ReflexOptions {
-        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
-        frame_limit_us: 0,
-        use_markers_to_optimize: false,
-        virtual_key: 0,
-        id_thread: 0,
+    let mode = if on {
+        PLAN.get().and_then(|p| p.reflex).map_or(abi::REFLEX_LOW_LATENCY, Reflex::sl_mode)
+    } else if let Some(mode) = PLAN.get().and_then(|p| p.reflex) {
+        mode.sl_mode()
+    } else {
+        abi::REFLEX_OFF
     };
+    let options = reflex_options(mode);
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
     tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
@@ -1442,11 +1576,281 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
-fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
+/// A frame token and, with Reflex by itself, the lock that keeps the next
+/// one from being made while this one is in use.
+struct Token {
+    token: *mut abi::FrameToken,
+    /// [`TOKENS`], with Reflex by itself.
+    _in_use: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Token {
+    /// The token by itself: from here on another may be made, on any thread,
+    /// while this one is still read.
+    fn let_go(self) -> *mut abi::FrameToken {
+        self.token
+    }
+}
+
+fn frame_token(sl: &Sl, index: u32) -> Option<Token> {
+    let in_use = reflex_marking().then(|| {
+        let asked = std::time::Instant::now();
+        let held = lock(&TOKENS);
+        let waited = asked.elapsed().as_micros() as u64;
+        REFLEX_TOKEN_WAITS[0].fetch_add(waited, Relaxed);
+        REFLEX_TOKEN_WAITS[1].fetch_max(waited, Relaxed);
+        held
+    });
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
     let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(token)
+    (code == 0 && !token.is_null()).then_some(Token { token, _in_use: in_use })
+}
+
+/// Whether Reflex by itself runs (`VICTORY_REFLEX`, with Streamline loaded
+/// and Reflex's functions found): the title's side then tells this module
+/// where its frames begin, read input, submit and present.
+#[inline]
+pub(crate) fn reflex_marking() -> bool {
+    REFLEX_READY.load(Relaxed)
+}
+
+fn send_markers(
+    sl: &Sl,
+    marker: abi::SlPclSetMarker,
+    index: u32,
+    markers: reflex::Markers,
+    frames: std::sync::MutexGuard<'_, reflex::Frames>,
+) {
+    if markers.is_empty() {
+        return;
+    }
+    let token = frame_token(sl, index);
+    drop(frames);
+    let Some(token) = token else {
+        once!(warn, index, "Reflex: no frame token for a frame's markers; they are not sent");
+        return;
+    };
+    for which in markers.iter() {
+        // SAFETY: a marker of the header's for a token of ours, still in our keeping.
+        let code = unsafe { marker(which, token.token) };
+        if code != 0 {
+            once!(warn, marker = which, "Reflex: slPCLSetMarker failed: {} ({code})", abi::result_name(code));
+        }
+    }
+}
+
+fn reflex_sleep(sl: &Sl, sleep: abi::SlReflexSleep, index: u32, at: usize) {
+    if REFLEX_SLEEP_OFF.load(Relaxed) {
+        return;
+    }
+    let place = if at == AT_READING { "at a reading" } else { "at the origin wait" };
+    let Some(token) = frame_token(sl, index).map(Token::let_go) else {
+        once!(warn, index, "Reflex: no frame token for a sleep; no sleep");
+        return;
+    };
+    let began = std::time::Instant::now();
+    // SAFETY: this frame's token, made just above; the header calls sleep thread safe.
+    let code = unsafe { sleep(token) };
+    let took = began.elapsed().as_micros() as u64;
+    REFLEX_SLEEPS[at].fetch_add(1, Relaxed);
+    REFLEX_SLEPT[at].fetch_add(took, Relaxed);
+    REFLEX_SLEPT_LONGEST[at].fetch_max(took, Relaxed);
+    if code != 0 {
+        once!(warn, "Reflex: slReflexSleep failed: {} ({code})", abi::result_name(code));
+    }
+    match reflex::slept(took) {
+        reflex::Slept::Fine => {}
+        reflex::Slept::Long => once!(
+            warn,
+            index,
+            place,
+            "Reflex: one slReflexSleep took {:.1} ms, more than {} ms (said once)",
+            took as f64 / 1000.0,
+            reflex::SLEEP_LONG_US / 1000
+        ),
+        reflex::Slept::TooLong => {
+            if !REFLEX_SLEEP_OFF.swap(true, Relaxed) {
+                tracing::warn!(
+                    index,
+                    place,
+                    "Reflex: one slReflexSleep took {:.1} ms (> {} ms): disabling further sleeps for this run; markers continue",
+                    took as f64 / 1000.0,
+                    reflex::SLEEP_TOO_LONG_US / 1000
+                );
+            }
+        }
+    }
+}
+
+/// The title's frame begins at its origin wait (`crate::frame::wait`).
+pub(crate) fn frame_begins(origin: u64) {
+    if !reflex_marking() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sleep), Some(marker)) = (functions.reflex_sleep, functions.pcl_set_marker) else { return };
+    let (thread, now) = (crate::host::thread_id(), crate::host::now_us());
+    let begin = lock(&REFLEX_FRAMES).begin(origin, thread, now);
+    let index = match begin {
+        reflex::Begin::Adopted(_) => return,
+        reflex::Begin::Unpaced(index) => index,
+        reflex::Begin::Paced(index) => {
+            reflex_sleep(sl, sleep, index, AT_ORIGIN);
+            index
+        }
+    };
+    let mut frames = lock(&REFLEX_FRAMES);
+    let owed = frames.reach(index, reflex::Stage::SimulationStart);
+    send_markers(sl, marker, index, owed, frames);
+}
+
+/// The title asks for its current pad or keyboard reading (`victory_hle::modules::gameinput`).
+pub fn input_sampling() {
+    if !reflex_marking() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sleep), Some(marker)) = (functions.reflex_sleep, functions.pcl_set_marker) else { return };
+    let thread = crate::host::thread_id();
+    let sample = lock(&REFLEX_FRAMES).sample(thread, crate::host::now_us());
+    let reflex::Sample::Open(index) = sample else { return };
+    reflex_sleep(sl, sleep, index, AT_READING);
+    let mut frames = lock(&REFLEX_FRAMES);
+    let owed = frames.sampled(index, crate::host::now_us());
+    send_markers(sl, marker, index, owed, frames);
+}
+
+/// The title submits command lists to a direct queue (`crate::queue::execute_tagged`).
+pub(crate) fn title_submits(origin: u64) {
+    if !reflex_marking() {
+        return;
+    }
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return };
+    let (thread, now) = (crate::host::thread_id(), crate::host::now_us());
+    let mut frames = lock(&REFLEX_FRAMES);
+    if let Some((index, owed)) = frames.submit(origin, thread, now) {
+        send_markers(sl, marker, index, owed, frames);
+    }
+}
+
+/// The title calls its present number `present` with frame token `origin` (`crate::queue::present`).
+pub(crate) fn title_presents(present: u64, origin: u64) {
+    if !reflex_marking() {
+        return;
+    }
+    let thread = crate::host::thread_id();
+    lock(&REFLEX_FRAMES).title_presents(present, origin, thread);
+}
+
+fn reflex_reach(index: u32, stage: reflex::Stage) {
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return };
+    let began = std::time::Instant::now();
+    let mut frames = lock(&REFLEX_FRAMES);
+    let owed = match stage {
+        reflex::Stage::PresentEnd => frames.presented(index),
+        _ => frames.reach(index, stage),
+    };
+    send_markers(sl, marker, index, owed, frames);
+    spent(T_MARKERS, began);
+}
+
+fn reflex_present_begins(present: u64) -> Option<Presenting> {
+    if !reflex_marking() {
+        return None;
+    }
+    let index = lock(&REFLEX_FRAMES).presenting(present);
+    reflex_reach(index, reflex::Stage::PresentStart);
+    Some(Presenting { token: std::ptr::null_mut(), frame: index })
+}
+
+fn reflex_line(now: bool) -> Option<String> {
+    {
+        let at = std::time::Instant::now();
+        let mut last = lock(&REFLEX_LINE);
+        let due = last.is_some_and(|last| at.duration_since(last) >= std::time::Duration::from_secs(10));
+        if !due && !now {
+            last.get_or_insert(at);
+            return None;
+        }
+        *last = Some(at);
+    }
+    let _one_caller = calls();
+    let (counts, stale_after_us) = {
+        let mut frames = lock(&REFLEX_FRAMES);
+        (frames.take_counts(), frames.stale_after_us())
+    };
+    let [at_reading, at_origin] = [AT_READING, AT_ORIGIN].map(|at| {
+        let (sleeps, slept) = (REFLEX_SLEEPS[at].swap(0, Relaxed), REFLEX_SLEPT[at].swap(0, Relaxed));
+        let longest = REFLEX_SLEPT_LONGEST[at].swap(0, Relaxed);
+        format!(
+            "{sleeps} avg {:.2} ms (max {:.1} ms)",
+            slept as f64 / 1000.0 / sleeps.max(1) as f64,
+            longest as f64 / 1000.0
+        )
+    });
+    let gap = |gap: reflex::Gap| {
+        format!(
+            "{:.2} ms avg/{} (max {:.1} ms)",
+            gap.average_us() as f64 / 1000.0,
+            gap.count,
+            gap.longest_us as f64 / 1000.0
+        )
+    };
+    let [waited, waited_longest] = [0, 1].map(|i| REFLEX_TOKEN_WAITS[i].swap(0, Relaxed));
+    let frames = format!(
+        "{} begun ({} sampled, {} adopted, {} unpaced, {} origin-sleeps); readings: {} open, {} in-open, {} held, {} other-thread; {} stale (bound {} ms), {} lost, {} early-submit; sleeps reading [{at_reading}], origin [{at_origin}]{}; gaps origin->submit {}, submit->open {}, open->adopt {}; submits {}/{} token/order, {} unsubmitted, {} unbegun, presents {}/{} token/order, {} never-presented, token wait {:.2} ms (max {:.2} ms)",
+        counts.begun,
+        counts.sampled,
+        counts.adopted,
+        counts.unpaced,
+        counts.origin_sleeps,
+        counts.opened,
+        counts.belongs,
+        counts.held_back,
+        counts.other_thread,
+        counts.stale,
+        stale_after_us / 1000,
+        counts.lost,
+        counts.submitted_before_start,
+        if REFLEX_SLEEP_OFF.load(Relaxed) { " [SLEEPS DISABLED]" } else { "" },
+        gap(counts.origin_to_submit),
+        gap(counts.submit_to_open),
+        gap(counts.open_to_adopt),
+        counts.submitted_by_token,
+        counts.submitted_by_order,
+        counts.unsubmitted,
+        counts.unbegun,
+        counts.by_token,
+        counts.by_order,
+        counts.never_presented,
+        waited as f64 / 1000.0,
+        waited_longest as f64 / 1000.0
+    );
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.reflex_get_state) else {
+        return Some(format!("Reflex: no slReflexGetState; {frames}"));
+    };
+    let mut state = abi::ReflexState::new();
+    // SAFETY: a state of the header's version 2 to fill; one caller at a time.
+    let code = unsafe { get_state(&mut *state) };
+    if code != 0 {
+        return Some(format!("Reflex: slReflexGetState failed: {} ({code}); {frames}", abi::result_name(code)));
+    }
+    let available = format!(
+        "low latency {}, flash indicator by the {}, ping {:#x}",
+        if state.low_latency_available != 0 { "available" } else { "NOT available" },
+        if state.flash_indicator_driver_controlled != 0 { "driver" } else { "application" },
+        state.stats_window_message
+    );
+    let report = match reflex::latency(&state.frame_report).filter(|_| state.latency_report_available != 0) {
+        Some(latency) => format!(
+            "latency ({} frames): game-to-render {}, GPU frame {} us, GPU active {} us",
+            latency.frames, latency.game_to_render, latency.gpu_frame_us, latency.gpu_active_render_us
+        ),
+        None if state.latency_report_available != 0 => "latency report available, no frame yet".to_string(),
+        None => "no latency report available".to_string(),
+    };
+    Some(format!("Reflex state: {available}; {report}; {frames}"))
 }
 
 /// The upscaling `up` asked for on the title's thread: DLSS records it at
@@ -2141,10 +2545,10 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
-    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     // SAFETY: constants for this frame and viewport.
-    let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    let code = unsafe { (sl.set_constants)(&constants, token.token, &viewport) };
     if code != 0 {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
     }
@@ -2169,7 +2573,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
+    drop(token);
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
@@ -2434,14 +2839,14 @@ pub(crate) struct Presenting {
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return None;
+        return reflex_present_begins(frame);
     }
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
     if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
         HUDLESS_WANTED.store(false, Relaxed);
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
-        return None;
+        return reflex_present_begins(frame);
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
@@ -2460,25 +2865,39 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         return None;
     };
     let began = std::time::Instant::now();
-    let frame = frame as u32;
-    let Some(token) = frame_token(sl, frame) else {
-        once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
-        return None;
+    let marking = reflex_marking();
+    let frame = if marking {
+        let index = lock(&REFLEX_FRAMES).presenting(frame);
+        reflex_reach(index, reflex::Stage::SubmitEnd);
+        index
+    } else {
+        frame as u32
+    };
+    let made_first = if marking {
+        std::ptr::null_mut()
+    } else {
+        let Some(token) = frame_token(sl, frame).map(Token::let_go) else {
+            once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
+            return None;
+        };
+        token
     };
     let mark = |m: u32| {
         let began = std::time::Instant::now();
         // SAFETY: a marker for a token of ours.
-        unsafe { marker(m, token) };
+        unsafe { marker(m, made_first) };
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
+    if !marking {
+        if calls.simulating != Some(frame) {
+            mark(abi::SIMULATION_START);
+        }
+        calls.simulating = None;
+        mark(abi::SIMULATION_END);
+        mark(abi::RENDER_SUBMIT_START);
+        mark(abi::RENDER_SUBMIT_END);
     }
-    calls.simulating = None;
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDER_SUBMIT_START);
-    mark(abi::RENDER_SUBMIT_END);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -2486,6 +2905,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
+    let kept = if marking { Some(frame_token(sl, frame)?) } else { None };
+    let token = kept.as_ref().map_or(made_first, |kept| kept.token);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -2561,6 +2982,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
         false
     };
+    // Constants and tags are set: other threads may make tokens again.
+    drop(kept);
     // What is asked right now (the F1 menu changes it while the title runs): off, or the frames
     // shown for each one rendered. The swap chain stays Streamline's proxy either way.
     // `VICTORY_FRAMEGEN_CYCLE=<presents>` (a check with nobody at the keys): the amount is asked
@@ -2652,9 +3075,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         FG_OFF.fetch_add(1, Relaxed);
     }
     drop(calls);
-    mark(abi::PRESENT_START);
+    if marking {
+        reflex_reach(frame, reflex::Stage::PresentStart);
+    } else {
+        mark(abi::PRESENT_START);
+    }
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token: made_first, frame })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2804,18 +3231,32 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
-    // SAFETY: a marker for this frame's token.
-    unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
-    spent(T_MARKERS, began);
-    if calls.framegen_on {
+    let mut calls = if reflex_marking() {
+        reflex_reach(frame, reflex::Stage::PresentEnd);
+        if let Some(line) = reflex_line(false) {
+            tracing::info!("{line}");
+        }
+        if !FG_READY.load(Acquire) {
+            return;
+        }
+        calls()
+    } else {
+        // SAFETY: a marker for this frame's token.
+        unsafe { marker(abi::PRESENT_END, token) };
+        let mut calls = calls();
+        if let Some(next) = frame_token(sl, frame.wrapping_add(1)).map(Token::let_go) {
+            // SAFETY: as above, for the next frame.
+            unsafe { marker(abi::SIMULATION_START, next) };
+            calls.simulating = Some(frame.wrapping_add(1));
+        }
+        spent(T_MARKERS, began);
+        calls
+    };
+    if calls.framegen_on
+        && let Some(get_state) = functions.dlssg_get_state
+    {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
@@ -2987,7 +3428,7 @@ fn shut_down() -> Option<String> {
         fsr::drop_swap_chain();
         host.drop_presenter();
     }
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED, &REFLEX_READY] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
@@ -3162,6 +3603,10 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         };
         let tagged = HUD_COUNTS[HUD_TAGGED].load(Relaxed);
         for frame in 1..=180u64 {
+            frame_begins(frame);
+            title_submits(frame);
+            input_sampling();
+            title_presents(frame, frame);
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
                 id,
@@ -3187,6 +3632,11 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             FG_STATUS.load(Relaxed),
             if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; the swap chain is NOT Streamline's proxy" }
         ));
+        if reflex_marking()
+            && let Some(line) = reflex_line(true)
+        {
+            lines.push(line);
+        }
         // SAFETY: a plain query.
         if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
             lines.push(format!("the device was removed while presenting: {e}"));

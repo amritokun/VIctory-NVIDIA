@@ -237,6 +237,12 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // `VICTORY_REFLEX`: settle this frame's Reflex index (nothing without
+        // the switch). When the title reads input every frame, the sleep and
+        // SimulationStart happen at the reading (`streamline::input_sampling`)
+        // and this frame adopts it; otherwise the sleep happens here.
+        #[cfg(windows)]
+        crate::streamline::frame_begins(frame);
         pace::begun();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

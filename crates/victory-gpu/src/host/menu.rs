@@ -258,6 +258,7 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: "VICTORY_REFLEX", label: "NVIDIA REFLEX (LOW LATENCY)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -508,6 +509,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        "VICTORY_REFLEX" => [
+            "NVIDIA REFLEX: LESS DELAY BETWEEN YOUR INPUT AND THE",
+            "PICTURE. BOOST ALSO KEEPS THE CARD CLOCKS UP. FRAME",
+            "GENERATION TURNS IT ON BY ITSELF. NEEDS AN NVIDIA CARD.",
+        ],
         _ => [""; 3],
     }
 }

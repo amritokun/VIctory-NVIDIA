@@ -1185,6 +1185,14 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // `VICTORY_REFLEX`: the title is about to take a pad or keyboard reading.
+    // A reading that opens a simulation is where Reflex sleeps and starts that
+    // simulation with its input sample, so this runs before the reading is
+    // picked and before any lock is taken. Nothing without the switch.
+    #[cfg(windows)]
+    if !out.is_null() {
+        victory_gpu::streamline::input_sampling();
+    }
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
