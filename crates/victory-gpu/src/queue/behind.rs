@@ -704,6 +704,26 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        // When the newest submission's preparing began: a signal behind it
+        // was started then (`fence::Stage::Started`).
+        #[cfg(feature = "diagnostics")]
+        {
+            static LAST_BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = LAST_BEGAN.lock().unwrap_or_else(|e| e.into_inner());
+            match &self {
+                Job::Run(..) => *last = Some(began),
+                Job::Joined(.., signals) => {
+                    *last = Some(began);
+                    for (fence, value) in signals {
+                        crate::fence::stage(fence.as_this(), *value, crate::fence::Stage::Started, began);
+                    }
+                }
+                Job::Signal(fence, value) => {
+                    crate::fence::stage(fence.as_this(), *value, crate::fence::Stage::Started, last.unwrap_or(began));
+                }
+                _ => {}
+            }
+        }
         let operation = match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",

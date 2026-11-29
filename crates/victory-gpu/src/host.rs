@@ -5571,6 +5571,8 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+    #[cfg(feature = "diagnostics")]
+    crate::fence::stage(fence, value, crate::fence::Stage::Sent, std::time::Instant::now());
     if !late() {
         return false;
     }
@@ -6229,6 +6231,13 @@ fn relay_worker() {
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.taking = n as u64;
+                // The card has run these flights: the signals behind them are done.
+                #[cfg(feature = "diagnostics")]
+                for item in &items {
+                    if let Late::Signal(fence, value) = item {
+                        crate::fence::stage(fence.as_this(), *value, crate::fence::Stage::Done, std::time::Instant::now());
+                    }
+                }
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -6525,6 +6534,8 @@ fn late_line(frames: f64) {
     log_blame(frames);
     #[cfg(feature = "diagnostics")]
     fill_wait::log(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::fence::stage_line();
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(

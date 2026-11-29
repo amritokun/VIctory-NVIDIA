@@ -261,11 +261,12 @@ fn block_until(_: This, value: u64) -> HRESULT {
     tracing::warn!(value, "blocking fence wait without a host");
     WAIT_FAILED
 }
-/// Moves the fence to `value` and sets the events that waited for it.
+
 /// Diagnostics: per fence (by the address of its value, which titles poll),
 /// the values the title asked it to reach (`Signal`, on a queue or on the
 /// fence) with the frame and time asked, and the values it was set to with
-/// the time: for [`describe_wait`].
+/// the time: for [`describe_wait`]. And for each value asked, when it passed
+/// each [`Stage`] on its way to being set: for [`stage_line`].
 #[cfg(feature = "diagnostics")]
 mod asks {
     use std::collections::{HashMap, VecDeque};
@@ -276,6 +277,15 @@ mod asks {
     pub(super) struct Log {
         pub(super) asked: VecDeque<(u64, u64, Instant)>,
         pub(super) told: VecDeque<(u64, Instant)>,
+        /// Per value asked: when it was started, sent, found done ([`super::Stage`]).
+        pub(super) stages: HashMap<u64, [Option<Instant>; 3]>,
+        /// The newest value whose way was counted.
+        pub(super) reported: u64,
+        /// Since the last line: per value told, milliseconds from asked to
+        /// started, started to sent, sent to done, done to told, and asked to
+        /// told (`NaN`
+        /// where a stage was not seen).
+        pub(super) ways: Vec<[f64; 5]>,
     }
 
     pub(super) static LOGS: Mutex<Option<HashMap<u64, Log>>> = Mutex::new(None);
@@ -328,6 +338,81 @@ pub fn describe_wait(address: u64, target: u64) -> String {
     format!("fence={address:#x} target={target:#x} {asked} {told} asks_not_told={behind}")
 }
 
+/// Diagnostics: the points between a title's `Signal` and the fence's value
+/// being set ([`stage`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    /// Our submitting thread began preparing the submission the signal
+    /// stands behind (`queue::behind`).
+    Started = 0,
+    /// That submission was prepared and sent, and the signal put behind it
+    /// (`host::late_signal`).
+    Sent = 1,
+    /// The card had run it: the relay took the flight to land.
+    Done = 2,
+}
+
+/// Diagnostics: the signal of `value` on `fence` (the fence object) passed
+/// `stage` at `at`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stage(fence: This, value: u64, stage: Stage, at: std::time::Instant) {
+    if fence.is_null() {
+        return;
+    }
+    let mut logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(log) = logs.as_mut().and_then(|l| l.get_mut(&gpu_address(fence))) {
+        // (Values never told do not pile up: a few frames' worth.)
+        if log.stages.len() > 4 * asks::KEPT {
+            log.stages.clear();
+        }
+        log.stages.entry(value).or_default()[stage as usize].get_or_insert(at);
+    }
+}
+
+/// Diagnostics, for the frame-rate line: for the fences the title signals
+/// most, the way of a signal from the title's ask to the value set, in
+/// stages ([`Stage`]): medians and 90th percentiles, milliseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stage_line() {
+    let mut guard = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(logs) = guard.as_mut() else { return };
+    let mut all: Vec<(u64, Vec<[f64; 5]>)> =
+        logs.iter_mut().filter(|(_, l)| !l.ways.is_empty()).map(|(&a, l)| (a, std::mem::take(&mut l.ways))).collect();
+    // (Not held while logging.)
+    drop(guard);
+    all.sort_unstable_by_key(|(_, w)| std::cmp::Reverse(w.len()));
+    for (address, ways) in all.into_iter().take(3) {
+        let at = |k: usize, p: f64| {
+            let mut v: Vec<f64> = ways.iter().map(|w| w[k]).filter(|x| !x.is_nan()).collect();
+            v.sort_unstable_by(f64::total_cmp);
+            v.get(((v.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(f64::NAN)
+        };
+        let seen = |k: usize| ways.iter().filter(|w| !w[k].is_nan()).count();
+        tracing::info!(
+            "fence {address:#x}: {} signals told; ms from the title's ask: waiting for our thread {:.1} (p90 {:.1}), \
+             preparing what it stands behind {:.1} ({:.1}), on the card {:.1} ({:.1}), landing and told {:.1} ({:.1}); \
+             in all {:.1} ({:.1}); stages seen {}/{}/{}/{}",
+            ways.len(),
+            at(0, 0.5),
+            at(0, 0.9),
+            at(1, 0.5),
+            at(1, 0.9),
+            at(2, 0.5),
+            at(2, 0.9),
+            at(3, 0.5),
+            at(3, 0.9),
+            at(4, 0.5),
+            at(4, 0.9),
+            seen(0),
+            seen(1),
+            seen(2),
+            seen(3),
+        );
+    }
+}
+
+/// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -336,10 +421,27 @@ pub(crate) fn set(this: This, value: u64) {
     {
         let mut logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(log) = logs.as_mut().and_then(|l| l.get_mut(&gpu_address(this))) {
+            let now = std::time::Instant::now();
+            // The way of each value asked that this one reaches, counted once.
+            let ms = |a: Option<std::time::Instant>, b: Option<std::time::Instant>| match (a, b) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs_f64() * 1e3,
+                _ => f64::NAN,
+            };
+            let reported = log.reported;
+            let asks: Vec<(u64, std::time::Instant)> =
+                log.asked.iter().filter(|a| a.0 > reported && a.0 <= value).map(|a| (a.0, a.2)).collect();
+            for (v, asked) in asks {
+                let [started, sent, done] = log.stages.remove(&v).unwrap_or_default();
+                let way = [ms(Some(asked), started), ms(started, sent), ms(sent, done), ms(done, Some(now)), ms(Some(asked), Some(now))];
+                if log.ways.len() < 4096 {
+                    log.ways.push(way);
+                }
+            }
+            log.reported = log.reported.max(value);
             if log.told.len() == asks::KEPT {
                 log.told.pop_front();
             }
-            log.told.push_back((value, std::time::Instant::now()));
+            log.told.push_back((value, now));
         }
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
