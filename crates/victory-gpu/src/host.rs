@@ -14531,26 +14531,6 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
-            let made = if composer_aside_on() {
-                let Some(made) = composer_aside(format) else {
-                    drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
-                };
-                made
-            } else {
-                crate::compose::Composer::new(self, format).map_err(|e| e.to_string())
-            };
-            match made {
-                Ok(c) => p.composer = Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    // The mutex goes back first: the fallback present locks it again.
-                    drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
-                }
-            }
-        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -14584,11 +14564,21 @@ impl Host {
                 }
             }
         }
-        if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+        // Made after the resize: a settled present may still hold the old one's heaps.
+        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
+            let made = if composer_aside_on() {
+                let Some(made) = composer_aside(format) else {
+                    drop(presentation);
+                    return self.present_planes(texture, state_u32, None, frame, video);
+                };
+                made
+            } else {
+                crate::compose::Composer::new(self, format).map_err(|e| e.to_string())
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
+                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
                     return self.present_planes(texture, state_u32, None, frame, video);
