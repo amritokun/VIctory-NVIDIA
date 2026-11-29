@@ -305,6 +305,8 @@ pub(crate) fn preload(exe: &Path) {
     let done = std::env::current_exe().and_then(|program| {
         std::process::Command::new(program)
             .arg("preload")
+            .arg("--all")
+            .args(["--jobs", "4"])
             .arg(&folder)
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")
