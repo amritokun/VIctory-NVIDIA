@@ -610,6 +610,10 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _reads_as = crate::backreads::landing_scope(copy);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut back_runs: Vec<(usize, usize)> = Vec::new();
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -645,6 +649,8 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::backreads::before_range(title, end);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
@@ -680,6 +686,10 @@ unsafe fn piece_at(
         }
         blocks += done.new;
         dwords += done.dwords;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if done.dwords > 0 {
+            back_runs.push((title + from, n));
+        }
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
@@ -706,6 +716,8 @@ unsafe fn piece_at(
     if !apart.is_empty() {
         reads::watch(&apart);
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::backreads::stored_runs(&back_runs, beside.is_some());
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);

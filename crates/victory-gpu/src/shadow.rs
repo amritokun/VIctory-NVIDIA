@@ -4142,6 +4142,14 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let put = put_changed_stored(at, title, merged);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::backreads::stored_here(at, put);
+    put
+}
+
+/// [`put_changed`] without the count of `VICTORY_BACK_READS`.
+fn put_changed_stored(at: usize, title: &[u8], merged: &[u8]) -> usize {
     // A size answered at the builder's call stays: the builder's own store
     // lands frames later (`crate::dxr`).
     let kept = crate::dxr::keep_answers(at, title, merged);
@@ -5575,6 +5583,8 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
         if self.place.is_some() {
             return 0;
         }
@@ -5680,6 +5690,8 @@ impl Shadow {
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -5881,6 +5893,8 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::UNDER, self.id, self.start, self.len, self.back_reads_kind());
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5925,6 +5939,8 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::UNDER, self.id, self.start, self.len, self.back_reads_kind());
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6183,8 +6199,46 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    /// What this copy is, for `VICTORY_BACK_READS_KIND` (`crate::backreads::KIND_WINDOW`..).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn back_reads_id(&self) -> (u64, u64, u64, u8) {
+        (self.id, self.start, self.len, self.back_reads_kind())
+    }
+
+    /// What this copy is (`crate::backreads::KIND_WINDOW`..).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn back_reads_kind(&self) -> u8 {
+        use crate::backreads as b;
+        let mut k = 0;
+        if self.window {
+            k |= b::KIND_WINDOW;
+        }
+        if self.card.is_some() {
+            k |= b::KIND_CARD;
+        }
+        if self.mapped {
+            k |= b::KIND_MAPPED;
+        }
+        if self.wc.load(Ordering::Relaxed) == 2 {
+            k |= b::KIND_WC;
+        }
+        if self.place.is_some() {
+            k |= b::KIND_IN_PLACE;
+        }
+        if self.written.load(Ordering::Relaxed) {
+            k |= b::KIND_SHADER_WRITTEN;
+        }
+        k
+    }
+
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::REFRESH, self.id, self.start, self.len, self.back_reads_kind());
         let n = self.update_ranges(address, len);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.refreshed(n);
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
@@ -7003,6 +7057,8 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -7070,6 +7126,8 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
