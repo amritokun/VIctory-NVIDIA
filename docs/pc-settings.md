@@ -74,6 +74,18 @@ layer takes it within a quarter of a second (see [VSync](#vsync),
 [Triple Buffering](#triple-buffering) and
 [The launcher's rows](#the-launchers-rows)).
 
+Before SetSettings runs, VIctory looks at what Accept hands it
+(`crates/victory-gpu/src/settings_accept.rs`, called from the Accept
+cave). It logs every field of the video settings the working copy
+changes — its offset, old and new value, the member where VIctory knows
+it — and their count, so a run says what the title was asked to change
+when it resets its device. Two rules keep changes from the title (see
+[Stock Graphics rows](#stock-graphics-rows)): at a 3840x2160 output
+the Graphics tab's own rows are put back as the current settings have
+them, and the render-scaling row never reaches SetSettings with a scene
+past 2560x1440, whether the menu changed it or a new output outgrew the
+value it keeps.
+
 ## Text
 
 The console build ships no strings for these rows, so their labels,
@@ -414,6 +426,45 @@ are (an output index, a frame-rate limit, a UI flag; Restore Defaults
 resets them in the menu's working copy as it always did, and the rows do
 not read them back).
 
+## Stock Graphics rows
+
+The Graphics tab's rows other than the launcher's are the title's own:
+confirmed, the game applies them itself, with the device reset that
+makes the render targets again for the new settings. Of 3 title device
+resets observed at a 3840x2160 output, 2 hung, both same-size; the
+field that triggers the reset is not identified (the title's settings
+apply never reads vSync). #2862 (Marvisak/VIctory) reports an
+out-of-memory crash when a stock Graphics change is confirmed
+(render-target reconfiguration).
+
+So while the session's output is 3840x2160 those rows are read-only:
+Accept puts the Graphics section's rows and the Advanced Graphics
+section's back as the current settings have them, and SetSettings sees
+none of their changes. The rows still step in the menu, a NO drops the
+picks as any other, and the log says
+`settings rows: stock Graphics changes are not applied at 3840x2160
+output: ...`, with each field's offset, old and new value. The video
+rows (Resolution) and the console's Display rows go through as before.
+Below 3840x2160 the stock rows apply as the title applies them.
+`VICTORY_STOCK_GRAPHICS_4K=1` lets them through at 3840x2160 too (for
+the same-size reset's live gate), logged once.
+
+The render-scaling row (the Advanced Graphics section's `scalingMode`:
+the scene's share of the output, 16 values from 1:1 to 5:2) never
+reaches SetSettings with a scene of more pixels than 2560x1440, at any
+output: such a scene needs the render-target heap past its stock
+2199 MB, which is committed at start. A changed value is put back; the
+log says `settings rows: render scaling 5/4 is not applied at
+2560x1440 output: its scene would be larger than 2560x1440
+(render-target heap): 3200x1800`. By that rule alone 1/2 and 2/3 (the
+stock) are the only values that fit a 3840x2160 output, and at
+2560x1440 every value up to 29/30 does. The value the settings keep can
+be too large for the output the Resolution row picks: left as it is (the
+row not changed, or its change put back), it is set to the stock 2/3
+where 2/3 fits, else to the largest value that fits — the log says
+`settings rows: render scaling 1/1 set to 2/3 at 3840x2160 output: 1/1
+would be larger than 2560x1440 (render-target heap)`.
+
 ## Switches
 
 | variable | effect |
@@ -423,3 +474,4 @@ not read them back).
 | `VICTORY_TEARING=0` | no tearing presents, whatever the VSync row says |
 | `VICTORY_DISPLAY_MODE=WxH` | the display mode reported to the title at start |
 | `VICTORY_DISPLAY_REFRESH=<hz>` | an extra refresh rate in the reported mode list and in the Refresh Rate row |
+| `VICTORY_STOCK_GRAPHICS_4K=1` | the stock Graphics rows apply at a 3840x2160 output too (the same-size reset's live gate) |

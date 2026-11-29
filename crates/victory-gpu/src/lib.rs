@@ -31,6 +31,8 @@ mod cardmeter;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
+pub mod settings_accept;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]

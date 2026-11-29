@@ -32,6 +32,12 @@
 //! Buffering rows' and the launcher rows', saved when the menu is left and
 //! dropped by a NO.
 //!
+//! Before Accept hands its object to SetSettings, VIctory looks at it
+//! (`victory_gpu::settings_accept`, which the ACCEPT cave calls through the
+//! GUARD cave): every field the working copy changes is logged, the stock
+//! Graphics tab's rows are put back while the output is 3840x2160, and the
+//! render-scaling row is never applied with a scene past 2560x1440.
+//!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
 //! are the widget vtables the rows' are copied from; one mismatch — or no
@@ -44,7 +50,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use victory_gpu::{pc_rows, pc_text};
+use victory_gpu::{pc_rows, pc_text, settings_accept};
 
 use crate::run::native_1440p::{self, Scene};
 
@@ -233,16 +239,28 @@ const LABELS: usize = 0x420; // widget ctor tail: keys for the rows without a la
 const LABEL_TABLE: usize = 0x480; // its table: member name hash, label key, description key
 /// One entry of [`LABEL_TABLE`], three dwords; a zero name hash ends it.
 const LABEL_ENTRY: usize = 12;
+/// The entries [`LABEL_TABLE`] has room for, the ending one of zeros aside:
+/// what `pc_text::LABELS` holds and room for more rows' keys. A multiple of
+/// four less one, so the room ends on a 16-byte boundary.
+const LABEL_ROOM: usize = 23;
+/// The table as [`label_table`] writes it: [`pc_text::LABELS`], then the
+/// entry of zeros.
 const LABEL_TABLE_END: usize = LABEL_TABLE + (pc_text::LABELS.len() + 1) * LABEL_ENTRY;
-const REVERT: usize = 0x4e0; // the menu's revert: the choices dropped
-const CLOSE: usize = 0x510; // the menu's close: a choice still pending saved
+/// The table's room, written or not: where the menu's caves start.
+const LABEL_TABLE_ROOM: usize = LABEL_TABLE + (LABEL_ROOM + 1) * LABEL_ENTRY;
+const REVERT: usize = LABEL_TABLE_ROOM; // the menu's revert: the choices dropped
+const CLOSE: usize = 0x5d0; // the menu's close: a choice still pending saved
 // The live output's part of the page, clear of the rows' above.
-const OUTPUT: usize = 0x540; // a qword: the output size every settings store writes (w | h << 32)
-const SCALE: usize = 0x548; // a dword: the temporal scene scale (f32)
-const TEMPORAL: usize = 0x550; // the temporal pass's scale setter: the scale from SCALE
-const APPLY: usize = 0x570; // the menu's apply: the Resolution row's size made the output
-const TARGETS: usize = 0x5a0; // the device reset's output targets: made again for another size
-const PAGE_USED: usize = TARGETS + 0x40;
+const OUTPUT: usize = 0x600; // a qword: the output size every settings store writes (w | h << 32)
+const SCALE: usize = 0x608; // a dword: the temporal scene scale (f32)
+const TEMPORAL: usize = 0x610; // the temporal pass's scale setter: the scale from SCALE
+const APPLY: usize = 0x630; // the menu's apply: the Resolution row's size made the output
+const TARGETS: usize = 0x660; // the device reset's output targets: made again for another size
+/// The Accept's guard, the rows' with them: the host's look at what Accept
+/// applies, after the live output's caves.
+const GUARD: usize = 0x6a0;
+const PAGE_USED: usize = GUARD + 0x40;
+const _: () = assert!(TARGETS + 0x40 <= GUARD, "the output targets cave runs into the Accept's guard");
 const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live output's");
 const _: () = assert!(LABEL_TABLE_END <= REVERT, "the label table runs into the menu's revert and close caves");
 const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS, "the rows' vtables run into the labels cave");
@@ -310,6 +328,25 @@ const SETTINGS_STORE: Stock =
 const TRIPLE_MEMBER: Stock =
     Stock { rva: 0x06c3_8a9d, len: 5, hash: "377d353e609efdf0d6b58ddf27704f2fb4975193c09008f92339a8b2b82da465" };
 
+/// The retail build's descriptors of the three settings structs the Accept
+/// copies — the graphics one, the advanced graphics one and the video one:
+/// each its members' pointer, name hash, size, and every member's offset
+/// but the first's (`+0x10`) — with the arrays that order their members (a
+/// count, then each member record's distance) and scalingMode's record head
+/// (its name hash, its type). What `victory_gpu::settings_accept` goes by:
+/// the stock Graphics rows' offsets, scalingMode's. Not patched; the stock
+/// test named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` checks them.
+#[cfg(test)]
+const LAYOUT: &[Stock] = &[
+    Stock { rva: 0x06c3_7018, len: 0x82, hash: "f86c07a1a623a89a393cb1f3b78b08eeaeb6aa8557d79903c6bf0f598a220c0f" },
+    Stock { rva: 0x06c3_8588, len: 0x152, hash: "5ac1737b384e29bddd276ef2c7c288ed16bcac3c6f46b0bcd9148827617a1140" },
+    Stock { rva: 0x06c3_8b18, len: 0x36, hash: "ee67704f913593f503c34515b43e1afdc017fa9afe45c72bf768019588d92e2c" },
+    Stock { rva: 0x06c3_6978, len: 0x3b, hash: "32454ec8c22bf9d3de39f2b5a4dce3519d1dd393f1178880967db245587ae4dd" },
+    Stock { rva: 0x06c3_7318, len: 0xa3, hash: "069cc5589fcadfbcfcd9622eab6dcbf75038ab46a5589de2f91bafc3ce576b7b" },
+    Stock { rva: 0x06c3_8888, len: 0x15, hash: "429c5f2c7530d84ac3533b82c6f18e1ee622b50c6b957720db3f3d501fcbf62b" },
+    Stock { rva: 0x06c3_7e15, len: 0x1e, hash: "953e2a7d8374db1d20286b26347586f1ef08b34721c6f422b8bb0b2040a7c286" },
+];
+
 /// The live output's sites: the menu's apply's prologue, the temporal
 /// scale's store up to its immediate (which `native_1440p` patched before
 /// mapping: the session's starting scale), the output-target callback's
@@ -352,6 +389,9 @@ struct Host {
     /// closed.
     settings_reverted: usize,
     settings_closed: usize,
+    /// The Accept's guard:
+    /// `victory_gpu::settings_accept::victory_settings_accept`.
+    settings_accept: usize,
 }
 
 impl Host {
@@ -365,6 +405,7 @@ impl Host {
             text: pc_text::victory_text as *const () as usize,
             settings_reverted: pc_rows::victory_settings_reverted as *const () as usize,
             settings_closed: pc_rows::victory_settings_closed as *const () as usize,
+            settings_accept: settings_accept::victory_settings_accept as *const () as usize,
         }
     }
 }
@@ -618,17 +659,20 @@ fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
 /// `rsp+0x20`) from the current settings (`rbx`, GetCurrent()) and copies
 /// only the Display-tab fields from the menu's working copy (`ctrl+0x10`,
 /// `rsi` = ctrl), so every other edit was dropped. This copies the working
-/// copy's whole obj +0x450..0x667 (536 bytes: the graphics, advanced
-/// graphics and video sub-settings, plain data with the same sub-struct
-/// vtables) over newobj's — `r14` is newobj + 0x668 here — then puts back
-/// what the rows must not change from the current settings: the legacy UI
-/// flag and UI size (+0x638..+0x643) and resolutionFullscreen (+0x654), the
-/// session's output size (the native path's stub keeps it in every store;
-/// the stock path's is the title's own), so Accept never hands SetSettings
-/// another output size. Then the four instructions the detour displaced
-/// (the service's load, re-aimed from here) and back to the call. `rsi` is
-/// kept (used after the call); `rdi` and `rcx` are dead or reloaded.
-fn cave_accept(image_base: usize, cave: usize) -> Vec<u8> {
+/// copy's whole obj +0x450..0x667 (536 bytes: the video settings collection
+/// — the graphics, advanced graphics and video structs, plain data with the
+/// same sub-struct vtables) over newobj's — `r14` is newobj + 0x668 here —
+/// then puts back what the rows must not change from the current settings:
+/// the legacy UI flag and UI size (+0x638..+0x643) and resolutionFullscreen
+/// (+0x654), the session's output size (the native path's stub keeps it in
+/// every store; the stock path's is the title's own), so Accept never hands
+/// SetSettings another output size. Then the guard is called ([`cave_guard`],
+/// `victory_gpu::settings_accept`: the changed fields logged, the stock
+/// Graphics rows put back at a 3840x2160 output), `rsp` as at the site, and
+/// the four instructions the detour displaced (the service's load, re-aimed
+/// from here) run before the jump back to the call. `rsi` is kept (used
+/// after the call); `rdi` and `rcx` are dead or reloaded.
+fn cave_accept(image_base: usize, cave: usize, guard: usize) -> Vec<u8> {
     let mut c = vec![
         0x56, // push rsi
         0x48, 0x8d, 0xb6, 0x60, 0x04, 0x00, 0x00, // lea rsi, [rsi+0x460]  ; working copy + 0x450
@@ -642,8 +686,9 @@ fn cave_accept(image_base: usize, cave: usize) -> Vec<u8> {
         0x41, 0x89, 0x46, 0xd8, // mov [r14-0x28], eax                     ; newobj + 0x640
         0x48, 0x8b, 0x83, 0x54, 0x06, 0x00, 0x00, // mov rax, [rbx+0x654]  ; resolutionFullscreen
         0x49, 0x89, 0x46, 0xec, // mov [r14-0x14], rax                     ; newobj + 0x654
-        0x48, 0x8b, 0x05, // mov rax, [rip+holder]  (displaced)
     ];
+    c.extend(call(cave + c.len(), guard).expect("guard out of rel32 reach")); // call the guard
+    c.extend([0x48, 0x8b, 0x05]); // mov rax, [rip+holder]  (displaced)
     c.extend(rel32(cave + c.len() + 4, image_base + SETTINGS_HOLDER as usize).expect("cave out of rel32 reach"));
     c.extend([
         0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]  ; newobj
@@ -651,6 +696,31 @@ fn cave_accept(image_base: usize, cave: usize) -> Vec<u8> {
         0x48, 0x8b, 0x01, // mov rax, [rcx]
     ]);
     c.extend(jmp(cave + c.len(), image_base + ACCEPT_CALL as usize).expect("cave out of rel32 reach")); // call [rax+0x40]
+    c
+}
+
+/// GUARD: the Accept's guard, called from ACCEPT (`call rel32`, so `rsp` is
+/// as at a callee's entry) with `rsi` the controller, `rbx` the current
+/// settings and `r14` newobj + 0x668. `victory_settings_accept` gets the
+/// working copy (`rsi+0x10`), the current settings, newobj and the output,
+/// `w | h << 32`: the page's OUTPUT qword (`Some`) on the native output
+/// path, which the menu's apply has already made the Resolution row's pick;
+/// else (`None`) the current settings' resolutionFullscreen, the stock
+/// path's output, which never changes. The call's `rsp` is 16-aligned with
+/// its shadow space; only the volatile registers change, which the code
+/// after the site does not read (the displaced instructions set `rax`,
+/// `rcx` and `rdx` again).
+fn cave_guard(cave: usize, host: usize, output: Option<usize>) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 0x28
+    c.extend([0x48, 0x8d, 0x4e, 0x10]); // lea rcx, [rsi+0x10]  ; the working copy
+    c.extend([0x48, 0x89, 0xda]); // mov rdx, rbx             ; the current settings
+    c.extend([0x49, 0x8d, 0x86, 0x98, 0xf9, 0xff, 0xff]); // lea r8, [r14-0x668]  ; newobj
+    match output {
+        Some(word) => branch(&mut c, cave, &[0x4c, 0x8b, 0x0d], word), // mov r9, [rip+output]
+        None => c.extend([0x49, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00]), // mov r9, [rbx+0x654]
+    }
+    call_abs(&mut c, host);
+    c.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28; ret
     c
 }
 
@@ -1041,8 +1111,9 @@ struct Live {
 /// page before any jump to them, the text hook, the widgets' vtable swap
 /// and their labels come before the rows that need them, the factory's
 /// entry after the rows it builds, and the menu's apply that changes the
-/// output after what carries a change. Pure: the tests call it with chosen
-/// addresses.
+/// output after what carries a change; the Accept's guard takes the page's
+/// output word where the native output path writes one. Pure: the tests call
+/// it with chosen addresses.
 fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Native>) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     let mut caves = vec![0xcc; PAGE_USED];
     let mut patches = Vec::new();
@@ -1050,7 +1121,12 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
     if let Some(rows) = rows {
         let text_site = image_base + pc_text::TEXT_SITE_RVA as usize;
         put(&mut caves, BOOL_GATE, &cave_bool_gate(image_base, page + BOOL_GATE));
-        put(&mut caves, ACCEPT, &cave_accept(image_base, page + ACCEPT));
+        put(&mut caves, ACCEPT, &cave_accept(image_base, page + ACCEPT, page + GUARD));
+        put(
+            &mut caves,
+            GUARD,
+            &cave_guard(page + GUARD, rows.host.settings_accept, native.map(|_| page + OUTPUT)),
+        );
         put(&mut caves, TAB, &cave_tab(image_base, page + TAB));
         put(&mut caves, C2, &cave_c2(image_base, page + C2, page + VTABLES));
         put(&mut caves, TEXT, &pc_text::text_cave(page + TEXT, text_site, rows.host.text));
@@ -1289,6 +1365,7 @@ mod tests {
         text: 0x7ff6_1000_0050,
         settings_reverted: 0x7ff6_1000_0060,
         settings_closed: 0x7ff6_1000_0070,
+        settings_accept: 0x7ff6_1000_0080,
     };
 
     /// The menu's revert and close caves are this code (checked by a
@@ -1342,6 +1419,97 @@ mod tests {
 
         let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
         assert_eq!(caves.len(), PAGE_USED);
+    }
+
+    /// The Accept cave is this code (checked by a disassembler round trip):
+    /// the copy from the working copy into newobj, the fields put back from
+    /// the current settings, the guard called before the displaced load,
+    /// and the jump back to the call; what it displaces is the site's stock
+    /// bytes (the service's load, rebuilt from where it reaches).
+    #[test]
+    fn the_accept_cave_is_the_designed_code() {
+        let code = cave_accept(TEST_BASE, TEST_PAGE + ACCEPT, TEST_PAGE + GUARD);
+        let mut zeroed = code.clone();
+        for (at, end, target) in [
+            (56, 60, TEST_PAGE + GUARD),
+            (63, 67, TEST_BASE + SETTINGS_HOLDER as usize),
+            (80, 84, TEST_BASE + ACCEPT_CALL as usize),
+        ] {
+            assert_eq!(rel_target(&code, at, end, TEST_PAGE + ACCEPT), target, "the rel32 at {at:#x}");
+            zeroed[at..at + 4].fill(0);
+        }
+        let design: Vec<u8> = "56 48 8d b6 60 04 00 00 49 8d be e8 fd ff ff b9 18 02 00 00 f3 a4 5e 48 8b 83 38 06 00 00 \
+             49 89 46 d0 8b 83 40 06 00 00 41 89 46 d8 48 8b 83 54 06 00 00 49 89 46 ec e8 00 00 00 00 48 8b 05 00 00 \
+             00 00 48 8d 54 24 20 48 8b 48 08 48 8b 01 e9 00 00 00 00"
+            .split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        assert_eq!(zeroed, design);
+        assert!(code.len() <= SETTINGS - ACCEPT);
+        let site = [
+            &[0x48, 0x8b, 0x05][..],
+            &i32::try_from(SETTINGS_HOLDER as i64 - (ACCEPT_SITE + 7) as i64).unwrap().to_le_bytes(),
+            &[0x48, 0x8d, 0x54, 0x24, 0x20, 0x48, 0x8b, 0x48, 0x08, 0x48, 0x8b, 0x01],
+        ]
+        .concat();
+        let stock = ROWS.iter().find(|s| s.rva == ACCEPT_SITE).unwrap();
+        assert_eq!(check_site(stock, Some(&site)), Ok(()));
+    }
+
+    /// The guard is this code (checked by a disassembler round trip): the
+    /// host called with the working copy, the current settings, newobj and
+    /// the output — the page's word, or on the stock output path the current
+    /// settings' resolutionFullscreen — on a 16-aligned `rsp` with its
+    /// shadow space. The builder writes it with the rows only, the page's
+    /// word where the native output path is, and ACCEPT calls it.
+    #[test]
+    fn the_accept_guard_calls_the_host() {
+        let host = TEST_HOST.settings_accept;
+        let guard_word = cave_guard(TEST_PAGE + GUARD, host, Some(TEST_PAGE + OUTPUT));
+        let mut zeroed = guard_word.clone();
+        assert_eq!(rel_target(&guard_word, 21, 25, TEST_PAGE + GUARD), TEST_PAGE + OUTPUT, "the page's output word");
+        zeroed[21..25].fill(0);
+        let guard_current = cave_guard(TEST_PAGE + GUARD, host, None);
+        assert_eq!(&guard_current[18..25], &[0x49, 0x8b, 0x8b, 0x54, 0x06, 0x00, 0x00], "mov r9, [rbx+0x654]: the current settings' resolutionFullscreen");
+        assert_eq!(&guard_current[..18], &guard_word[..18], "the frame and the first three arguments");
+        assert_eq!(&guard_current[25..], &guard_word[25..], "the call and the return");
+        assert_eq!((guard_word.len(), guard_current.len()), (42, 42));
+        assert!(guard_word.len() <= PAGE_USED - GUARD);
+        assert_eq!((imm64(&guard_word, 27), imm64(&guard_current, 27)), (host, host));
+        zeroed[27..35].fill(0);
+        let design: Vec<u8> = "48 83 ec 28 48 8d 4e 10 48 89 da 49 8d 86 98 f9 ff ff 4c 8b 0d 00 00 00 00 \
+             48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 28 c3"
+            .split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        assert_eq!(zeroed, design);
+        // 0x28 taken at a callee's entry (rsp 8 past 16-alignment there)
+        // leaves the call 16-aligned, with 32 bytes of shadow space.
+        assert_eq!([guard_word[3], guard_word[40]], [0x28, 0x28]);
+
+        let with_struct_rows = rows(true);
+        for (with_rows, with_native, page_word) in
+            [(true, false, false), (true, true, true), (false, false, false), (false, true, false)]
+        {
+            let (caves, _) = build(
+                TEST_BASE,
+                TEST_PAGE,
+                with_rows.then_some(&with_struct_rows),
+                with_native.then_some(native(true)),
+            );
+            let want = cave_guard(TEST_PAGE + GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
+            if with_rows {
+                assert_eq!(caves[GUARD..GUARD + want.len()], want[..]);
+                assert_eq!(
+                    branch_target(&caves[ACCEPT..SETTINGS], 55, TEST_PAGE + ACCEPT),
+                    TEST_PAGE + GUARD,
+                    "ACCEPT calls the guard"
+                );
+            } else {
+                assert!(caves[GUARD..].iter().all(|b| *b == 0xcc), "no guard without the rows");
+            }
+            assert!(caves[GUARD + want.len()..].iter().all(|b| *b == 0xcc), "nothing past the guard");
+        }
     }
 
     /// The u32 widget's vtable slots as RVAs, the main table's 0..=9 then
@@ -1416,7 +1584,7 @@ mod tests {
         assert_eq!(&s[s.len() - 8..s.len() - 5], &[0xc5, 0xf8, 0x77], "vzeroupper before the jump back");
         assert!(s.len() <= TAB - SETTINGS);
 
-        let a = cave_accept(base, TEST_PAGE + ACCEPT);
+        let a = cave_accept(base, TEST_PAGE + ACCEPT, TEST_PAGE + GUARD);
         // The copy goes from the working copy (rsi-based) into newobj (r14-based).
         assert_eq!(&a[1..8], &[0x48, 0x8d, 0xb6, 0x60, 0x04, 0x00, 0x00]);
         assert_eq!(&a[8..15], &[0x49, 0x8d, 0xbe, 0xe8, 0xfd, 0xff, 0xff]);
@@ -1791,6 +1959,7 @@ mod tests {
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(false)));
         assert_eq!(patches.iter().map(|(rva, _)| *rva).collect::<Vec<_>>(), [SETTINGS_STORE_SITE]);
         assert!(caves[C2..OUTPUT].iter().all(|b| *b == 0xcc), "no widget, text, vtables or labels without the rows");
+        assert!(caves[GUARD..].iter().all(|b| *b == 0xcc), "no guard without the rows");
         assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
         assert!(caves[SCALE..].iter().all(|b| *b == 0xcc), "no live change without it");
         let (_, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
@@ -1859,6 +2028,7 @@ mod tests {
         // The member BOOL_GATE takes by its name hash is a bool's record in
         // the retail build.
         check_stock(bytes_at, [&TRIPLE_MEMBER]).unwrap();
+        check_stock(bytes_at, LAYOUT).unwrap();
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
     }
