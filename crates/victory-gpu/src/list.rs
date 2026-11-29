@@ -388,6 +388,15 @@ fn pressure_drain_count(len: usize, low_water: usize, floor: usize, cap: usize) 
     low_water.min(len.saturating_sub(floor)).min(cap)
 }
 
+/// Adjusts the cold-head low-water mark when `drained_from_front` stale
+/// entries are removed from the front of `IDLE.0` (e.g. by `idle_trim()` in
+/// `recycle()`), so newly-recycled entries shifted left are never mistaken for
+/// untouched cold-head entries.
+#[cfg(windows)]
+fn shift_low_water(low_water: usize, drained_from_front: usize) -> usize {
+    low_water.saturating_sub(drained_from_front)
+}
+
 /// Pure pressure-hysteresis state for `sweep_pressure()` and `recycle()`.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,8 +611,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             // allocators. Their submissions have run, as every idle list's.
             if let Some(secs) = idle_trim() {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                let (pool, total) = &mut *idle;
+                let gone = drain_cold_head(pool, total, n, |i| i.1);
+                if n > 0 {
+                    let lw = IDLE_LOW_WATER.load(std::sync::atomic::Ordering::Relaxed);
+                    IDLE_LOW_WATER.store(shift_low_water(lw, n), std::sync::atomic::Ordering::Relaxed);
+                }
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 drop(idle);
                 drop(gone);
@@ -4214,6 +4227,22 @@ mod tests {
         assert_eq!(pressure_drain_count(170, 50, IDLE_PRESSURE_FLOOR, 32), 10);
         // Never drains more than `low_water` (never touches lists used in last 1 s).
         assert_eq!(pressure_drain_count(400, 12, IDLE_PRESSURE_FLOOR, 32), 12);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_head_drain_shifts_low_water_left() {
+        // Pool starts sweep window with 190 old entries (low_water = 190);
+        // recycle() pushes 200 brand-new entries and idle_trim() drains all
+        // 190 stale front entries. Remaining 200 entries are all <1 s old, so
+        // shifted low_water must be 0 and sweep_pressure must drain 0 of them.
+        let shifted = shift_low_water(190, 190);
+        assert_eq!(shifted, 0);
+        assert_eq!(pressure_drain_count(200, shifted, IDLE_PRESSURE_FLOOR, IDLE_PRESSURE_DROP_CAP), 0);
+        // Partial stale drain leaves only the remaining untouched cold prefix.
+        assert_eq!(shift_low_water(190, 50), 140);
+        // Draining more than low_water saturates at 0.
+        assert_eq!(shift_low_water(30, 50), 0);
     }
 
     #[cfg(windows)]
