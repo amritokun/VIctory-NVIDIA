@@ -5514,6 +5514,12 @@ impl Host {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
             let waiting = std::time::Instant::now();
+            // R50 diag: mark the start of the copy-building (fetch) loop; off
+            // unless VICTORY_DIAG_COPY_WAITS=1 (one cheap atomic load when off).
+            #[cfg(feature = "diagnostics")]
+            let cw_on = crate::diagframe::copy_waits_on();
+            #[cfg(feature = "diagnostics")]
+            let cw_t0 = if cw_on { crate::host::now_us() } else { 0 };
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
@@ -5537,13 +5543,27 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    // R50 diag: the fetch loop (Reset..Close) took until here.
+                    #[cfg(feature = "diagnostics")]
+                    let cw_fetch = if cw_on { crate::host::now_us() - cw_t0 } else { 0 };
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
+                    // R50 diag: mark just before the fence wait.
+                    #[cfg(feature = "diagnostics")]
+                    let cw_w0 = if cw_on { crate::host::now_us() } else { 0 };
                     WaitForSingleObject(self.event, INFINITE);
+                    // R50 diag: the fence wait duration + value.
+                    #[cfg(feature = "diagnostics")]
+                    let cw_fence = if cw_on { crate::host::now_us() - cw_w0 } else { 0 };
+                    #[cfg(feature = "diagnostics")]
+                    if cw_on {
+                        let wall = crate::host::now_us() - cw_t0;
+                        crate::diagframe::copy_waits(wall, cw_fetch, cw_fence, *submitted);
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6307,6 +6327,8 @@ impl Host {
             unsafe {
                 #[cfg(feature = "diagnostics")]
                 let t_ecl = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::ECL); }
                 self.queue.ExecuteCommandLists(group);
                 #[cfg(feature = "diagnostics")]
                 crate::submit_split::add_ns(crate::submit_split::K::Ecl, t_ecl.elapsed().as_nanos() as u64);
@@ -6320,6 +6342,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 crate::submit_split::add_ns(crate::submit_split::K::Signal, t_sig.elapsed().as_nanos() as u64);
                 #[cfg(feature = "diagnostics")]
+                if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_SIGNAL); }
+                #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
                     Ok(()) => {
@@ -6331,7 +6355,11 @@ impl Host {
                             let c = self.fence.GetCompletedValue();
                             (std::time::Instant::now(), c)
                         };
+                        #[cfg(feature = "diagnostics")]
+                        if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_WAIT_BEGIN); }
                         WaitForSingleObject(self.event, INFINITE);
+                        #[cfg(feature = "diagnostics")]
+                        if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_WAIT_END); }
                         #[cfg(feature = "diagnostics")]
                         crate::submit_split::note_wait(t_wait.elapsed().as_nanos() as u64, *submitted, completed_before);
                         stood(started);
@@ -10223,6 +10251,8 @@ impl Meter {
                     put[3]
                 );
                 traffic::line(self.copy_stats_frames as f64);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                crate::diagframe::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
@@ -10291,6 +10321,13 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            if crate::diagframe::frame_trace_on() {
+                crate::diagframe::trace(frame, crate::diagframe::ev::FRAME_BEGIN);
+                crate::diagframe::trace(frame, crate::diagframe::ev::PRESENT_BEGIN);
+            }
+        }
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

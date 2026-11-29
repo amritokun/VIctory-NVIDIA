@@ -121,6 +121,9 @@ pub use upload::reserve_space as reserve_upload_space;
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]
+mod diagframe;
+
+#[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }

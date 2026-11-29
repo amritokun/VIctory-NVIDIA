@@ -411,7 +411,21 @@ impl Drop for SyncedHeaps {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
-        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let join_us = began.elapsed().as_micros() as u64;
+        SYNCED[6].fetch_add(join_us, std::sync::atomic::Ordering::Relaxed);
+        // R51 diag: pair the submit thread's join wall with the sync thread's
+        // own round wall. `round_wall` runs on the `victory-heap-sync` thread
+        // (hidden behind GPU idle at relay=0); `join_wall` is what the
+        // submitting thread actually blocked (the critical-path number). Off
+        // unless VICTORY_DIAG_DESCRIPTOR=1.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::diagframe::descriptor_on() {
+            let round = ROUND_US.load(std::sync::atomic::Ordering::Relaxed);
+            let entries = ROUND_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
+            // helpers: the pool keepers the round fork-joins (see R51 audit, ~5);
+            // not counted separately here, reported as 0 = unknown.
+            crate::diagframe::descriptor(round, join_us, 0, entries);
+        }
     }
 }
 
@@ -622,6 +636,14 @@ pub(crate) fn sync_heaps() {
     }
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
+    // R51 diag: the round's own worker time (this sync thread) and how many
+    // entries it looked at, for the submit thread's join to pair with. Off
+    // unless VICTORY_DIAG_DESCRIPTOR=1 (one atomic load when off).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::diagframe::descriptor_on() {
+        ROUND_US.store(micros, std::sync::atomic::Ordering::Relaxed);
+        ROUND_ENTRIES.store(looked, std::sync::atomic::Ordering::Relaxed);
+    }
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, tabled, later]) {
         count.fetch_add(n, Relaxed);
     }
@@ -729,6 +751,11 @@ fn sync_jobs() -> (usize, usize) {
 /// microseconds submissions waited for it ([`sync_aside`]).
 #[cfg(windows)]
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// R51 diag: the last sync round's worker time (µs) and entries looked at,
+/// written by the sync thread and read by the submit thread's join. Only
+/// meaningful when VICTORY_DIAG_DESCRIPTOR=1.
+static ROUND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROUND_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The same, of [`SYNCED`]'s pages: those in view memory that was guarded;
 /// bytes read; nanoseconds asking what was written, reading it and comparing
