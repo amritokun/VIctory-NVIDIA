@@ -63,6 +63,16 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! For opaque and transparent surfaces the program is left out instead, so
+//! that its sky light does not grain floors seen at a grazing angle
+//! (`draw.rs`, `sky_miss_left_out`); left out, its image keeps earlier
+//! frames' bytes, which on glass and windows are coloured blocks that flicker
+//! as the view moves (issue #2440). `VICTORY_RAYMISS_ZERO=1` (off by default,
+//! [`zero`]) clears the image where the program would have written, so the
+//! resolve finds a known unlit value over which it writes what it found. It is
+//! the same place, and the same image, that [`after`] fills with the estimate
+//! when that is asked for.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -902,6 +912,93 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     true
 }
 
+/// `VICTORY_RAYMISS_ZERO=1` (off by default): a dispatch of the reflections'
+/// miss program that `draw.rs` leaves out has its image set to zero where it
+/// would have written ([`zero`]).
+///
+/// Why: the program's image is the resolve's fallback, for the rays the
+/// screen-space march does not resolve. Left out, those texels keep what
+/// earlier frames left there — on glass and windows, coloured blocks that
+/// flicker as the view moves (issue #2440). Run, the program fills them with
+/// the sky's light, which indoors is a hundred times the room's or more
+/// (capture haze2: 10 to 30 against 0.01 to 0.1), and that is the white grain
+/// on floors the leaving-out is for. Zero is neither: the resolve still writes
+/// what its march found over it, and what it does not is unlit — the same
+/// every frame, so nothing flickers.
+pub(crate) fn zero_asked() -> bool {
+    crate::asked_for!("VICTORY_RAYMISS_ZERO")
+}
+
+const ZERO_SOURCE: &str = r#"
+#define RS "DescriptorTable(UAV(u0))"
+RWTexture2D<float3> reflected : register(u0);
+// Every texel of the reflections' image (R11G11B10, half the picture's size) set to zero: at the
+// place in the list where the miss program would have written it, before the screen-space resolve.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void zero(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    reflected[at.xy] = 0;
+}
+"#;
+
+struct ZeroPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+fn make_zero(device: &ID3D12Device) -> windows::core::Result<ZeroPass> {
+    let code = crate::host::compile(ZERO_SOURCE, s!("zero"), s!("cs_5_1"))?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(ZeroPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Sets the reflections' image `image` (a view in the heap the list has set,
+/// of the size `size`) to zero; false if the pass could not be made.
+///
+/// Recorded where the title's miss program would have run, so the image is in
+/// the state that program's unordered access view needs (the title's own
+/// barrier before it is still recorded); the caller binds the heap that view
+/// is in. Replaces the list's compute root signature and pipeline, as [`after`]
+/// does.
+pub(crate) fn zero(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
+    static PASS: OnceLock<Option<ZeroPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_zero(&host()?.device)
+            .inspect_err(|error| tracing::warn!(%error, "clearing the reflections' image is unavailable (VICTORY_RAYMISS_ZERO)"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let l = &list.list;
+    // SAFETY: an open list with the title's view heap set; the image is in the
+    // unordered access state its own program would have written it in; the
+    // pass reads no depth and binds no buffer.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRootDescriptorTable(0, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(size = ?size, "the reflections' image is cleared where the miss program is left out (VICTORY_RAYMISS_ZERO)")
+    });
+    true
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1216,6 +1313,10 @@ mod tests {
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+        // And the clear of `VICTORY_RAYMISS_ZERO`, which is no part of them: without it
+        // nothing is cleared and the reflections' image keeps earlier frames' bytes.
+        let clear = crate::host::compile(ZERO_SOURCE, s!("zero"), s!("cs_5_1"));
+        assert!(clear.is_ok(), "ZERO: {:?}", clear.err());
     }
 
     #[test]
@@ -1348,6 +1449,82 @@ mod tests {
             for pixel in &pixels[..7] { neutral(*pixel); }
             assert_eq!(pixels[7], sentinel, "pixels outside the declared size stay intact");
             eprintln!("depth-free ambient readback: {:?}", rgb(pixels[0]));
+        }
+    }
+
+    /// The clear of `VICTORY_RAYMISS_ZERO` writes zero over every texel of the
+    /// reflections' image the dispatch covers, and over none the pass did not:
+    /// a texel it misses keeps what was there.
+    #[test]
+    fn the_clear_zeroes_every_texel() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_SAMPLE_DESC};
+
+        let Some(mut gpu) = WarpHarness::new() else { return };
+        let pass = make_zero(&gpu.device).expect("the clear's root signature and pipeline");
+        let (initial, initial_bytes, _) = gpu.shared_buffer(256);
+        let (readback, readback_bytes, _) = gpu.shared_buffer(256);
+        // SAFETY: live mapped buffers and D3D12 objects, all kept until the
+        // submitted command list completes.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0xdead_beefu32; 8].as_ptr(), initial_bytes.cast(), 8);
+            let mut texture = None;
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: DXGI_FORMAT_R11G11B10_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+            ).unwrap();
+            let texture: ID3D12Resource = texture.unwrap();
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+                },
+            ).unwrap();
+            gpu.device.CreateUnorderedAccessView(
+                &texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let placed = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R11G11B10_FLOAT, Width: 8, Height: 1, Depth: 1, RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let image = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let l = &gpu.list;
+            l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
+            crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            // The calls `zero` records, on this list.
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            l.SetPipelineState(&pass.pipeline);
+            l.Dispatch(1, 1, 1);
+            crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
+            gpu.submit_and_wait();
+            let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 8);
+            for (at, pixel) in pixels.iter().enumerate() {
+                assert_eq!(*pixel, 0, "texel {at} of the reflections' image: {pixel:#010x}");
+            }
         }
     }
 

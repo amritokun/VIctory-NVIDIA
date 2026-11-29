@@ -2617,6 +2617,58 @@ impl State {
         true
     }
 
+    /// Puts the host's heaps for the title's on the list when they changed: a
+    /// root signature with directly indexed heaps must be set after them,
+    /// with both a view heap and a sampler heap bound. A heap the title set
+    /// whose draw has not bound it yet is bound here too, so a table set
+    /// outside a bind (`VICTORY_RAYMISS_ZERO`'s clear) addresses the heap the
+    /// host has.
+    fn host_heaps(&mut self, list: &HostList) {
+        if self.host_heaps_set && self.host_heaps == self.heaps {
+            return;
+        }
+        let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let title_heap = crate::descriptor::heap(h as This);
+            if let Some(host_heap) = title_heap.host() {
+                if title_heap.samplers() {
+                    sampler_heap = Some(host_heap.heap.clone());
+                } else {
+                    view_heap = Some(host_heap.heap.clone());
+                }
+            }
+        }
+        if view_heap.is_none() {
+            view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+        }
+        if sampler_heap.is_none() {
+            sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+        }
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n_heaps = 0;
+        if let Some(h) = view_heap {
+            list.keep(&h);
+            heaps[n_heaps] = Some(h);
+            n_heaps += 1;
+        }
+        if let Some(h) = sampler_heap {
+            list.keep(&h);
+            heaps[n_heaps] = Some(h);
+            n_heaps += 1;
+        }
+        if n_heaps > 0 {
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n_heaps]) };
+        }
+        self.host_heaps = self.heaps;
+        self.host_heaps_set = true;
+        self.host_roots = [0; 2];
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -2648,48 +2700,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.host_heaps_set || self.host_heaps != self.heaps {
-            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if let Some(host_heap) = title_heap.host() {
-                    if title_heap.samplers() {
-                        sampler_heap = Some(host_heap.heap.clone());
-                    } else {
-                        view_heap = Some(host_heap.heap.clone());
-                    }
-                }
-            }
-            if view_heap.is_none() {
-                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
-            }
-            if sampler_heap.is_none() {
-                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
-            }
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n_heaps = 0;
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if n_heaps > 0 {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
-            }
-            self.host_heaps = self.heaps;
-            self.host_heaps_set = true;
-            self.host_roots = [0; 2];
-        }
+        self.host_heaps(list);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -4722,6 +4733,28 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            // VICTORY_RAYMISS_ZERO=1: the image that dispatch would have written is cleared here
+            // instead, so the resolve's fallback is a known zero, not an earlier frame's bytes
+            // (issue #2440: coloured blocks that flicker on glass and windows).
+            if crate::ambient::zero_asked() {
+                match self.miss_image(p) {
+                    Some((image, size)) => {
+                        // The image's descriptor is in the heap the title set: bound here if
+                        // the last bind was another's (a comparison when it was not).
+                        self.host_heaps(list);
+                        if crate::ambient::zero(list, image, size) {
+                            // The list's compute root signature and pipeline are the clear's now:
+                            // the next draw sets the title's again.
+                            self.host_pipeline = 0;
+                            self.host_roots[1] = 0;
+                        }
+                    }
+                    None => once!(
+                        pipeline = p.name,
+                        "a left-out miss program whose reflections' image was not found: not cleared (VICTORY_RAYMISS_ZERO)"
+                    ),
+                }
+            }
             return;
         }
         if !self.bind(list, p, true) {
@@ -4798,11 +4831,60 @@ impl State {
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// Left out, the image still keeps an earlier frame's bytes where the resolve writes nothing,
+    /// which on glass and windows shows as coloured blocks that flicker as the view moves (issue
+    /// #2440). `VICTORY_RAYMISS_ZERO=1` clears it at that place in the list instead
+    /// ([`Self::miss_image`], `crate::ambient::zero`): what the march finds is written over the
+    /// zero, and what it misses is unlit, the same every frame.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// The image a dispatch of the reflections' miss program `p` writes, for the clear
+    /// `VICTORY_RAYMISS_ZERO=1` puts at the place of a dispatch that is left out: the program's
+    /// usual place (`crate::ambient::MISS_LIGHT`), else the first of its tables' unordered access
+    /// views that is a 2D R11G11B10 image — a variant binds it elsewhere, as `crate::ambient`
+    /// finds — with the size of the host texture. `None` if its tables hold neither.
+    fn miss_image(&self, p: &HostPipeline) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, [u32; 2])> {
+        let t = p.stages.first().map(|s| s.translated())?;
+        let image = |at: (u8, u32)| {
+            // A table's root argument is the title's descriptor address; the host's heap
+            // mirrors its slots one for one, at a base of its own.
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(at.0)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(at.1) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let (View::Shader(resource, _) | View::Unordered(resource, ..)) = view else {
+                return None;
+            };
+            let texture = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { texture.GetDesc() };
+            // What the miss program writes: R11G11B10 (`crate::ambient::MISS_LIGHT`).
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || desc.Format.0 != 26
+                || desc.Width == 0
+                || desc.Width > u64::from(u32::MAX)
+                || desc.Height == 0
+            {
+                return None;
+            }
+            let heap = self.heap_of(table)?;
+            let host = heap.host()?;
+            let index = ((table - heap.start) + u64::from(at.1) * 4) / 32;
+            Some((host.gpu_handle(index as u32), [desc.Width as u32, desc.Height]))
+        };
+        image(crate::ambient::MISS_LIGHT).or_else(|| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .find_map(|u| image((u.slot, u.table_offset_dwords)))
+        })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
