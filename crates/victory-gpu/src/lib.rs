@@ -32,6 +32,12 @@ mod cardmeter;
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+pub use compose::set_gameplay_hud_probe;
+#[cfg(windows)]
+mod world_marker;
+#[cfg(windows)]
+pub use world_marker::set_world_marker_output;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

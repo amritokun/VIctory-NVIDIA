@@ -624,6 +624,8 @@ pub(crate) struct State {
     /// depth views (`None` when none is bound), for clamping host scissors.
     target_bounds: Option<(i32, i32)>,
     viewports: Vec<D3D12_VIEWPORT>,
+    marker_label: Option<crate::world_marker::LabelAnchor>,
+    projected_prompt: Option<(usize, crate::world_marker::ProjectedPrompt)>,
     scissors: Vec<RECT>,
     /// Scissor rectangles last sent to the host list.
     host_scissors: Vec<RECT>,
@@ -1578,6 +1580,17 @@ struct BoundTargets {
 }
 
 impl BoundTargets {
+    fn bind_world_markers(&self, list: &HostList, host: &crate::host::Host) -> bool {
+        let [(Some(overlay), desc)] = self.colour.as_slice() else { return false };
+        let Some(markers) = crate::world_marker::target(host, list, overlay) else { return false };
+        let rtv = host.rtv(Some(&markers), desc.as_ref());
+        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        list.keep(&markers);
+        // SAFETY: the marker target matches the title target's dimensions and format.
+        unsafe { list.list.OMSetRenderTargets(1, Some(&rtv), false, dsv.as_ref().map(std::ptr::from_ref)) };
+        true
+    }
+
     fn restore(&self, list: &HostList, host: &crate::host::Host) {
         let handles = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()));
         let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
@@ -1915,6 +1928,8 @@ impl State {
         self.host_targets = None;
         self.target_bounds = None;
         self.viewports.clear();
+        self.marker_label = None;
+        self.projected_prompt = None;
         self.scissors.clear();
         self.host_scissors.clear();
         self.blend = None;
@@ -6088,6 +6103,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        self.projected_prompt = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -6276,6 +6292,66 @@ impl State {
         true
     }
 
+    fn world_marker_viewport(
+        &self,
+        pipeline: &HostPipeline,
+        previous: Option<crate::world_marker::LabelAnchor>,
+    ) -> Option<(D3D12_VIEWPORT, Option<crate::world_marker::LabelAnchor>)> {
+        let [viewport] = self.viewports.as_slice() else { return None };
+        let shaders = pipeline.stages.iter().map(|stage| stage.shader.hash.as_str());
+        let (table_offset, bytes, label_binding) = crate::world_marker::anchor_constant(shaders)?;
+        let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+        let View::Constant(address, size) = crate::descriptor::view(table.checked_add(table_offset)?)? else { return None };
+        if size != bytes {
+            return None;
+        }
+        // Word 11 is the clip-space x of the affine transform's origin.
+        let mut anchor = [0u8; 4];
+        if !crate::host::read_into(address.checked_add(11 * 4)? as *const u8, &mut anchor) {
+            return None;
+        }
+        let x = f32::from_le_bytes(anchor);
+        let label = label_binding.and_then(|(offset, starts_label)| {
+            if !starts_label && previous.is_none() {
+                return None;
+            }
+            let View::Constant(address, 32) = crate::descriptor::view(table.checked_add(offset)?)? else { return None };
+            let mut depth = [0; 32];
+            if !crate::host::read_into(address as *const u8, &mut depth) {
+                return None;
+            }
+            if starts_label {
+                Some(crate::world_marker::LabelAnchor::for_batch(previous, depth, x))
+            } else {
+                crate::world_marker::LabelAnchor::matching(previous, &depth)
+            }
+        });
+        let x = label.map_or(x, |label| label.x);
+        Some((crate::world_marker::fit_sprite(*viewport, x)?, label))
+    }
+
+    fn projected_prompt_viewport(
+        &mut self,
+        pipeline: &HostPipeline,
+        previous: Option<(usize, crate::world_marker::ProjectedPrompt)>,
+    ) -> Option<D3D12_VIEWPORT> {
+        let [viewport] = self.viewports.as_slice() else { return None };
+        let &[target] = self.targets.as_slice() else { return None };
+        let (batch, offset, bytes) = crate::world_marker::PromptBatch::binding(pipeline)?;
+        let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+        let View::Constant(address, size) = crate::descriptor::view(table.checked_add(offset)?)? else { return None };
+        let mut translation = [0; 20];
+        if size != bytes || !crate::host::read_into(address.checked_add(11 * 4)? as *const u8, &mut translation) {
+            return None;
+        }
+        let x = f32::from_le_bytes(translation[..4].try_into().unwrap());
+        let y = f32::from_le_bytes(translation[16..].try_into().unwrap());
+        let previous = previous.filter(|&(surface, _)| surface == target).map(|(_, state)| state);
+        let (prompt, anchor) = crate::world_marker::ProjectedPrompt::advance(previous, batch, [x, y])?;
+        self.projected_prompt = Some((target, prompt));
+        crate::world_marker::fit_sprite(*viewport, anchor?)
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -6286,6 +6362,8 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        let previous_label = self.marker_label.take();
+        let previous_prompt = self.projected_prompt.take();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -6301,12 +6379,47 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            let world_layer = self.target_bounds == Some(crate::world_marker::LEGACY_CANVAS)
+                && crate::world_marker::enabled();
+            let depth_marker = world_layer && pipeline.is_some_and(crate::world_marker::draws_marker);
+            let projected_viewport = if world_layer && (depth_marker || previous_prompt.is_some()) {
+                pipeline.and_then(|p| self.projected_prompt_viewport(p, previous_prompt))
+            } else {
+                None
+            };
+            let marker_targets = if (depth_marker || projected_viewport.is_some())
+                && let (Some(targets), Some(host)) = (&self.host_targets, crate::host::host())
+                && targets.bind_world_markers(list, host)
+            {
+                Some((targets, host))
+            } else {
+                None
+            };
+            let marker_viewport = marker_targets.and_then(|_| {
+                projected_viewport.map(|viewport| (viewport, None))
+                    .or_else(|| self.world_marker_viewport(pipeline?, previous_label))
+            });
+            if let Some((viewport, label)) = marker_viewport {
+                self.marker_label = label;
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("world marker viewport x={} width={}", viewport.TopLeftX, viewport.Width));
+                // SAFETY: an open list with a viewport inside the D3D12 bounds.
+                unsafe { list.list.RSSetViewports(&[viewport]) };
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            if let Some((targets, host)) = marker_targets {
+                targets.restore(list, host);
+            }
+            if marker_viewport.is_some() {
+                // SAFETY: restores the title's viewports before recording another draw.
+                unsafe { list.list.RSSetViewports(&self.viewports) };
+            }
+            self.drew(pipeline);
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6542,6 +6655,9 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if matches!(kind, DRAW | INDEXED | MESH) {
+            self.projected_prompt = None;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]

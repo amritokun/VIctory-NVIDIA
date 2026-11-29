@@ -408,8 +408,23 @@ pub fn is_menu_or_paused() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is non-zero only after matching `game_scarlett_master.exe`
-    // 1.0.2.1's prologue; all RVAs lie within its mapped `.data` section.
+    title_menu_or_paused(base)
+}
+
+static HUD_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// # Safety
+/// The stock Series X 1.0.2.1 image must stay mapped while presents can run.
+pub unsafe fn track_gameplay_hud(base: usize) {
+    HUD_BASE.store(base, Ordering::Release);
+    victory_gpu::set_gameplay_hud_probe(|| {
+        let base = HUD_BASE.load(Ordering::Acquire);
+        base != 0 && !title_menu_or_paused(base)
+    });
+}
+
+fn title_menu_or_paused(base: usize) -> bool {
+    // SAFETY: the offsets are for the validated, mapped retail image.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0

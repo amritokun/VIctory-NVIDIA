@@ -14482,18 +14482,36 @@ impl Host {
         texture: &ID3D12Resource,
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
-        placement: [crate::compose::Placement; 2],
+        mut placement: [crate::compose::Placement; 2],
         frame: u64,
         video: bool,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
+        let mut overlay_centered = false;
         let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
-            Some((over, D3D12_RESOURCE_STATES(over_state as i32), crate::compose::view(&over_desc)?))
+            let view = crate::compose::view(&over_desc)?;
+            if crate::compose::center_series_x_ui() {
+                let centered = placement[1].center_legacy_ui((over_desc.Width, over_desc.Height), (desc.Width, desc.Height));
+                overlay_centered = centered != placement[1];
+                placement[1] = centered;
+            }
+            Some((over, D3D12_RESOURCE_STATES(over_state as i32), view))
         });
+        let markers = if crate::world_marker::enabled() {
+            over.and_then(|(overlay, ..)| crate::world_marker::layer(overlay))
+        } else {
+            None
+        };
+        let screen_edges = overlay_centered && !video && crate::compose::gameplay_hud_at_edges();
+        let over_read = if screen_edges {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         // The composer's work: the base plane's view format, and the overlay
         // if there is one (both must be views a shader can read).
         let planes = match (base_view, over) {
@@ -14648,14 +14666,18 @@ impl Host {
                     copy.keep(over);
                 }
                 if let Some(composer) = p.composer.as_mut() {
-                    let mut pre = Vec::with_capacity(3);
+                    let mut pre = Vec::with_capacity(3 + usize::from(markers.is_some()));
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     if let Some((over, over_state, _)) = over
-                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        && over_state != over_read
                     {
-                        pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                        pre.push(transition(over, over_state, over_read));
+                    }
+                    if let Some(markers) = &markers {
+                        copy.keep(markers);
+                        pre.push(transition(markers, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
@@ -14666,6 +14688,8 @@ impl Host {
                         list,
                         (texture, base_fmt, placement[0]),
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
+                        markers.as_ref(),
+                        screen_edges,
                         &back,
                         (width, height),
                     ) {
@@ -14689,14 +14713,17 @@ impl Host {
                             "display output: compositing the planes (an overlay, or part of a plane or a place on the screen)"
                         );
                     }
-                    let mut post = Vec::with_capacity(3);
+                    let mut post = Vec::with_capacity(3 + usize::from(markers.is_some()));
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
                     if let Some((over, over_state, _)) = over
-                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        && over_state != over_read
                     {
-                        post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                        post.push(transition(over, over_read, over_state));
+                    }
+                    if let Some(markers) = &markers {
+                        post.push(transition(markers, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     }
                     post.push(transition(
                         &back,
@@ -14721,6 +14748,8 @@ impl Host {
                     list,
                     (texture, view, crate::compose::Placement::WHOLE),
                     None,
+                    None,
+                    false,
                     &back,
                     (width, height),
                 ) {
@@ -14894,6 +14923,7 @@ impl Host {
                 crate::streamline::Planes {
                     base: (texture, state_u32),
                     overlay: overlay.filter(|_| composed),
+                    overlay_centered,
                     size: [width, height],
                 },
                 video,

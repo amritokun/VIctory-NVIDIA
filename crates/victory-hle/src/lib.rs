@@ -60,6 +60,8 @@ pub use victory_gpu::save_share;
 #[cfg(windows)]
 pub use victory_gpu::start_notice;
 #[cfg(windows)]
+pub use victory_gpu::set_world_marker_output;
+#[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
