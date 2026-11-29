@@ -641,13 +641,17 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Answered for every start, the pad's too: the window's class carries the title's own cursor
+    // (usually none), so where nothing here answers `WM_SETCURSOR`, what the shell last set stays for
+    // the whole session — after a start through a launcher that is Windows' "app starting" cursor, the
+    // arrow with the ring, in the middle of the picture for as long as the game runs.
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && !super::gameinput::native_mouse_enabled()
-        && super::gameinput::mnk::enabled()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // F1 open: the arrow, for the mouse is free then.
+        // F1 open: the arrow, for the mouse is free then. Otherwise no cursor at all: the title draws
+        // its own where it wants one, and a pad has no pointer to show.
         let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
