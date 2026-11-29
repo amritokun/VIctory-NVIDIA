@@ -11,7 +11,12 @@
 //! title keeps moving (a world clock) held still, so that launches compared
 //! against each other see the same scene. Words as above, then `=` and the
 //! value (decimal, or hexadecimal with `0x`). Nothing of the title's is in
-//! this file: the offsets come from the user's own settings.
+//! this file: the offsets come from the user's own settings (found on the
+//! user's machine, for example with `tools/victory-probe`).
+//!
+//! `VICTORY_IMAGE_HOLD_AFTER_S=<seconds>` starts the hold that long after the
+//! title's start instead of at once: a word that is a clock in the world may
+//! be something else while the title starts.
 
 use std::time::Duration;
 
@@ -62,8 +67,14 @@ fn write(base: usize, word: &Word, value: u64) -> bool {
     ok != 0
 }
 
+/// The seconds `VICTORY_IMAGE_HOLD_AFTER_S` (`text`) waits before the hold
+/// starts: 0 when unset or unreadable, at most an hour.
+fn hold_after(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0).min(3600)
+}
+
 /// Holds the words `VICTORY_IMAGE_HOLD` names at their values, from a thread
-/// of its own, ten times a second.
+/// of its own, ten times a second, from [`hold_after`] seconds on.
 fn hold(base: usize) {
     let Ok(text) = std::env::var("VICTORY_IMAGE_HOLD") else {
         return;
@@ -73,8 +84,10 @@ fn hold(base: usize) {
         return;
     }
     let names: Vec<String> = held.iter().map(|(word, value)| format!("{}={value}", word.name)).collect();
-    tracing::info!("the title's image: holding {} (VICTORY_IMAGE_HOLD)", names.join(" "));
+    let after = hold_after(std::env::var("VICTORY_IMAGE_HOLD_AFTER_S").ok().as_deref());
+    tracing::info!(after_s = after, "the title's image: holding {} (VICTORY_IMAGE_HOLD)", names.join(" "));
     let _ = std::thread::Builder::new().name("victory-image-hold".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(after));
         let mut failed = false;
         loop {
             for (word, value) in &held {
@@ -171,5 +184,13 @@ mod tests {
         let base = memory.as_mut_ptr() as usize;
         assert!(write(base, &Word { name: String::new(), offset: 2, bytes: 2 }, 0xbeef));
         assert_eq!(memory, [0, 0, 0xef, 0xbe, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_hold_waits_as_long_as_asked() {
+        assert_eq!(hold_after(None), 0);
+        assert_eq!(hold_after(Some(" 90 ")), 90);
+        assert_eq!(hold_after(Some("soon")), 0);
+        assert_eq!(hold_after(Some("99999")), 3600);
     }
 }

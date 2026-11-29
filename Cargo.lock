@@ -746,6 +746,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-probe"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "victory-shader"
 version = "0.1.0"
 dependencies = [

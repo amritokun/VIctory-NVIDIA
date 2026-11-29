@@ -573,6 +573,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   to do about them.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
+- [docs/victory-probe.md](docs/victory-probe.md): comparable runs: holding the
+  world clock (`tools/victory-probe`) and unattended A/B runs (`tools/bench.ps1`).
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
 - [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
   runs under Proton (experimental).
