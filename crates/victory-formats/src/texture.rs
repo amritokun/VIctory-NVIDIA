@@ -927,6 +927,8 @@ impl Layout {
     /// arithmetic takes. The pattern tables it reads are
     /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
     /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).
+    /// XOR layouts also return `None`: their address bits are in `xor`, not
+    /// the pattern tables sent to the shader, so they use the CPU fallback.
     pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
         let m = self.mips.get(mip as usize)?;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -937,7 +939,7 @@ impl Layout {
         } else {
             slice
         };
-        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+        if first >= self.slices || !self.addressable() || self.xor.is_some() || self.size > u64::from(u32::MAX >> 1) {
             return None;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -2584,7 +2586,13 @@ mod tests {
                 }
             }
         }
-        let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+        let mut xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+        assert_eq!(xor.detile_params(0, 0), None);
+        // Configuring XOR makes the CPU layout addressable, but does not fill
+        // the pattern tables consumed by DetileParams::address on the GPU.
+        xor.configure_xor(PipeConfig::Pipes8Packers4);
+        assert!(xor.addressable());
+        assert!(xor.pattern_tables().iter().all(|table| table.is_empty()));
         assert_eq!(xor.detile_params(0, 0), None);
     }
 }
