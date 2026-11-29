@@ -713,25 +713,32 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
-        for &(heap, id, first) in &self.shared {
-            SharedTables::let_go(heap, id, first, true);
-        }
+        SharedTables::let_go_batch(&self.shared, true);
     }
 }
 
 impl State {
     /// Gives back only dynamic slots once this detached list's host fence
     /// has completed. Leave backing state to the original cleanup point.
+    #[allow(dead_code)]
     pub(crate) fn release_landed_slots(&mut self) {
         if !self.tables_gone {
             self.release_dynamic_slots();
         }
     }
 
-    fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
+    /// Drains this list's un-released dynamic slots into `out` so a caller
+    /// landing several lists at once can release them in a single batch.
+    pub(crate) fn take_landed_slots(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        if !self.tables_gone {
+            out.append(&mut self.dynamic);
         }
+    }
+
+    #[allow(dead_code)]
+    fn release_dynamic_slots(&mut self) {
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -751,9 +758,33 @@ impl State {
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
         self.dynamic.clear();
-        for (heap, id, first) in self.shared.drain(..) {
-            SharedTables::let_go(heap, id, first, retire_resources);
+        SharedTables::let_go_batch(&self.shared, retire_resources);
+        self.shared.clear();
+        self.clear_table_state();
+    }
+
+    /// Like [`State::tables_done`], but appends this list's dynamic and shared
+    /// table entries into `dynamic` and `shared` so a caller finishing several
+    /// lists at once can release them in a single batch via
+    /// [`release_tables_batch`].
+    pub(crate) fn take_tables_done(
+        &mut self,
+        dynamic: &mut Vec<(usize, u64, u32, u32)>,
+        shared: &mut Vec<(usize, u64, u32)>,
+    ) {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
+            return;
         }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        dynamic.append(&mut self.dynamic);
+        shared.append(&mut self.shared);
+        self.clear_table_state();
+    }
+
+    fn clear_table_state(&mut self) {
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -762,6 +793,22 @@ impl State {
         self.root_tails.clear();
         self.tables_gone = true;
     }
+}
+
+/// Releases a batch of shared table references alongside any remaining dynamic
+/// slot ranges collected by [`State::take_tables_done`].
+///
+/// Acquires `SHARED_TABLES` once for all `shared` entries, drops that lock
+/// before touching descriptor heaps, and performs a single
+/// [`crate::descriptor::release_dynamic_batch`] call for both `dynamic` and
+/// every newly freed shared table range.
+pub(crate) fn release_tables_batch(
+    shared: &[(usize, u64, u32)],
+    dynamic: &mut Vec<(usize, u64, u32, u32)>,
+    retire_resources: bool,
+) {
+    SharedTables::let_go_batch_into(shared, dynamic);
+    crate::descriptor::release_dynamic_batch(dynamic, retire_resources);
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
@@ -1893,12 +1940,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
-        for (heap, id, first) in self.shared.drain(..) {
-            SharedTables::let_go(heap, id, first, true);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
+        SharedTables::let_go_batch(&self.shared, true);
+        self.shared.clear();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -7248,11 +7293,15 @@ impl SharedTables {
             if users > 0 || heap.is_some_and(|h| h != (at, id)) {
                 return true;
             }
-            if made.get(&((at, key), id)) == Some(&first) {
-                made.remove(&((at, key), id));
+            if let std::collections::hash_map::Entry::Occupied(e) = made.entry(((at, key), id))
+                && *e.get() == first
+            {
+                e.remove();
             }
-            if same.get(&(at, id, key.1, key.2)) == Some(&first) {
-                same.remove(&(at, id, key.1, key.2));
+            if let std::collections::hash_map::Entry::Occupied(e) = same.entry((at, id, key.1, key.2))
+                && *e.get() == first
+            {
+                e.remove();
             }
             gone.push((at, id, first, n));
             false
@@ -7298,22 +7347,30 @@ impl SharedTables {
     /// One list less uses the run at `first`: its slot count once none does
     /// and it is not parked.
     fn dropped(&mut self, heap: usize, id: u64, first: u32, park: bool) -> Option<u32> {
-        let held = self.held.get_mut(&(heap, id, first))?;
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.held.entry((heap, id, first)) else {
+            return None;
+        };
+        let held = entry.get_mut();
         held.1 -= 1;
         if held.1 > 0 {
             return None;
         }
+        let key = held.2;
         // Still the run a list asking for this table would find.
-        if park && self.made.get(&((heap, held.2), id)) == Some(&first) {
-            self.parked += 1;
-            return None;
+        if let std::collections::hash_map::Entry::Occupied(made_occ) = self.made.entry(((heap, key), id))
+            && *made_occ.get() == first
+        {
+            if park {
+                self.parked += 1;
+                return None;
+            }
+            made_occ.remove();
         }
-        let (n, _, key) = self.held.remove(&(heap, id, first))?;
-        if self.made.get(&((heap, key), id)) == Some(&first) {
-            self.made.remove(&((heap, key), id));
-        }
-        if self.same.get(&(heap, id, key.1, key.2)) == Some(&first) {
-            self.same.remove(&(heap, id, key.1, key.2));
+        let (n, _, _) = entry.remove();
+        if let std::collections::hash_map::Entry::Occupied(same_occ) = self.same.entry((heap, id, key.1, key.2))
+            && *same_occ.get() == first
+        {
+            same_occ.remove();
         }
         Some(n)
     }
@@ -7349,9 +7406,7 @@ impl SharedTables {
 
     /// Runs parked in past frames go back.
     fn give_back(gone: Vec<(usize, u64, u32, u32)>) {
-        for (heap, id, first, n) in gone {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        crate::descriptor::release_dynamic_batch(&gone, true);
     }
 
     /// The runs parked in the title heap at `heap` go back to `host`, its
@@ -7367,21 +7422,41 @@ impl SharedTables {
         }
         let ours = shared.gone.split_off(before);
         drop(guard);
-        for (_, id, first, n) in ours {
-            host.release(id, first, n, true);
-        }
+        host.release_batch(host.id(), ours.into_iter().map(|(_, _, first, n)| (first, n)), true);
         true
     }
 
-    fn let_go(heap: usize, id: u64, first: u32, retire_resources: bool) {
-        let n = SHARED_TABLES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|shared| shared.dropped(heap, id, first, park_tables()));
-        if let Some(n) = n {
-            crate::descriptor::release_dynamic(heap, id, first, n, retire_resources);
+    /// Drops a batch of shared table references, appending every range that
+    /// should be returned to its host heap into `freed`.
+    fn dropped_batch(&mut self, entries: &[(usize, u64, u32)], park: bool, freed: &mut Vec<(usize, u64, u32, u32)>) {
+        for &(heap, id, first) in entries {
+            if let Some(n) = self.dropped(heap, id, first, park) {
+                freed.push((heap, id, first, n));
+            }
         }
+    }
+
+    /// Acquires `SHARED_TABLES` once to release all `entries`, collecting the
+    /// newly freed `(heap, id, first, n)` ranges into `freed` with the lock
+    /// released before returning.
+    fn let_go_batch_into(entries: &[(usize, u64, u32)], freed: &mut Vec<(usize, u64, u32, u32)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let park = park_tables();
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = guard.as_mut() {
+            shared.dropped_batch(entries, park, freed);
+        }
+    }
+
+    fn let_go_batch(entries: &[(usize, u64, u32)], retire_resources: bool) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut freed = Vec::new();
+        Self::let_go_batch_into(entries, &mut freed);
+        crate::descriptor::release_dynamic_batch(&freed, retire_resources);
     }
 }
 
@@ -7988,6 +8063,201 @@ mod tests {
         assert_eq!(shared.found(7, b, 7), None);
         assert_eq!(shared.dropped(1, 7, 400, true), Some(4));
         assert_eq!(shared.parked, 0);
+    }
+
+    #[test]
+    fn shared_tables_dropped_batch_matches_single_drop_semantics() {
+        // Verify refcount decrement, unparked release, parked retention,
+        // duplicate/unknown entries, cross-frame expiry, and multiple heaps.
+        for park in [false, true] {
+            let mut single = SharedTables::default();
+            let mut batch = SharedTables::default();
+
+            let k1 = (10usize, (0x1000u64, 4u32, 11u64));
+            let k2 = (10usize, (0x2000u64, 8u32, 22u64));
+            let k3 = (20usize, (0x3000u64, 6u32, 33u64));
+            let k4 = (20usize, (0x4000u64, 2u32, 44u64));
+
+            for s in [&mut single, &mut batch] {
+                s.added(1, k1, 100, 50, 4);
+                assert_eq!(s.found(1, k1, 100), Some(50)); // refcount = 2
+                assert_eq!(s.found(1, k1, 100), Some(50)); // refcount = 3
+                s.added(1, k2, 100, 60, 8);
+                assert_eq!(s.found(1, k2, 100), Some(60)); // refcount = 2
+                s.added(1, k3, 200, 70, 6); // refcount = 1
+                // Old-frame entry: frame advances to 2 before drop.
+                s.added(1, k4, 200, 80, 2);
+                s.this_frame(2);
+                // Frame-2 entries alongside frame-1 leftovers.
+                s.added(2, k1, 100, 90, 4); // refcount = 1 (current frame)
+                s.added(2, k2, 100, 100, 8);
+                assert_eq!(s.found(2, k2, 100), Some(100)); // refcount = 2 (current frame)
+            }
+
+            let entries = [
+                (10, 100, 50),  // refcount 3 -> 2
+                (10, 100, 60),  // refcount 2 -> 1
+                (10, 100, 50),  // refcount 2 -> 1
+                (20, 200, 70),  // frame 1, refcount 1 -> freed even when park=true
+                (20, 200, 70),  // duplicate after removal -> ignored
+                (99, 999, 123), // unknown -> ignored
+                (10, 100, 90),  // frame 2, refcount 1 -> parked if park=true else freed
+                (10, 100, 100), // frame 2, refcount 2 -> 1
+                (10, 100, 100), // frame 2, refcount 1 -> parked if park=true else freed
+                (10, 100, 50),  // frame 1, refcount 1 -> freed
+                (20, 200, 80),  // frame 1, refcount 1 -> freed
+            ];
+
+            let mut expected = Vec::new();
+            for &(heap, id, first) in &entries {
+                if let Some(n) = single.dropped(heap, id, first, park) {
+                    expected.push((heap, id, first, n));
+                }
+            }
+            let mut got = Vec::new();
+            batch.dropped_batch(&entries, park, &mut got);
+
+            assert_eq!(got, expected, "park={park}");
+            assert_eq!(batch.parked, single.parked, "park={park}");
+            assert_eq!(batch.held.len(), single.held.len(), "park={park}");
+            assert_eq!(batch.made.len(), single.made.len(), "park={park}");
+            assert_eq!(batch.same.len(), single.same.len(), "park={park}");
+            // k2 (10, 100, 60) still has refcount 1; dropping it frees it identically.
+            assert_eq!(batch.dropped(10, 100, 60, park), single.dropped(10, 100, 60, park));
+            assert_eq!(batch.parked, single.parked);
+        }
+    }
+
+    #[test]
+    fn batched_dynamic_and_shared_release_reclaims_all_host_heap_slots() {
+        use super::{SHARED_TABLES, State, release_tables_batch};
+        use crate::object::{Iid, S_OK, This, guid, release};
+
+        #[repr(C)]
+        struct RawHeapDesc([u32; 4], [u64; 2]);
+        const HEAP_IID: Iid = guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+
+        let make_heap = || -> This {
+            let desc = RawHeapDesc([0, 32, 1, 1], [0, 0]);
+            let mut h = std::ptr::null();
+            assert_eq!(
+                crate::descriptor::create_heap(
+                    std::ptr::null(),
+                    (&desc as *const RawHeapDesc).cast(),
+                    &HEAP_IID,
+                    &mut h,
+                ),
+                S_OK
+            );
+            h
+        };
+
+        let h1 = make_heap();
+        let Some(host1) = crate::descriptor::heap(h1).host() else {
+            release(h1);
+            return; // no host GPU
+        };
+        let h2 = make_heap();
+        let Some(host2) = crate::descriptor::heap(h2).host() else {
+            release(h2);
+            release(h1);
+            return;
+        };
+
+        let addr1 = h1 as usize;
+        let id1 = host1.id();
+        let addr2 = h2 as usize;
+        let id2 = host2.id();
+        let free1_init = host1.free_dynamic();
+        let free2_init = host2.free_dynamic();
+
+        // 1. Standalone `State::release_landed_slots` (uses batched release).
+        let d1 = host1.dynamic(4).unwrap();
+        let d2 = host2.dynamic(6).unwrap();
+        let mut s_single = State::default();
+        s_single.dynamic.push((addr1, id1, d1, 4));
+        s_single.dynamic.push((addr2, id2, d2, 6));
+        assert_eq!(host1.free_dynamic(), free1_init - 4);
+        assert_eq!(host2.free_dynamic(), free2_init - 6);
+        s_single.release_landed_slots();
+        assert!(s_single.dynamic.is_empty());
+        assert_eq!(host1.free_dynamic(), free1_init);
+        assert_eq!(host2.free_dynamic(), free2_init);
+
+        // 2. Multi-list landing: `take_landed_slots` + single `release_dynamic_batch`,
+        // followed by `take_tables_done` + `release_tables_batch` for shared tables.
+        let mut list_a = State::default();
+        let mut list_b = State::default();
+        let l1 = host1.dynamic(5).unwrap();
+        let l2 = host2.dynamic(3).unwrap();
+        list_a.dynamic.push((addr1, id1, l1, 5));
+        list_b.dynamic.push((addr2, id2, l2, 3));
+
+        // Register shared tables across both heaps (one shared by both lists,
+        // one unique to list_b).
+        let sh1 = host1.dynamic(7).unwrap();
+        let sh2 = host2.dynamic(4).unwrap();
+        let frame = crate::frame::current();
+        {
+            let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Default::default);
+            shared.added(frame, (addr1, (0xaaaa, 7, 1)), id1, sh1, 7);
+            assert_eq!(shared.found(frame, (addr1, (0xaaaa, 7, 1)), id1), Some(sh1)); // refcount = 2
+            shared.added(frame, (addr2, (0xbbbb, 4, 2)), id2, sh2, 4); // refcount = 1
+        }
+        list_a.shared.push((addr1, id1, sh1));
+        list_b.shared.push((addr1, id1, sh1));
+        list_b.shared.push((addr2, id2, sh2));
+
+        assert_eq!(host1.free_dynamic(), free1_init - 12);
+        assert_eq!(host2.free_dynamic(), free2_init - 7);
+
+        // Phase A (COPY_BACK[0]): batch landed dynamic slots across both lists.
+        let mut dyn_batch = Vec::new();
+        list_a.take_landed_slots(&mut dyn_batch);
+        list_b.take_landed_slots(&mut dyn_batch);
+        crate::descriptor::release_dynamic_batch(&dyn_batch, true);
+        assert_eq!(host1.free_dynamic(), free1_init - 7);
+        assert_eq!(host2.free_dynamic(), free2_init - 4);
+
+        // Phase B (READ_BACKS): batch shared tables across both lists.
+        dyn_batch.clear();
+        let mut sh_batch = Vec::new();
+        list_a.take_tables_done(&mut dyn_batch, &mut sh_batch);
+        list_b.take_tables_done(&mut dyn_batch, &mut sh_batch);
+        release_tables_batch(&sh_batch, &mut dyn_batch, true);
+
+        if super::park_tables() {
+            // Parked until unparked: unpark reclaims all parked entries in one batch.
+            assert!(SharedTables::unpark(addr1, host1));
+            assert!(SharedTables::unpark(addr2, host2));
+        }
+        assert_eq!(host1.free_dynamic(), free1_init);
+        assert_eq!(host2.free_dynamic(), free2_init);
+
+        // 3. `SharedTables::unpark` explicitly releases multiple parked runs in a batch.
+        let p1 = host1.dynamic(3).unwrap();
+        let p2 = host1.dynamic(5).unwrap();
+        {
+            let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Default::default);
+            shared.added(frame, (addr1, (0x1111, 3, 10)), id1, p1, 3);
+            shared.added(frame, (addr1, (0x2222, 5, 20)), id1, p2, 5);
+            assert_eq!(shared.dropped(addr1, id1, p1, true), None);
+            assert_eq!(shared.dropped(addr1, id1, p2, true), None);
+        }
+        assert_eq!(host1.free_dynamic(), free1_init - 8);
+        assert!(SharedTables::unpark(addr1, host1));
+        assert_eq!(host1.free_dynamic(), free1_init);
+        assert!(!SharedTables::unpark(addr1, host1));
+
+        release(h2);
+        release(h1);
     }
 
     #[test]

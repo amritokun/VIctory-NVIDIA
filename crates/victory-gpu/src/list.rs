@@ -297,20 +297,25 @@ impl Detached {
         &self.host
     }
 
-    /// Releases only dynamic descriptor slots after the host fence completes.
-    pub(crate) fn release_landed_slots(&mut self) {
-        self._state.release_landed_slots();
+    /// Drains dynamic descriptor slots into `out` after the host fence
+    /// completes so the caller can release them in a single batch.
+    pub(crate) fn take_landed_slots(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_landed_slots(out);
     }
 
-    /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
-    pub(crate) fn release_tables(&mut self) {
-        // The submitted host recording was taken from the title list.
-        self._state.tables_done(true);
+    /// Drains this list's remaining dynamic and shared descriptor tables into
+    /// `dynamic` and `shared` once its GPU submission has completed, so the
+    /// caller can release them in a single batch.
+    pub(crate) fn take_tables_done(
+        &mut self,
+        dynamic: &mut Vec<(usize, u64, u32, u32)>,
+        shared: &mut Vec<(usize, u64, u32)>,
+    ) {
+        self._state.take_tables_done(dynamic, shared);
     }
 
     /// Gives the list's scratch chunks to the next lists once its submission has landed
-    /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
+    /// ([`crate::host::HostList::release_scratch`]), like [`Self::take_tables_done`].
     pub(crate) fn release_scratch(&self) {
         self.host.release_scratch();
     }

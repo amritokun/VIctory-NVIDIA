@@ -5931,6 +5931,61 @@ fn sender_wait(done: impl Fn(&Line) -> bool) {
     }
 }
 
+/// Upper bound on retained scratch collection capacity in [`RelayScratch`] so
+/// an outlier landing spike never pins unbounded heap memory across frames.
+const RELAY_SCRATCH_MAX_CAP: usize = 4096;
+
+/// Reusable scratch collections for [`Host::relay_card_back`] and
+/// [`Host::relay_land`], stored on [`RelayFetch`].
+#[derive(Default)]
+struct RelayScratch {
+    seen: std::collections::HashSet<(usize, usize, usize)>,
+    fetched: Vec<(usize, u32)>,
+    pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
+    ordered_pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
+    keys: Vec<crate::land::Piece>,
+    titles: Vec<(usize, usize)>,
+    dynamic_slots: Vec<(usize, u64, u32, u32)>,
+    shared_tables: Vec<(usize, u64, u32)>,
+}
+
+impl RelayScratch {
+    fn clear_vec<T>(v: &mut Vec<T>) {
+        v.clear();
+        if v.capacity() > RELAY_SCRATCH_MAX_CAP {
+            v.shrink_to(RELAY_SCRATCH_MAX_CAP);
+        }
+    }
+
+    fn clear_set<T: Eq + std::hash::Hash>(s: &mut std::collections::HashSet<T>) {
+        s.clear();
+        if s.capacity() > RELAY_SCRATCH_MAX_CAP {
+            // `HashSet::shrink_to` rounds buckets to a power of two at 7/8
+            // load factor; halving ensures `capacity() <= RELAY_SCRATCH_MAX_CAP`
+            // so later landings do not re-shrink every call.
+            s.shrink_to(RELAY_SCRATCH_MAX_CAP / 2);
+        }
+    }
+
+    /// Clears all `relay_card_back` scratch buffers (dropping every
+    /// `Arc<Shadow>` immediately) and trims outlier capacities.
+    fn clear_card_back(&mut self) {
+        Self::clear_set(&mut self.seen);
+        Self::clear_vec(&mut self.fetched);
+        Self::clear_vec(&mut self.pieces);
+        Self::clear_vec(&mut self.ordered_pieces);
+        Self::clear_vec(&mut self.keys);
+        Self::clear_vec(&mut self.titles);
+    }
+
+    #[cfg(test)]
+    fn clear_and_trim(&mut self) {
+        self.clear_card_back();
+        Self::clear_vec(&mut self.dynamic_slots);
+        Self::clear_vec(&mut self.shared_tables);
+    }
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -5950,6 +6005,8 @@ struct RelayFetch {
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
     had: crate::land::Had,
+    /// Reusable scratch collections for `relay_card_back` and `relay_land`.
+    scratch: RelayScratch,
 }
 
 fn relay_timing() -> bool {
@@ -7589,6 +7646,7 @@ impl Host {
                 buffer_large_at: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
+                scratch: RelayScratch::default(),
             })
         }
     }
@@ -7648,10 +7706,34 @@ impl Host {
         meanwhile: &mut dyn FnMut(),
         fetch_fence_time: Option<&mut Duration>,
     ) {
+        let mut scratch = fetch.as_mut().map(|f| std::mem::take(&mut f.scratch)).unwrap_or_default();
+        struct ClearOnDrop<'a>(&'a mut RelayScratch);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.clear_card_back();
+            }
+        }
+        {
+            let guard = ClearOnDrop(&mut scratch);
+            self.relay_card_back_with_scratch(plans, fetch, guard.0, meanwhile, fetch_fence_time);
+        }
+        if let Some(f) = fetch.as_mut() {
+            f.scratch = scratch;
+        }
+    }
+
+    fn relay_card_back_with_scratch(
+        &self,
+        plans: &[(&CardPlan, u64)],
+        fetch: &mut Option<RelayFetch>,
+        scratch: &mut RelayScratch,
+        meanwhile: &mut dyn FnMut(),
+        fetch_fence_time: Option<&mut Duration>,
+    ) {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = CARD_SHARED.get().map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
-        let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
+        scratch.pieces.clear();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
@@ -7663,16 +7745,16 @@ impl Host {
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen = std::collections::HashSet::new();
-            let mut fetched: Vec<(usize, u32)> = Vec::new();
+            scratch.seen.clear();
+            scratch.fetched.clear();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 plan.lazy_found(differs);
                 plan.check_gpu_ro(differs);
-                fetched.clear();
+                scratch.fetched.clear();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     collect_flagged_range(
-                        &mut fetched,
+                        &mut scratch.fetched,
                         FlaggedSpan {
                             copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
                             id: r.shadow.id(),
@@ -7685,17 +7767,17 @@ impl Host {
                         suspects,
                     );
                 }
-                fetched.sort_unstable();
-                fetched.dedup();
+                scratch.fetched.sort_unstable();
+                scratch.fetched.dedup();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
+                    for &(_, piece) in flagged_in_range(&scratch.fetched, copy, r.span.first, r.span.pieces) {
                         let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                        if lo < hi && !scratch.seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -7710,8 +7792,8 @@ impl Host {
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi));
-                            pieces.push((r.shadow.clone(), lo, hi, total));
+                            scratch.seen.insert((copy, lo, hi));
+                            scratch.pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
                     }
@@ -7721,19 +7803,24 @@ impl Host {
         }
         if land::on() {
             // In the order they are landed, each byte of a copy once.
-            let keys: Vec<land::Piece> =
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)).collect();
+            scratch.keys.clear();
+            scratch.keys.extend(
+                scratch
+                    .pieces
+                    .iter()
+                    .map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
+            );
             total = 0;
-            pieces = land::ordered(&keys)
-                .into_iter()
-                .map(|(i, title, len)| {
-                    let shadow = &pieces[i].0;
-                    let lo = title - shadow.span().0 as usize;
-                    let at = total;
-                    total += len as u64;
-                    (shadow.clone(), lo, lo + len, at)
-                })
-                .collect();
+            scratch.ordered_pieces.clear();
+            scratch.ordered_pieces.extend(land::ordered(&scratch.keys).into_iter().map(|(i, title, len)| {
+                let shadow = &scratch.pieces[i].0;
+                let lo = title - shadow.span().0 as usize;
+                let at = total;
+                total += len as u64;
+                (shadow.clone(), lo, lo + len, at)
+            }));
+            std::mem::swap(&mut scratch.pieces, &mut scratch.ordered_pieces);
+            scratch.ordered_pieces.clear();
         }
         land::spent(land::stat::GATHER, gathering);
         if fetch.is_none() {
@@ -7742,12 +7829,12 @@ impl Host {
         // On the copy queue a later flight may be at a piece while it is
         // fetched: the pieces come down whole, to be hashed.
         let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
-            .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
+            .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut scratch.pieces));
         if let Some(check) = &check {
             total = check.total;
         }
         #[cfg(feature = "diagnostics")]
-        for (shadow, lo, hi, _) in &pieces {
+        for (shadow, lo, hi, _) in &scratch.pieces {
             traffic::moved(traffic::FETCHED, shadow.span(), std::iter::once((*lo, *hi)));
         }
         // The sends these flights ran behind, all a fetch on the copy queue
@@ -7760,7 +7847,7 @@ impl Host {
             #[cfg(test)]
             membench::RELAY_FETCH.store(f.buffer.as_ref().map_or(0, |b| b.2), Ordering::Relaxed);
         }
-        if pieces.is_empty() {
+        if scratch.pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
@@ -7781,7 +7868,7 @@ impl Host {
             // were in title memory until a later fetch of them, and the sends
             // so far are older than that fetch, as when there is nothing to
             // fetch.
-            crate::fetchmem::skipped("relay", total, pieces.len());
+            crate::fetchmem::skipped("relay", total, scratch.pieces.len());
             let after = match f.queue.is_some() {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7814,7 +7901,7 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
+                for (shadow, lo, hi, at) in check.as_ref().map_or(&scratch.pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
@@ -7856,7 +7943,7 @@ impl Host {
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+            CARD_STATS[3].fetch_add(scratch.pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
@@ -7865,10 +7952,16 @@ impl Host {
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
-            let titles: Vec<(usize, usize)> =
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
-            let jobs = land::jobs(&titles);
+            scratch.titles.clear();
+            scratch.titles.extend(
+                scratch
+                    .pieces
+                    .iter()
+                    .map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)),
+            );
+            let jobs = land::jobs(&scratch.titles);
             let put = std::sync::atomic::AtomicU64::new(0);
+            let pieces = &scratch.pieces;
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 if let Some(check) = &check {
@@ -7893,7 +7986,7 @@ impl Host {
             written = put.into_inner();
         } else {
             let mut title = Vec::new();
-            for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
+            for (i, (shadow, lo, hi, at)) in scratch.pieces.iter().enumerate() {
                 if let Some(check) = &check {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
@@ -7914,7 +8007,10 @@ impl Host {
             }
             f.had.fetched(
                 ahead,
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
+                scratch
+                    .pieces
+                    .iter()
+                    .map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
         // Sends up to `after` are of no use to any later merge.
@@ -7957,10 +8053,23 @@ impl Host {
                 }
                 // relay_worker only hands over flights whose host fences
                 // completed. Copy-back uses buffers owned by the flight;
-                // its dynamic descriptor slots can already be reused.
-                for flight in &mut flights {
-                    for detached in &mut flight.lists {
-                        detached.release_landed_slots();
+                // its dynamic descriptor slots can already be reused in one
+                // batched release across all landed flights.
+                {
+                    let mut dynamic_slots = fetch
+                        .as_mut()
+                        .map(|f| std::mem::take(&mut f.scratch.dynamic_slots))
+                        .unwrap_or_default();
+                    dynamic_slots.clear();
+                    for flight in &mut flights {
+                        for detached in &mut flight.lists {
+                            detached.take_landed_slots(&mut dynamic_slots);
+                        }
+                    }
+                    crate::descriptor::release_dynamic_batch(&dynamic_slots, true);
+                    RelayScratch::clear_vec(&mut dynamic_slots);
+                    if let Some(f) = fetch.as_mut() {
+                        f.scratch.dynamic_slots = dynamic_slots;
                     }
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
@@ -8010,6 +8119,10 @@ impl Host {
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         let copy_back_time = trace.then(|| telling.duration_since(landing));
+        let (mut dynamic_slots, mut shared_tables) = fetch
+            .as_mut()
+            .map(|f| (std::mem::take(&mut f.scratch.dynamic_slots), std::mem::take(&mut f.scratch.shared_tables)))
+            .unwrap_or_default();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
@@ -8023,10 +8136,13 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    dynamic_slots.clear();
+                    shared_tables.clear();
                     for detached in &mut flight.lists {
-                        detached.release_tables();
+                        detached.take_tables_done(&mut dynamic_slots, &mut shared_tables);
                         detached.release_scratch();
                     }
+                    crate::draw::release_tables_batch(&shared_tables, &mut dynamic_slots, true);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -8039,6 +8155,12 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        RelayScratch::clear_vec(&mut dynamic_slots);
+        RelayScratch::clear_vec(&mut shared_tables);
+        if let Some(f) = fetch.as_mut() {
+            f.scratch.dynamic_slots = dynamic_slots;
+            f.scratch.shared_tables = shared_tables;
         }
         let retire_started = trace.then(Instant::now);
         if last > 0 {
@@ -8662,6 +8784,8 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            let mut dynamic_slots = Vec::new();
+            let mut shared_tables = Vec::new();
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
@@ -8672,10 +8796,13 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
+                        dynamic_slots.clear();
+                        shared_tables.clear();
                         for detached in &mut flight.lists {
-                            detached.release_tables();
+                            detached.take_tables_done(&mut dynamic_slots, &mut shared_tables);
                             detached.release_scratch();
                         }
+                        crate::draw::release_tables_batch(&shared_tables, &mut dynamic_slots, true);
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -17473,6 +17600,103 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    #[test]
+    fn relay_scratch_reuses_buffers_caps_outliers_and_drops_shadows() {
+        use super::{RELAY_SCRATCH_MAX_CAP, RelayScratch};
+
+        let mut scratch = RelayScratch::default();
+        let mut backing = vec![0u8; 4096];
+        let shadow = crate::shadow::Shadow::unbacked(0x1000_0000, backing.as_mut_ptr(), 4096, true);
+        let base_strong = std::sync::Arc::strong_count(&shadow);
+
+        // First landing (within cap): populate all scratch buffers.
+        for i in 0..64usize {
+            scratch.seen.insert((i, 0, 64));
+            scratch.fetched.push((i, i as u32));
+            scratch.pieces.push((shadow.clone(), 0, 64, (i * 64) as u64));
+            scratch.ordered_pieces.push((shadow.clone(), 0, 64, (i * 64) as u64));
+            scratch.keys.push((i as u64, i * 64, 64));
+            scratch.titles.push((i * 64, 64));
+            scratch.dynamic_slots.push((i, 1, i as u32, 4));
+            scratch.shared_tables.push((i, 1, i as u32));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&shadow), base_strong + 128);
+
+        scratch.clear_and_trim();
+
+        // All Arc<Shadow> references dropped immediately; lengths zeroed.
+        assert_eq!(std::sync::Arc::strong_count(&shadow), base_strong);
+        assert!(scratch.seen.is_empty());
+        assert!(scratch.fetched.is_empty());
+        assert!(scratch.pieces.is_empty());
+        assert!(scratch.ordered_pieces.is_empty());
+        assert!(scratch.keys.is_empty());
+        assert!(scratch.titles.is_empty());
+        assert!(scratch.dynamic_slots.is_empty());
+        assert!(scratch.shared_tables.is_empty());
+
+        // Allocations under cap are retained and reused without reallocating.
+        let fetched_ptr = scratch.fetched.as_ptr();
+        let pieces_ptr = scratch.pieces.as_ptr();
+        let keys_ptr = scratch.keys.as_ptr();
+        let dyn_ptr = scratch.dynamic_slots.as_ptr();
+        let sh_ptr = scratch.shared_tables.as_ptr();
+        let seen_cap = scratch.seen.capacity();
+        assert!(seen_cap >= 64);
+
+        for i in 0..32usize {
+            scratch.seen.insert((i, 0, 64));
+            scratch.fetched.push((i, i as u32));
+            scratch.pieces.push((shadow.clone(), 0, 64, (i * 64) as u64));
+            scratch.keys.push((i as u64, i * 64, 64));
+            scratch.dynamic_slots.push((i, 1, i as u32, 4));
+            scratch.shared_tables.push((i, 1, i as u32));
+        }
+        assert_eq!(scratch.fetched.as_ptr(), fetched_ptr);
+        assert_eq!(scratch.pieces.as_ptr(), pieces_ptr);
+        assert_eq!(scratch.keys.as_ptr(), keys_ptr);
+        assert_eq!(scratch.dynamic_slots.as_ptr(), dyn_ptr);
+        assert_eq!(scratch.shared_tables.as_ptr(), sh_ptr);
+        assert_eq!(scratch.seen.capacity(), seen_cap);
+        scratch.clear_and_trim();
+        assert_eq!(std::sync::Arc::strong_count(&shadow), base_strong);
+
+        // Outlier spike (> RELAY_SCRATCH_MAX_CAP) is trimmed back down on clear,
+        // and a second clear does not re-shrink.
+        let spike = RELAY_SCRATCH_MAX_CAP * 3;
+        for i in 0..spike {
+            scratch.seen.insert((i, 0, 64));
+            scratch.fetched.push((i, i as u32));
+            scratch.pieces.push((shadow.clone(), 0, 64, 0));
+            scratch.ordered_pieces.push((shadow.clone(), 0, 64, 0));
+            scratch.keys.push((i as u64, i, 64));
+            scratch.titles.push((i, 64));
+            scratch.dynamic_slots.push((i, 1, 0, 1));
+            scratch.shared_tables.push((i, 1, 0));
+        }
+        assert!(scratch.seen.capacity() > RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.fetched.capacity() > RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.pieces.capacity() > RELAY_SCRATCH_MAX_CAP);
+
+        scratch.clear_and_trim();
+        assert_eq!(std::sync::Arc::strong_count(&shadow), base_strong);
+        assert!(scratch.seen.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.fetched.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.pieces.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.ordered_pieces.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.keys.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.titles.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.dynamic_slots.capacity() <= RELAY_SCRATCH_MAX_CAP);
+        assert!(scratch.shared_tables.capacity() <= RELAY_SCRATCH_MAX_CAP);
+
+        // Subsequent clear must be a pure no-op (stable capacities & pointers).
+        let cap_after_seen = scratch.seen.capacity();
+        let ptr_after_pieces = scratch.pieces.as_ptr();
+        scratch.clear_and_trim();
+        assert_eq!(scratch.seen.capacity(), cap_after_seen);
+        assert_eq!(scratch.pieces.as_ptr(), ptr_after_pieces);
     }
 }
 
