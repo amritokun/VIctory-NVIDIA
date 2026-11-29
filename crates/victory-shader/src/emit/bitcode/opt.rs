@@ -1530,8 +1530,134 @@ impl Module {
         )
     }
 
+    /// Whether any reached block in `order` executes a call that may write
+    /// resource memory (UAV stores, atomics, or opaque `WriteKind::All` calls
+    /// other than `dx.op.discard`).
+    fn has_resource_writes(&self, effects: &[Effect], order: &[usize]) -> bool {
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, _) = self.insts[i as usize].op
+                    && effects[f as usize] == Effect::Writes
+                {
+                    match write_kind(&self.funcs[f as usize]) {
+                        WriteKind::Barrier | WriteKind::OutputOnly => {}
+                        WriteKind::ResourceMemory => return true,
+                        WriteKind::All => {
+                            if self.funcs[f as usize].name != "dx.op.discard" {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `handle` is an annotated handle to one of the host's immutable
+    /// root SRV metadata tables (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`,
+    /// `SLOT_VIEW_ADDRESSES` in `ROOT_CBV_SPACE`), which no shader can write.
+    fn is_immutable_host_srv(&self, handle: V) -> bool {
+        let V::Inst(ann_id) = handle else {
+            return false;
+        };
+        let Op::Call(ann_f, ref ann_args) = self.insts[ann_id as usize].op else {
+            return false;
+        };
+        if self.funcs[ann_f as usize].name != "dx.op.annotateHandle" || ann_args.len() < 2 {
+            return false;
+        }
+        let V::Inst(bind_id) = ann_args[1] else {
+            return false;
+        };
+        let Op::Call(bind_f, ref bind_args) = self.insts[bind_id as usize].op else {
+            return false;
+        };
+        if self.funcs[bind_f as usize].name != "dx.op.createHandleFromBinding" || bind_args.len() < 2 {
+            return false;
+        }
+        let V::Const(agg_c) = bind_args[1] else {
+            return false;
+        };
+        let Const::Aggregate(ref fields) = self.consts[agg_c as usize].1 else {
+            return false;
+        };
+        if fields.len() != 4 {
+            return false;
+        }
+        let field_i64 = |idx: usize| match self.consts[fields[idx] as usize].1 {
+            Const::Int(x) => Some(x),
+            _ => None,
+        };
+        let (Some(lo), Some(hi), Some(space), Some(class)) =
+            (field_i64(0), field_i64(1), field_i64(2), field_i64(3))
+        else {
+            return false;
+        };
+        class == 0
+            && space == i64::from(super::super::shader::ROOT_CBV_SPACE)
+            && lo == hi
+            && matches!(
+                lo as u8,
+                super::super::shader::SLOT_STRIDES
+                    | super::super::shader::SLOT_TABLE_STRIDES
+                    | super::super::shader::SLOT_VIEW_ADDRESSES
+            )
+    }
+
+    /// Whether `handle` is annotated as a non-UAV resource (`props0 & 0x1000 == 0`).
+    fn is_readonly_srv_handle(&self, handle: V) -> bool {
+        let V::Inst(ann_id) = handle else {
+            return false;
+        };
+        let Op::Call(ann_f, ref ann_args) = self.insts[ann_id as usize].op else {
+            return false;
+        };
+        if self.funcs[ann_f as usize].name != "dx.op.annotateHandle" || ann_args.len() < 3 {
+            return false;
+        }
+        let V::Const(props_c) = ann_args[2] else {
+            return false;
+        };
+        let Const::Aggregate(ref fields) = self.consts[props_c as usize].1 else {
+            return false;
+        };
+        let Some(&p0_id) = fields.first() else {
+            return false;
+        };
+        matches!(self.consts[p0_id as usize].1, Const::Int(p0) if (p0 as u32) & 0x1000 == 0)
+    }
+
+    /// Whether a `ReadOnly` resource load call is pure for GVN/LICM:
+    /// - `rawBufferLoad` from an immutable host metadata table (`SLOT_STRIDES`,
+    ///   `SLOT_TABLE_STRIDES`, `SLOT_VIEW_ADDRESSES`) is always pure;
+    /// - any non-UAV SRV `rawBufferLoad`, `bufferLoad`, or `textureLoad` is pure
+    ///   when the module contains no resource writes at all.
+    fn is_pure_srv_load(&self, f: u32, args: &[V], no_resource_writes: bool) -> bool {
+        if args.len() < 2 {
+            return false;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let handle = args[1];
+        if name.starts_with("rawBufferLoad") {
+            return self.is_immutable_host_srv(handle)
+                || (no_resource_writes && self.is_readonly_srv_handle(handle));
+        }
+        if no_resource_writes
+            && (name.starts_with("bufferLoad") || name.starts_with("textureLoad"))
+        {
+            return self.is_readonly_srv_handle(handle);
+        }
+        false
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
+        self.class_with(effects, i, false)
+    }
+
+    fn class_with(&self, effects: &[Effect], i: u32, no_resource_writes: bool) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::FDivArcp(..)
@@ -1561,7 +1687,14 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let eff = effects[*f as usize];
+                if eff == Effect::Reads && self.is_pure_srv_load(*f, args, no_resource_writes) {
+                    Effect::Pure
+                } else {
+                    eff
+                }
+            }
         }
     }
 
@@ -1604,6 +1737,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let no_resource_writes = !self.has_resource_writes(&effects, &tree.order);
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1778,7 +1912,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class_with(&effects, i, no_resource_writes);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -2275,7 +2409,7 @@ impl Module {
     /// hoist to the loop preheader (`guaranteed`: `i` executes on every entry
     /// to the loop with the exact same active lanes as the preheader, before
     /// any `dx.op.discard` or unknown side-effecting call).
-    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool, no_resource_writes: bool) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
                 self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
@@ -2296,7 +2430,7 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
-                if effects[*f as usize] != Effect::Pure {
+                if self.class_with(effects, i, no_resource_writes) != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
@@ -2399,6 +2533,7 @@ impl Module {
         }
         let effects = self.effects();
         let mut tree = self.dominator_tree();
+        let no_resource_writes = !self.has_resource_writes(&effects, &tree.order);
         // Group all backedges `(latch -> header)` by header.
         let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
@@ -2524,7 +2659,7 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed)
+                        if self.can_hoist(&effects, i, guaranteed, no_resource_writes)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -6847,5 +6982,74 @@ mod tests {
         assert_eq!(k.m.float_k(V::Const(u32::MAX)), None);
         assert_eq!(k.m.float_k(V::Inst(u32::MAX)), None);
         assert_eq!(k.m.int_bits(Ty(u32::MAX)), None);
+    }
+
+    #[test]
+    fn slot_strides_and_readonly_srv_loads_cse_across_blocks() {
+        use super::super::super::shader::{SLOT_STRIDES, Shader};
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| {
+                    matches!(m.insts[i as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.f32")
+                })
+                .count()
+        };
+
+        // 1. With a UAV store in between, SLOT_STRIDES rawBufferLoad STILL CSEs across blocks,
+        //    while an ordinary heap SRV rawBufferLoad stays separate (aliasing conservative).
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let then = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k4 = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let f0 = s.m.f32(0);
+        let strides_h = s.root_srv_handle(SLOT_STRIDES);
+        let heap_srv = s.heap_handle(entry, k0, false, false, (11, 0));
+        let uav_h = s.heap_handle(entry, k4, false, false, (11 | 0x1000, 0));
+
+        let st1 = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[strides_h, k0, iu, m1, k4]);
+        let sr1 = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[heap_srv, k0, iu, m1, k4]);
+        let v1 = s.m.extract(entry, st1, 0);
+        let v2 = s.m.extract(entry, sr1, 0);
+        s.op(entry, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k0, iu, v1, v2, f0, f0, m1, k4]);
+        s.m.terminate(entry, Term::Br(then));
+
+        let st2 = s.op(then, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[strides_h, k0, iu, m1, k4]);
+        let sr2 = s.op(then, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[heap_srv, k0, iu, m1, k4]);
+        let w1 = s.m.extract(then, st2, 0);
+        let w2 = s.m.extract(then, sr2, 0);
+        s.op(then, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k4, iu, w1, w2, f0, f0, m1, k4]);
+        s.m.terminate(then, Term::Ret);
+
+        assert_eq!(count_raw_loads(&s.m), 4);
+        s.m.optimise(DEAD | REUSE | LOADS);
+        // st2 collapsed into st1; sr1 and sr2 stayed separate because of rawBufferStore.
+        assert_eq!(count_raw_loads(&s.m), 3);
+
+        // 2. Without any resource writes (read-only shader), heap SRV rawBufferLoad CSEs across blocks.
+        let mut ro = Shader::new(false);
+        let e = ro.entry;
+        let b2 = ro.m.new_block();
+        let k0 = ro.m.i32(0);
+        let k4 = ro.m.i32(4);
+        let iu = ro.m.undef(ro.t.i32);
+        let m1 = ro.m.i8(1);
+        let srv = ro.heap_handle(e, k0, false, false, (11, 0));
+        let l1 = ro.op(e, "rawBufferLoad.f32", Attr::ReadOnly, ro.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x1 = ro.m.extract(e, l1, 0);
+        ro.m.terminate(e, Term::Br(b2));
+        let l2 = ro.op(b2, "rawBufferLoad.f32", Attr::ReadOnly, ro.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x2 = ro.m.extract(b2, l2, 0);
+        let sum = ro.m.bin(b2, Bin::Add, x1, x2);
+        ro.op(b2, "storeOutput.f32", Attr::NoUnwind, ro.t.void, 5, &[k0, k0, m1, sum]);
+        ro.m.terminate(b2, Term::Ret);
+
+        assert_eq!(count_raw_loads(&ro.m), 2);
+        ro.m.optimise(DEAD | REUSE | LOADS);
+        assert_eq!(count_raw_loads(&ro.m), 1);
     }
 }

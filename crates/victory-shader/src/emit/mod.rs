@@ -411,7 +411,7 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_set(value.as_deref(), rdna::ALL, rdna::ALL_EXTENDED)
     })
 }
 
@@ -429,7 +429,15 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// Opt-in (`VICTORY_RDNA_FLOAT` bit 4 = 16): `v_mul_legacy_f32` lowers to
+    /// a plain `fmul` without the 0*NaN/Inf guard (1 op instead of 6).
+    pub const LEGACY_PLAIN: u32 = 16;
+    /// Opt-in (`VICTORY_RDNA_FLOAT` bit 5 = 32): `v_sin_f32` / `v_cos_f32`
+    /// lower to `Sin/Cos((x - Round_ne(x)) * 2*pi)` without the `-0` and exact
+    /// quarter/half-turn `select` guards (3 ops instead of 9).
+    pub const TRIG_PLAIN: u32 = 32;
     pub const ALL: u32 = 15;
+    pub const ALL_EXTENDED: u32 = ALL | LEGACY_PLAIN | TRIG_PLAIN;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
