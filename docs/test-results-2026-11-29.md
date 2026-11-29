@@ -373,9 +373,9 @@ frame ».
   70 à 50 Mo par image, ce qui est proche des 40 Mo attendus. Les remises à jour ne baissent que de 13 % (39 ms au lieu des ~20
   attendues) : il y en a autant par image (~1 190), et c'est le nombre de copies regardées qui baisse (−20 %).
 - **Le p10 remonte** (8,3 contre 3,6 fps), la médiane ne bouge pas (12,4 contre 12,7). Quatre relevés monde sont sous 5 fps : 3,4 à
-  4,8 fps de 14:32:28 à 14:32:39 (log 9:03), et 3,8 fps à 14:35:01 (log 11:36).
+  4,8 fps de 14:32:28 à 14:32:39, et 3,8 fps à 14:35:01.
 - **Mais 12 copies périmées, contre 0 pour H et pour I.** 11 des 12 sont des copies à fenêtre (`window=true`, des copies de 6 Mo) :
-  1 à 14:35:15 et 10 à 14:36:40, sur la même copie 1876. Une autre, à 14:30:46, est une copie sur la carte. Avec des fenêtres de
+  1 à 14:35:15 (copie 3624) et 10 à 14:36:40, toutes sur la copie 1876. Une autre, à 14:30:46, est une copie sur la carte. Avec des fenêtres de
   4 Mo sans queues, une partie de la mémoire du titre change sans être recopiée : c'est un risque d'image fausse (géométrie ou
   texture d'une image précédente). Sur 7 min 31, il n'y en a que 2.
 - **RAM** : privé engagé max 21,2 Go (21,5 pour H), RAM libre min 119 Mo. Les fenêtres plus grandes ne coûtent donc pas de RAM sur
