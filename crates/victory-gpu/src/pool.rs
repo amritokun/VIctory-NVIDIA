@@ -1187,7 +1187,13 @@ pub(crate) unsafe fn texture(
     };
     let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let (piece, heap, again) = take_from_with_growth(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+        let growth = crate::resource::FirstUploadBudget::lock_growth();
+        if growth.is_some()
+            && !crate::resource::first_upload_growth_fits(crate::host::host().and_then(|h| h.video_memory()), BLOCK)
+        {
+            return BlockGrowth::Deferred;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1204,9 +1210,9 @@ pub(crate) unsafe fn texture(
             && let Err(e) = crate::host::resident_soon(device, h, true)
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+            return BlockGrowth::Attempted(None);
         }
-        heap
+        BlockGrowth::Attempted(heap)
     })?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1881,6 +1887,24 @@ mod tests {
         let (_, block, reused) = take_from(&POOL, 512, 512, || Ripe::ALL, || Some(7)).unwrap();
         assert_eq!(block, 7);
         assert!(!reused);
+    }
+
+    #[test]
+    fn first_upload_can_reuse_a_block_when_growth_is_deferred() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        let half = BLOCK / 2;
+        let align = 64 << 10;
+        let (first, _, _) = take_from(&POOL, half, align, || Ripe::ALL, || Some(7)).unwrap();
+        let (second, block, _) = take_from_with_growth(&POOL, half, align, || Ripe::ALL, || {
+            panic!("the existing block has room")
+        }).unwrap();
+        assert_eq!(block, 7);
+        assert_eq!(first.block, second.block);
+        assert_eq!(second.start, half);
+
+        assert!(take_from_with_growth(&POOL, align, align, || Ripe::ALL, || BlockGrowth::Deferred).is_none());
+        assert_eq!(lock(&POOL).retry_growth_at, 0);
+        assert_eq!(take_from(&POOL, align, align, || Ripe::ALL, || Some(8)).unwrap().1, 8);
     }
 
     /// A block is made with the pool's lock let go (making one waits for
