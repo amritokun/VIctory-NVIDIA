@@ -1919,6 +1919,18 @@ struct Due {
 const _: () = assert!(std::mem::size_of::<(u32, u64, u32)>() == 16);
 const _: () = assert!(std::mem::size_of::<(u32, u64)>() == 16);
 
+/// Whether the pass over textures picked by index serves the slots a shader
+/// sampled lately (`VICTORY_SAMPLED_MARKS=1`) before those looked at before
+/// (`VICTORY_DUE_HOT_FIRST=1`; off: after them, as before). Run H
+/// (2026-11-29, RTX 5060 8 GB): every run of the pass stopped at its time
+/// (`VICTORY_TEXSPK_PASS_MS=8`) after some 30 slots, of a queue of 12,000
+/// due, and the slots looked at before (their memory not there, ~500 every
+/// 5 s) came first at each run, ahead of the textures on screen.
+fn due_hot_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUE_HOT_FIRST").is_some_and(|v| v == "1"))
+}
+
 impl Due {
     fn with_capacity(again: usize, fresh: usize, checked: usize) -> Self {
         Due {
@@ -1937,36 +1949,53 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_by(max, due_hot_first(), |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+    }
+
+    /// [`Due::ordered`], with which slots a shader sampled lately (`hot`)
+    /// and whether they go before those looked at before (`hot_first`).
+    fn ordered_by(self, max: usize, hot_first: bool, hot: impl Fn(u32) -> bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        // By the number of the write, counted over the run.
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
-        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        let mut take_hot = |fresh: &mut Vec<(u32, u64)>| {
+            let mut out = Vec::new();
+            fresh.retain(|&(index, write)| {
+                if hot(index) {
+                    out.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            out.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            out
+        };
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+        if hot_first {
+            for item in take_hot(&mut fresh).into_iter().take(max) {
+                order.push(item);
+                known.push(None);
+            }
+        }
+        // By the number of the write, counted over the run.
+        let room = max - order.len();
+        if again.len() > room {
+            again.select_nth_unstable_by_key(room, |e| std::cmp::Reverse(e.1));
+            again.truncate(room);
+        }
+        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         for &(index, write, checked_pos) in &again {
             order.push((index, write));
             known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
-            let mut hot = Vec::new();
-            fresh.retain(|&(index, write)| {
-                if crate::sampled::sampled_lately(index, 60) == Some(true) {
-                    hot.push((index, write));
-                    false
-                } else {
-                    true
-                }
-            });
+            let hot = take_hot(&mut fresh);
             if !hot.is_empty() {
-                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
                 for item in hot.into_iter().take(max - order.len()) {
                     order.push(item);
                 }
@@ -9066,6 +9095,27 @@ void main() {
         assert!(!q.take_out(20));
         assert!(q.entries.is_empty());
         check_invariants(&q);
+    }
+
+    /// `VICTORY_DUE_HOT_FIRST=1`: slots a shader sampled lately go before
+    /// those looked at before, which still go before the other fresh ones;
+    /// off, the order is as before (looked at before first).
+    #[test]
+    fn due_hot_first_serves_sampled_slots_before_rechecks() {
+        let due = || Due {
+            again: vec![(1, 10, NO_CHECKED), (2, 11, NO_CHECKED)],
+            fresh: vec![(3, 12), (4, 13), (5, 14)],
+            checked: Vec::new(),
+        };
+        let hot = |index: u32| index == 4;
+        let (order, known) = due().ordered_by(4, true, hot);
+        assert_eq!(order, [(4, 13), (2, 11), (1, 10), (5, 14)]);
+        assert_eq!(known.len(), order.len());
+        let (order, _) = due().ordered_by(4, false, hot);
+        assert_eq!(order, [(2, 11), (1, 10), (4, 13), (5, 14)]);
+        // A hot burst bigger than `max` leaves no room for rechecks.
+        let (order, _) = due().ordered_by(1, true, hot);
+        assert_eq!(order, [(4, 13)]);
     }
 
     /// `Due::ordered` truncation matches a naive full-sort reference across
