@@ -1563,6 +1563,8 @@ enum Why {
     Bind,
     Index,
     Rects,
+    // (Only diagnostics builds skip pipelines.)
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Skipped,
 }
 

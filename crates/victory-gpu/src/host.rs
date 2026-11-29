@@ -12962,7 +12962,7 @@ fn refresh_census_line(frames: u64) {
     let total: u64 = taken.values().map(|v| v.2).sum();
     let unwatched: u64 = taken.values().filter(|v| !v.1).map(|v| v.2).sum();
     let mut all: Vec<(u64, (u64, bool, u64, u64, u64))> = taken.into_iter().collect();
-    all.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+    all.sort_by_key(|v| std::cmp::Reverse(v.1.2));
     let top: Vec<String> = all
         .iter()
         .take(12)
