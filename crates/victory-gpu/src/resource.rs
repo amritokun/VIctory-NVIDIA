@@ -1018,6 +1018,11 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// With `VICTORY_DIRECT_GPU_ALLOC`: the GPU_UPLOAD resource whose Map IS
+    /// `ptr` (the title writes VRAM). Held so it outlives the shadow/lists;
+    /// `ptr` is its mapping, so Drop releases this, never `free()`s `ptr`.
+    #[cfg(windows)]
+    gpu: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1080,7 +1085,37 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    fn for_resource(info: AllocationInfo, heap_kind: u32, dimension: u32, flags: u32) -> Result<Memory, HRESULT> {
+        // VICTORY_DIRECT_GPU_ALLOC: for an eligible CPU-write/GPU-read buffer,
+        // back it with a GPU_UPLOAD resource the CPU maps, so the title's own
+        // pointer (returned by data()/map()) IS VRAM — no shadow copy, no
+        // ReadProcessMemory, no refresh for it. Eligible: BUFFER, no
+        // ALLOW_UNORDERED_ACCESS (shaders do not write), DEFAULT heap. Everything
+        // else keeps the legacy path.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::directgpu::on()
+            && dimension == BUFFER
+            && flags & 4 == 0
+            && heap_kind == 1
+            && info.size > 0
+            && info.size <= (256 << 20)
+            && let Some(host) = crate::host::host()
+            && let Some((resource, cpu)) = host.mapped_card_buffer(info.size, false)
+        {
+            if let Some(ptr) = NonNull::new(cpu) {
+                crate::directgpu::count(0, 1);
+                crate::directgpu::count(4, info.size);
+                let layout = Layout::from_size_align(info.size as usize, info.alignment as usize).map_err(|_| E_INVALIDARG)?;
+                return Ok(Memory {
+                    ptr,
+                    layout,
+                    attributes: None,
+                    gpu: Some(resource),
+                });
+            }
+        }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        { let _ = (dimension, flags); }
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -1095,6 +1130,8 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            gpu: None,
         })
     }
 
@@ -1126,12 +1163,20 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(windows)]
+            gpu: None,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.gpu.is_some() {
+            // `ptr` is the GPU_UPLOAD resource's mapping: releasing the COM
+            // reference frees it; never free() a mapped VRAM pointer.
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -3314,7 +3359,7 @@ pub(crate) extern "system" fn create_committed(
     );
     #[cfg(feature = "diagnostics")]
     crate::directgpu::resource_census(desc.dimension, desc.flags, info.size, heap.kind);
-    let memory = match Memory::for_resource(info, heap.kind) {
+    let memory = match Memory::for_resource(info, heap.kind, desc.dimension, desc.flags) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
