@@ -2131,6 +2131,31 @@ impl TextureQueue {
         back
     }
 
+    /// The card still has no room at `frame`, but of the slots held back for
+    /// lack of it those a shader sampled lately (`hot`) are due now: the
+    /// pass's first-upload allowance takes a slot on screen past the line,
+    /// and a held one waited out its hold (some 4 s) or the card's room,
+    /// which on an RTX 5060 8 GB did not come back for minutes (run of
+    /// 2026-11-29 15:20, up to 21,251 slots due, textures missing on
+    /// screen). Returns how many.
+    fn hot_back(&mut self, frame: u64, hot: impl Fn(u32) -> bool) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
+        let back: Vec<(u32, u64)> = self.held.iter().filter(|&(&index, _)| hot(index)).map(|(&i, &w)| (i, w)).collect();
+        let mut n = 0;
+        for (index, write) in back {
+            self.held.remove(&index);
+            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
+                n += 1;
+            }
+        }
+        if self.held.is_empty() {
+            self.marks.set_held(false);
+        }
+        n
+    }
+
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
@@ -3524,6 +3549,16 @@ impl HostHeap {
             return 0;
         }
         self.queue(super::queue_site::MADE_DUE).room(frame)
+    }
+
+    /// See [`TextureQueue::hot_back`]; the slots a shader marked in the last
+    /// 60 frames (`crate::sampled`).
+    pub(crate) fn texture_slots_hot_back(&self, frame: u64) -> usize {
+        if queue_marks() && !self.marks.has_held() {
+            return 0;
+        }
+        self.queue(super::queue_site::MADE_DUE)
+            .hot_back(frame, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -8331,6 +8366,30 @@ void main() {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// With no room yet, the held slots a shader samples come back at once;
+    /// the others stay held until their frame or the card's room.
+    #[test]
+    fn held_slots_on_screen_come_back_without_room() {
+        let mut q = TextureQueue::default();
+        for i in 0..4u32 {
+            q.written(30 + i, 1, 0, false);
+        }
+        for (index, write) in q.due(1, 100) {
+            q.hold(index, write, 500);
+        }
+        assert!(q.due(2, 100).is_empty());
+        // Slots 31 and 33 are on screen.
+        assert_eq!(q.hot_back(8, |i| i == 31 || i == 33), 2);
+        let now: Vec<u32> = q.due(8, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(now.len(), 2);
+        assert!(now.contains(&31) && now.contains(&33));
+        // Asked again: nothing more on screen is held.
+        assert_eq!(q.hot_back(16, |i| i == 31 || i == 33), 0);
+        // The others come back with the room, as before.
+        assert_eq!(q.room(20), 2);
+        assert_eq!(q.room(21), 0);
     }
 
     /// Textures smaller than the 4 KiB head, back to back: the colour tables

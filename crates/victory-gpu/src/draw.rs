@@ -1369,6 +1369,15 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_HELD_HOT=1` (off by default; needs `VICTORY_SAMPLED_MARKS=1`):
+/// while the card has no room, every eighth frame the slots held back for
+/// it that a shader sampled in the last 60 frames are due again at once
+/// (`HostHeap::texture_slots_hot_back`), instead of after their hold of
+/// about four seconds or once the card has room.
+fn held_hot() -> bool {
+    crate::asked_for!("VICTORY_HELD_HOT")
+}
+
 /// Whether a texture that has its host copy is still brought up to date
 /// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
 /// no).
@@ -4063,6 +4072,9 @@ impl State {
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+            } else if held_hot() && frame.is_multiple_of(8) {
+                // No room: those a shader samples now come back all the same.
+                host.texture_slots_hot_back(frame);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
