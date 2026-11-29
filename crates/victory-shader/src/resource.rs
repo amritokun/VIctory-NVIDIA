@@ -102,6 +102,91 @@ const OPS_B64: [&str; 8] = [
     "s_xnor_b64",
 ];
 
+/// The scalar ops the code can run on constants alone (no carry read from
+/// SCC, no memory): a field the console compiler builds from inline
+/// constants is its value.
+const PURE: [&str; 26] = [
+    "s_add_u32",
+    "s_add_i32",
+    "s_sub_u32",
+    "s_sub_i32",
+    "s_and_b32",
+    "s_andn2_b32",
+    "s_orn2_b32",
+    "s_or_b32",
+    "s_xor_b32",
+    "s_nand_b32",
+    "s_nor_b32",
+    "s_xnor_b32",
+    "s_mul_i32",
+    "s_mul_hi_u32",
+    "s_mul_hi_i32",
+    "s_min_u32",
+    "s_min_i32",
+    "s_max_u32",
+    "s_max_i32",
+    "s_lshl_b32",
+    "s_lshr_b32",
+    "s_ashr_i32",
+    "s_bfm_b32",
+    "s_bfe_u32",
+    "s_bfe_i32",
+    "s_absdiff_i32",
+];
+
+/// The value of a scalar op over two constants: the hardware's own
+/// definition (shifts and field widths masked, no carry read from SCC).
+fn pure(name: &str, a: u32, b: u32) -> Option<u32> {
+    Some(match name {
+        "s_add_u32" | "s_add_i32" => a.wrapping_add(b),
+        "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
+        "s_and_b32" => a & b,
+        "s_andn2_b32" => a & !b,
+        "s_orn2_b32" => a | !b,
+        "s_or_b32" => a | b,
+        "s_xor_b32" => a ^ b,
+        "s_nand_b32" => !(a & b),
+        "s_nor_b32" => !(a | b),
+        "s_xnor_b32" => !(a ^ b),
+        "s_mul_i32" => a.wrapping_mul(b),
+        "s_mul_hi_u32" => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+        "s_mul_hi_i32" => (((a as i64) * (b as i64)) >> 32) as u32,
+        "s_min_u32" => a.min(b),
+        "s_max_u32" => a.max(b),
+        "s_min_i32" => (a as i32).min(b as i32) as u32,
+        "s_max_i32" => (a as i32).max(b as i32) as u32,
+        "s_lshl_b32" => a.wrapping_shl(b & 31),
+        "s_lshr_b32" => a >> (b & 31),
+        "s_ashr_i32" => ((a as i32) >> (b & 31)) as u32,
+        "s_bfm_b32" => ((1u32 << (a & 31)).wrapping_sub(1)).wrapping_shl(b & 31),
+        "s_bfe_u32" => {
+            let width = (b >> 16) & 0x7F;
+            if width >= 32 {
+                u32::MAX
+            } else {
+                (a >> (b & 31)) & (1u32 << (width & 31)).wrapping_sub(1)
+            }
+        }
+        "s_bfe_i32" => {
+            let width = (b >> 16) & 0x7F;
+            let shifted = ((a as i32) >> (b & 31)) as u32;
+            if width >= 32 {
+                shifted
+            } else {
+                let w = width & 31;
+                let r = shifted & (1u32 << w).wrapping_sub(1);
+                if w == 0 {
+                    r
+                } else {
+                    (((r << (32 - w)) as i32) >> (32 - w)) as u32
+                }
+            }
+        }
+        "s_absdiff_i32" => (a as i32).wrapping_sub(b as i32).wrapping_abs() as u32,
+        _ => return None,
+    })
+}
+
 const UNTRACKED_HIGH: &str = "an address with an untracked high half";
 
 /// With `VICTORY_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
@@ -209,6 +294,10 @@ pub struct Resources {
     /// ([`Tracer::lane_copies`]): they read one address, so their dwords
     /// stand in for each other.
     pub lane_copied: Vec<Site>,
+    /// The access sites whose descriptor the code kept exactly (the load's
+    /// own dwords, or loads of one entry with constants for the rest): the
+    /// entry's fields, the record stride included.
+    pub exact: Vec<Site>,
     pub waterfall: Waterfall,
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
@@ -433,6 +522,9 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
+    out.exact = t.exact.borrow_mut().drain(..).collect();
+    out.exact.sort_unstable();
+    out.exact.dedup();
     out.root_indexed_views = out
         .descriptors
         .iter()
@@ -480,6 +572,10 @@ struct Tracer<'a> {
     rpo: Vec<usize>,
     /// The instruction site of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<Site>>,
+    /// The (load, first) pairs whose descriptor dwords the code kept
+    /// exactly (a `loaded` or `assembled` classification): the entry's own
+    /// fields, the record stride included.
+    exact: std::cell::RefCell<Vec<Site>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -547,6 +643,7 @@ impl<'a> Tracer<'a> {
             meets: Default::default(),
             rpo,
             at: Default::default(),
+            exact: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -679,6 +776,75 @@ impl<'a> Tracer<'a> {
             self.term(inst, op)
         };
         Some((inst, [dword(src.first()?)?, dword(src.get(1)?)?]))
+    }
+
+    /// The value of a term the code computes from constants alone (a sampler
+    /// field the console compiler builds with `s_bfm_b64` over inline
+    /// constants): exact by the instruction's own definition, the shifts and
+    /// field widths the hardware masks. `None` when any leaf is a value the
+    /// code loaded or was given.
+    fn const_of(&self, w: &Term, depth: u8) -> Option<u32> {
+        match *w {
+            Term::Const(c) => Some(c),
+            Term::Value(v) => {
+                if depth == 0 {
+                    return None;
+                }
+                let inst = self.def(v)?;
+                let k = inst.writes.iter().position(|x| x.1 == v)?;
+                if inst.writes.len() == 2 {
+                    // A 64-bit dst: this dword is its half of the pair the op
+                    // computes from constants alone.
+                    let Fields::Sop { src, .. } = &inst.fields else {
+                        return None;
+                    };
+                    let src64 = |i: usize| -> Option<u64> {
+                        match src.get(i)? {
+                            Operand::Scalar { code: NULL, .. } => Some(0),
+                            Operand::Scalar { code, dwords: 2 } => {
+                                let lo =
+                                    self.const_of(&self.origin(inst.read(Reg::S(*code))?), depth - 1)?;
+                                let hi = self.const_of(
+                                    &self.origin(inst.read(Reg::S(*code + 1))?),
+                                    depth - 1,
+                                )?;
+                                Some((u64::from(hi) << 32) | u64::from(lo))
+                            }
+                            // s_bfm_b64's width and shift are one dword each.
+                            Operand::Scalar { code, dwords: 1 } if inst.name() == "s_bfm_b64" => {
+                                Some(u64::from(
+                                    self.const_of(&self.origin(inst.read(Reg::S(*code))?), depth - 1)?,
+                                ))
+                            }
+                            Operand::Const(c) if inst.name() == "s_bfm_b64" => {
+                                Some(u64::from(inline(*c)?))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let (a, b) = (src64(0)?, src64(1)?);
+                    let v64 = match inst.name() {
+                        "s_and_b64" => a & b,
+                        "s_andn2_b64" => a & !b,
+                        "s_or_b64" => a | b,
+                        "s_orn2_b64" => a | !b,
+                        "s_xor_b64" => a ^ b,
+                        "s_nand_b64" => !(a & b),
+                        "s_nor_b64" => !(a | b),
+                        "s_xnor_b64" => !(a ^ b),
+                        "s_bfm_b64" => {
+                            (1u64 << (a & 63)).wrapping_sub(1).wrapping_shl((b & 63) as u32)
+                        }
+                        _ => return None,
+                    };
+                    return Some((v64 >> (32 * u64::from(k as u32))) as u32);
+                }
+                let (_, [a, b]) = self.sop2(v, &PURE)?;
+                let name = inst.name();
+                let (a, b) = (self.const_of(&a, depth - 1)?, self.const_of(&b, depth - 1)?);
+                pure(name, a, b)
+            }
+        }
     }
 
     fn root_indexed_view(
@@ -1217,6 +1383,13 @@ impl<'a> Tracer<'a> {
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
+        // A dword the code computes from constants alone (a sampler field
+        // built with `s_bfm_b32` over inline constants) is that constant.
+        for w in words.iter_mut() {
+            if let Some(c) = self.const_of(w, 12) {
+                *w = Term::Const(c);
+            }
+        }
         // A byte access through a buffer descriptor made raw reads what the
         // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
         if !inst.name().contains("format")
@@ -1374,6 +1547,9 @@ impl<'a> Tracer<'a> {
         let (load, dword) = head?;
         if start? < 0 {
             return None;
+        }
+        if let Some(site) = self.at.get() {
+            self.exact.borrow_mut().push(site);
         }
         Some(Source::Loaded {
             load,
@@ -2519,10 +2695,17 @@ impl<'a> Tracer<'a> {
                 .get(first + k)
                 .is_some_and(|x| *w == Term::Value(x.1))
         });
-        same.then_some(Source::Loaded {
-            load,
-            first: first as u8,
-        })
+        if same {
+            if let Some(site) = self.at.get() {
+                self.exact.borrow_mut().push(site);
+            }
+            Some(Source::Loaded {
+                load,
+                first: first as u8,
+            })
+        } else {
+            None
+        }
     }
 
     /// A descriptor one load read, with dwords the code recomputed after it
@@ -3569,6 +3752,143 @@ pub(crate) mod tests {
                 what: "a descriptor changed after loading"
             }
         );
+    }
+
+    #[test]
+    fn a_sampler_the_code_builds_from_constants_is_constant() {
+        // The console compiler builds a sampler in code: a field from
+        // `s_movk_i32`, one from `s_bfm_b32` over inline constants, the pair
+        // from `s_mov_b64`'s literal. Every dword is its value, and the
+        // sampler registers as the constant it is.
+        let r = track_words(
+            &[
+                0xBE8A_0304, // s_mov_b32 s10, s4        (the table's byte)
+                0xBE8B_0380, // s_mov_b32 s11, 0
+                0xF40C_0A05,
+                0xFA00_07C0, // s_load_dwordx8 s[40:47], s[10:11], 1984
+                0xB020_0092, // s_movk_i32 s32, 0x92
+                0x9221_9682, // s_bfm_b32 s33, 2, 22
+                0xBEA2_04FF,
+                0x1450_0000, // s_mov_b64 s[34:35], 0x14500000
+                0xF080_0F08,
+                0x010A_0002, // image_sample v[0:3], v[2:3], s[40:47], s[32:35]
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Ps,
+        );
+        let roles: Vec<_> = r.descriptors.iter().map(|d| (d.role, &d.source)).collect();
+        assert_eq!(
+            roles,
+            [
+                (Role::Resource, &Source::Loaded { load: (0, 2), first: 0 }),
+                (
+                    Role::Sampler,
+                    &Source::Constant(vec![0x92, 0xC00000, 0x1450_0000, 0])
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sampler_whose_pair_the_code_bfms_is_constant() {
+        // The same, with the pair `s_bfm_b64` writes: its dwords are the
+        // halves of the value the instruction computes from inline
+        // constants.
+        let r = track_words(
+            &[
+                0xBE8A_0304, // s_mov_b32 s10, s4        (the table's byte)
+                0xBE8B_0380, // s_mov_b32 s11, 0
+                0xF40C_0A05,
+                0xFA00_07C0, // s_load_dwordx8 s[40:47], s[10:11], 1984
+                0x92A4_B682, // s_bfm_b64 s[36:37], 2, 54
+                0xBEA6_04FF,
+                0x1450_0000, // s_mov_b64 s[38:39], 0x14500000
+                0xF080_0F08,
+                0x012A_0002, // image_sample v[0:3], v[2:3], s[40:47], s[36:39]
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Ps,
+        );
+        let roles: Vec<_> = r.descriptors.iter().map(|d| (d.role, &d.source)).collect();
+        assert_eq!(
+            roles,
+            [
+                (Role::Resource, &Source::Loaded { load: (0, 2), first: 0 }),
+                (
+                    Role::Sampler,
+                    &Source::Constant(vec![0, 0xC00000, 0x1450_0000, 0])
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sampler_with_a_dword_the_code_was_given_is_not_constant() {
+        // A dword the code did not compute (an input SGPR moved in) says
+        // nothing about the sampler: it is not the constant the code built,
+        // and the descriptor refuses.
+        let code: Vec<u8> = [
+            0xBE8A_0304, // s_mov_b32 s10, s4        (the table's byte)
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xF40C_0A05,
+            0xFA00_07C0, // s_load_dwordx8 s[40:47], s[10:11], 1984
+            0xBEA0_030D, // s_mov_b32 s32, s13       (a value the code was given)
+            0xB021_0092, // s_movk_i32 s33, 0x92
+            0xBEA2_04FF,
+            0x1450_0000, // s_mov_b64 s[34:35], 0x14500000
+            0xF080_0F08,
+            0x010A_0002, // image_sample v[0:3], v[2:3], s[40:47], s[32:35]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[param(Table, 4, 1)], HwStage::Ps, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 32,
+                what: "an address in an SGPR that is no root parameter"
+            }
+        );
+    }
+
+    #[test]
+    fn the_sites_of_descriptors_the_code_kept_exact_are_recorded() {
+        // A descriptor the code loads and uses as the entry stands is
+        // recorded exact (the stride it runs at is the entry's); one the
+        // code recomputes in place is not (its stride is the code's).
+        let r = track_words(
+            &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+                0xF428_0204,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(r.exact.len(), 1);
+        let patched = track_words(
+            &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+                0x8709_FF09,
+                0xC000_FFFF, // s_and_b32 s9, s9, 0xc000ffff
+                0xF428_0204,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(patched.exact.len(), 0);
     }
 
     #[test]

@@ -8644,7 +8644,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src, false)?;
+        let word = self.slot_word(src, true)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -12997,15 +12997,23 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
         // A buffer the program picks from the view heap by an index it
-        // computes: no used-resource entry gives its stride, the host's
-        // table by heap slot does; the access becomes a raw one at the
-        // element's byte. (Also tells the host this shader reads such
-        // buffers.)
+        // computes, or whose record stride the layout does not declare: the
+        // host's table by heap slot gives the stride, and the access becomes
+        // a raw one at the element's byte. The descriptor's own dwords must
+        // be the entry's (an exact classification): a descriptor the code
+        // recomputed runs at the code's stride, not the entry's. A record of
+        // a constant buffer view stays out: the host's stride table holds
+        // nothing for constant buffer slots (`View::Constant` names an
+        // address and a size, no elements), so the table's word would be 0
+        // and every index would read the buffer's first bytes; the console's
+        // CBV descriptor strides by its 16-byte rows, as the path below
+        // takes it. (Also tells the host this shader reads such buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
-            && let Some(element) = index
+        if let Some(element) = index
             && !typed
-            && used.is_none()
+            && used.is_none_or(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            && self.x.res.exact.binary_search(&site).is_ok()
+            && let Some(stride) = self.slot_stride(src)?
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
