@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -16039,8 +16039,12 @@ impl Host {
             self.queue.Signal(&fence, 1).ok()?;
             if fence.GetCompletedValue() < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
-                fence.SetEventOnCompletion(1, event).ok()?;
-                WaitForSingleObject(event, INFINITE);
+                let wait = fence.SetEventOnCompletion(1, event);
+                if wait.is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+                let _ = CloseHandle(event);
+                wait.ok()?;
             }
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;
