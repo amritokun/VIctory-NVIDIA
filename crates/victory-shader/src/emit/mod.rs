@@ -1704,11 +1704,12 @@ fn widen(
             return r;
         }
         let around = || {
-            lower::branches_around_with_loop_exits(
-                &st,
-                &needs,
-                native.wave64 && lower::host_max_wave() == 32 && lower::loop_exits_on(),
-            )
+            let loop_exits = native.wave64 && lower::host_max_wave() == 32 && lower::loop_exits_on();
+            if loop_exits {
+                lower::branches_around_with_loop_exits(&st, &needs, true)
+            } else {
+                lower::branches_around(&st, &needs)
+            }
         };
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()

@@ -66,7 +66,7 @@ impl<'a> Lower<'a> {
                 let result = self.s.m.load(self.cur, ptr);
                 let zero = self.s.m.i32(0);
                 let result = self.end_guarded(join, &[(result, zero)])[0];
-                self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u8), result, guard);
+                self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u16), result, guard);
             }
         }
         Ok(())

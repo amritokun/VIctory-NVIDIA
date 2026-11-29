@@ -38,6 +38,9 @@ pub(super) mod pair;
 
 mod minmax;
 
+#[path = "loop_regions.rs"]
+mod loop_regions;
+
 #[path = "paired.rs"]
 mod paired;
 #[path = "paired_fp32.rs"]
@@ -619,18 +622,19 @@ mod analysis;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
-pub(in crate::emit) use analysis::lane_regions;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
-    LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
+    LdsOrder, all_lane_blocks, all_lane_blocks_of_with_loop_exits, branches_around,
+    branches_around_with_loop_exits, lds_init_hoists, lds_order, loop_branches,
     needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
+pub(super) use analysis::loop_exits_on;
 use analysis::{
     all_lane_blocks_of, all_lane_blocks_with_loop_exits, every_thread_blocks, lane_constant_masks,
-    lane_uniform, lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, loop_exits_on,
+    lane_uniform, lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why,
     meeting_mode, need,
 };
 
@@ -1240,6 +1244,36 @@ pub(super) fn code_table_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_AFTER").is_some_and(|v| v == "1"))
 }
 
+/// Scalar values derived from waterfall reads, which the paired form can keep lane-private.
+fn lane_scalars(p: &Program, res: &Resources) -> HashSet<Value> {
+    let mut own: HashSet<Value> = res.waterfall.reads.iter().copied().collect();
+    if own.is_empty() {
+        return own;
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    loop {
+        let before = own.len();
+        for &b in &order {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                if !matches!(phi.reg, Reg::V(_)) && phi.args.iter().any(|a| own.contains(a)) {
+                    own.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. })
+                    && inst.reads.iter().any(|r| own.contains(&r.1))
+                {
+                    own.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        if own.len() == before {
+            return own;
+        }
+    }
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1498,7 +1532,7 @@ impl<'a> Lower<'a> {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others; in the paired form a per-lane loop exit makes
             // its loop per-lane)
-            let all = all_lane_blocks_of(
+            let all = all_lane_blocks_of_with_loop_exits(
                 x.st,
                 pairs.is_some(),
                 x.native.stage == HwStage::Cs && x.native.wave64 && host_max_wave() == 32 && loop_exits_on(),

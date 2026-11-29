@@ -3439,6 +3439,8 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     assert!(!counted.root_uavs.contains(&super::SLOT_PAIR_MISSES));
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
+}
+
 fn same_as_console(got: &[u32], want: &[u32]) {
     assert_eq!(got.len(), want.len());
     if let Some(n) = (0..want.len()).find(|&n| got[n] != want[n]) {
