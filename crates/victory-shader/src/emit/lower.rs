@@ -9555,10 +9555,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // Emit `fdiv arcp 1.0, a` so the host driver lowers to its
+                // single-instruction hardware reciprocal (1 ULP), matching RDNA2.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.s.m.fdiv_arcp(c, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -10633,7 +10634,7 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    self.s.m.fdiv_arcp(c, one, a)
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;

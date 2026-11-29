@@ -391,7 +391,11 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 /// Replaces every value `op` reads by `f` of it.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::FDivArcp(a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
             *b = f(*b);
         }
@@ -1530,6 +1534,7 @@ impl Module {
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
+            | Op::FDivArcp(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -1576,6 +1581,7 @@ impl Module {
                 };
                 Key::Bin(*op as u8, a, b)
             }
+            Op::FDivArcp(a, b) => Key::Bin(0x80 | Bin::SDiv as u8, *a, *b),
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
                 let (cp, ca, cb) = canonical_cmp(*p, *a, *b);
@@ -2278,6 +2284,7 @@ impl Module {
                 .int_k(*rhs)
                 .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
             Op::Bin(..)
+            | Op::FDivArcp(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)

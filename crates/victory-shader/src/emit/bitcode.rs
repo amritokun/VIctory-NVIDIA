@@ -150,6 +150,11 @@ pub(crate) mod pred {
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
+    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`, fast-math bit 4),
+    /// letting the host driver lower `1.0 / x` to its single-instruction
+    /// hardware reciprocal (e.g. `MUFU.RCP` on NVIDIA) matching RDNA2
+    /// `v_rcp_f32`/`v_rcp_f16` (1 ULP).
+    FDivArcp(V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -615,6 +620,11 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`) fast-math flag.
+    pub fn fdiv_arcp(&mut self, block: usize, a: V, b: V) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::FDivArcp(a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1187,6 +1197,8 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    // LLVM 3.7 FastMathMap: bit 4 (0x10) = AllowReciprocal (`arcp`).
+                    Op::FDivArcp(a, b) => w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1258,7 +1270,11 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::FDivArcp(a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
