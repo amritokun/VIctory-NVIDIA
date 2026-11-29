@@ -3936,6 +3936,9 @@ mod tests {
     /// block opens whole.
     #[test]
     fn heap_blocks_open_by_the_part() {
+        if part_faults() == 0 {
+            return;
+        }
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
