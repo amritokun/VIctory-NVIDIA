@@ -1,5 +1,3 @@
-<!-- DRAFT: for review only. Not yet part of the repository. -->
-
 # Scope and compliance guidance
 
 VIctory-NVIDIA is an unofficial compatibility layer that runs an Xbox Series

@@ -1,5 +1,3 @@
-<!-- DRAFT: for review only. Not yet part of the repository. -->
-
 # Interoperability and compliance scope
 
 > This document explains how the project stays within interoperability and

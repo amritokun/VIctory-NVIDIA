@@ -1,5 +1,3 @@
-<!-- DRAFT: for review only. Not yet part of the repository. -->
-
 # Agent guide
 
 This is the canonical entrypoint for automated agents (Codex, opencode, Claude

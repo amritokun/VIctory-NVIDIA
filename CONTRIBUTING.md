@@ -1,5 +1,3 @@
-<!-- DRAFT: for review only. Not yet part of the repository. -->
-
 # Contributing
 
 Thank you for improving VIctory-NVIDIA. This project is an unofficial
