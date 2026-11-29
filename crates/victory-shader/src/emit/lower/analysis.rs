@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
+    MASK_ELSEWHERE, NEEDS, Why, has_memory_or_export_side_effect,
     reads_mask_as_data,
 };
 use crate::gfx10::{Fields, NULL, Operand};
