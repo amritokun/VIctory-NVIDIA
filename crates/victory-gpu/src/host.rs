@@ -13296,13 +13296,19 @@ impl Host {
             0..=0x100_0000 => size.max(64 << 10).next_power_of_two(),
             _ => size.next_multiple_of(8 << 20),
         };
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pooled
-            && let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer))
-        {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
-            return Some(buffer.clone());
+        // The pool's lock is held to look and to keep, never across the
+        // creation below: it was, with the pool off too, and every list
+        // thread closing a list with read backs waited for the others'
+        // CreateCommittedResource (a WPR profile on an RTX 3070 + 5800X3D,
+        // 2026-11-29: 302 ms a second of the six list threads, the texture
+        // read backs of the ocean for the title's CPU under memory pressure).
+        if pooled {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer)) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
+                return Some(buffer.clone());
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -13351,6 +13357,7 @@ impl Host {
         match made {
             Ok(()) => {
                 if pooled && let Some(buffer) = &buffer {
+                    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
                     let full = |pool: &Vec<(u64, ID3D12Resource)>| {
                         pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
                     };
