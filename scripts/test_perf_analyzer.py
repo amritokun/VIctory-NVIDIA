@@ -106,5 +106,43 @@ class AnalyzerTests(unittest.TestCase):
         self.assertIn("percentage unavailable", "\n".join(analyzer.compare(three, candidate, 5, True)))
 
 
+    def test_submitting_thread_regression_requires_well_formed_records(self):
+        prefix = "preparing per frame, the submitting thread:"
+        timings = [f"{prefix} {value} ms in its submissions:\n" for value in (1, 9, 9, 9)]
+        complete = analyzer.parse([meter()] * 4 + timings)
+        truncated = analyzer.parse([meter()] * 4 + [prefix + "\n", *timings[1:]])
+        self.assertIn("- Submitting thread work (ms/frame): 7.00 (4 windows)",
+                      analyzer.report("Complete", complete))
+        incomplete_report = analyzer.report("Truncated", truncated)
+        self.assertIn("- Submitting thread work (ms/frame): 9.00 (3 windows)", incomplete_report)
+        self.assertIn("- Skipped 1: malformed submitting thread timing", incomplete_report)
+
+        for side, old, new in (("candidate", complete, truncated),
+                               ("baseline", truncated, complete)):
+            with self.subTest(malformed=side):
+                comparison = analyzer.compare(old, new, 5, True)
+                self.assertIn(
+                    "- Submitting thread work (ms/frame): regression assessment "
+                    "suppressed due to malformed submitting thread timing",
+                    comparison,
+                )
+                self.assertFalse(any("potential regression" in line for line in comparison))
+
+        restored = analyzer.compare(complete, complete, 5, True)
+        self.assertIn("- Submitting thread work (ms/frame): 7.00 to 7.00 (+0.0%)", restored)
+
+        slower_meter = analyzer.parse([meter("27.0", "37.0")] * 4 + [prefix, *timings[1:]])
+        self.assertIn("- Presented FPS: 30.00 to 27.00 (-10.0%) (potential regression)",
+                      analyzer.compare(complete, slower_meter, 5, True))
+
+        # Submitting-thread timings can have a different cadence from the frame meter.
+        faster_timings = [f"{prefix} 7 ms in its submissions:\n"] * 3
+        slower_timings = [f"{prefix} 9 ms in its submissions:\n"] * 3
+        faster_submit = analyzer.parse([meter()] * 4 + faster_timings)
+        slower_submit = analyzer.parse([meter()] * 4 + slower_timings)
+        self.assertIn("- Submitting thread work (ms/frame): 7.00 to 9.00 (+28.6%) "
+                      "(potential regression)", analyzer.compare(faster_submit, slower_submit, 5, True))
+
+
 if __name__ == "__main__":
     unittest.main()

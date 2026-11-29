@@ -43,6 +43,7 @@ METRICS = (
     ("gpu", "GPU bracket execution (ms/frame)", True),
 )
 MIN_WINDOWS = 3
+MALFORMED_SUBMIT_TIMING = "malformed submitting thread timing"
 
 
 def parse(lines):
@@ -84,7 +85,7 @@ def parse(lines):
             if match:
                 metrics["submit"].append(float(match[1]))
             else:
-                warnings["malformed submitting thread timing"] += 1
+                warnings[MALFORMED_SUBMIT_TIMING] += 1
         elif "the card's own stamps per frame:" in line:
             match = GPU.search(line)
             if not match:
@@ -135,7 +136,11 @@ def compare(baseline, candidate, threshold, comparable):
     ])
     for key, label, higher_is_worse in METRICS:
         old, new = baseline[0][key], candidate[0][key]
-        if not old or not new:
+        if key == "submit" and (
+            baseline[2][MALFORMED_SUBMIT_TIMING] or candidate[2][MALFORMED_SUBMIT_TIMING]
+        ):
+            result = "regression assessment suppressed due to malformed submitting thread timing"
+        elif not old or not new:
             result = "unavailable in one or both runs"
         elif min(len(old), len(new)) < MIN_WINDOWS:
             result = f"insufficient coverage ({len(old)} vs {len(new)} windows)"
