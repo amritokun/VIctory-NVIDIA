@@ -408,3 +408,12 @@ Unrelated lines in the active settings file are retained when loading. A
 missing, malformed or unwritable profile reports an error without applying
 its live settings. The recovery snapshot stores one previous load, not a
 history of every individual setting change.
+
+## F1 keyboard page navigation
+
+In the F1 settings, key bindings and save-import lists, **PageUp/PageDown**
+move by one page and **Home/End** select the first/last visible entry. The
+page counter appears below the controls. Page keys stop at the ends; the
+existing Up/Down arrows still wrap. Hidden settings are skipped. While
+recording a key binding, these keys remain available as bindings rather
+than moving the selection.

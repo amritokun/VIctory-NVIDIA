@@ -64,6 +64,9 @@ pub mod heap_hooks;
 mod host;
 #[cfg(any(windows, test))]
 mod settings_profiles;
+#[cfg(any(windows, test))]
+mod menu_navigation;
+
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.

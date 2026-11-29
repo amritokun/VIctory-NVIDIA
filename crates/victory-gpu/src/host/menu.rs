@@ -1,6 +1,7 @@
 //! The F1 settings menu. F1 shows and hides it while our window has the
-//! focus; Up/Down pick a setting, Left/Right change it, Enter runs the line
-//! picked (save, save and restart, preload shaders, clear the shader cache,
+//! focus; Up/Down pick a setting, Left/Right change it.
+//! PageUp/PageDown turn a page; Home/End pick the first/last visible row.
+//! Enter runs the line picked (save, save and restart, preload shaders, clear the shader cache,
 //! reset, close), Esc closes. Preloading saves, ends this run and has the
 //! launcher make every shader before the title starts again
 //! (`VICTORY_PRELOAD=1`, `victory preload`); clearing does the same but has it
@@ -33,7 +34,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use victory_core::i18n;
@@ -42,6 +43,8 @@ use super::font::{CELL, Text, colours, glyph};
 #[cfg(test)]
 use super::font::GLYPH;
 use crate::settings_profiles::{NameEntry, Store as ProfileStore};
+use crate::menu_navigation::{self as navigation, Jump};
+
 use super::{Host, HostList, transition};
 
 const COLUMNS: u32 = 60;
@@ -832,7 +835,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 11] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT, VK_HOME, VK_END];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1020,6 +1023,25 @@ impl Menu {
         }
     }
 
+    /// Page keys use the same visible rows and page size as the active list.
+    fn jump(&mut self, jump: Jump) {
+        if self.picking {
+            let size = ROWS - usize::from(self.imports.is_empty());
+            self.import_at = navigation::destination(self.import_at, self.imports.len() + 1, size, jump);
+        } else if let Some(b) = self.binds.as_mut() {
+            if b.waiting.is_some() {
+                return;
+            }
+            b.at = navigation::destination(b.at, binds::ROWS.len() + 1, ROWS, jump);
+        } else {
+            let rows = self.rows();
+            let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+            self.at = rows[navigation::destination(at, rows.len(), ROWS, jump)];
+        }
+        self.note.clear();
+        self.changed = true;
+    }
+
     fn lines(&self) -> Vec<String> {
         self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
     }
@@ -1037,15 +1059,16 @@ impl Menu {
         let rows = self.rows();
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let visible = navigation::window(at, total, ROWS);
         let pad_help = i18n::tr("D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS").into_owned();
+
         let (title, help) = match crate::settings_pad_mode() {
             crate::SettingsPadMode::StickShortcut => (i18n::tr("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES").into_owned(), pad_help),
             crate::SettingsPadMode::MenuOnly => (i18n::tr("SETTINGS       F1/ESC OR B/CIRCLE CLOSES").into_owned(), pad_help),
             crate::SettingsPadMode::Off => (i18n::tr("SETTINGS                       F1 OR ESC CLOSES").into_owned(), i18n::tr("UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT").into_owned()),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
-        for &row in &rows[first..(first + ROWS).min(total)] {
+        let mut out = vec![title.to_owned(), help.to_owned(), navigation::caption(at, total, ROWS)];
+        for &row in &rows[visible] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
@@ -1275,10 +1298,10 @@ impl Menu {
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![i18n::tr(BINDS_TITLE).into_owned(), i18n::tr(BINDS_HELP).into_owned(), String::new()];
+
         let total = binds::ROWS.len() + 1;
-        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        for row in first..(first + ROWS).min(total) {
+        let mut out = vec![i18n::tr(BINDS_TITLE).into_owned(), i18n::tr(BINDS_HELP).into_owned(), navigation::caption(b.at, total, ROWS)];
+        for row in navigation::window(b.at, total, ROWS) {
             let cursor = if row == b.at { '>' } else { ' ' };
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
@@ -1336,8 +1359,8 @@ impl Menu {
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
-        let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
-        for row in first..(first + rows).min(total) {
+        out[2] = navigation::caption(self.import_at, total, rows);
+        for row in navigation::window(self.import_at, total, rows) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
             let name = self.imports.get(row).map_or_else(|| i18n::tr(PICK_BACK).into_owned(), |n| shown_name(n));
             out.push(i18n::truncate_to_width(&format!("{cursor} {name}"), COLUMNS as usize));
@@ -1722,6 +1745,18 @@ impl Menu {
             if self.profiles.is_some() {
                 self.profile_key(vk, confirmed);
                 self.changed = true;
+                return;
+            }
+            let jump = match vk {
+                VK_PRIOR => Some(Jump::PageUp),
+                VK_NEXT => Some(Jump::PageDown),
+                VK_HOME => Some(Jump::First),
+                VK_END => Some(Jump::Last),
+                _ => None,
+            };
+            if let Some(jump) = jump {
+                self.jump(jump);
+
                 continue;
             }
             if self.picking {
@@ -2125,6 +2160,53 @@ mod tests {
         menu.profiles.as_mut().unwrap().at = 1;
         menu.profile_key(VK_RETURN, true);
         assert_eq!(menu.note, "NO PREVIOUS SETTINGS TO RESTORE");
+    }
+
+    #[test]
+    fn page_keys_skip_hidden_settings_and_reach_both_ends() {
+        let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
+        for console in ["series-s", "series-x"] {
+            let i = ITEMS.iter().position(|i| i.var == CONSOLE).unwrap();
+            menu.values[i] = console.to_owned();
+            let rows = menu.rows();
+            menu.jump(Jump::First);
+            assert_eq!(menu.at, rows[0]);
+            menu.jump(Jump::PageDown);
+            assert_eq!(menu.at, rows[ROWS]);
+            assert!(!menu.hidden(menu.at));
+            assert!(menu.lines_with_streamline(false)[2].starts_with("PAGE 2/"));
+            menu.jump(Jump::Last);
+            assert_eq!(menu.at, *rows.last().unwrap());
+            menu.jump(Jump::PageDown);
+            assert_eq!(menu.at, *rows.last().unwrap());
+            menu.jump(Jump::First);
+            menu.jump(Jump::PageUp);
+            assert_eq!(menu.at, rows[0]);
+        }
+    }
+
+    #[test]
+    fn paging_submenus_keeps_selection_and_binding_capture_safe() {
+        let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: (0..45).map(|i| format!("SAVE-{i}.zip")).collect(), import_at: 0, picking: true, binds: None, profiles: None };
+        menu.jump(Jump::PageDown);
+        assert_eq!(menu.import_at, ROWS);
+        assert!(menu.pick_lines()[2].starts_with("PAGE 2/3"));
+        menu.jump(Jump::Last);
+        assert_eq!(menu.import_at, 45); // BACK is also reachable.
+        menu.imports.clear();
+        menu.jump(Jump::Last);
+        assert_eq!(menu.import_at, 0);
+        menu.picking = false;
+        menu.binds = Some(binds::Binds::of(""));
+        menu.jump(Jump::Last);
+        let b = menu.binds.as_mut().unwrap();
+        assert_eq!(b.at, binds::ROWS.len());
+        b.waiting = Some([false; 256]);
+        menu.jump(Jump::First);
+        assert_eq!(menu.binds.as_ref().unwrap().at, binds::ROWS.len());
+
     }
 
 
