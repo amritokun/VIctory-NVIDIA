@@ -1764,7 +1764,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         .map(|(f, &rows)| u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth))
         .max()
         .unwrap_or(0);
-    let buffer = match shared_zeros(host, most) {
+    let buffer = match shared_zeros(list, host, most) {
         Some(buffer) => {
             // Each subresource reads the same zeros from the start.
             for footprint in &mut footprints {
@@ -1789,8 +1789,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above; the list holds an upload buffer until it is
-            // reset, and the shared zeros are never let go.
+            // SAFETY: the list holds either source until reset.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
@@ -1805,16 +1804,22 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// `VICTORY_SHARED_ZEROS=0`. Before it each texture's zeros were an upload
 /// buffer of the whole texture (a level, for [`card_writes`]), made, waited
 /// resident and cleared while the list was recorded, and sent over the bus
-/// again. The buffer grows by powers of two; one outgrown stays, as a list
-/// recorded with it may not have run.
-fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+/// again. A list holds the generation it recorded until its last execution
+/// finishes. Only the largest generation needs a process-wide reference.
+fn shared_zeros(list: &HostList, host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    let buffer = zero_buffer(host, size)?;
+    list.keep_zero_source(&buffer);
+    Some(buffer)
+}
+
+fn zero_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
     }
-    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
     let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, len)) = &zeros.0
+    if let Some((buffer, len)) = &*zeros
         && *len >= size
     {
         return Some(buffer.clone());
@@ -1853,11 +1858,28 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
-    }
-    zeros.0 = Some((buffer.clone(), len));
+    *zeros = Some((buffer.clone(), len));
     Some(buffer)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "run alone on a D3D12 adapter with a fresh zero-buffer cache"]
+fn outgrown_zeros_live_until_the_last_recording_resets() {
+    let host = host().expect("D3D12 adapter");
+    let first = host.new_list().unwrap();
+    let second = host.new_list().unwrap();
+    let old = shared_zeros(&first, host, 4 << 20).unwrap();
+    drop(shared_zeros(&first, host, 4 << 20).unwrap());
+    drop(shared_zeros(&second, host, 4 << 20).unwrap());
+    drop(shared_zeros(&second, host, 8 << 20).unwrap());
+    assert_eq!(crate::host::references(&old), 3);
+    for (list, remaining) in [(&first, 2), (&second, 1)] {
+        list.close();
+        host.execute(&[list]);
+        list.reset();
+        assert_eq!(crate::host::references(&old), remaining);
+    }
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -1903,7 +1925,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let made = shared_zeros(host, bytes).or_else(|| {
+            let made = shared_zeros(list, host, bytes).or_else(|| {
                 let (buffer, data) = list.upload(host, bytes)?;
                 // SAFETY: a mapped buffer of `bytes` bytes, just made.
                 unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
