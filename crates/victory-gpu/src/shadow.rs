@@ -172,10 +172,12 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64, own: bool)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
 {
     let host = host()?;
+    // A window's CPU side is an allocation of its own ([`windows_pooled`]).
+    let cpu_side = |size| if own { host.shared_buffer_own(size) } else { host.shared_buffer(size) };
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
@@ -184,10 +186,10 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
         }
-        let (buffer, data) = host.shared_buffer(size)?;
+        let (buffer, data) = cpu_side(size)?;
         return Some((buffer, data, None));
     }
-    let (buffer, data) = host.shared_buffer(size)?;
+    let (buffer, data) = cpu_side(size)?;
     Some(match make_card(size) {
         Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
         None => (buffer, data, None),
@@ -745,6 +747,27 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
     true
 }
 
+/// Whether windows' buffers in the PC's memory may be cut from the shared
+/// buffer blocks (`crate::pool::cpu_buffer`), as every shared buffer of up
+/// to 4 MiB is (`VICTORY_WINDOWS_POOLED=1`); by default each is an
+/// allocation of its own. Only windows of 4 MiB or less are concerned
+/// (`VICTORY_WINDOW_KB` below 4096, `VICTORY_WINDOW_TAILS`, `VICTORY_WINDOW_GROW`):
+/// the default 4 MiB cell with its reach is larger and never pooled.
+///
+/// A window lives for minutes and goes when no slot shows it any more; the
+/// blocks it was cut from stay as long as any piece in them does. With
+/// growing, a 1 MiB grid and tails (memory ledger runs 6 and 7,
+/// RTX 4070 Ti, 2026-11-29) the windows' memory fell from 4,682 MB to
+/// 2,772 MB, but the shared blocks rose from 512 MB to 3,136 MB in 49
+/// blocks, about 945 MB of them in live pieces and 2,186 MB free in 33
+/// blocks under a quarter full: the PC's memory shared with the card went
+/// from 7,604 MB to 8,131-8,263 MB. With windows outside the blocks
+/// (`VICTORY_BUFFER_POOL=0`, run 8) it was 5,868 MB, at the same frame rate.
+fn windows_pooled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_POOLED").is_some_and(|v| v == "1"))
+}
+
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
@@ -757,7 +780,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, _) = if windows_pooled() { host.shared_buffer(size)? } else { host.shared_buffer_own(size)? };
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -4831,6 +4854,213 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
     out
 }
 
+/// For the card memory line, in every build (`crate::cardmem`): the windows
+/// alive, each once (a window may stand under several keys), by what was
+/// asked of them ([`asked_span`]).
+pub(crate) fn window_reach() -> WindowSpan {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    asked_span(
+        loose
+            .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .map(|s| {
+                let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
+                (s.start, s.len, asked, s.unsized_asks.load(Ordering::Relaxed) > 0)
+            }),
+    )
+}
+
+/// What the windows read through root views need of what they hold
+/// (`crate::viewreach`, `VICTORY_VIEW_REACH=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowNeeds {
+    /// Views noted that lie in a window alive.
+    pub(crate) matched: u64,
+    /// Of them, views read past their window's end (what lay there read
+    /// zeros or another buffer's bytes).
+    pub(crate) past_end: u64,
+    /// Views by how far past their address they were read: up to 64 KiB,
+    /// 256 KiB, 1 MiB, 2 MiB, 4 MiB, further.
+    pub(crate) buckets: [u64; 6],
+    /// The furthest any view was read past its address.
+    pub(crate) furthest: u64,
+    /// The windows the matched views lie in, and their bytes.
+    pub(crate) windows: u64,
+    pub(crate) held: u64,
+    /// Of those bytes: from each window's start to the furthest byte any of
+    /// its views was read at (cut at its end), and from its lowest view to
+    /// that byte.
+    pub(crate) from_start: u64,
+    pub(crate) from_lowest: u64,
+}
+
+/// [`WindowNeeds`] of the windows alive, for the views noted (title
+/// address, furthest byte past it read).
+pub(crate) fn window_needs(notes: &[(u64, u64)]) -> WindowNeeds {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    let windows: Vec<(u64, u64)> = loose
+        .values()
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .map(|s| (s.start, s.len))
+        .collect();
+    drop(loose);
+    needs(windows, notes)
+}
+
+/// [`WindowNeeds`] of `windows` (start, bytes) for `notes`. A view lies in
+/// the longest window that holds its address.
+fn needs(mut windows: Vec<(u64, u64)>, notes: &[(u64, u64)]) -> WindowNeeds {
+    windows.sort_unstable();
+    let mut out = WindowNeeds::default();
+    // Per window (by index): the lowest view and the furthest byte read.
+    let mut by: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    for &(address, reach) in notes {
+        // The windows that begin at or below the address; the longest of
+        // those that hold it (a window is at most a few MiB, so few look).
+        let upto = windows.partition_point(|&(start, _)| start <= address);
+        let found = windows[..upto]
+            .iter()
+            .enumerate()
+            .rev()
+            .take(64)
+            .filter(|&(_, &(start, len))| address < start + len)
+            .max_by_key(|&(_, &(_, len))| len)
+            .map(|(i, _)| i);
+        let Some(i) = found else { continue };
+        let (start, len) = windows[i];
+        out.matched += 1;
+        let end = address + reach;
+        if end > start + len {
+            out.past_end += 1;
+        }
+        let bucket = [64u64 << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20].iter().position(|&b| reach <= b).unwrap_or(5);
+        out.buckets[bucket] += 1;
+        out.furthest = out.furthest.max(reach);
+        let e = by.entry(i).or_insert((address, end));
+        e.0 = e.0.min(address);
+        e.1 = e.1.max(end);
+    }
+    for (&i, &(lowest, furthest)) in &by {
+        let (start, len) = windows[i];
+        let top = furthest.min(start + len);
+        out.windows += 1;
+        out.held += len;
+        out.from_start += top.saturating_sub(start);
+        out.from_lowest += top.saturating_sub(lowest);
+    }
+    out
+}
+
+#[cfg(test)]
+mod window_needs_tests {
+    use super::{WindowNeeds, needs};
+
+    const MIB: u64 = 1 << 20;
+
+    /// Views are matched to the window that holds them; each window needs
+    /// from its start (and from its lowest view) to its furthest read; a
+    /// view read past its window's end is counted; a view in no window is
+    /// left out.
+    #[test]
+    fn each_window_needs_up_to_its_furthest_read() {
+        let windows = vec![(4 * MIB, 6 * MIB), (16 * MIB, 6 * MIB)];
+        let notes = [
+            (5 * MIB, MIB),            // window 1: to 6 MiB
+            (6 * MIB, 512 * 1024),     // window 1: to 6.5 MiB, furthest
+            (17 * MIB, 6 * MIB),       // window 2: past its end at 22 MiB
+            (40 * MIB, 4096),          // no window
+        ];
+        let n = needs(windows, &notes);
+        assert_eq!(
+            n,
+            WindowNeeds {
+                matched: 3,
+                past_end: 1,
+                buckets: [0, 0, 2, 0, 0, 1],
+                furthest: 6 * MIB,
+                windows: 2,
+                held: 12 * MIB,
+                from_start: (2 * MIB + MIB / 2) + 6 * MIB,
+                from_lowest: (MIB + MIB / 2) + 5 * MIB,
+            }
+        );
+    }
+}
+
+/// What the windows alive were asked for, in two kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowSpan {
+    /// Windows only ever asked for with a length: their count, their bytes,
+    /// and the bytes between the lowest and the highest address asked for
+    /// in each (an upper bound of what is read: a gap between two asks
+    /// counts).
+    pub(crate) sized: [u64; 3],
+    /// Windows asked for at least once without a length (a root view, which
+    /// may read from its address to the window's end): their count, their
+    /// bytes, the bytes from the lowest ask to each window's end (what such
+    /// a view may read: the upper bound), and the bytes between the lowest
+    /// and the highest address any ask named (a lower bound: an ask without
+    /// a length names only its first byte).
+    pub(crate) unsized_asked: [u64; 4],
+    /// Windows nothing ever asked for: their count and bytes.
+    pub(crate) never: [u64; 2],
+}
+
+/// Of `windows` (start, bytes, the lowest and highest address asked for,
+/// whether an ask gave no length): [`WindowSpan`].
+fn asked_span(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> WindowSpan {
+    let mut out = WindowSpan::default();
+    for (start, bytes, [low, high], unsized_ask) in windows {
+        if low >= high {
+            out.never[0] += 1;
+            out.never[1] += bytes;
+            continue;
+        }
+        let end = start + bytes;
+        let between = high.min(end).saturating_sub(low.max(start)).min(bytes);
+        if unsized_ask {
+            out.unsized_asked[0] += 1;
+            out.unsized_asked[1] += bytes;
+            out.unsized_asked[2] += end.saturating_sub(low.max(start)).min(bytes);
+            out.unsized_asked[3] += between;
+        } else {
+            out.sized[0] += 1;
+            out.sized[1] += bytes;
+            out.sized[2] += between;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod asked_span_tests {
+    use super::{WindowSpan, asked_span};
+
+    const MIB: u64 = 1 << 20;
+
+    /// A window asked for with lengths counts from its lowest to its highest
+    /// ask; one with an ask without a length counts to its end and, apart,
+    /// between its asks; one never asked for counts apart.
+    #[test]
+    fn the_span_of_each_window_is_what_was_asked_for() {
+        let windows = [
+            (4 * MIB, 4 * MIB, [5 * MIB, 5 * MIB + 64 * 1024], false),
+            (8 * MIB, 6 * MIB, [9 * MIB, 9 * MIB + 4096], true),
+            (16 * MIB, 4 * MIB, [u64::MAX, 0], false),
+        ];
+        assert_eq!(
+            asked_span(windows.into_iter()),
+            WindowSpan {
+                sized: [1, 4 * MIB, 64 * 1024],
+                unsized_asked: [1, 6 * MIB, 5 * MIB, 4096],
+                never: [1, 4 * MIB],
+            }
+        );
+    }
+}
+
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
@@ -7821,7 +8051,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // Both sides counted for the title's `len` bytes (`size` is it rounded to 64 KiB).
+        let (buffer, data, cpu) = crate::cardmem::within_asked(crate::cardmem::Owner::TitleCopies, len, || {
+            buffer_sides(size, card_for, &CARD_BYTES[0], false)
+        })?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -8026,7 +8259,19 @@ fn fine() -> bool {
 }
 
 /// Whether a window covers only what was asked for in its 4 MiB cell, and
-/// grows when more is (`VICTORY_WINDOW_GROW=1`; off by default).
+/// grows when more is (on by default; `VICTORY_WINDOW_GROW=0`: a 4 MiB cell
+/// and its reach whatever was asked, or the finer grid and tails of
+/// `VICTORY_WINDOW_KB` and `VICTORY_WINDOW_TAILS`, which growing leaves
+/// unused).
+///
+/// On by default since memory ledger runs 5 and 11 (RTX 4070 Ti, the same
+/// scene, 12 minutes each, 2026-11-29): with windows outside the shared
+/// buffer blocks ([`windows_pooled`]), the PC's memory shared with the card
+/// in steady play went from 7,604 MB to 5,776 MB, peak commit from 61.3 to
+/// 58.8 GB, at the same frame rate (23.1 and 23.2). The windows asked for
+/// only with a length went from 24 % to 91 % asked for. While the world
+/// loads, the windows a longer one takes the place of are held for some ten
+/// seconds beside it (1,754 of them, 3,738 MB, in run 11).
 ///
 /// A window is the PC's memory, all of it, whatever is read (run
 /// nv-1127-k, RTX 5080: 727 windows, 3,100 MB, all resident; between the
@@ -8051,7 +8296,7 @@ fn fine() -> bool {
 /// late (copy back, then refresh).
 pub(crate) fn grow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_none_or(|v| v != "0"))
 }
 
 /// The steps a growing window's ends lie on: each step it grows by is a new
@@ -8135,8 +8380,8 @@ fn let_go_taken_over() {
     }
 }
 
-/// For the memory line: windows taken over and still held, and their bytes.
-#[cfg(feature = "diagnostics")]
+/// For the memory lines (and the card memory line, in every build): windows
+/// taken over and still held, and their bytes.
 pub(crate) fn taken_over_held() -> (u64, u64) {
     let map = TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner());
     (map.len() as u64, map.values().map(|s| s.len).sum())
@@ -8344,7 +8589,8 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // buffer there, and the CPU's side beside it. With `card_late`, later.
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu) =
+        crate::cardmem::within(crate::cardmem::Owner::Windows, || buffer_sides(len, card_side, &WINDOW_CARD_BYTES, !windows_pooled()))?;
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -8408,18 +8654,44 @@ fn chained<T>(before: &[std::sync::Weak<T>], old: &Arc<T>) -> Vec<std::sync::Wea
     chain
 }
 
-/// Where an ask ending at `end` in `cell` reads to. An ask without a length
-/// reads from its address to its cell's end and `reach` bytes past it, as
-/// its window does without [`grow`] ([`unsized_window`]).
-fn grow_reach(cell: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
-    if unsized_ask { end.max(cell + WINDOW + reach) } else { end }
+/// Where an ask at `address` ending at `end` in `cell` reads to. An ask
+/// without a length reads from its address to its cell's end and `reach`
+/// bytes past it, as its window does without [`grow`] ([`unsized_window`]);
+/// with `root` ([`root_reach`]), `root` bytes past its address.
+fn grow_reach(cell: u64, address: u64, end: u64, unsized_ask: bool, reach: u64, root: Option<u64>) -> u64 {
+    match (unsized_ask, root) {
+        (false, _) => end,
+        (true, Some(root)) => end.max(address + root),
+        (true, None) => end.max(cell + WINDOW + reach),
+    }
+}
+
+/// With [`grow`]: how far past its address an ask without a length (a root
+/// view) is taken to read, in bytes (`VICTORY_WINDOW_ROOT_KB`, a multiple of
+/// 64 from 64 on), instead of to its 4 MiB cell's end and [`reach`] past it.
+/// A window then ends that far past the highest such ask in it (or where an
+/// ask with a length ends), and grows when a later ask reads further.
+///
+/// Measured with `VICTORY_VIEW_REACH` (`crate::viewreach`, memory ledger run
+/// 13, RTX 4070 Ti, one scene, 15 minutes): of 8,758 root views in windows,
+/// 8,156 were read no more than 64 KiB past their address, 89 up to 1 MiB, 2
+/// up to 2 MiB, none further, the furthest 1,392 KiB; the 530 windows they
+/// lay in held 2,881 MB, of which 1,813 MB lay up to the furthest byte read.
+/// shortcut: unset, the cell's end and `reach`, as before: a view read
+/// further than this would read past its window.
+fn root_reach() -> Option<u64> {
+    static ROOT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ROOT.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WINDOW_ROOT_KB").ok()?.trim().parse::<u64>().ok()?;
+        (kb >= 64 && kb.is_multiple_of(64)).then_some(kb << 10)
+    })
 }
 
 /// [`loose`] with [`grow`]: the window of the ask's cell, grown first if it
 /// does not hold the ask.
 fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let reach = grow_reach(cell, end, unsized_ask, reach());
+    let reach = grow_reach(cell, address, end, unsized_ask, reach(), root_reach());
     // The window that begins in the cell, if it holds the ask. Not one of
     // the cell below that reaches this far: `find` would give that one until
     // the cell has a window of its own and this one from then on, and a slot
@@ -9252,15 +9524,32 @@ mod window_tests {
         let cell = 0xd_1200_0000u64;
         let reach = 2 << 20;
         let ask = cell + 0x3e_0000;
-        let to = grow_reach(cell, ask + 1, true, reach);
+        let to = grow_reach(cell, ask, ask + 1, true, reach, None);
         assert_eq!(to, cell + WINDOW + reach);
         let (from, end) = grown_extent(ask, to, None);
         let (start, bytes) = unsized_window(ask, reach);
         assert!(from >= start && end == start + bytes, "{from:#x}..{end:#x}");
         // Reach 0: to the cell's end, as before the reach.
-        assert_eq!(grow_reach(cell, ask + 1, true, 0), cell + WINDOW);
+        assert_eq!(grow_reach(cell, ask, ask + 1, true, 0, None), cell + WINDOW);
         // An ask with a length reads what it asked for.
-        assert_eq!(grow_reach(cell, ask + 0x100, false, reach), ask + 0x100);
+        assert_eq!(grow_reach(cell, ask, ask + 0x100, false, reach, None), ask + 0x100);
+    }
+
+    /// With `VICTORY_WINDOW_ROOT_KB` an ask without a length reads that far
+    /// past its own address, wherever it lies in its cell; an ask with a
+    /// length still reads what it asked for.
+    #[test]
+    fn a_root_reach_bounds_an_ask_without_a_length_by_its_address() {
+        let cell = 0xd_1200_0000u64;
+        let (reach, root) = (2 << 20, 2 << 20);
+        let low = cell + 0x1_0000;
+        assert_eq!(grow_reach(cell, low, low + 1, true, reach, Some(root)), low + root);
+        let high = cell + 0x3e_0000;
+        assert_eq!(grow_reach(cell, high, high + 1, true, reach, Some(root)), high + root);
+        assert_eq!(grow_reach(cell, low, low + 0x100, false, reach, Some(root)), low + 0x100);
+        // Low in its cell, the window is 4 MiB shorter than without it.
+        let without = grow_reach(cell, low, low + 1, true, reach, None);
+        assert_eq!(without - (low + root), WINDOW + reach - 0x1_0000 - root);
     }
 
     #[test]

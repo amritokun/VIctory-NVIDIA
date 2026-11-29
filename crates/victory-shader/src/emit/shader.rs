@@ -94,6 +94,47 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
 
+/// With `VICTORY_VIEW_REACH=1` (a measurement, keyed in the shader cache):
+/// the root UAV `u<SLOT_VIEW_REACH>` in [`ROOT_CBV_SPACE`], where every read
+/// through a root view (a 64-bit address with no size: the console reads
+/// from it as far as the program goes) notes how far past the view's address
+/// it reached. [`VIEW_REACH_ENTRIES`] entries of four dwords, at entry
+/// [`view_reach_entry`] of the view's title address: the address's low 32
+/// bits (`USER_ROOT_ADDRESS`), taken by the first view to come to the entry;
+/// its bits from 32 up; the largest byte past the address any read of that
+/// view ended at; a dword unused. A view whose entry another address holds
+/// notes nothing. The host reads it back to learn how
+/// much of each window of title memory such views need (`victory-gpu`'s
+/// `viewreach`).
+pub const SLOT_VIEW_REACH: u8 = 249;
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`view_reach_on`] on this thread whatever the environment says.
+    pub(crate) static FORCE_VIEW_REACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Entries of the [`SLOT_VIEW_REACH`] buffer (four dwords each): 1 MiB.
+pub const VIEW_REACH_ENTRIES: u32 = 1 << 16;
+
+/// The entry of [`SLOT_VIEW_REACH`] a view at title address `low` (its low
+/// 32 bits) notes in: a multiplicative hash of the address in 16-byte steps
+/// (views begin on 16 bytes at least), the shader computing the same.
+pub fn view_reach_entry(low: u32) -> u32 {
+    (low >> 4).wrapping_mul(0x9E37_79B1) >> 16
+}
+
+/// Whether reads through root views note how far they reach
+/// ([`SLOT_VIEW_REACH`]): `VICTORY_VIEW_REACH=1`. Off by default; each such
+/// read then costs a compare-exchange and an atomic max.
+pub fn view_reach_on() -> bool {
+    #[cfg(test)]
+    if FORCE_VIEW_REACH.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_REACH").is_some_and(|v| v == "1"))
+}
+
 /// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
 /// FNV-1a hash of its container's bytes, which the host computes the same way
 /// for the containers it translates.

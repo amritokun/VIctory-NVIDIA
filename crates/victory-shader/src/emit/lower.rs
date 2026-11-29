@@ -3512,6 +3512,72 @@ impl<'a> Lower<'a> {
             .or_else(|| self.looks.iter().rposition(known))
     }
 
+    /// The root parameter slot of the root view (a buffer address with no
+    /// size, an SRV or UAV) that `src` is built around, if it is one.
+    fn root_view_slot(&self, src: &Source) -> Option<u8> {
+        let Source::Built { address, .. } = src else {
+            return None;
+        };
+        let rp = *self.x.native.layout.get(address.param)?;
+        if rp.root != RootType::Descriptor {
+            return None;
+        }
+        let used = self.x.native.used.iter().find(|u| u.user_data == rp.user_data)?;
+        matches!(used.kind, ResourceType::Srv | ResourceType::Uav).then_some(rp.slot)
+    }
+
+    /// Notes that a read through the root view of root parameter `slot`
+    /// ended at byte `end` past the view's address (`shader.rs`
+    /// `SLOT_VIEW_REACH`): the entry of the view's address is taken if no
+    /// other address has it, then its largest end is raised to `end`. Only
+    /// the lanes `guard` lets through note.
+    fn note_view_reach(&mut self, slot: u8, end: V, guard: Option<V>) {
+        use super::shader::{SLOT_VIEW_REACH, USER_ROOT_ADDRESS};
+        let low = self.host_word(RootType::Other(USER_ROOT_ADDRESS), slot, 0);
+        let high = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), slot, 0);
+        let c = self.cur;
+        // `view_reach_entry`: (low >> 4) * 0x9E3779B1 >> 16, times 16 bytes.
+        let (four, golden, sixteen, eight) =
+            (self.s.m.i32(4), self.s.m.i32(0x9E37_79B1), self.s.m.i32(16), self.s.m.i32(8));
+        let steps = self.s.m.bin(c, Bin::LShr, low, four);
+        let mixed = self.s.m.bin(c, Bin::Mul, steps, golden);
+        let entry = self.s.m.bin(c, Bin::LShr, mixed, sixteen);
+        let tag_at = self.s.m.bin(c, Bin::Shl, entry, four);
+        let high_at = self.s.m.bin(c, Bin::Add, tag_at, four);
+        let max_at = self.s.m.bin(c, Bin::Add, tag_at, eight);
+        let h = self.s.root_uav_handle(SLOT_VIEW_REACH);
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let zero = self.s.m.i32(0);
+        let at = self.begin_guarded(guard);
+        let old = self.s.op(
+            self.cur,
+            "atomicCompareExchange.i32",
+            Attr::NoUnwind,
+            i32t,
+            79,
+            &[h, tag_at, iu, iu, zero, low],
+        );
+        let free = self.s.m.cmp(self.cur, pred::EQ, old, zero);
+        let mine = self.s.m.cmp(self.cur, pred::EQ, old, low);
+        let ours = self.s.m.bin(self.cur, Bin::Or, free, mine);
+        let raise = self.begin_guarded(Some(ours));
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, high_at, iu, high, iu, iu, iu, mask, align],
+        );
+        let umax = self.s.m.i32(7);
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, umax, max_at, iu, iu, end]);
+        self.end_guarded(raise, &[]);
+        self.end_guarded(at, &[]);
+    }
+
     /// The title address in the root view `src` is built around, in a program
     /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
     fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
@@ -13049,6 +13115,33 @@ impl<'a> Lower<'a> {
             let written = store || atomic.is_some();
             if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
                 off = byte;
+            }
+        } else if !store
+            && atomic.is_none()
+            // Typed reads through a root view come as format loads (vertex
+            // fetches: `tbuffer_load_format_*`), raw at `off`, of the whole
+            // element the format gives.
+            && (!typed || format.is_some())
+            && crate::emit::shader::view_reach_on()
+            && let Some(slot) = self.root_view_slot(src)
+        {
+            // How far past its address this read of a root view reaches
+            // (`shader.rs` `SLOT_VIEW_REACH`): a measurement only.
+            let start = match index {
+                None => Some(off),
+                Some(i) if used.is_some_and(|u| u.stride == 1) => Some(self.s.m.bin(c, Bin::Add, i, off)),
+                Some(i) => used.filter(|u| u.stride >= 4).map(|u| {
+                    let k = self.s.m.i32(u.stride);
+                    let at = self.s.m.bin(c, Bin::Mul, i, k);
+                    self.s.m.bin(c, Bin::Add, at, off)
+                }),
+            };
+            if let Some(start) = start {
+                let element = format.and_then(buffer_format).map(|(bits, _)| bits.iter().sum::<u32>().div_ceil(8));
+                let bytes = element.unwrap_or_else(|| narrow.map_or(4 * count, |(bits, _)| bits / 8));
+                let bytes = self.s.m.i32(bytes);
+                let end = self.s.m.bin(c, Bin::Add, start, bytes);
+                self.note_view_reach(slot, end, guard);
             }
         }
         let c = self.cur;
