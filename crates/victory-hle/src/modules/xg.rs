@@ -311,12 +311,15 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
             out.alignment = l.alignment as u32;
         }
         Some(t) => {
+            // Every tail mip names its element position in the tail block
+            // (x bits 0-10, y bits 11-21). A 3D tail mip, thick or thin, is
+            // placed by that position alone (offset 0, one block per depth
+            // slab); a 2D one also keeps its byte offset in the tail block.
             out.in_tail = 1;
             out.alignment = 256;
-            if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
+            out.tail_position = t.x | t.y << 11;
+            if three_d {
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
             } else {
                 out.offset = u64::from(t.offset);
                 out.slice_size = slice;
@@ -593,7 +596,7 @@ extern "system" fn tiling(
 }
 
 /// Slot 0x30 `(plane, mip, x, y, z or slice, sample, bit position)`: an
-/// element's byte offset from the texture's start. The title reads
+/// element's byte offset from its plane's start. The title reads
 /// texels of a 128x4 `4KB_S` texture on the CPU through it (title+0x5151c90);
 /// an error returned as an offset made it read wild memory. 0 if outside.
 extern "system" fn element_offset(
@@ -614,8 +617,10 @@ extern "system" fn element_offset(
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
+    // From the plane's start: a stencil plane's elements come back without
+    // the plane's offset, which the mip offsets (slot 0x28) include.
     match p.layout.offset(mip, x, y, z) {
-        Ok(at) => p.offset + at,
+        Ok(at) => at,
         Err(e) => {
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
             0
@@ -625,9 +630,10 @@ extern "system" fn element_offset(
 
 /// `GetTexelCoordinate(offset, plane, mip, x, y, z or slice, sample)`, each
 /// out parameter optional: the element whose bytes hold `offset` (from the
-/// texture's start), the inverse of [`element_offset`]. E_INVALIDARG
-/// outside the texture or in padding, E_NOTIMPL in a layout that is not
-/// addressed here (XOR modes, MSAA), as the copies answer.
+/// texture's start), the inverse of [`element_offset`] past the plane's
+/// offset. E_INVALIDARG outside the texture or in padding, E_NOTIMPL in a
+/// layout that is not addressed here (XOR modes, MSAA), as the copies
+/// answer.
 #[allow(clippy::too_many_arguments)]
 extern "system" fn texel_coordinate(
     this: This,
@@ -732,8 +738,8 @@ extern "system" fn alignment_bytes(this: This) -> u64 {
 }
 
 /// `GetMipLevelOffsetBytes(plane, mip)`: where the mip's first element is,
-/// from the texture's start, as [`element_offset`] places it. 0 if there is
-/// no such mip.
+/// from the texture's start (the plane's offset plus what
+/// [`element_offset`] answers). 0 if there is no such mip.
 extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
     let Some(p) = computer(this).texture.planes.get(plane as usize) else {
         return 0;
@@ -1549,6 +1555,94 @@ mod tests {
         assert_eq!(mip(c, 0, 0), l.plane[0].mips[0].offset);
         assert_eq!(mip(c, 1, 0), 0, "no second plane");
         assert!(!slot::<extern "system" fn(This) -> bool>(c, 12)(c), "not a tiled resource");
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// The layout of a computer, as `GetResourceLayout` (slot 0x10) fills it.
+    fn layout_of(c: This) -> Box<LayoutOut> {
+        // SAFETY: plain data, filled by the call.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *l), S_OK);
+        l
+    }
+
+    /// A 3D texture's tail mips, in thick and thin modes alike, are placed
+    /// by their element position in the tail block alone: offset 0, and
+    /// the position the layout gives them (x bits 0-10, y bits 11-21).
+    #[test]
+    fn three_d_tail_mips_are_placed_by_position() {
+        let mut thick_and_thin = [false; 2];
+        // RGBA8, 64x64x64, the full chain: the 4 KiB and 64 KiB S modes
+        // are thick in 3D, the Z and R modes thin.
+        for layout in [0x105, 0x109, 0x118, 0x11b] {
+            let mut d = desc(64, 64, 0, 28, layout);
+            (d.dimension, d.depth_or_array) = (TEXTURE_3D, 64);
+            let c = create(&d);
+            let l = layout_of(c);
+            let plane = &computer(c).texture.planes[0].layout;
+            thick_and_thin[usize::from(plane.thick)] = true;
+            let mut tails = 0;
+            for (i, m) in plane.mips.iter().enumerate() {
+                let out = &l.plane[0].mips[i];
+                let Some(t) = m.tail else {
+                    assert_eq!((out.in_tail, out.tail_position), (0, 0), "{layout:#x} mip {i}");
+                    continue;
+                };
+                tails += 1;
+                assert_eq!(out.in_tail, 1, "{layout:#x} mip {i}");
+                assert_eq!(out.offset, 0, "{layout:#x} mip {i}");
+                assert_eq!(out.tail_position, t.x | t.y << 11, "{layout:#x} mip {i}");
+            }
+            assert!(tails > 0, "{layout:#x}: no mip in the tail");
+            slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        }
+        assert_eq!(thick_and_thin, [true, true], "both thin and thick 3D modes");
+    }
+
+    /// A 2D tail mip names its position too, and keeps its byte offset in
+    /// the tail block, which names the same bytes.
+    #[test]
+    fn two_d_tail_mips_name_their_position() {
+        // 256x256 BC7, full chain, 64 KiB display mode: 8 mips in the tail.
+        let c = create(&desc(256, 256, 0, 98, 0x10a));
+        let l = layout_of(c);
+        let plane = &computer(c).texture.planes[0].layout;
+        let mut tails = 0;
+        for (i, m) in plane.mips.iter().enumerate() {
+            let Some(t) = m.tail else { continue };
+            tails += 1;
+            let out = &l.plane[0].mips[i];
+            assert_eq!((out.in_tail, out.offset), (1, u64::from(t.offset)), "mip {i}");
+            assert_eq!(out.tail_position, t.x | t.y << 11, "mip {i}");
+        }
+        assert_eq!(tails, 8);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// Element offsets (slot 0x30) count from their plane's start; mip
+    /// offsets (slot 0x28) from the texture's, so they include the plane's
+    /// offset. A linear D24S8 texture: depth, then a stencil plane after it.
+    #[test]
+    fn element_offsets_count_from_the_plane() {
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let c = create(&desc(128, 4, 1, 45, 0x100));
+        let l = layout_of(c);
+        assert_eq!(l.planes, 2);
+        let stencil = &l.plane[1];
+        assert!(stencil.offset > 0, "the stencil plane follows the depth plane");
+        let (element, mip): (Offset, extern "system" fn(This, u32, u32) -> u64) =
+            (slot(c, 6), slot(c, 5));
+        let at = |plane, x, y| element(c, plane, 0, x, y, 0, 0, std::ptr::null_mut());
+        // The stencil plane's first element is its plane's first byte.
+        assert_eq!(at(1, 0, 0), 0);
+        assert_eq!(mip(c, 1, 0), stencil.offset);
+        assert_eq!(mip(c, 1, 0), stencil.offset + at(1, 0, 0));
+        // Further in, still from the plane: one byte per stencil element.
+        let row = u64::from(stencil.mips[0].pitch_bytes);
+        assert_eq!(at(1, 3, 1), row + 3);
+        // The depth plane starts the texture, so nothing changes for it.
+        assert_eq!((at(0, 0, 0), mip(c, 0, 0)), (0, 0));
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
