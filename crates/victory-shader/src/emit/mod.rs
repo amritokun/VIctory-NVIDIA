@@ -116,6 +116,8 @@ mod water_tiles_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
+mod two_slots_tests;
+#[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
 
@@ -835,6 +837,26 @@ fn emit_once(
                         }
                     }
                 }
+                // Exact, and without group barriers: the console wave as one host wave whose
+                // threads run two of its lanes each ([`two_slots`]).
+                if two_slots_on() {
+                    match crate::two_slots::rewrite(native) {
+                        Ok(two) => {
+                            let again = two_slots(c, &two);
+                            report("two slots", &again);
+                            if done(&again) {
+                                return again.map(|(shader, _)| shader);
+                            }
+                        }
+                        Err((offset, what)) => {
+                            if why {
+                                eprintln!(
+                                    "WAVE64-RETRY two slots: not taken at {offset:#x}: {what}"
+                                );
+                            }
+                        }
+                    }
+                }
                 if strict {
                     break;
                 }
@@ -1040,6 +1062,47 @@ fn widen(
             }
         }
         wide.extend(more);
+    }
+}
+
+/// Whether a console wave64 compute program whose thread group is one console wave may be
+/// translated as one host wave of two lanes per thread ([`two_slots`]) where it is stuck
+/// otherwise. `VICTORY_TWO_SLOTS=0` leaves that form out. Part of the translation: the
+/// shader cache keys on it (`victory-gpu`'s does).
+fn two_slots_on() -> bool {
+    std::env::var_os("VICTORY_TWO_SLOTS").is_none_or(|v| v != "0")
+}
+
+/// `native`, a program [`crate::two_slots::rewrite`] gave (wave32, two of the console's
+/// lanes per thread), translated with every branch taken wave-wide, as the console takes
+/// them: every lane is at every instruction, and EXEC is a guard on each.
+pub(crate) fn two_slots(
+    c: &Container,
+    native: &NativeProgram,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let p = crate::spill::build(native)?;
+    let st = structure_two_slots(&p)?;
+    let io = io::raise(&p, native)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    lower::with_two_slots(|| emit_program(c, native, &p, &st, &io, &res))
+}
+
+/// `p` (a program of two slots) structured with every branch on a wave-wide test of a mask
+/// taken wave-wide. Those are the branches that, taken with every branch wave-wide, have a
+/// wave-wide test ([`structure::Structured::wave_any`]); one on a scalar is wave-wide already.
+/// (Found so, not per lane: per lane, the conditions of a large program of two slots, each
+/// lane's two masks apart, outgrow the pass.)
+pub(crate) fn structure_two_slots(p: &ir::Program) -> Result<structure::Structured, ShaderError> {
+    let all: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| matches!(p.blocks[b].exit, ir::Exit::Branch { .. }))
+        .collect();
+    let first = structure::structure_wide(p, &all)?;
+    let wide: std::collections::HashSet<usize> =
+        all.iter().copied().filter(|&b| first.wave_any[b].is_some()).collect();
+    if wide == all {
+        Ok(first)
+    } else {
+        structure::structure_wide(p, &wide)
     }
 }
 

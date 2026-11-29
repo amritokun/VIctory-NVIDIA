@@ -19,7 +19,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 /// the result to dword 0 of the raw UAV.
 /// `skip`: the branch past the body when no thread is below s0: `s_cbranch_execz`, or
 /// `s_cbranch_scc0` on the SCC `s_and_saveexec` sets ("some lane is left").
-fn program(skip: u32) -> NativeProgram {
+pub(super) fn program(skip: u32) -> NativeProgram {
     let mut words = vec![
         0x7E0A_0281, // v_mov_b32 v5, 1
         0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
@@ -40,12 +40,12 @@ fn program(skip: u32) -> NativeProgram {
 
 /// A wave64 compute program of 64 threads (one console wave; the thread index in v0) with 4
 /// root constants in s0..s3 and a raw UAV's descriptor in s[8:11], then `body`.
-fn native(body: &[u32]) -> NativeProgram {
+pub(super) fn native(body: &[u32]) -> NativeProgram {
     native_of(body, true, 64)
 }
 
 /// The same for a console of 32-lane waves when `wave64` is not set, with `threads` threads.
-fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
+pub(super) fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -297,7 +297,11 @@ fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
 
 /// The first `dwords` dwords of the UAV after `shader` ran with root constants `constants`;
 /// none without a device that takes it.
-fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Option<Vec<u32>> {
+pub(super) fn dispatched_words(
+    shader: &HostShader,
+    constants: &[u32],
+    dwords: u32,
+) -> Option<Vec<u32>> {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -1054,7 +1058,7 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
 
-fn native_lds64(body: &[u32], lds_blocks: u32) -> NativeProgram {
+pub(super) fn native_lds64(body: &[u32], lds_blocks: u32) -> NativeProgram {
     let mut prog = native(body);
     if let StageIo::Cs(cs) = &mut prog.io {
         cs.rsrc2 |= lds_blocks << 15;
@@ -1062,7 +1066,15 @@ fn native_lds64(body: &[u32], lds_blocks: u32) -> NativeProgram {
     prog
 }
 
-fn ds_enc_w(op: u8, off0: u8, off1: u8, addr: u8, data0: u8, data1: u8, vdst: u8) -> [u32; 2] {
+pub(super) fn ds_enc_w(
+    op: u8,
+    off0: u8,
+    off1: u8,
+    addr: u8,
+    data0: u8,
+    data1: u8,
+    vdst: u8,
+) -> [u32; 2] {
     let w0 = (0x36u32 << 26) | (u32::from(op) << 18) | (u32::from(off1) << 8) | u32::from(off0);
     let w1 = (u32::from(vdst) << 24)
         | (u32::from(data1) << 16)
@@ -1071,7 +1083,7 @@ fn ds_enc_w(op: u8, off0: u8, off1: u8, addr: u8, data0: u8, data1: u8, vdst: u8
     [w0, w1]
 }
 
-fn buffer_store_uav(vdata: u8, vaddr_bytes: u8) -> [u32; 2] {
+pub(super) fn buffer_store_uav(vdata: u8, vaddr_bytes: u8) -> [u32; 2] {
     [
         0x38u32 << 26 | 0x1Cu32 << 18 | 0x1000,
         0x80u32 << 24 | 2u32 << 16 | (u32::from(vdata) << 8) | u32::from(vaddr_bytes),

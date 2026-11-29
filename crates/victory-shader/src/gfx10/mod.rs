@@ -337,6 +337,38 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
         .map(|i| table[i].1)
 }
 
+/// The opcode `name` has in `encoding` ([`name`] reversed). VOP3 also finds the VOPC, VOP2
+/// and VOP1 opcodes, at their bases.
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    use opcodes as t;
+    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
+    match encoding {
+        Encoding::Sop2 => find(t::SOP2),
+        Encoding::Sopk => find(t::SOPK),
+        Encoding::Sop1 => find(t::SOP1),
+        Encoding::Sopc => find(t::SOPC),
+        Encoding::Sopp => find(t::SOPP),
+        Encoding::Smem => find(t::SMEM),
+        Encoding::Vop2 => find(t::VOP2),
+        Encoding::Vop1 => find(t::VOP1),
+        Encoding::Vopc => find(t::VOPC),
+        Encoding::Vop3 => find(t::VOP3)
+            .or_else(|| find(t::VOPC))
+            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
+            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
+        Encoding::Vop3p => find(t::VOP3P),
+        Encoding::Vintrp => find(t::VINTRP),
+        Encoding::Ds => find(t::DS),
+        Encoding::Mubuf => find(t::MUBUF),
+        Encoding::Mtbuf => find(t::MTBUF),
+        Encoding::Mimg => find(t::MIMG),
+        Encoding::Exp => None,
+        Encoding::Flat => find(t::FLAT),
+        Encoding::Global => find(t::GLOBAL),
+        Encoding::Scratch => find(t::SCRATCH),
+    }
+}
+
 fn isa(offset: usize, reason: &'static str) -> ShaderError {
     ShaderError::Isa { offset, reason }
 }

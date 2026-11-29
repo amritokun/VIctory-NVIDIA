@@ -119,6 +119,10 @@ fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
     };
+    // (a host thread there is two console threads, 32 apart)
+    if TWO_SLOTS.get() {
+        return false;
+    }
     cs.threads[0] > 1
         && cs.threads[1..] == [1, 1]
         && crate::spill::is_spilled(parts.native)
@@ -434,6 +438,9 @@ struct Lower<'a> {
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
+    /// A program `crate::two_slots` rewrote: per IR block, whether every lane of the host
+    /// wave (the whole console wave) runs it ([`all_lane_blocks`]); `None` otherwise.
+    two_slots: Option<Vec<bool>>,
     /// Values written in a section that code outside it reads.
     section_out: HashSet<Value>,
     /// The program's constant table (the code from the first byte read
@@ -1631,6 +1638,19 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// [`with_two_slots`].
+    static TWO_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` for a program `crate::two_slots` rewrote: each host thread runs two console threads.
+pub(super) fn with_two_slots<R>(f: impl FnOnce() -> R) -> R {
+    let was = TWO_SLOTS.replace(true);
+    let r = f();
+    TWO_SLOTS.set(was);
+    r
+}
+
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
 /// host wave as a wave of its own ("local"): no exchange between the two
 /// halves of a console wave, so no barriers and no need for every lane to
@@ -2431,6 +2451,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             cur_ir: 0,
             sections: HashMap::new(),
+            two_slots: if TWO_SLOTS.get() { all_lane_blocks(x.st) } else { None },
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
@@ -2624,6 +2645,11 @@ impl<'a> Lower<'a> {
 
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
+        // (a program `crate::two_slots` rewrote takes every branch wave-wide: each lane is at
+        // every instruction, so a section's steps are lowered one by one, as they run)
+        if TWO_SLOTS.get() {
+            return;
+        }
         let p = self.x.p;
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
         for b in 0..p.blocks.len() {
@@ -4268,7 +4294,9 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            // (one host wave holds the console wave, and every lane of it is here)
+            || self.two_slots.as_ref().is_some_and(|all| made.is_none_or(|b| all[b]));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -4819,6 +4847,23 @@ impl<'a> Lower<'a> {
         Ok(v)
     }
 
+    /// The mask an `s_wqm` that writes `v` takes its quads of.
+    fn quad_source(&self, v: Value) -> Option<Bool> {
+        let b = *self.def_block.get(&v)?;
+        let inst = self.x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        if !inst.name().starts_with("s_wqm_") {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        let Some(Operand::Scalar { code, .. }) = src.first() else {
+            return None;
+        };
+        let m = inst.read(Reg::S(*code))?;
+        self.x.st.masks.get(&m).copied()
+    }
+
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
@@ -4848,6 +4893,28 @@ impl<'a> Lower<'a> {
                 self.mask_phis.insert(id, v);
                 self.pending_masks.push((v, b, i));
                 Ok(v)
+            }
+            // In a program of two slots every lane is here: some lane of the four from
+            // lane & !3 has the source mask's bit.
+            Atom::Quad(v) if self.two_slots.is_some() => {
+                let src = self
+                    .quad_source(v)
+                    .ok_or("a quad of a mask the lowering does not follow")?;
+                let bit = self.boolean(src, at)?;
+                let i32t = self.s.t.i32;
+                let x = self.s.m.cast(at, Cast::ZExt, bit, i32t);
+                let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let mut any = x;
+                for k in 1..4 {
+                    let k = self.s.m.i32(k);
+                    let other = self.s.m.bin(at, Bin::Xor, lane, k);
+                    let y =
+                        self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, other]);
+                    any = self.s.m.bin(at, Bin::Or, any, y);
+                }
+                self.s.flags |= flags::WAVE_OPS;
+                let z = self.s.m.i32(0);
+                Ok(self.s.m.cmp(at, pred::NE, any, z))
             }
             // shortcut: "some lane of the quad is set" is taken as true: the
             // lanes it adds only feed derivatives, and exports keep their own
@@ -7272,6 +7339,18 @@ impl<'a> Lower<'a> {
                 let a = src32(self, 0)?;
                 let ones = self.s.m.i32(u32::MAX);
                 (self.s.m.bin(c, Bin::Xor, a, ones), None)
+            }
+            "s_wqm_b32" => {
+                // each nibble (quad) with a bit set, all set
+                let a = src32(self, 0)?;
+                let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
+                let (lows, fifteen) = (self.s.m.i32(0x1111_1111), self.s.m.i32(15));
+                let x = self.s.m.bin(c, Bin::LShr, a, one);
+                let x = self.s.m.bin(c, Bin::Or, x, a);
+                let y = self.s.m.bin(c, Bin::LShr, x, two);
+                let x = self.s.m.bin(c, Bin::Or, x, y);
+                let x = self.s.m.bin(c, Bin::And, x, lows);
+                (self.s.m.bin(c, Bin::Mul, x, fifteen), None)
             }
             "s_add_u32" | "s_add_i32" | "s_addk_i32" => {
                 let a = src32(self, 0)?;
@@ -10162,7 +10241,9 @@ impl<'a> Lower<'a> {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
                 // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // (OP_SEL[3], the destination's half, means nothing for this 32-bit result;
+                // the console's compiler sets it beside FI)
+                if v.abs != 0 || v.neg != 0 || v.opsel & !0b1011 != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;
