@@ -1508,6 +1508,20 @@ static HOLDER_RANGE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// overlap test in [`guards`]. Set just before an in-range acquisition.
 #[cfg(feature = "diagnostics")]
 thread_local! { static GDIAG_WAITER: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
+/// GUARD_TRACE (VICTORY_GUARD_TRACE=1, diag): the longest contended acquisition
+/// since the last line: [0]=wait ns, [1]=waiter tid, [2]=holder tid (from
+/// HOLDER_RANGE[2], set by the holder just after it acquired), [3]=waiter range
+/// first block, [4]=waiter range last block. Only the single longest is kept.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GDIAG_TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Whether the one longest GUARDS stall is traced.
+#[cfg(feature = "diagnostics")]
+fn guard_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_TRACE").is_some_and(|v| v == "1"))
+}
+#[cfg(feature = "diagnostics")]
+fn tid() -> u64 { unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() as u64 } }
 // [0]=acquires [1]=wouldblock(contended) [2]=max acquire ns [3]=sum acquire ns
 // [4]=hist <10us [5]=10us..100us [6]=100us..1ms [7]>=1ms
 
@@ -1829,7 +1843,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 /// ([`settle`]).
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     let mut g = match GUARDS.try_lock() {
-        Ok(g) => g,
+        Ok(g) => { #[cfg(feature = "diagnostics")] { if guard_trace() { HOLDER_RANGE[2].store(tid(), std::sync::atomic::Ordering::Relaxed); } } g }
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1860,6 +1874,17 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
                 GDIAG[1].fetch_add(1, Relaxed);
                 let b = if ns < 10_000 { 4 } else if ns < 100_000 { 5 } else if ns < 1_000_000 { 6 } else { 7 };
                 GDIAG[b].fetch_add(1, Relaxed);
+                // GUARD_TRACE: keep the single longest wait with waiter/holder tids
+                // and the waiter's range, to name the stall (VICTORY_GUARD_TRACE=1).
+                if ns >= 1_000_000 && guard_trace() && ns > GDIAG_TRACE[0].load(Relaxed) {
+                    let holder = HOLDER_RANGE[2].load(Relaxed);
+                    let (wf, wl) = GDIAG_WAITER.with(|w| w.get());
+                    GDIAG_TRACE[0].store(ns, Relaxed);
+                    GDIAG_TRACE[1].store(tid(), Relaxed);
+                    GDIAG_TRACE[2].store(holder, Relaxed);
+                    GDIAG_TRACE[3].store(wf as u64, Relaxed);
+                    GDIAG_TRACE[4].store(wl as u64, Relaxed);
+                }
             }
             g
         }

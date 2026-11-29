@@ -1289,6 +1289,13 @@ pub(crate) fn log(frames: f64) {
              [disjoint high => sharding helps; overlap high => real dependency, sharding won't]",
             ovt as f64 / frames, ov[0] as f64 / frames, 100.0 * ov[0] as f64 / ovt as f64, ov[1] as f64 / frames,
         );
+        let tr: [u64; 5] = std::array::from_fn(|i| crate::watch::GDIAG_TRACE[i].swap(0, Relaxed));
+        if tr[0] > 0 {
+            tracing::info!(
+                "GUARDS longest stall: {:.2} ms waited by tid={} for holder tid={}, waiter range blocks [{}, {}) [VICTORY_GUARD_TRACE=1]",
+                tr[0] as f64 / 1e6, tr[1], tr[2], tr[3], tr[4],
+            );
+        }
     }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
