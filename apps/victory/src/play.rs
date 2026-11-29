@@ -664,9 +664,10 @@ fn fetch_fsr(to: &Path) -> Result<()> {
         .status()
         .context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
+    anyhow::ensure!(has_fsr(to), "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation");
     anyhow::ensure!(
-        status.success() && has_fsr(to) && to.join(FSR_UPSCALER).is_file(),
-        "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+        status.success() && to.join(FSR_UPSCALER).is_file(),
+        "AMD's FSR 4 upscaler did not arrive (see above); FSR 3 frame generation works, FSR 4 leaves the upscaling to the title"
     );
     Ok(())
 }
