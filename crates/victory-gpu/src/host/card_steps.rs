@@ -244,8 +244,8 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled from this offset in it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -799,8 +799,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer, at an offset.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1090,7 +1090,7 @@ impl Host {
                 }
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
                 },
             };
@@ -1148,7 +1148,7 @@ impl Host {
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
@@ -1239,7 +1239,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -1741,6 +1741,10 @@ mod tests {
             b.defer_copy((start + 1_500_000) as *mut u8, (start + HALF + 600) as *const u8, 700);
             let (staging, staged) = b.upload(host, 4096).unwrap();
             b.defer_fill_buffer(&staging, staged, (start + 1_500_100) as *const u8, 500);
+            // And one at an offset in it, the bytes between left as they are.
+            // SAFETY: the list's own mapped upload memory.
+            unsafe { std::ptr::write_bytes(staged.add(500), 0xab, 524) };
+            b.defer_fill_at(&staging, 1024, unsafe { staged.add(1024) }, (start + 1_500_200) as *const u8, 300);
             b.defer_copy((start + HALF + 300) as *mut u8, (start + 8000) as *const u8, 64);
             b.close();
             host.execute_own(&b);
@@ -1767,6 +1771,10 @@ mod tests {
             // SAFETY: the mapping, which the flight wrote and has landed.
             let staged = unsafe { std::slice::from_raw_parts(staged, 500) };
             assert!(staged == &wanted[601..1101], "the fill behind it, round {round}");
+            // SAFETY: as above.
+            let at = unsafe { std::slice::from_raw_parts(staged.as_ptr().add(500), 824) };
+            assert!(at[..524].iter().all(|&x| x == 0xab), "bytes before the fill at an offset, round {round}");
+            assert!(at[524..] == wanted[701..1001], "the fill at an offset, round {round}");
             assert!(title[900_001..900_778] == wanted[400..1177], "the copy within the buffer, round {round}");
             assert!(title[1_200_000..1_201_500] == over[..], "the copy of the copy, round {round}");
             assert!(title[HALF..HALF + 100].iter().all(|&x| x == 0));

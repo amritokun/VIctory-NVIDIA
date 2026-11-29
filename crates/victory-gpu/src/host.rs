@@ -2568,6 +2568,8 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    /// Not of an upload heap: the card can copy into it.
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2702,10 +2704,11 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = if scratch_wb() {
-        host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
-    } else {
-        host.upload_buffer(size)?
+    let wb = scratch_wb().then(|| host.writeback_upload_buffer(size)).flatten();
+    let card = wb.is_some();
+    let (buffer, data) = match wb {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
     };
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
@@ -2716,6 +2719,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        card,
     })
 }
 
@@ -9260,7 +9264,13 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        self.defer_fill_at(buffer, 0, dst, src, len);
+    }
+
+    /// As [`HostList::defer_fill_buffer`], for `len` bytes at `offset` in
+    /// `buffer` (one the card can write: not of an upload heap).
+    pub(crate) fn defer_fill_at(&self, buffer: &ID3D12Resource, offset: u64, dst: *mut u8, src: *const u8, len: usize) {
+        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), offset));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
@@ -9336,7 +9346,7 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu }
+                        Chunk { buffer, data: data as usize, gpu, card: shared }
                     }
                 }
             };
@@ -9353,27 +9363,35 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (_, gpu, _, data) = self.scratch_alloc(len, false)?;
+        let (_, gpu, _, data, _) = self.scratch_alloc(len, false)?;
         Some((gpu, data))
     }
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, gpu, _, data) = self.scratch_alloc(len, true)?;
+        let (buffer, gpu, _, data, _) = self.scratch_alloc(len, true)?;
         Some((buffer?, gpu, data))
+    }
+
+    /// [`HostList::scratch_held`], with the offset in the buffer if the card
+    /// can copy into it there ([`HostList::defer_fill_at`]).
+    pub(crate) fn scratch_card(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8, Option<u64>)> {
+        let (buffer, gpu, at, data, card) = self.scratch_alloc(len, true)?;
+        Some((buffer?, gpu, data, card.then_some(at)))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, _, at, data) = self.scratch_alloc(len, true)?;
+        let (buffer, _, at, data, _) = self.scratch_alloc(len, true)?;
         Some((buffer?, at, data))
     }
 
     /// [`HostList::scratch`]: optional cloned buffer (only when `need_buffer`),
-    /// GPU virtual address, byte offset in the buffer, and CPU pointer.
-    fn scratch_alloc(&self, len: u64, need_buffer: bool) -> Option<(Option<ID3D12Resource>, u64, u64, *mut u8)> {
+    /// GPU virtual address, byte offset in the buffer, CPU pointer, and
+    /// whether the card can copy into it (a chunk not of an upload heap).
+    fn scratch_alloc(&self, len: u64, need_buffer: bool) -> Option<(Option<ID3D12Resource>, u64, u64, *mut u8, bool)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -9388,7 +9406,7 @@ impl HostList {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let out_buf = need_buffer.then(|| buffer.clone());
             self.deferred().hold_upload(buffer, len);
-            return Some((out_buf, gpu, 0, data));
+            return Some((out_buf, gpu, 0, data, false));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -9409,9 +9427,9 @@ impl HostList {
         let at = s.used;
         let gpu = chunk.gpu + at;
         let ptr = (chunk.data + at as usize) as *mut u8;
-        let out_buf = need_buffer.then(|| chunk.buffer.clone());
+        let (out_buf, card) = (need_buffer.then(|| chunk.buffer.clone()), chunk.card);
         s.used += len;
-        Some((out_buf, gpu, at, ptr))
+        Some((out_buf, gpu, at, ptr, card))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
