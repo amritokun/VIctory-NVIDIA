@@ -592,7 +592,9 @@ fn run(p: &Proc, cfg: &mut Cfg, held: Option<&Held>, w: &[&str]) -> R<()> {
 
 /// The world clock's minute: a 32-bit word of the image's writable memory in
 /// 0..59 that only ever steps up by one (59 wraps to 0) while the game runs.
-fn find_clock(p: &Proc, secs: f64) -> R<()> {
+/// Once the copy the title reads is told apart, it is kept in probe.cfg
+/// (`minute`, `hour`), as the help says; `hold-args` and `time` read it there.
+fn find_clock(p: &Proc, cfg: &mut Cfg, secs: f64) -> R<()> {
     let regions = p.writable(true);
     let mut bufs: Vec<Vec<u8>> = regions.iter().map(|r| vec![0u8; r.size as usize]).collect();
     let read_all = |bufs: &mut Vec<Vec<u8>>| {
@@ -696,12 +698,17 @@ fn find_clock(p: &Proc, secs: f64) -> R<()> {
         }
     }
     match source.map(|(a, _)| a).or(candidates.first().copied().filter(|_| candidates.len() == 1)) {
-        Some(a) => println!(
-            "the world's clock: minute {m} and hour {h}\nsave them: victory-probe set minute {m}; victory-probe set hour {h}\n\
-             check: victory-probe time 12:00 (the light should change)",
-            m = p.show(a),
-            h = p.show(a - 4)
-        ),
+        Some(a) => {
+            let (m, h) = (p.show(a), p.show(a - 4));
+            cfg.map.insert("minute".into(), m.clone());
+            cfg.map.insert("hour".into(), h.clone());
+            cfg.save()?;
+            println!(
+                "the world's clock: minute {m} and hour {h}, saved in {}\n\
+                 check: victory-probe time 12:00 (the light should change)",
+                Cfg::path().display()
+            );
+        }
         None => println!(
             "A word stepping once a second next to a date and the real time is Windows' clock, not the world's.\n\
              Then: victory-probe set minute <address>; victory-probe set hour <the word in 0..23 just before it>;\n\
@@ -1092,7 +1099,7 @@ pub(crate) fn main(args: &[String]) -> R<()> {
         }
         ["find", "clock", ref rest @ ..] => {
             let p = Proc::attach()?;
-            find_clock(&p, rest.first().map(|s| num(s)).transpose()?.unwrap_or(30.0))
+            find_clock(&p, &mut Cfg::load(), rest.first().map(|s| num(s)).transpose()?.unwrap_or(30.0))
         }
         ["find", "pos", keys, ref rest @ ..] => {
             let p = Proc::attach()?;
