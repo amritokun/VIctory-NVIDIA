@@ -2264,6 +2264,7 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+        super::w64_check::begin();
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
         self.pair_safe = !counted;
@@ -2459,6 +2460,7 @@ impl<'a> Lower<'a> {
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
         super::mesh_link::apply(&mut self.s);
+        super::w64_check::finish();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -4647,6 +4649,10 @@ impl<'a> Lower<'a> {
         {
             self.group_barriers += 1;
         }
+        if meeting_mode() & 1 != 0 {
+            // (the wave64 checker: entry code counts in IR block 0)
+            super::w64_check::wait(if block == self.s.entry { 0 } else { self.cur_ir });
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -4694,6 +4700,7 @@ impl<'a> Lower<'a> {
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
     fn half_meet_at(&mut self, block: usize) -> usize {
+        super::w64_check::spin();
         if self.meets >= self.meet_cap {
             if self.meet_refuse.is_none() {
                 self.meet_refuse = Some("more half-meets than the group memory holds");
@@ -6445,6 +6452,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                     if waits {
+                        super::w64_check::wait(b);
                         #[cfg(test)]
                         {
                             self.group_barriers += 1;

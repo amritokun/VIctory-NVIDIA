@@ -968,6 +968,9 @@ mod tests {
             "VICTORY_ORACLE_SEED",
             "VICTORY_ORACLE_AVOID",
             "VICTORY_ORACLE_OUT",
+            // The wave64 group checker (`emit::w64_check`): it writes one stderr line per
+            // checked program and changes no translation.
+            "VICTORY_WAVE_VERIFY",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

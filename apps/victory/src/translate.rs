@@ -774,6 +774,11 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
+                    // The wave64 checker: which program its next `W64-VERIFY` lines are of
+                    emit::wave_verify_new_program();
+                    if emit::wave_verify_check() && compute && p.wave64 {
+                        eprintln!("W64-PROGRAM {}", label());
+                    }
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);

@@ -125,6 +125,12 @@ mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
 mod wave;
+// The group verifier, used by the report-only wave64 checker (`VICTORY_WAVE_VERIFY=check`).
+mod verify_groups;
+// Its CPU wave-schedule interpreter, the offline reference of its fixtures.
+#[cfg(test)]
+mod wave_interp;
+mod w64_check;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -478,6 +484,17 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
+/// Whether the wave64 checker reports (`VICTORY_WAVE_VERIFY=check`; report only, see
+/// `w64_check`): for the `translate` command's program lines.
+pub fn wave_verify_check() -> bool {
+    w64_check::on()
+}
+
+/// A new container goes to [`emit`]: the checker forgets the one before (no-op when off).
+pub fn wave_verify_new_program() {
+    w64_check::new_program();
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -571,6 +588,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
     lower::pair::PROGRAM_KEY.set(program_key(container));
+    // (the wave64 checker: nothing of the container before)
+    w64_check::new_program();
     lower::pair::keep_out(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -1523,7 +1542,12 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &f)?;
     let st = st?;
-    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+    let r = lower::with_folded(|| emit(c, &f, &p, &st, &io, &res));
+    // The wave64 checker (report only): fold's liveness over the folded program, as lowered.
+    if r.is_ok() {
+        w64_check::report(&c.digest, &f, w64_check::Form::Folded);
+    }
+    r
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1609,6 +1633,23 @@ fn widen(
                     })
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
+            }
+            // The wave64 checker (report only): the form `widen` gives, as lowered.
+            if native.wave64 && lower::host_max_wave() == 32 && matches!(&r, Ok((_, w)) if *w != Some(64)) {
+                let form = if lower::half_meets() {
+                    w64_check::Form::HalfMeets
+                } else if pairs {
+                    w64_check::Form::PairMeetings
+                } else if WIDE_FALLBACK.get() {
+                    w64_check::Form::WideFallback
+                } else {
+                    match mode {
+                        WidenMode::All => w64_check::Form::WideAll,
+                        WidenMode::SafeSingleWave => w64_check::Form::SafeSingleWave,
+                        WidenMode::DriverLoop => w64_check::Form::DriverLoop,
+                    }
+                };
+                w64_check::report(&c.digest, native, form);
             }
             return r;
         }
@@ -1720,6 +1761,8 @@ fn emit_program(
         return first;
     }
     let needs = lower::take_needs();
+    // (the checker's note of `first`, put back if `first` is the one given)
+    let first_run = w64_check::take_last();
     let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
@@ -1742,6 +1785,7 @@ fn emit_program(
                 eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
             }
             lower::set_needs(needs);
+            w64_check::put_last(first_run);
             first
         }
     }
@@ -1755,6 +1799,8 @@ fn emit_program_plain(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // (the wave64 checker: what is lowered, noted only with `VICTORY_WAVE_VERIFY=check`)
+    let _noted = w64_check::pending(p, st, &c.digest);
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
