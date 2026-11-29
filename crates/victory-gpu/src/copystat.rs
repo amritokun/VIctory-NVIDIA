@@ -1327,6 +1327,16 @@ pub(crate) fn log(frames: f64) {
             );
         }
     }
+    {
+        let rc = crate::directgpu::take_resource_census();
+        if rc[5] > 0 {
+            tracing::info!(
+                "DIRECT_GPU_ALLOC resource census per frame: buffer non-UAV {} ({} MB, {} DEFAULT-heap), buffer UAV {},                  texture non-UAV {}, texture UAV {}; {} total [VICTORY_DIRECT_GPU_ALLOC_CENSUS=1]",
+                rc[0] as f64 / frames, rc[4] as f64 / 1e6 / frames, rc[6] as f64 / frames,
+                rc[1] as f64 / frames, rc[2] as f64 / frames, rc[3] as f64 / frames, rc[5] as f64 / frames,
+            );
+        }
+    }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
          {:.1} MB; [VICTORY_GUARD_FASTPATH=1 to actually return early]",

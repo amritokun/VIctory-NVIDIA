@@ -135,3 +135,24 @@ pub(crate) fn census(size: u64) {
 
 /// [<=4K, <=64K, <=1M, >1M, total count, total bytes].
 pub(crate) fn take_census() -> [u64; 6] { std::array::from_fn(|i| CENSUS[i].swap(0, Relaxed)) }
+
+/// Resource census (default-off `VICTORY_DIRECT_GPU_ALLOC_CENSUS=1`): classify
+/// every committed resource by dimension (buffer/texture), UAV write
+/// (`ALLOW_UNORDERED_ACCESS`), size, and heap kind — the real allocation
+/// population, to see CPU-write/GPU-read candidate coverage. Read-only.
+/// [0]=buffer non-UAV [1]=buffer UAV [2]=texture non-UAV [3]=texture UAV
+/// [4]=buffer non-UAV bytes [5]=total resources [6]=buffer non-UAV DEFAULT-heap.
+pub(crate) fn resource_census(dimension: u32, flags: u32, size: u64, heap_kind: u32) {
+    if !census_on() { return; }
+    let buffer = dimension == 1; // BUFFER
+    let uav = flags & 4 != 0; // ALLOW_UNORDERED_ACCESS
+    let i = match (buffer, uav) { (true,false)=>0, (true,true)=>1, (false,false)=>2, (false,true)=>3 };
+    CENSUS_R[i].fetch_add(1, Relaxed);
+    if i == 0 {
+        CENSUS_R[4].fetch_add(size, Relaxed);
+        if heap_kind == 1 { CENSUS_R[6].fetch_add(1, Relaxed); } // DEFAULT heap
+    }
+    CENSUS_R[5].fetch_add(1, Relaxed);
+}
+pub(crate) static CENSUS_R: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) fn take_resource_census() -> [u64; 7] { std::array::from_fn(|i| CENSUS_R[i].swap(0, Relaxed)) }

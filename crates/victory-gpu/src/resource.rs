@@ -3312,6 +3312,8 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
+    #[cfg(feature = "diagnostics")]
+    crate::directgpu::resource_census(desc.dimension, desc.flags, info.size, heap.kind);
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
