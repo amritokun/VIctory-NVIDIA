@@ -1,20 +1,21 @@
-//! GPU-side 64 KiB dirty-page bitmap (`SLOT_DIRTY = 251`) and sparse per-piece
-//! baseline for buffer copies in PC memory (`Shadow::card.is_none()`).
+//! GPU-side 64 KiB dirty-page bitmap (`SLOT_DIRTY = 250`) and sparse per-piece
+//! baseline for buffer copies in PC memory (`Shadow::card.is_none()`), plus
+//! `CARD_COMPARE` clean-piece skipping (`VICTORY_DIRTY_CARD`) for carded copies.
 //!
 //! Instead of snapshotting and diffing whole declared ranges (up to 174 MiB per
 //! submission) in `Shadow::before`, translated shaders set bits `(addr >> 16)`
-//! in a pooled 256 KiB bitmap (`u251`, covering all `2^21` 64 KiB pages below
-//! 128 GiB). At copy-back only the 64 KiB pieces marked in `SLOT_DIRTY` are
-//! inspected against a sparse per-piece baseline (`DirtyBefore`), preserving
-//! dword-exact merging when the title's CPU writes adjacent dwords in the same
-//! 64 KiB page while avoiding both full-range snapshots and single-lock
-//! contention across flights.
+//! in a pooled 256 KiB bitmap (`u250`, covering all `2^21` 64 KiB pages below
+//! 128 GiB), sub-allocated from `16 MiB` `GPU_UPLOAD` VRAM slabs (`VICTORY_DIRTY_VRAM=1`).
+//! At copy-back only the 64 KiB pieces marked in `SLOT_DIRTY` are inspected
+//! against a sparse per-piece baseline (`DirtyBefore`), preserving dword-exact
+//! merging when the title's CPU writes adjacent dwords in the same 64 KiB page
+//! while avoiding both full-range snapshots and single-lock contention across flights.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::{DIRTY_WORDS, MEMORY_PAGES};
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::shadow::{
     Shadow, back_piece, changed_runs, merge_piece, piece_at, pieces_of, put_changed,
@@ -38,16 +39,35 @@ static ZERO_PIECE: [u8; PIECE] = [0; PIECE];
 /// Tracked ranges checked under `VICTORY_DIRTY_CHECK=1`, and any missed 64 KiB pieces.
 pub(crate) static CHECKED_RANGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISSED_PIECES: AtomicU64 = AtomicU64::new(0);
-/// Declared bytes whose CPU `find_all` scan was skipped via `SLOT_DIRTY`, and pieces merged.
+/// Declarations tracked vs untracked, non-carded bytes not snapshotted, PC scan bytes skipped, and pieces merged.
+pub(crate) static DECLARED_TRACKED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DECLARED_UNTRACKED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SNAPSHOT_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TRACKED_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DIRTY_PIECES_MERGED: AtomicU64 = AtomicU64::new(0);
-/// Number of `16 MiB` slabs allocated and non-blocking `MAX_SLABS` sink fallbacks.
+/// Number of `16 MiB` slabs allocated (total and in `GPU_UPLOAD` VRAM) and non-blocking `MAX_SLABS` sink fallbacks.
 pub(crate) static SLABS_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static VRAM_SLABS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SLAB_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SINK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// `VICTORY_DIRTY_CARD` counters: clean pieces skipped vs dirty hashed (`=1`), and `(bit, changed)` pairs (`=check`).
+pub(crate) static CARD_CLEAN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CARD_DIRTY_HASHED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CARD_CHECK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 static TEST_ON_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static TEST_CHECK_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static TEST_VRAM_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static TEST_CARD_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static TEST_MAX_SLABS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CardMode {
+    Off = 0,
+    Skip = 1,
+    Check = 2,
+}
 
 /// Whether `SLOT_DIRTY` dirty-bitmap tracking is active (`VICTORY_DIRTY_BITMAP=1`; off by default).
 pub(crate) fn on() -> bool {
@@ -70,6 +90,37 @@ pub(crate) fn check() -> bool {
     *CHECK.get_or_init(|| std::env::var_os("VICTORY_DIRTY_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// Whether `16 MiB` dirty-bitmap slabs prefer `D3D12_HEAP_TYPE_GPU_UPLOAD` (`VICTORY_DIRTY_VRAM`, default `1`).
+pub(crate) fn vram() -> bool {
+    match TEST_VRAM_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static VRAM: OnceLock<bool> = OnceLock::new();
+    *VRAM.get_or_init(|| std::env::var_os("VICTORY_DIRTY_VRAM").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_DIRTY_CARD` mode (`=1` skip clean pieces, `=check` verify 0 missed pieces, unset/`=0` off;
+/// always `Off` when `!on()` or `VICTORY_FETCH_CHECK=1`).
+pub(crate) fn card_mode(fetch_check: bool) -> CardMode {
+    if !on() || fetch_check {
+        return CardMode::Off;
+    }
+    match TEST_CARD_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return CardMode::Off,
+        2 => return CardMode::Skip,
+        3 => return CardMode::Check,
+        _ => {}
+    }
+    static MODE: OnceLock<CardMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_CARD").ok().as_deref().map(str::trim) {
+        Some("1") => CardMode::Skip,
+        Some(s) if s.eq_ignore_ascii_case("check") => CardMode::Check,
+        _ => CardMode::Off,
+    })
+}
+
 #[cfg(test)]
 fn set_on_for_test(on: Option<bool>) {
     let code = match on {
@@ -90,11 +141,33 @@ fn set_check_for_test(on: Option<bool>) {
     TEST_CHECK_OVERRIDE.store(code, Ordering::Relaxed);
 }
 
-/// A `256 KiB` CPU-mapped UAV slice (`u251`) sub-allocated from a `16 MiB` slab.
+#[cfg(test)]
+fn set_vram_for_test(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    TEST_VRAM_OVERRIDE.store(code, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn set_card_mode_for_test(mode: Option<CardMode>) {
+    let code = match mode {
+        None => 0,
+        Some(CardMode::Off) => 1,
+        Some(CardMode::Skip) => 2,
+        Some(CardMode::Check) => 3,
+    };
+    TEST_CARD_OVERRIDE.store(code, Ordering::Relaxed);
+}
+
+/// A `256 KiB` CPU-mapped UAV slice (`u250`) sub-allocated from a `16 MiB` slab.
 pub(crate) struct DirtySlot {
     _slab: Arc<ID3D12Resource>,
     data: *mut u32,
     gpu: u64,
+    vram: bool,
 }
 
 // SAFETY: D3D12 resource is free-threaded; `data` points to its persistent `256 KiB` slice,
@@ -108,11 +181,28 @@ impl DirtySlot {
         self.gpu
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_vram(&self) -> bool {
+        self.vram
+    }
+
     #[inline]
     pub(crate) fn word(&self, idx: usize) -> u32 {
         debug_assert!(idx < DIRTY_WORDS as usize);
         // SAFETY: `data` maps `DIRTY_WORDS` u32s (`256 KiB`).
         unsafe { *self.data.add(idx) }
+    }
+
+    fn clear(&mut self) {
+        if self.vram {
+            // SAFETY: unique ownership after GPU execution finished; pure write-combining
+            // stores across the `256 KiB` slice (reading `GPU_UPLOAD` BAR would be uncached!).
+            unsafe {
+                std::ptr::write_bytes(self.data, 0, DIRTY_WORDS as usize);
+            }
+        } else {
+            self.clear_nonzero();
+        }
     }
 
     fn clear_nonzero(&mut self) {
@@ -151,10 +241,17 @@ fn alloc_slab(pool: &mut SlabPool) -> bool {
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let Some((buffer, data)) = host.shared_buffer_now(SLAB_BYTES as u64) else {
+    let card = if vram() {
+        host.mapped_card_buffer(SLAB_BYTES as u64, true)
+    } else {
+        None
+    };
+    let in_vram = card.is_some();
+    let Some((buffer, data)) = card.or_else(|| host.shared_buffer_now(SLAB_BYTES as u64)) else {
         return false;
     };
-    // SAFETY: `shared_buffer_now` maps `SLAB_BYTES` (`16 MiB`); zero once at slab creation.
+    crate::host::name(&buffer, || "dirty-page bitmap slab".into());
+    // SAFETY: maps `SLAB_BYTES` (`16 MiB`); zero once at slab creation with pure WC/WB stores.
     let base_gpu = unsafe {
         std::ptr::write_bytes(data, 0, SLAB_BYTES);
         buffer.GetGPUVirtualAddress()
@@ -169,6 +266,9 @@ fn alloc_slab(pool: &mut SlabPool) -> bool {
     };
     pool.slabs += 1;
     SLABS_ALLOCATED.fetch_add(1, Ordering::Relaxed);
+    if in_vram {
+        VRAM_SLABS.fetch_add(1, Ordering::Relaxed);
+    }
     pool.free.reserve(SLAB_SLOTS - first_slot);
     for idx in (first_slot..SLAB_SLOTS).rev() {
         // SAFETY: `idx * DIRTY_BYTES < SLAB_BYTES` within the persistent mapping.
@@ -177,6 +277,7 @@ fn alloc_slab(pool: &mut SlabPool) -> bool {
             _slab: slab.clone(),
             data: slot_data,
             gpu: base_gpu + (idx * DIRTY_BYTES) as u64,
+            vram: in_vram,
         });
     }
     true
@@ -195,6 +296,7 @@ pub(crate) fn acquire() -> Option<Arc<DirtySlot>> {
         return Some(Arc::new(slot));
     }
     SLAB_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    SINK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     None
 }
 
@@ -212,13 +314,267 @@ pub(crate) fn release(slot: Arc<DirtySlot>) {
     let Ok(mut slot) = Arc::try_unwrap(slot) else {
         return;
     };
-    slot.clear_nonzero();
+    slot.clear();
     POOL.lock().unwrap_or_else(|e| e.into_inner()).free.push(slot);
 }
 
 #[cfg(test)]
 pub(crate) fn slabs_allocated() -> u64 {
-    SLABS_ALLOCATED.load(Ordering::Relaxed)
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).slabs as u64
+}
+
+const DIRTY_MERGE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0)"
+cbuffer Info : register(b0) {
+    uint count;
+    uint accum;
+};
+ByteAddressBuffer s0 : register(t0);
+ByteAddressBuffer s1 : register(t1);
+ByteAddressBuffer s2 : register(t2);
+ByteAddressBuffer s3 : register(t3);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint off = tid.x * 16u;
+    uint4 v = s0.Load4(off);
+    if (count > 1u) v |= s1.Load4(off);
+    if (count > 2u) v |= s2.Load4(off);
+    if (count > 3u) v |= s3.Load4(off);
+    if (accum != 0u) v |= dst.Load4(off);
+    dst.Store4(off, v);
+}
+"#;
+
+static MERGE_BUFFERS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+fn merge_pso(host: &crate::host::Host) -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
+    static PSO: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    PSO.get_or_init(|| {
+        let code = crate::hlsl::compile_for("dirty bitmap merge", DIRTY_MERGE, "main", "cs_5_1")
+            .map_err(|e| tracing::warn!(error = %e, "dirty bitmap merge shader failed to compile"))
+            .ok()?;
+        let bytes = code.as_slice();
+        // SAFETY: compiled `cs_5_1` blob with embedded root signature.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            Some((root, pso))
+        }
+    })
+    .as_ref()
+}
+
+/// Returns `(dirty_srv_gpu_va, merged_buffer_to_recycle)` for `CARD_COMPARE` (`SRV(t1)`).
+/// A single-slot submission binds `slots[0].gpu()` directly with zero dispatches;
+/// multi-slot submissions OR all `slots` into a pooled `256 KiB` VRAM buffer.
+///
+/// # Safety
+/// `list` must be open for recording after the submission's global UAV barrier.
+pub(crate) unsafe fn record_card_bitmap(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    slots: &[Arc<DirtySlot>],
+) -> Option<(u64, Option<ID3D12Resource>)> {
+    match slots {
+        [] => None,
+        [only] => Some((only.gpu(), None)),
+        many => {
+            let (root, pso) = merge_pso(host)?;
+            let dst = MERGE_BUFFERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .or_else(|| {
+                    let b = host.uav_buffer(DIRTY_BYTES as u64)?;
+                    crate::host::name(&b, || "dirty-page combined bitmap".into());
+                    Some(b)
+                })?;
+            // SAFETY: open command list and live `256 KiB` buffers.
+            let dst_gpu = unsafe {
+                let dst_gpu = dst.GetGPUVirtualAddress();
+                list.SetComputeRootSignature(root);
+                list.SetPipelineState(pso);
+                list.SetComputeRootUnorderedAccessView(5, dst_gpu);
+                for (ci, chunk) in many.chunks(4).enumerate() {
+                    if ci > 0 {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                                }),
+                            },
+                        }]);
+                    }
+                    let constants = [chunk.len() as u32, u32::from(ci > 0)];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    for k in 0..4usize {
+                        let s_gpu = chunk.get(k).unwrap_or(&chunk[0]).gpu();
+                        list.SetComputeRootShaderResourceView(1 + k as u32, s_gpu);
+                    }
+                    list.Dispatch((DIRTY_BYTES / 16 / 256) as u32, 1, 1);
+                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        }),
+                    },
+                }]);
+                dst_gpu
+            };
+            Some((dst_gpu, Some(dst)))
+        }
+    }
+}
+
+pub(crate) fn release_card_bitmap(buffer: ID3D12Resource) {
+    MERGE_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(buffer);
+}
+
+/// Packs `CARD_COMPARE`'s `compare` root constant:
+/// - bits `0..=1`: `base_mode` (`0` = store hashes, `1` = compare, `2` = compare & store)
+/// - bits `2..=3`: `skip_mode` (`0` = off, `1` = skip clean, `2` = check)
+/// - bits `4..=24`: `(copy_start >> 16) & (MEMORY_PAGES - 1)`
+#[inline]
+pub(crate) fn pack_card_mode(base_mode: u32, skip_mode: u8, copy_start: u64) -> u32 {
+    debug_assert!(base_mode <= 2 && skip_mode <= 2);
+    if skip_mode == 0 {
+        return base_mode;
+    }
+    let base_page = ((copy_start >> 16) as u32) & (MEMORY_PAGES - 1);
+    base_mode | (u32::from(skip_mode) << 2) | (base_page << 4)
+}
+
+/// Records per-piece `CARD_COMPARE` outcomes for an all-tracked `CardRange`
+/// (`skip_mode`: `1` = `Skip`, `2` = `Check`).
+pub(crate) fn note_card_results(
+    skip_mode: u8,
+    copy_start: u64,
+    first_piece: u32,
+    results: &[u32],
+) {
+    match skip_mode {
+        1 => {
+            let mut skipped = 0u64;
+            let mut hashed = 0u64;
+            for &d in results {
+                if d & 2 == 0 {
+                    skipped += 1;
+                } else {
+                    hashed += 1;
+                }
+            }
+            CARD_CLEAN_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+            CARD_DIRTY_HASHED.fetch_add(hashed, Ordering::Relaxed);
+        }
+        2 => {
+            let mut counts = [0u64; 4];
+            for (i, &d) in results.iter().enumerate() {
+                let changed = (d & 1) != 0;
+                let bit = (d & 2) != 0;
+                counts[(usize::from(bit) << 1) | usize::from(changed)] += 1;
+                if !bit && changed {
+                    let missed = MISSED_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::error!(
+                        missed,
+                        copy_start = format_args!("{copy_start:#x}"),
+                        piece = first_piece + i as u32,
+                        "VICTORY_DIRTY_CARD=check: GPU dirty-page bitmap missed a changed 64 KiB card piece"
+                    );
+                }
+            }
+            for (stat, n) in CARD_CHECK_STATS.iter().zip(counts) {
+                if n > 0 {
+                    stat.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn note_declared(tracked: bool, non_carded_skipped_bytes: u64) {
+    if tracked {
+        DECLARED_TRACKED.fetch_add(1, Ordering::Relaxed);
+        if non_carded_skipped_bytes > 0 {
+            SNAPSHOT_SKIPPED_BYTES.fetch_add(non_carded_skipped_bytes, Ordering::Relaxed);
+        }
+    } else {
+        DECLARED_UNTRACKED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Logs per-frame `SLOT_DIRTY` telemetry alongside the host's periodic frame-rate line.
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    static LAST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    let delta = |i: usize, c: &AtomicU64| -> f64 {
+        let now = c.load(Ordering::Relaxed);
+        let prev = LAST[i].swap(now, Ordering::Relaxed);
+        now.saturating_sub(prev) as f64 / frames
+    };
+    let trk = delta(0, &DECLARED_TRACKED);
+    let unt = delta(1, &DECLARED_UNTRACKED);
+    let snap_mb = delta(2, &SNAPSHOT_SKIPPED_BYTES) / 1e6;
+    let scan_mb = delta(3, &TRACKED_SKIPPED_BYTES) / 1e6;
+    let merged = delta(4, &DIRTY_PIECES_MERGED);
+    let sinks = delta(5, &SINK_FALLBACKS);
+    let c_skip = delta(6, &CARD_CLEAN_SKIPPED);
+    let c_hash = delta(7, &CARD_DIRTY_HASHED);
+    let c_chk = [
+        delta(8, &CARD_CHECK_STATS[0]),
+        delta(9, &CARD_CHECK_STATS[1]),
+        delta(10, &CARD_CHECK_STATS[2]),
+        delta(11, &CARD_CHECK_STATS[3]),
+    ];
+    if trk + unt + merged + sinks + c_skip + c_hash + c_chk.iter().sum::<f64>() == 0.0 {
+        return;
+    }
+    let card_tail = if c_skip + c_hash > 0.0 {
+        let pct = 100.0 * c_skip / (c_skip + c_hash);
+        format!(
+            "; card compare (VICTORY_DIRTY_CARD=1): {c_skip:.1} clean pieces skipped, {c_hash:.1} dirty hashed ({pct:.0}% skipped)"
+        )
+    } else if c_chk.iter().sum::<f64>() > 0.0 {
+        format!(
+            "; card compare check (VICTORY_DIRTY_CARD=check): {:.1} clean-unchanged, {:.1} dirty-changed, {:.1} dirty-unchanged, {:.2} missed",
+            c_chk[0], c_chk[3], c_chk[2], c_chk[1]
+        )
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "dirty-page bitmap per frame (VICTORY_DIRTY_BITMAP=1, wave={}, vram_slabs={}/{}): \
+         {trk:.1} tracked vs {unt:.1} untracked declarations, {snap_mb:.1} MB not snapshotted ({scan_mb:.1} MB PC scan skipped), \
+         {merged:.1} PC pieces merged, {sinks:.2} sink fallbacks{card_tail}",
+        victory_shader::emit::dirty_wave(),
+        VRAM_SLABS.load(Ordering::Relaxed),
+        SLABS_ALLOCATED.load(Ordering::Relaxed),
+    );
 }
 
 /// Extracts `(offset, bytes)` 64 KiB pieces within `[from, to)` of a `Shadow` starting
@@ -644,6 +1000,8 @@ mod tests {
         fn drop(&mut self) {
             set_on_for_test(None);
             set_check_for_test(None);
+            set_vram_for_test(None);
+            set_card_mode_for_test(None);
             TEST_MAX_SLABS.store(0, Ordering::Relaxed);
         }
     }
@@ -655,7 +1013,7 @@ mod tests {
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use victory_shader::{io, ir, resource, structure};
-    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -1602,6 +1960,474 @@ mod tests {
         );
 
         drop(lists);
+        drop(shadow);
+        // SAFETY: `title_ptr` is no longer referenced.
+        unsafe { free_title(title_ptr) };
+    }
+
+    /// Verifies `GPU_UPLOAD` VRAM slabs (`VICTORY_DIRTY_VRAM=1` + fallback),
+    /// `VICTORY_DIRTY_CARD` (`=1` clean-piece skip preserving baseline hashes,
+    /// `=check` zero missed pieces, multi-slot `DIRTY_MERGE` across 6 lists,
+    /// skewed non-16B-aligned carded copies, untracked fallback, `fetch_check`
+    /// disable), and FXC `cs_5_1` execution on D3D12 WARP.
+    #[test]
+    fn vram_gpu_upload_slabs_card_compare_skip_check_multislot_and_warp() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("VICTORY_DIRTY_VRAM").is_none() {
+            assert!(super::vram(), "VICTORY_DIRTY_VRAM must default to true");
+        }
+        if std::env::var_os("VICTORY_DIRTY_CARD").is_none() {
+            assert_eq!(super::card_mode(false), CardMode::Off, "VICTORY_DIRTY_CARD must default to Off");
+        }
+        let _dirty = DirtyTestGuard::enable();
+
+        // 1. Verify `VICTORY_FETCH_CHECK=1` always disables `VICTORY_DIRTY_CARD`.
+        set_card_mode_for_test(Some(CardMode::Skip));
+        assert_eq!(super::card_mode(false), CardMode::Skip);
+        assert_eq!(
+            super::card_mode(true),
+            CardMode::Off,
+            "VICTORY_FETCH_CHECK=1 must disable VICTORY_DIRTY_CARD"
+        );
+        set_card_mode_for_test(None);
+
+        // 2. Verify `GPU_UPLOAD` VRAM slab allocation on hardware + `shared_buffer_now` fallback!
+        if let Some(host) = crate::host::host() {
+            let slot = acquire().expect("acquire slot");
+            assert_eq!(
+                slot.in_vram(),
+                host.mapped_card_memory(),
+                "DirtySlot must use GPU_UPLOAD VRAM whenever mapped_card_memory() is supported"
+            );
+            release(slot);
+
+            // Exercise `vram = false` fallback on an isolated SlabPool + WC/WB clear paths.
+            set_vram_for_test(Some(false));
+            let mut fallback_pool = SlabPool::default();
+            assert!(alloc_slab(&mut fallback_pool));
+            let mut fb_slot = fallback_pool.free.pop().expect("fallback slot");
+            assert!(!fb_slot.in_vram());
+            // SAFETY: unique ownership of `fb_slot` (`256 KiB`).
+            unsafe { *fb_slot.data.add(17) = 0xDEAD_BEEF };
+            assert_eq!(fb_slot.word(17), 0xDEAD_BEEF);
+            fb_slot.clear();
+            assert_eq!(fb_slot.word(17), 0);
+            set_vram_for_test(None);
+
+            // End-to-end carded `Shadow` test on RTX 5060 Ti with skewed non-16B-aligned start (`+0x4008`)!
+            let cs_on = BenchCs::compile(host, true);
+            let cs_off = BenchCs::compile(host, false);
+            let pieces_n = 64usize;
+            let len = pieces_n * PIECE; // 4 MiB
+            let raw_ptr = alloc_title(len + PIECE);
+            // Skewed by `0x4008` (8-byte offset inside 16-byte block -> straddles 3 title pages in CARD_COMPARE!).
+            // SAFETY: `raw_ptr` owns `len + PIECE` bytes (`0x4008 + len < len + PIECE`).
+            let title_ptr = unsafe { raw_ptr.add(0x4008) };
+            let title = unsafe { std::slice::from_raw_parts_mut(title_ptr, len) };
+            for i in (0..len).step_by(4096) {
+                title[i..i + 4].copy_from_slice(&(0xCAFE_0000u32 + (i >> 12) as u32).to_le_bytes());
+            }
+
+            let shadow = crate::shadow::new_card_for_test(host, title_ptr as u64, len as u64)
+                .expect("new_card_for_test");
+            assert!(shadow.carded());
+            let start = title_ptr as u64;
+            // Note: UAV buffer views start on 4-byte boundaries of `shadow.buffer` (`0` and `2 * PIECE`).
+            let unt_off = (2 * PIECE) as u64;
+            let (vh, sh) = make_test_heaps(
+                host,
+                &shadow,
+                &[
+                    (0, (len / 4) as u32),
+                    (unt_off, ((len - unt_off as usize) / 4) as u32),
+                ],
+            );
+            let heaps = [Some(vh.clone()), Some(sh.clone())];
+
+            // Phase A: `VICTORY_DIRTY_CARD=check` across 6 simultaneous `HostList`s
+            // (exercises 2-chunk `DIRTY_MERGE` across 6 `DirtySlot`s + cross-page boundary write!).
+            set_card_mode_for_test(Some(CardMode::Check));
+            let missed_before = MISSED_PIECES.load(Ordering::Relaxed);
+            let chk0_before = CARD_CHECK_STATS[0].load(Ordering::Relaxed);
+            let chk3_before = CARD_CHECK_STATS[3].load(Ordering::Relaxed);
+
+            let lists6: Vec<_> = (0..6).map(|_| host.new_list().expect("list")).collect();
+            for (k, list) in lists6.iter().enumerate() {
+                list.keep(&vh);
+                list.keep(&sh);
+                if k == 0 {
+                    shadow.refresh(list, start, len as u64);
+                }
+                shadow.gpu_writes_dirty(list, start, len as u64, true);
+                // List 0 straddles piece boundary `0xFFF0..0x100F0`; lists 1..5 hit distinct pieces `k * 8`!
+                let off = if k == 0 { 0xFFF0 } else { (k * 8 * PIECE + 0x200) as u32 };
+                cs_on.record(list, &heaps, 0, start, off, 0x8100_0000 + (k as u32) * 0x100, 1);
+                list.close();
+            }
+            let refs6: Vec<&_> = lists6.iter().collect();
+            host.execute(&refs6);
+            for list in &lists6 {
+                list.reset();
+            }
+
+            assert_eq!(
+                MISSED_PIECES.load(Ordering::Relaxed),
+                missed_before,
+                "VICTORY_DIRTY_CARD=check across 6 merged slots on skewed carded Shadow must miss 0 pieces"
+            );
+            // Skewed 4 MiB buffer (`skew = 0x4008`, non-16B-aligned) spans 65 pieces:
+            // 6 dirty-changed pieces + 12 straddled neighbor pieces + 47 clean-unchanged pieces = 65!
+            assert!(
+                CARD_CHECK_STATS[0].load(Ordering::Relaxed) >= chk0_before + 45,
+                "expected >= 45 clean-unchanged pieces in 65-piece skewed carded Shadow"
+            );
+            assert!(
+                CARD_CHECK_STATS[3].load(Ordering::Relaxed) >= chk3_before + 6,
+                "expected >= 6 dirty-changed pieces in 64-piece skewed carded Shadow"
+            );
+            assert_eq!(u32::from_le_bytes(title[0xFFF0..0xFFF4].try_into().unwrap()), 0x8100_0000);
+            for k in 1..6usize {
+                let off = k * 8 * PIECE + 0x200;
+                assert_eq!(
+                    u32::from_le_bytes(title[off..off + 4].try_into().unwrap()),
+                    0x8100_0000 + (k as u32) * 0x100,
+                    "list {k} write must land in title memory"
+                );
+            }
+
+            // Phase B: `VICTORY_DIRTY_CARD=1` (`CardMode::Skip`)!
+            // B1: write ONLY piece 3 (`3 * PIECE + 0x300`); piece 12 is clean and SKIPPED!
+            set_card_mode_for_test(Some(CardMode::Skip));
+            let skip_before = CARD_CLEAN_SKIPPED.load(Ordering::Relaxed);
+            let hash_before = CARD_DIRTY_HASHED.load(Ordering::Relaxed);
+            {
+                let l = &lists6[0];
+                l.keep(&vh);
+                l.keep(&sh);
+                shadow.gpu_writes_dirty(l, start, len as u64, true);
+                cs_on.record(l, &heaps, 0, start, (3 * PIECE + 0x300) as u32, 0x8200_1111, 1);
+                l.close();
+                host.execute(&[l]);
+                l.reset();
+            }
+            let skipped_delta = CARD_CLEAN_SKIPPED.load(Ordering::Relaxed) - skip_before;
+            let hashed_delta = CARD_DIRTY_HASHED.load(Ordering::Relaxed) - hash_before;
+            assert!(
+                skipped_delta >= 58 && (1..=4).contains(&hashed_delta),
+                "expected ~62 skipped & 1..4 hashed pieces on skewed 64-piece buffer, got skipped={skipped_delta}, hashed={hashed_delta}"
+            );
+            assert_eq!(
+                u32::from_le_bytes(title[3 * PIECE + 0x300..3 * PIECE + 0x304].try_into().unwrap()),
+                0x8200_1111
+            );
+
+            // B2: Now write piece 12 (whose hash was SKIPPED in B1!): proves B1 preserved `hashes[12]`!
+            {
+                let l = &lists6[0];
+                l.keep(&vh);
+                l.keep(&sh);
+                shadow.gpu_writes_dirty(l, start, len as u64, true);
+                cs_on.record(l, &heaps, 0, start, (12 * PIECE + 0x340) as u32, 0x8300_2222, 1);
+                l.close();
+                host.execute(&[l]);
+                l.reset();
+            }
+            assert_eq!(
+                u32::from_le_bytes(title[12 * PIECE + 0x340..12 * PIECE + 0x344].try_into().unwrap()),
+                0x8300_2222,
+                "piece skipped in B1 must preserve baseline hash so write in B2 is detected and merged"
+            );
+
+            // Phase C: Mixed tracked + untracked write on the same carded `Shadow` -> `clean_ok == false`!
+            let skip_before_unt = CARD_CLEAN_SKIPPED.load(Ordering::Relaxed);
+            {
+                let l = &lists6[0];
+                l.keep(&vh);
+                l.keep(&sh);
+                shadow.gpu_writes_dirty(l, start, len as u64, true);
+                shadow.gpu_writes(l, start + unt_off, (len - unt_off as usize) as u64);
+                cs_on.record(l, &heaps, 0, start, (4 * PIECE + 0x100) as u32, 0x8400_3333, 1);
+                cs_off.record(l, &heaps, 1, start + unt_off, (18 * PIECE + 0x180) as u32, 0x8500_4444, 1);
+                l.close();
+                host.execute(&[l]);
+                l.reset();
+            }
+            assert_eq!(
+                CARD_CLEAN_SKIPPED.load(Ordering::Relaxed),
+                skip_before_unt,
+                "carded Shadow with an untracked write must NOT skip clean pieces"
+            );
+            let unt_target = unt_off as usize + 18 * PIECE + 0x180;
+            assert_eq!(
+                u32::from_le_bytes(title[unt_target..unt_target + 4].try_into().unwrap()),
+                0x8500_4444,
+                "untracked write on carded Shadow must hash, fetch, and land"
+            );
+
+            super::line(5.0);
+            drop(lists6);
+            drop(shadow);
+            // SAFETY: `raw_ptr` is no longer referenced.
+            unsafe { free_title(raw_ptr) };
+        }
+
+        // 3. Direct FXC `cs_5_1` compilation + execution of `CARD_COMPARE` & `DIRTY_MERGE` on D3D12 WARP!
+        run_warp_card_compare_and_merge_test();
+    }
+
+    fn run_warp_card_compare_and_merge_test() {
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: standalone D3D12 WARP device + command queue + shared buffers.
+        unsafe {
+            let factory: IDXGIFactory4 = match CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let adapter: IDXGIAdapter1 = match factory.EnumWarpAdapter() {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+                return;
+            }
+            let dev = dev.unwrap();
+            let mk_pso = |name: &'static str, src: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+                let code = crate::hlsl::compile_for(name, src, "main", "cs_5_1")
+                    .unwrap_or_else(|e| panic!("FXC cs_5_1 compile failed for {name}: {e}"));
+                let bytes = code.as_slice();
+                let root: ID3D12RootSignature = dev.CreateRootSignature(0, bytes).expect("WARP root sig");
+                let pso: ID3D12PipelineState = dev
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: bytes.as_ptr().cast(),
+                            BytecodeLength: bytes.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("WARP PSO");
+                (root, pso)
+            };
+            let (cmp_root, cmp_pso) = mk_pso("card compare", crate::host::CARD_COMPARE);
+            let (mrg_root, mrg_pso) = mk_pso("dirty merge", super::DIRTY_MERGE);
+
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut fence_val = 0u64;
+
+            let mk_shared = |bytes: usize| -> (ID3D12Resource, *mut u8, u64) {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                    .unwrap();
+                let r = r.unwrap();
+                let mut ptr = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes);
+                let va = r.GetGPUVirtualAddress();
+                (r, ptr.cast::<u8>(), va)
+            };
+
+            const PIECES: u32 = 4;
+            let size = (PIECES as usize) * PIECE;
+            let (_now, now_ptr, now_va) = mk_shared(size);
+            let (_hashes, _, hashes_va) = mk_shared(16 * PIECES as usize);
+            let (_differs, diff_ptr, diff_va) = mk_shared(64);
+            let (_bm0, bm0_ptr, bm0_va) = mk_shared(DIRTY_BYTES);
+            let (_bm1, bm1_ptr, bm1_va) = mk_shared(DIRTY_BYTES);
+            let (merged, _, merged_va) = mk_shared(DIRTY_BYTES);
+
+            for i in 0..size {
+                *now_ptr.add(i) = (i.wrapping_mul(17) ^ (i >> 9)) as u8;
+            }
+            let copy_start = 0x0123_0000u64; // base_page = 0x123
+            let submit_wait = |fence_val: &mut u64| {
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                *fence_val += 1;
+                queue.Signal(&fence, *fence_val).unwrap();
+                while fence.GetCompletedValue() < *fence_val {
+                    std::thread::yield_now();
+                }
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+            };
+
+            // Step 1: store baseline hashes (`mode = 0`, `skip_mode = 0`).
+            list.SetComputeRootSignature(&cmp_root);
+            list.SetPipelineState(&cmp_pso);
+            let c0 = [0u32, 0, size as u32, PIECES, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 6, c0.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, now_va);
+            list.SetComputeRootUnorderedAccessView(2, hashes_va);
+            list.SetComputeRootUnorderedAccessView(3, diff_va);
+            list.SetComputeRootShaderResourceView(4, now_va);
+            list.Dispatch(PIECES, 1, 1);
+            submit_wait(&mut fence_val);
+
+            // Step 2: Mutate piece 1 and piece 3; mark piece 1 in `bm0` and piece 3 in `bm1`,
+            // OR `bm0 | bm1 -> merged` via `DIRTY_MERGE`, and run `CARD_COMPARE` in `Skip` (`1`) and `Check` (`2`)!
+            *now_ptr.add(PIECE + 64) ^= 0xFF;
+            *now_ptr.add(3 * PIECE + 128) ^= 0x55;
+            let mark = |ptr: *mut u8, p: u32| {
+                let page = ((copy_start >> 16) as u32 + p) as usize;
+                *ptr.cast::<u32>().add(page >> 5) |= 1u32 << (page & 31);
+            };
+            mark(bm0_ptr, 1);
+            mark(bm1_ptr, 3);
+
+            for skip_mode in [2u8, 1u8] {
+                list.SetComputeRootSignature(&mrg_root);
+                list.SetPipelineState(&mrg_pso);
+                let mc = [2u32, 0u32];
+                list.SetComputeRoot32BitConstants(0, 2, mc.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, bm0_va);
+                list.SetComputeRootShaderResourceView(2, bm1_va);
+                list.SetComputeRootShaderResourceView(3, bm0_va);
+                list.SetComputeRootShaderResourceView(4, bm0_va);
+                list.SetComputeRootUnorderedAccessView(5, merged_va);
+                list.Dispatch((DIRTY_BYTES / 16 / 256) as u32, 1, 1);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(merged.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        }),
+                    },
+                }]);
+
+                list.SetComputeRootSignature(&cmp_root);
+                list.SetPipelineState(&cmp_pso);
+                let packed = super::pack_card_mode(1, skip_mode, copy_start);
+                let cc = [0u32, 0, size as u32, PIECES, 0, packed];
+                list.SetComputeRoot32BitConstants(0, 6, cc.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, now_va);
+                list.SetComputeRootUnorderedAccessView(2, hashes_va);
+                list.SetComputeRootUnorderedAccessView(3, diff_va);
+                list.SetComputeRootShaderResourceView(4, merged_va);
+                list.Dispatch(PIECES, 1, 1);
+                submit_wait(&mut fence_val);
+
+                let got: [u32; 4] = std::array::from_fn(|i| diff_ptr.cast::<u32>().add(i).read_volatile());
+                assert_eq!(
+                    got.map(|d| d & 3),
+                    [0, 3, 0, 3],
+                    "WARP skip_mode={skip_mode}: pieces 0 & 2 must be clean-unchanged (0), pieces 1 & 3 dirty-changed (3)"
+                );
+            }
+        }
+    }
+
+    /// Benchmarks `VICTORY_DIRTY_CARD=0` (hashing all `4,096` pieces = `256 MiB`) vs
+    /// `VICTORY_DIRTY_CARD=1` (skipping `4,088` clean pieces on the GPU!) on a carded
+    /// `Shadow` buffer on RTX 5060 Ti.
+    #[test]
+    fn bench_256mb_carded_shadow_dirty_card_skip_vs_full_hash() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _dirty = DirtyTestGuard::enable();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const CARD_BYTES_LEN: usize = 256 << 20; // 256 MiB = 4,096 pieces of 64 KiB
+        const ROUNDS: usize = 8;
+
+        let cs_on = BenchCs::compile(host, true);
+        let title_ptr = alloc_title(CARD_BYTES_LEN);
+        // SAFETY: `title_ptr` owns `CARD_BYTES_LEN` committed bytes.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_ptr, CARD_BYTES_LEN) };
+        for off in (0..CARD_BYTES_LEN).step_by(4096) {
+            title[off] = (off >> 12) as u8;
+        }
+        let Some(shadow) = crate::shadow::new_card_for_test(host, title_ptr as u64, CARD_BYTES_LEN as u64) else {
+            unsafe { free_title(title_ptr) };
+            return;
+        };
+        let (vh, sh) = make_test_heaps(host, &shadow, &[(0, (CARD_BYTES_LEN / 4) as u32)]);
+        let heaps = [Some(vh.clone()), Some(sh.clone())];
+        let start = title_ptr as u64;
+
+        // Warm up & sync initial 256 MiB hashes once.
+        {
+            let l = host.new_list().unwrap();
+            l.keep(&vh);
+            l.keep(&sh);
+            shadow.refresh(&l, start, CARD_BYTES_LEN as u64);
+            shadow.gpu_writes_dirty(&l, start, CARD_BYTES_LEN as u64, true);
+            cs_on.record(&l, &heaps, 0, start, 0x200, 0x9000_0000, 4);
+            l.close();
+            host.execute(&[&l]);
+            l.reset();
+        }
+
+        let measure = |mode: CardMode, tag_base: u32| -> Vec<f64> {
+            set_card_mode_for_test(Some(mode));
+            let mut samples = Vec::with_capacity(ROUNDS);
+            for r in 0..ROUNDS {
+                let tag = tag_base + (r as u32) * 0x100;
+                let l = host.new_list().unwrap();
+                l.keep(&vh);
+                l.keep(&sh);
+                shadow.gpu_writes_dirty(&l, start, CARD_BYTES_LEN as u64, true);
+                // Touch 8 dirty 64 KiB pages out of 4,096 pieces (99.8% clean).
+                cs_on.record(&l, &heaps, 0, start, 0x400 + (r as u32) * 4, tag, 8);
+                l.close();
+                let t0 = Instant::now();
+                host.execute(&[&l]);
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                l.reset();
+                let check_off = 0x400 + r * 4;
+                assert_eq!(
+                    u32::from_le_bytes(title[check_off..check_off + 4].try_into().unwrap()),
+                    tag
+                );
+            }
+            samples.sort_by(f64::total_cmp);
+            samples
+        };
+
+        let full_ms = measure(CardMode::Off, 0x9100_0000);
+        let skip_ms = measure(CardMode::Skip, 0x9200_0000);
+        let full_med = full_ms[ROUNDS / 2];
+        let skip_med = skip_ms[ROUNDS / 2];
+        println!(
+            "256 MiB carded Shadow (4,096 pieces, 8 dirty, {ROUNDS} rounds): \
+             VICTORY_DIRTY_CARD=0 median {full_med:.3} ms ({full_ms:.3?}) vs \
+             VICTORY_DIRTY_CARD=1 median {skip_med:.3} ms ({skip_ms:.3?}) -> {:.2}x speedup",
+            full_med / skip_med.max(1e-6)
+        );
+        set_card_mode_for_test(None);
         drop(shadow);
         // SAFETY: `title_ptr` is no longer referenced.
         unsafe { free_title(title_ptr) };

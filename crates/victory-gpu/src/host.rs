@@ -2679,16 +2679,17 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), SRV(t1)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // bits 0..1: 0 store, 1 compare, 2 compare+store; bits 2..3: dirty skip/check; bits 4..24: base page
 };
 ByteAddressBuffer now : register(t0);
+ByteAddressBuffer dirty_map : register(t1);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
@@ -2703,11 +2704,34 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+    uint mode = compare & 3u;
+    uint skip_mode = (compare >> 2u) & 3u;
+    bool piece_dirty = true;
+    if (skip_mode != 0u) {
+        uint base_page = compare >> 4u;
+        uint p0 = (base_page + ((skew + lo) >> 16u)) & 0x1FFFFFu;
+        uint bits0 = dirty_map.Load((p0 >> 5u) << 2u);
+        piece_dirty = ((bits0 >> (p0 & 31u)) & 1u) != 0u;
+        uint p_mid = (base_page + piece) & 0x1FFFFFu;
+        if (!piece_dirty && p_mid != p0) {
+            uint bits_m = dirty_map.Load((p_mid >> 5u) << 2u);
+            piece_dirty = ((bits_m >> (p_mid & 31u)) & 1u) != 0u;
+        }
+        if (!piece_dirty && hi > lo) {
+            uint p1 = (base_page + ((skew + hi - 1u) >> 16u)) & 0x1FFFFFu;
+            if (p1 != p0 && p1 != p_mid) {
+                uint bits1 = dirty_map.Load((p1 >> 5u) << 2u);
+                piece_dirty = ((bits1 >> (p1 & 31u)) & 1u) != 0u;
+            }
+        }
+    }
+    bool skip_clean = (skip_mode == 1u) && !piece_dirty;
+    uint walk_hi = skip_clean ? lo : hi;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
     // Eight loads at once: one after the other, each waits for memory.
     [loop]
-    for (; at + 7168u < hi; at += 8192u) {
+    for (; at + 7168u < walk_hi; at += 8192u) {
         uint4 v0 = now.Load4(at + 0u);
         uint4 v1 = now.Load4(at + 1024u);
         uint4 v2 = now.Load4(at + 2048u);
@@ -2734,26 +2758,34 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         h = h.yzwx ^ (h >> 15);
     }
     [loop]
-    for (; at < hi; at += 1024u) {
+    for (; at < walk_hi; at += 1024u) {
         h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0u) return;
+    if (skip_clean) {
+        differs.Store(out_at + id.x * 4u, 0u);
+        return;
+    }
     h = parts[0];
     [loop]
     for (uint i = 1u; i < 64u; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
-    if (compare != 0u) {
+    if (mode != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        uint out_word = (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        if (skip_mode != 0u) {
+            out_word = (out_word & ~2u) | (piece_dirty ? 2u : 0u);
+        }
+        differs.Store(out_at + id.x * 4u, out_word);
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
+        if (mode == 2u) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
     }
@@ -2835,6 +2867,9 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// `VICTORY_DIRTY_CARD` mode (`0` off, `1` skip clean, `2` check) when all
+    /// writes to `shadow` in this submission are tracked by `SLOT_DIRTY`.
+    skip_mode: u8,
 }
 
 impl CardPlan {
@@ -2870,6 +2905,8 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
+    /// Combined `256 KiB` `SLOT_DIRTY` bitmap buffer when `dirty_slots.len() > 1`.
+    dirty_merged: Option<ID3D12Resource>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5174,7 +5211,16 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    #[allow(clippy::too_many_arguments)]
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        untracked: &[Declared],
+        dirty_slots: &[std::sync::Arc<crate::dirty::DirtySlot>],
+        all_lists_tracked: bool,
+        picked: &crate::picked::Ranges,
+        flown: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5305,6 +5351,7 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                         list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                        list.SetComputeRootShaderResourceView(4, shadow.buffer_gpu());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -5348,6 +5395,12 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             upload_slot,
+            dirty_merged: None,
+        };
+        let card_dirty_mode = if all_lists_tracked && !dirty_slots.is_empty() {
+            crate::dirty::card_mode(torn::on()) as u8
+        } else {
+            0
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5363,6 +5416,9 @@ impl Host {
                 }
             }
             let twin = shadow.card_has_before();
+            let clean_ok = card_dirty_mode != 0
+                && !untracked.iter().any(|(s, u)| Arc::ptr_eq(s, shadow) && !u.is_empty());
+            let skip_mode = if clean_ok { card_dirty_mode } else { 0 };
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5375,6 +5431,7 @@ impl Host {
                     at,
                     compared,
                     picked: false,
+                    skip_mode,
                 });
                 if compared {
                     at += span.pieces;
@@ -5394,6 +5451,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    skip_mode: 0,
                 });
                 at += span.pieces;
             }
@@ -5408,7 +5466,7 @@ impl Host {
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
+                (|| -> windows::core::Result<(ID3D12CommandList, Option<ID3D12Resource>)> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
@@ -5421,11 +5479,26 @@ impl Host {
                             }),
                         },
                     }]);
+                    let (dirty_gpu, dirty_merged) =
+                        if plan.ranges.iter().any(|r| r.compared && r.skip_mode != 0) {
+                            match crate::dirty::record_card_bitmap(self, list, dirty_slots) {
+                                Some((gpu, merged)) => (Some(gpu), merged),
+                                None => (None, None),
+                            }
+                        } else {
+                            (None, None)
+                        };
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    if let Some(dgpu) = dirty_gpu {
+                        list.SetComputeRootShaderResourceView(4, dgpu);
+                    }
                     let mut last_bound = (0u64, 0u64);
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for r in plan.ranges.iter_mut().filter(|r| r.compared) {
+                        if dirty_gpu.is_none() {
+                            r.skip_mode = 0;
+                        }
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                             continue;
                         };
@@ -5433,19 +5506,27 @@ impl Host {
                         if last_bound != (buf_gpu, before_gpu) {
                             list.SetComputeRootShaderResourceView(1, buf_gpu);
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            if dirty_gpu.is_none() {
+                                list.SetComputeRootShaderResourceView(4, buf_gpu);
+                            }
                             last_bound = (buf_gpu, before_gpu);
                         }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        let base_mode = if flown && !r.picked { 2 } else { 1 };
+                        let mode = crate::dirty::pack_card_mode(base_mode, r.skip_mode, r.shadow.span().0);
+                        card_pass(list, &r.span, size as u32, r.at, mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
-                    list.cast()
+                    Ok((list.cast()?, dirty_merged))
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok((list, merged)) => {
+                    plan.check = Some(list);
+                    plan.dirty_merged = merged;
+                }
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
@@ -5470,6 +5551,9 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        if let Some(merged) = plan.dirty_merged {
+            crate::dirty::release_card_bitmap(merged);
+        }
         if let Some(slot) = plan.upload_slot {
             upq::give_back(slot);
         }
@@ -5570,6 +5654,11 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                for r in plan.ranges.iter().filter(|r| !r.picked && r.compared && r.skip_mode != 0) {
+                    if let Some(slice) = differs.get(r.at as usize..(r.at + r.span.pieces) as usize) {
+                        crate::dirty::note_card_results(r.skip_mode, r.shadow.span().0, r.span.first, slice);
+                    }
+                }
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5981,6 +6070,12 @@ impl Host {
         let mut total = 0u64;
         plan.picked_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            if r.compared
+                && r.skip_mode != 0
+                && let Some(slice) = differs.get(r.at as usize..(r.at + r.span.pieces) as usize)
+            {
+                crate::dirty::note_card_results(r.skip_mode, r.shadow.span().0, r.span.first, slice);
+            }
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
@@ -6725,7 +6820,17 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let all_lists_tracked = !runs.iter().any(|l| l.dirty_untracked());
+        let untracked = untracked_writes(runs, &picked.written);
+        let dirty_slots = dirty_slots_of(runs);
+        let card = self.card_before(
+            &declared,
+            &untracked,
+            &dirty_slots,
+            all_lists_tracked,
+            &picked,
+            flown,
+        );
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6789,8 +6894,6 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             split.part(5);
-            let untracked = untracked_writes(runs, &picked.written);
-            let dirty_slots = dirty_slots_of(runs);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -6924,8 +7027,6 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
-        let untracked = untracked_writes(runs, &picked.written);
-        let dirty_slots = dirty_slots_of(runs);
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back, &untracked, &dirty_slots);
         for slot in dirty_slots {
@@ -10661,6 +10762,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        crate::dirty::line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);

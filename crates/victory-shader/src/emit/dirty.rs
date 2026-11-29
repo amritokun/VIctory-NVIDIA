@@ -10,6 +10,7 @@
 
 use super::super::shader::{
     DIRTY_WORDS, MEMORY_PAGES, SLOT_DIRTY, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, VIEW_STRIDE_BITS,
+    flags,
 };
 use super::{Attr, Bin, Cast, HwStage, Lower, Lowered, ResourceType, RootType, Source, Tag, V, Why, pred};
 
@@ -27,8 +28,23 @@ pub fn dirty_bitmap() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_BITMAP").is_some_and(|v| v == "1"))
 }
 
+/// Whether non-pixel `u<SLOT_DIRTY>` updates coalesce same-word masks across
+/// the wave via `WaveActiveBitOr` (`VICTORY_DIRTY_WAVE`, default `true` unless `=0`).
+pub fn dirty_wave() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRTY_WAVE.get() {
+        return on;
+    }
+    if let Some(on) = TEST_DIRTY_WAVE_OVERRIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_WAVE").is_none_or(|v| v != "0"))
+}
+
 thread_local! {
     static TEST_DIRTY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRTY_WAVE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[doc(hidden)]
@@ -36,9 +52,15 @@ pub fn set_dirty_bitmap_for_test(on: Option<bool>) {
     TEST_DIRTY_OVERRIDE.set(on);
 }
 
+#[doc(hidden)]
+pub fn set_dirty_wave_for_test(on: Option<bool>) {
+    TEST_DIRTY_WAVE_OVERRIDE.set(on);
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_DIRTY_BITMAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_DIRTY_WAVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -46,6 +68,14 @@ pub(crate) fn with_dirty_bitmap<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = TEST_DIRTY_BITMAP.replace(Some(on));
     let out = f();
     TEST_DIRTY_BITMAP.set(was);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn with_dirty_wave<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_DIRTY_WAVE.replace(Some(on));
+    let out = f();
+    TEST_DIRTY_WAVE.set(was);
     out
 }
 
@@ -399,20 +429,67 @@ impl<'a> Lower<'a> {
         (word_byte, mask)
     }
 
+    /// Sets `mask` into dword at byte offset `word_byte` of `dirty` (`u<SLOT_DIRTY>`).
+    /// Non-pixel stages with [`dirty_wave`] coalesce lanes targeting the first active
+    /// lane's bitmap dword via `WaveActiveBitOr` into one `atomicBinOp`; pixel stages
+    /// keep per-lane atomics because D3D12 drops helper-lane UAV atomic stores.
+    fn emit_dirty_word(&mut self, dirty: V, word_byte: V, mask: V) {
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let op_or = self.s.m.i32(2);
+        if self.s.pixel || !dirty_wave() {
+            let args = [dirty, op_or, word_byte, iu, iu, mask];
+            self.s
+                .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+            return;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i1t = self.s.t.i1;
+        let first_w =
+            self.s
+                .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[word_byte]);
+        let same_as_first = self.s.m.cmp(c, pred::EQ, word_byte, first_w);
+        let zero = self.s.m.i32(0);
+        let lane_contrib = self.s.m.select(c, same_as_first, mask, zero);
+        let bit_or = self.s.m.i8(1);
+        let wave_mask = self.s.op(
+            c,
+            "waveActiveBit.i32",
+            Attr::NoUnwind,
+            i32t,
+            120,
+            &[lane_contrib, bit_or],
+        );
+        let first_grp = self.begin_guarded(Some(same_as_first));
+        let is_first =
+            self.s
+                .op(self.cur, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let leader = self.begin_guarded(Some(is_first));
+        let args0 = [dirty, op_or, first_w, iu, iu, wave_mask];
+        self.s
+            .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args0);
+        self.end_guarded(leader, &[]);
+        self.end_guarded(first_grp, &[]);
+
+        let true_v = self.s.m.bool(true);
+        let not_same = self.s.m.bin(self.cur, Bin::Xor, same_as_first, true_v);
+        let rest_grp = self.begin_guarded(Some(not_same));
+        let args_rest = [dirty, op_or, word_byte, iu, iu, mask];
+        self.s
+            .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args_rest);
+        self.end_guarded(rest_grp, &[]);
+    }
+
     /// Sets dirty bits in `u<SLOT_DIRTY>` for `start` and (if present) `end`.
     fn emit_dirty_span(&mut self, valid: Option<V>, start: (V, V), end: Option<(V, V)>) {
         let dirty = self.s.root_uav_handle(SLOT_DIRTY);
         let outer = self.begin_guarded(valid);
         let p0 = self.dirty_page_of(start.0, start.1);
         let (w0, m0) = self.dirty_word_and_mask(p0);
-        let i32t = self.s.t.i32;
-        let iu = self.s.m.undef(i32t);
-        let op_or = self.s.m.i32(2);
         match end {
             None => {
-                let args = [dirty, op_or, w0, iu, iu, m0];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                self.emit_dirty_word(dirty, w0, m0);
             }
             Some((end_lo, end_hi)) => {
                 let p1 = self.dirty_page_of(end_lo, end_hi);
@@ -421,15 +498,11 @@ impl<'a> Lower<'a> {
                 let same_word = self.s.m.cmp(c, pred::EQ, w0, w1);
                 let both = self.s.m.bin(c, Bin::Or, m0, m1);
                 let first_mask = self.s.m.select(c, same_word, both, m0);
-                let args0 = [dirty, op_or, w0, iu, iu, first_mask];
-                self.s
-                    .op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args0);
+                self.emit_dirty_word(dirty, w0, first_mask);
                 let true_v = self.s.m.bool(true);
-                let diff_word = self.s.m.bin(c, Bin::Xor, same_word, true_v);
+                let diff_word = self.s.m.bin(self.cur, Bin::Xor, same_word, true_v);
                 let second = self.begin_guarded(Some(diff_word));
-                let args1 = [dirty, op_or, w1, iu, iu, m1];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args1);
+                self.emit_dirty_word(dirty, w1, m1);
                 self.end_guarded(second, &[]);
             }
         }

@@ -811,3 +811,381 @@ fn root_budget_overflow_and_dynamic_uav_degrade_cleanly_to_untracked() {
     assert!(!disabled.dirty_tracked);
     assert!(!disabled.root_uavs.contains(&SLOT_DIRTY));
 }
+
+fn sfi0_features(shader: &HostShader) -> u64 {
+    let c = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXIL container");
+    let data = c.part(crate::dxbc::FourCC::SFI0).expect("SFI0 part").data;
+    u64::from_le_bytes(data.try_into().expect("8-byte SFI0"))
+}
+
+const fn vop2(op: u32, vdst: u8, src0: u32, vsrc1: u8) -> u32 {
+    (op << 25) | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | src0
+}
+
+/// Verifies `WaveActiveBitOr` coalescing (`VICTORY_DIRTY_WAVE=1`, default when
+/// `VICTORY_DIRTY_BITMAP=1`) vs per-lane atomics (`VICTORY_DIRTY_WAVE=0`):
+/// 1. 64 lanes writing 64 distinct 64 KiB pages split across two bitmap dwords
+///    (both contiguous `0..31` / `32..63` and permuted non-contiguous lanes
+///    where every 32-lane wave splits across both dwords, plus divergent
+///    inactive low lanes and cross-page/cross-word `dwordx4` straddles) set
+///    the exact 64 bits on RTX 5060 Ti and WARP and pass `dxil.dll` validation.
+/// 2. `SFI0` `D3D_SHADER_FEATURE_WAVE_OPS` (`0x4000`) is set on CS when
+///    `dirty_wave()` is true and absent when false.
+/// 3. `HwStage::Ps` preserves the per-lane atomic path (`SFI0` `WAVE_OPS` off)
+///    so diagonal triangle edge quads whose first active lane is a helper lane
+///    never lose dirty bits.
+#[test]
+fn wave_coalescing_64_lanes_two_dwords_and_ps_helper_lane_safety() {
+    use super::bitcode::{Attr, Term};
+    use super::container::{self, SigElement};
+    use super::host::Draw;
+    use super::lower::dirty::with_dirty_wave;
+    use super::shader::Shader;
+    use crate::dxbc::{Container, FourCC};
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("VICTORY_DIRTY_WAVE").is_none() {
+        assert!(super::dirty_wave(), "VICTORY_DIRTY_WAVE must default to true");
+    }
+
+    // CS ([64, 1, 1]):
+    //   s0 = mul, s1 = xor_mask, s2 = min_lane, s3 = intra_page_byte_off
+    //   s4 = table base
+    //   if (v0 >= s2):
+    //     page = ((v0 * s0) ^ s1) & 63
+    //     off  = (page << 16) + s3
+    //     buffer_store_dwordx4(uav0, off, payload)
+    let mut cs_words = vec![s_mov_b32(5, 0x80)];
+    cs_words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    cs_words.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0  (s2 <= v0 <=> v0 >= min_lane)
+    cs_words.push(0xBE8C_3C6A); // s_and_saveexec_b32 s12, vcc_lo
+    // Body inside guard:
+    let mut body = vec![
+        vop2(0x0B, 1, 0, 0),       // v1 = v_mul_u32_u24(s0, v0)
+        vop2(0x1D, 1, 1, 1),       // v1 = v_xor_b32(s1, v1)
+        vop2(0x1B, 1, 0x80 + 63, 1), // v1 = v1 & 63
+        vop2(0x1A, 2, 0x80 + 16, 1), // v2 = v1 << 16
+        vop2(0x25, 2, 3, 2),       // v2 = s3 + v2
+        vop2(0x25, 4, 0x80 + 1, 1), // v4 = page + 1
+    ];
+    body.extend_from_slice(&v_mov_lit(5, 0xCC00_0002));
+    body.extend_from_slice(&v_mov_lit(6, 0xCC00_0003));
+    body.extend_from_slice(&v_mov_lit(7, 0xCC00_0004));
+    body.extend_from_slice(&mubuf_offen(0x1E, 4, 2, 8, 0, false)); // buffer_store_dwordx4
+    cs_words.push(0xBF88_0000 | (body.len() as u16 as u32)); // s_cbranch_execz +body.len()
+    cs_words.extend_from_slice(&body);
+    cs_words.push(0x887E_0C7E); // s_or_b32 exec_lo, exec_lo, s12
+    cs_words.push(S_ENDPGM);
+
+    let cs_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [64, 1, 1],
+        }),
+        code: cs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    let cs_wave = with_dirty_bitmap(true, || with_dirty_wave(true, || compile_cs(&cs_native)));
+    let cs_lane = with_dirty_bitmap(true, || with_dirty_wave(false, || compile_cs(&cs_native)));
+    assert!(cs_wave.dirty_tracked && cs_lane.dirty_tracked);
+    assert_ne!(
+        sfi0_features(&cs_wave) & 0x4000,
+        0,
+        "CS with VICTORY_DIRTY_WAVE=1 must declare SFI0 WAVE_OPS (0x4000)"
+    );
+    assert_eq!(
+        sfi0_features(&cs_lane) & 0x4000,
+        0,
+        "CS with VICTORY_DIRTY_WAVE=0 must emit zero wave ops"
+    );
+
+    // Base at page `0x1000` (`0x1000_0000`): pages `0x1000..=0x101F` occupy bitmap dword `0x80`
+    // and pages `0x1020..=0x103F` occupy bitmap dword `0x81`.
+    let base_page = 0x1000u32;
+    let base_addr = u64::from(base_page) << 16;
+    let uav_dwords = 64 * 16_384u32; // 4 MiB = 64 * 64 KiB pages
+
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (mode_name, shader) in [("wave", &cs_wave), ("per_lane", &cs_lane)] {
+            let (root, pso) = host.compute_pipeline(shader).expect("compute_pipeline");
+
+            // Case 1: Contiguous 64 lanes -> pages 0..31 in dword 0x80, 32..63 in dword 0x81.
+            let ud_contig = fill_user_data(shader, &[1, 0, 0, 0], |_| 0, |_, _| base_addr, |_| 0, 0);
+            let out_contig = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud_contig))],
+                        views: &[View::RawUav(uav_dwords)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            let want_all_64: Vec<u32> = (base_page..base_page + 64).collect();
+            assert_eq!(
+                host.dirty_pages(),
+                want_all_64,
+                "{label}/{mode_name}: contiguous 64-lane split across two dwords must set all 64 bits"
+            );
+            for p in 0..64usize {
+                assert_eq!(out_contig[0][p * 16_384], (p + 1) as u32);
+            }
+
+            // Case 2: Mixed non-contiguous bijection `(t * 37) ^ 0x25 & 63` -> within every
+            // 32-lane wave, half the lanes hit dword 0x80 and half hit dword 0x81 out of order!
+            let ud_perm =
+                fill_user_data(shader, &[37, 0x25, 0, 0x100], |_| 0, |_, _| base_addr, |_| 0, 0);
+            let out_perm = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud_perm))],
+                        views: &[View::RawUav(uav_dwords)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                host.dirty_pages(),
+                want_all_64,
+                "{label}/{mode_name}: non-contiguous permuted 64 lanes across two dwords must set all 64 bits"
+            );
+            for p in 0..64usize {
+                assert_eq!(out_perm[0][p * 16_384 + 0x100 / 4], (p + 1) as u32);
+            }
+
+            // Case 3: Divergent guard `v0 >= 7` (lanes 0..6 inactive; lane 7 is first active lane
+            // and hits page `(7*37 ^ 0x25) & 63 = 34` in dword 0x81 while later lanes in wave 0
+            // hit dword 0x80!), PLUS `off = 0xFFFC` straddling page boundaries (including `31 -> 32`!).
+            let ud_div =
+                fill_user_data(shader, &[37, 0x25, 7, 0xFFFC], |_| 0, |_, _| base_addr, |_| 0, 0);
+            let _ = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud_div))],
+                        views: &[View::RawUav(uav_dwords)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            let mut want_div = std::collections::BTreeSet::new();
+            for t in 7..64u32 {
+                let p = ((t * 37) ^ 0x25) & 63;
+                want_div.insert(base_page + p);
+                // `p == 63` at `+0xFFFC` wraps/clamps to `dim0 - 1` inside page 63; `p < 63` crosses into `p + 1`.
+                if p < 63 {
+                    want_div.insert(base_page + p + 1);
+                }
+            }
+            let want_div: Vec<u32> = want_div.into_iter().collect();
+            assert_eq!(
+                host.dirty_pages(),
+                want_div,
+                "{label}/{mode_name}: divergent inactive low lanes + straddling writes mismatch"
+            );
+        }
+    }
+
+    // 3. Pixel shader (`HwStage::Ps`): verify per-lane path is preserved (`SFI0` `WAVE_OPS` off)
+    // and helper lanes on a diagonal triangle edge never drop dirty-page updates!
+    let mut ps_words = vec![
+        s_mov_b32(4, 0),
+        s_mov_b32(5, 1),
+        s_mov_b32(6, 0xC1),
+    ];
+    ps_words.extend_from_slice(&s_mov_lit(7, 0x1101_4FAC));
+    ps_words.push(0x7E08_0F02); // v4 = v_cvt_u32_f32(v2 = SV_Position.x)
+    ps_words.push(vop2(0x1A, 4, 0x80 + 16, 4)); // v4 = x_int << 16 (distinct 64 KiB page per x!)
+    ps_words.extend_from_slice(&v_mov_lit(5, 0xDEAD_BEEF));
+    ps_words.extend_from_slice(&mubuf_offen(0x1C, 5, 4, 4, 0, false)); // buffer_store_dword
+    ps_words.extend_from_slice(&[0x7E0C_02FF, 1.0f32.to_bits()]); // v6 = 1.0
+    ps_words.extend_from_slice(&[0xF800_180F, 0x0606_0606]); // exp mrt0 v6, v6, v6, v6 done vm
+    ps_words.push(S_ENDPGM);
+
+    let ps_native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 2,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 1 << 1 | 1 << 8 | 1 << 9,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let pos_sig = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 4,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 3,
+        half: false,
+    };
+    let out_sig = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    let isg1 = container::signature(std::slice::from_ref(&pos_sig), true);
+    let osg1 = container::signature(&[out_sig], false);
+    let ps_bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+    let ps_cont = Container::parse(&ps_bytes).unwrap();
+    let ps_ir = ir::build(&ps_native.code, ps_native.wave64, ps_native.vgprs).unwrap();
+    let ps_st = structure::structure(&ps_ir).unwrap();
+    let ps_res = resource::track(&ps_ir, &ps_native.layout, ps_native.stage, Some(&ps_st)).unwrap();
+    let ps_io = io::raise(&ps_ir, &ps_native).unwrap();
+    let ps = with_dirty_bitmap(true, || {
+        with_dirty_wave(true, || super::emit(&ps_cont, &ps_native, &ps_ir, &ps_st, &ps_io, &ps_res).unwrap())
+    });
+    assert!(ps.dirty_tracked, "PS root UAV store must be dirty_tracked");
+    assert_eq!(ps.root_uavs, vec![0, SLOT_DIRTY]);
+    assert_eq!(
+        sfi0_features(&ps) & 0x4000,
+        0,
+        "HwStage::Ps must preserve per-lane atomics (SFI0 WAVE_OPS must be 0)"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut ps.dxil.clone()).expect("PS DXIL validation failed");
+    }
+
+    // Minimal passthrough VS covering NDC `x in [-0.5, 1.0]` on a 4x4 target:
+    // pixel centers are at `x_px = 0.5, 1.5, 2.5, 3.5` (NDC `-0.75, -0.25, +0.25, +0.75`),
+    // so `x_px = 1, 2, 3` run while `x_px = 0` in quad `{0, 1}` is an uncovered helper lane!
+    let mut vs_s = Shader::new(false);
+    vs_s.inputs = vec![SigElement {
+        name: "POSITION".into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    }];
+    vs_s.outputs = vec![SigElement { usage: 15, ..pos_sig }];
+    for col in 0..4 {
+        let args = [vs_s.m.i32(0), vs_s.m.i32(0), vs_s.m.i8(col), vs_s.m.undef(vs_s.t.i32)];
+        let v = vs_s.op(vs_s.entry, "loadInput.f32", Attr::ReadNone, vs_s.t.f32, 4, &args);
+        let args = [vs_s.m.i32(0), vs_s.m.i32(0), vs_s.m.i8(col), v];
+        vs_s.op(vs_s.entry, "storeOutput.f32", Attr::NoUnwind, vs_s.t.void, 5, &args);
+    }
+    vs_s.m.terminate(vs_s.entry, Term::Ret);
+    let vs = HostShader {
+        stage: HwStage::Vs,
+        dxil: vs_s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        dirty_tracked: false,
+    };
+    let ps_base = 0x3000_0000u64; // page 0x3000
+    let ps_ud = fill_user_data(&ps, &[], |_| 0, |_, _| 0, |_| ps_base, 0);
+    let verts: [f32; 12] = [
+        -0.5, 1.0, 0.5, 1.0,
+        -0.5, -3.0, 0.5, 1.0,
+        3.5, 1.0, 0.5, 1.0,
+    ];
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.pipeline(&vs, &ps).expect("PS pipeline");
+        let _ = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; 4])),
+                        (1, Root::Constants(ps_ud.clone())),
+                        (2, Root::Uav(vec![0u32; 4 * 16_384])),
+                    ],
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &verts,
+                    stride: 16,
+                    size: (4, 4),
+                    mesh_groups: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            host.dirty_pages(),
+            vec![0x3001, 0x3002, 0x3003],
+            "{label}: PS helper lane at x=0 must not drop x=1's dirty page 0x3001 (nor set 0x3000)"
+        );
+    }
+}

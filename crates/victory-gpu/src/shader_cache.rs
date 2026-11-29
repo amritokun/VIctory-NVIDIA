@@ -136,12 +136,19 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
-        // Likewise for the opt-in GPU 64 KiB dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`).
+        // Likewise for the opt-in GPU 64 KiB dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`,
+        // plus `VICTORY_DIRTY_WAVE=0` when wave coalescing is turned off).
         if victory_shader::emit::dirty_bitmap() {
+            let wave = victory_shader::emit::dirty_wave();
             tracing::info!(
+                wave,
                 "VICTORY_DIRTY_BITMAP=1: shader buffer writes are tracked in a 64 KiB dirty-page bitmap (u250)"
             );
-            bytes.extend_from_slice(b"VICTORY_DIRTY_BITMAP=1\0");
+            bytes.extend_from_slice(if wave {
+                b"VICTORY_DIRTY_BITMAP=1\0"
+            } else {
+                b"VICTORY_DIRTY_BITMAP=1\0VICTORY_DIRTY_WAVE=0\0"
+            });
         }
         bytes
     });
@@ -629,6 +636,7 @@ mod tests {
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
             "VICTORY_DIRTY_BITMAP",
+            "VICTORY_DIRTY_WAVE",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

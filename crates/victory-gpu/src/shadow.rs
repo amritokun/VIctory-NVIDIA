@@ -3751,7 +3751,12 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        let use_dirty = tracked && crate::dirty::on() && !crate::dirty::check();
+        let dirty_on = crate::dirty::on();
+        let use_dirty = tracked && dirty_on && !crate::dirty::check();
+        if dirty_on {
+            let skipped = if self.card.is_none() && use_dirty { len as u64 } else { 0 };
+            crate::dirty::note_declared(tracked, skipped);
+        }
         if self.card.is_none() && use_dirty {
             self.dirty_before
                 .ensure(self.start as usize, self.len as usize, self.data, &self.populated);
@@ -6248,6 +6253,45 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
+    Some(shadow)
+}
+
+#[cfg(test)]
+pub(crate) fn new_card_for_test(
+    host: &crate::host::Host,
+    start: u64,
+    len: u64,
+) -> Option<Arc<Shadow>> {
+    if !host.card_ready() {
+        return None;
+    }
+    let first_page = (start / PIECE as u64) * PIECE as u64;
+    let size = (start + len)
+        .next_multiple_of(PIECE as u64)
+        .saturating_sub(first_page)
+        .max(PIECE as u64);
+    let (staging, data) = host.shared_buffer(size)?;
+    let buffer = host.uav_buffer(size)?;
+    // SAFETY: zero-initialized staging mapping (`size` bytes) and live GPU VA.
+    let gpu = unsafe {
+        std::ptr::write_bytes(data, 0, size as usize);
+        buffer.GetGPUVirtualAddress()
+    };
+    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = Some(Card {
+        staging,
+        before: std::sync::OnceLock::new(),
+        before_lock: Mutex::new(()),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size,
+        arena: Arena::No,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);

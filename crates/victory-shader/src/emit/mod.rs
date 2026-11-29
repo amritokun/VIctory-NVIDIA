@@ -129,7 +129,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::dirty::{dirty_bitmap, set_dirty_bitmap_for_test};
+pub use lower::dirty::{
+    dirty_bitmap, dirty_wave, set_dirty_bitmap_for_test, set_dirty_wave_for_test,
+};
 pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{

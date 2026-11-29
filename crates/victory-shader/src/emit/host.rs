@@ -1042,7 +1042,15 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                    Root::Uav(data) => {
+                        let bytes = (data.len().max(1) as u64) * 4;
+                        let mut uav_desc = buf_desc(bytes);
+                        uav_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        let b = make(D3D12_HEAP_TYPE_DEFAULT, &uav_desc, D3D12_RESOURCE_STATE_COMMON, None)?;
+                        list.SetGraphicsRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        keep.push(b);
+                    }
+                    Root::View { .. } => return Err("root views in a draw".into()),
                 }
             }
             let mut dirty_rb: Option<(ID3D12Resource, ID3D12Resource)> = None;
