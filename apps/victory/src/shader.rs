@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_game::sgd5;
 use victory_shader::gfx10::{self, Instruction};
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
@@ -104,42 +105,53 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY")
         .ok()
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
-    let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
+    let save = std::env::var_os("VICTORY_SHADER_SAVE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = &save {
+        victory_core::ensure_outside_repo(dir)?;
+    }
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry.with_context(|| format!("scanning shader input {}", root.display()))?;
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
+            let metadata = entry.metadata().with_context(|| format!("checking {}", path.display()))?;
+            if metadata.len() > MAX_FILE {
                 eprintln!("skipping large file {}", path.display());
                 continue;
             }
-            let Ok(data) = std::fs::read(path) else {
-                continue;
-            };
+            let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             let mut found_here = 0;
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
-                if let Some(only) = &only {
-                    let hash = blake3::hash(&bytes).to_hex();
-                    if !only.iter().any(|h| h == &hash[..16]) {
-                        continue;
-                    }
-                    if let Some(dir) = &save {
-                        std::fs::create_dir_all(dir)?;
-                        std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
-                    }
-                }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                let hash = (only.is_some() || save.is_some() || verbose)
+                    .then(|| blake3::hash(&bytes).to_hex());
+                let id = hash.as_ref().map(|h| &h[..16]);
+                if let Some((only, id)) = only.as_ref().zip(id)
+                    && !only.iter().any(|h| h == id)
+                {
+                    continue;
+                }
+                if let Some((dir, id)) = save.as_ref().zip(id) {
+                    let output = dir.join(format!("{id}.bin"));
+                    victory_core::ensure_outside_repo(&output)?;
+                    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+                    victory_core::ensure_outside_repo(dir)?;
+                    // Replace the final directory entry without opening it for writing.
+                    let mut staged = tempfile::NamedTempFile::new_in(dir)
+                        .with_context(|| format!("creating temporary shader dump for {}", output.display()))?;
+                    staged.write_all(&bytes)
+                        .with_context(|| format!("writing temporary shader dump for {}", output.display()))?;
+                    staged.into_temp_path().persist(&output).map_err(|err| err.error)
+                        .with_context(|| format!("publishing {}", output.display()))?;
+                }
                 found_here += 1;
                 t.containers += 1;
                 let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
@@ -211,10 +223,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     }
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
-                if verbose {
+                if let Some(id) = id.filter(|_| verbose) {
                     // As a run's log and a replay name it (`hash=`).
-                    let hash = blake3::hash(&bytes).to_hex();
-                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    println!("{}{} #{id}: {line}", path.display(), source.label());
                     for l in &listing {
                         println!("{l}");
                     }
