@@ -72,7 +72,7 @@ pub use threads::exit_notices;
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, file_in, load, load_title_dll,
     load_title_dlls,
 };
 
