@@ -281,8 +281,14 @@ pub(crate) fn cards() -> bool {
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
-/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
-///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): half a MiB,
+///   and 18% of the budget between 512 and 2048 MiB. Half a MiB rather than sixteen because the
+///   copies between those two are most of what the CPU searches for shader writes: on an RTX 5070
+///   Ti Laptop (budget 11,176 MB) at Series X the search is 377 MB a frame at 16 MiB and costs
+///   470.4 ms, against 14.7 MB and 188.6 ms at half a MiB (seven draw-matched windows; a 480 s soak
+///   at 181.2 median, P90 188.4, VRAM 8.1 of 10.7 GB). The card's bytes grow, the budget caps
+///   them, and what does not fit stays on the CPU, so this only decides where the search happens.
+///   At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the opening
 ///   cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
