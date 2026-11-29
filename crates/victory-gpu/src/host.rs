@@ -6400,6 +6400,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+mod startup_textures;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -13919,6 +13920,8 @@ struct Presenter {
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
+    startup_textures: startup_textures::Loading,
+    loading_label: panel::LoadingLabel,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -15095,6 +15098,14 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
+            if p.startup_textures.hold(video) {
+                // The title's frame and sampled-slot readbacks still run. Only
+                // the visible back buffer is replaced while uploads catch up.
+                crate::barstat::rb(list, &[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                list.ClearRenderTargetView(self.rtv(Some(&back), None), &[0.0, 0.0, 0.0, 1.0], None);
+                crate::barstat::rb(list, &[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                p.loading_label.draw(self, copy, &back, (width, height), format);
+            }
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
@@ -15359,6 +15370,8 @@ impl Host {
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
+                startup_textures: Default::default(),
+                loading_label: Default::default(),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
