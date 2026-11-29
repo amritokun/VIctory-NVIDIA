@@ -2261,6 +2261,10 @@ struct Workers {
     scoped_rem: std::sync::atomic::AtomicIsize,
     /// Helpers currently executing the active scoped task.
     scoped_running: AtomicUsize,
+    /// The threads' shares of the active scoped task's chunks, when its plan has them.
+    shares: crate::steal::Shares,
+    /// Whether the active scoped task's threads take from `shares` (else from `scoped_rem`).
+    stealing: std::sync::atomic::AtomicBool,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
@@ -2402,7 +2406,7 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
-fn wide_threads() -> usize {
+pub(crate) fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
@@ -2412,16 +2416,29 @@ fn wide_threads() -> usize {
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
 }
 
+/// The next chunk of the active scoped task for a thread, or `None` when all are taken. With
+/// `steal` (the task's plan has shares) from the thread's own share, then stolen
+/// ([`crate::steal`]); else from the one counter all threads share. Either way `scoped_rem`
+/// counts the chunks not taken yet, which idle helpers wait on.
+fn next_chunk(workers: &Workers, steal: bool, own: Option<usize>, seed: &mut u64, chunks: usize) -> Option<usize> {
+    if !steal {
+        let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
+        return (prev > 0).then(|| chunks - prev as usize);
+    }
+    let chunk = workers.shares.take(own, seed)?;
+    workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
+    Some(chunk)
+}
+
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
     workers.busy_at.store(now_us(), Ordering::Relaxed);
     let _working = crate::timeline::span("a scoped job for another thread");
     let mut panicked = false;
-    loop {
-        let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
-        if prev <= 0 {
-            break;
-        }
-        let chunk_idx = chunks - prev as usize;
+    // Set before the task was put where helpers see it, and fixed until it ends (it cannot end
+    // while this helper is counted in `scoped_running`).
+    let steal = workers.stealing.load(Ordering::Acquire);
+    let (own, mut seed) = (if steal { workers.shares.join() } else { None }, now_us() | 1);
+    while let Some(chunk_idx) = next_chunk(workers, steal, own, &mut seed, chunks) {
         let lo = chunk_idx * grain;
         let hi = (lo + grain).min(len);
         // SAFETY: counted in `scoped_running`, so `wide_each_scoped` has not returned.
@@ -2460,6 +2477,8 @@ fn workers() -> &'static Workers {
         there: std::sync::atomic::AtomicUsize::new(0),
         scoped_rem: std::sync::atomic::AtomicIsize::new(0),
         scoped_running: AtomicUsize::new(0),
+        shares: crate::steal::Shares::new(wide_threads() + 1),
+        stealing: std::sync::atomic::AtomicBool::new(false),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
     });
@@ -2680,7 +2699,34 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
 /// non-last helpers, 0 heap allocations). Falls back inline if nested.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    wide_each_scoped_by(len, grain, None, f);
+}
+
+/// [`wide_each_scoped`] where `cost(i)` says what item `i` costs (bytes to copy, say), for the
+/// mode `VICTORY_WIDE_STEAL` asks for ([`crate::steal`]): shares of equal cost with stealing,
+/// or the chunks heaviest first. Without the switch, or without a cost, as before.
+pub(crate) fn wide_each_scoped_by(len: usize, grain: usize, cost: Option<&dyn Fn(usize) -> u64>, f: &(dyn Fn(usize, usize) + Sync)) {
     let grain = grain.max(1);
+    let chunk_cost = |c: usize| cost.map_or(0, |cost| (c * grain..((c + 1) * grain).min(len)).map(cost).sum());
+    let given = cost.map(|_| &chunk_cost as &dyn Fn(usize) -> u64);
+    let plan = crate::steal::plan(crate::steal::mode(), len.div_ceil(grain), wide_threads() + 1, given);
+    if !plan.heaviest_first {
+        return scoped(len, grain, plan.shares.then_some(&chunk_cost as &dyn Fn(usize) -> u64), f);
+    }
+    crate::steal::heaviest_first(len.div_ceil(grain), &chunk_cost, |order| {
+        // Chunk `k` of the task is the `k`-th most costly chunk of the caller's.
+        let in_order = |lo: usize, _hi: usize| {
+            let first = order[lo / grain].1 as usize * grain;
+            f(first, (first + grain).min(len))
+        };
+        let order_cost = |k: usize| order[k].0;
+        scoped(len, grain, plan.shares.then_some(&order_cost as &dyn Fn(usize) -> u64), &in_order)
+    });
+}
+
+/// Runs the chunks of `0..len` on the kept threads and this one: from shares of equal
+/// `chunk_cost`, with stealing, when there is one; else from the shared counter.
+fn scoped(len: usize, grain: usize, chunk_cost: Option<&dyn Fn(usize) -> u64>, f: &(dyn Fn(usize, usize) + Sync)) {
     if len == 0 {
         return;
     }
@@ -2696,11 +2742,23 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const (dyn Fn(usize, usize) + Sync + 'static)>(f)
     });
     let chunks = len.div_ceil(grain);
+    // The shares' bounds, on the stack: one part per thread there is work for.
+    let parts = (wide_threads() + 1).min(chunks).min(crate::steal::MOST_PARTS);
+    let mut bounds = [0u32; crate::steal::MOST_PARTS + 1];
+    if let Some(cost) = chunk_cost {
+        crate::steal::cost_bounds_into(chunks, parts, cost, &mut bounds);
+    }
+    let steal = chunk_cost.is_some();
     let claimed = {
         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.scoped.is_some() {
             false
         } else {
+            // Before any helper hears of the task (they look under this lock).
+            workers.stealing.store(steal, Ordering::Release);
+            if steal {
+                workers.shares.reset(&bounds[..=parts]);
+            }
             q.scoped = Some(ScopedTask {
                 work,
                 len,
@@ -2729,12 +2787,8 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         (0..wake).for_each(|_| workers.more.notify_one());
     }
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        loop {
-            let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
-            if prev <= 0 {
-                break;
-            }
-            let chunk_idx = chunks - prev as usize;
+        let mut seed = now_us() | 1;
+        while let Some(chunk_idx) = next_chunk(workers, steal, Some(0), &mut seed, chunks) {
             let lo = chunk_idx * grain;
             f(lo, (lo + grain).min(len));
         }
