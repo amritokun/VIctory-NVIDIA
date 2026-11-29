@@ -295,6 +295,28 @@ BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
 30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
 
+`scripts/build-wineserver-viewtree.sh` builds that server for the
+installed Proton Experimental: it reads the build's Wine commit from
+ValveSoftware/Proton, fetches that Wine, applies kroeeee-eeee's
+`wineserver-view-tree.patch` (fetched at a fixed commit and checked by its
+SHA-256) and puts a Proton of links beside it, with its own server, loader
+and `ntdll.so`
+(`~/.local/share/victory/proton-experimental-viewtree`, about 7 MB; the
+installed Proton is left as it is). Start with it as the Proton:
+
+```sh
+env GAMEID=umu-default WINEPREFIX="$HOME/Games/victory-prefix" \
+    PROTONPATH="$HOME/.local/share/victory/proton-experimental-viewtree" \
+    umu-run /path/to/victory.exe play /path/to/dump/game_scarlett_master.exe
+```
+
+It is made for one Proton build (`built-against-version` in the folder):
+after Proton Experimental updates, run the script again, or the server and
+Proton's Wine may not speak the same protocol. It needs `git`, `gcc`,
+`make`, `flex`, `bison`, `autoconf`, `perl` and `curl`, no root. On an
+RTX 4060 with a Ryzen 7 7700X (ErRusso/ViceTux) the write watch went from
+25-90 ms a frame to 3-6 ms, 11.1 to 15.8 fps in the prison.
+
 Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
 longer. NVIDIA's Linux driver does not move memory out to system RAM the
 way Windows does, so a budget above what is free on the card is worse here
@@ -346,6 +368,39 @@ Also: #207's placeholder fix took the frame rate from 18.6 to 20.5 here;
 DLSS super resolution and frame generation work under Proton (Streamline's
 `setDynamicMFGParams failed` errors in the log changed nothing visible); and
 the PlayStation prompts of #937 built and applied under Wine (2.5 s).
+
+## Holes asked of Wine once, not every time
+
+The write watch asks where the title's uncommitted memory ends
+(`VirtualQuery`) for every absent block it looks at. Each question takes
+Wine's process-wide lock, and ViceTux counted 75,000 to 216,000 of them a
+second on its tree (kroeeee-eeee's fork had found the same).
+`VICTORY_ABSENT_CACHE=1` remembers each hole found until the runtime maps,
+commits or allocates memory there, and asks all of them again every 8
+frames. It is off by default: memory committed without the runtime hearing
+of it is taken for a hole until then, so a write there can be seen up to
+8 frames late (a texture or buffer late by that much). It has not been
+measured on this tree, which already asks far fewer of these questions under
+Wine since the runtime's placeholders are known there ("Wine/Proton: know
+placeholders", ee85549b). Worth a try when the layer's breakdown shows the
+submitting thread waiting on the write watch.
+
+## The game on a hard disk
+
+From a hard disk the title's own streaming (random reads of `levels.rpf` and
+the texture tiles under `data/ttdb`) left textures waiting a mean 23 s for
+their data; from an NVMe SSD, 3 s (ErRusso/ViceTux). With room for about
+110 GB on an SSD,
+
+```sh
+scripts/fast-copy.sh /path/to/dump /path/on/ssd/dump
+```
+
+copies what the title streams most and makes every other entry a link to the
+dump, so the folder works as the dump: give `victory.exe play` its
+`game_scarlett_master.exe`. `COPY="..."` (paths relative to the dump) chooses
+what is copied. On btrfs the folder is a subvolume of its own, so snapshots of
+the volume around it leave the 100 GB out.
 
 ## Wine on a 16 GiB RTX 4060 Laptop host
 
