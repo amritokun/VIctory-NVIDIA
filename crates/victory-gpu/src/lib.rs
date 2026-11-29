@@ -182,6 +182,18 @@ pub use host::trim_spare_chunks;
 #[cfg(windows)]
 pub use upload::reserve_space as reserve_upload_space;
 
+/// True when host physical RAM is `<= 16 GiB`.
+#[cfg(windows)]
+pub fn low_host_ram() -> bool {
+    residency::low_host_ram()
+}
+
+/// True when host physical RAM is `<= 16 GiB`.
+#[cfg(not(windows))]
+pub fn low_host_ram() -> bool {
+    false
+}
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]

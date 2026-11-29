@@ -228,11 +228,25 @@ fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 256 * MIB } else { 512 * MIB }
 }
 
+#[cfg(test)]
 fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+    has_growth_reserve_for(commit, bake, false)
+}
+
+/// Checks whether available commit headroom meets the staging-block growth floor,
+/// raising the threshold from 1 GiB to 1.5 GiB on `<= 16 GiB` RAM hosts (`low_ram`).
+fn has_growth_reserve_for(commit: u64, bake: bool, low_ram: bool) -> bool {
     // Growing a fresh 64 MiB upload block for speculative bindless prefetch
     // requires more headroom than reusing slices already committed inside the
     // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    let floor = if bake {
+        256 * MIB
+    } else if low_ram {
+        1536 * MIB
+    } else {
+        1024 * MIB
+    };
+    commit >= floor
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -253,7 +267,14 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve_for(sample_commit(now), bake, low_host_ram())
+}
+
+/// True on hosts with `<= 16 GiB` physical RAM where pagefile/commit headroom
+/// leaves less room for speculative host caches and pool reserves.
+pub(crate) fn low_host_ram() -> bool {
+    let total = total_physical();
+    total > 0 && total <= 16 * GIB
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -376,11 +397,27 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// Returns the commit headroom threshold (`2.5 GiB` on `<= 16 GiB` RAM hosts, else
+/// `1.5 GiB`) below which emergency idle-cache trimming activates.
+fn critical_commit_floor(low_ram: bool) -> u64 {
+    if low_ram { 2560 * MIB } else { 1536 * MIB }
+}
+
+/// True when OS commit headroom is critically low (< 1.5 GiB, or < 2.5 GiB on
+/// `<= 16 GiB` RAM hosts) or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < critical_commit_floor(low_host_ram())
+}
+
+/// True when OS commit headroom is at the hard emergency floor (`< 1.5 GiB`)
+/// or an allocation just failed with `E_OUTOFMEMORY`, draining all warm caches to zero.
+pub(crate) fn hard_critical_commit() -> bool {
+    let now = crate::host::coarse_ms();
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < critical_commit_floor(false)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -452,6 +489,15 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn low_ram_raises_growth_and_critical_commit_floors() {
+        assert!(!has_growth_reserve_for(1024 * MIB, false, true));
+        assert!(has_growth_reserve_for(1536 * MIB, false, true));
+        assert!(has_growth_reserve_for(256 * MIB, true, true));
+        assert_eq!(critical_commit_floor(false), 1536 * MIB);
+        assert_eq!(critical_commit_floor(true), 2560 * MIB);
     }
 
     #[test]

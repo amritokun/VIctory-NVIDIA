@@ -2046,7 +2046,21 @@ pub(crate) fn object_texture_bytes(this: This) -> Option<u64> {
 /// or 2.5 GiB when the DXGI budget is at most 8 GiB. Past the budget the system
 /// moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
+/// Returns free space inside pooled texture blocks credited toward VRAM room.
+///
+/// On `<= 16 GiB` hosts, evicting textures out of `64 MiB` heap blocks leaves
+/// `>1 GiB` of sparse holes; capping this credit at `256 MiB` keeps `room()` and
+/// `slot_evict()` honest to DXGI usage so sparse heaps drain cleanly.
 #[cfg(windows)]
+fn pool_hole_credit() -> u64 {
+    let free = crate::pool::texture_room();
+    if crate::residency::low_host_ram() {
+        free.min(256 << 20)
+    } else {
+        free
+    }
+}
+
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
@@ -2957,7 +2971,7 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let used = used.saturating_sub(pool_hole_credit())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
@@ -3493,7 +3507,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
+            let used = used.saturating_sub(pool_hole_credit());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);

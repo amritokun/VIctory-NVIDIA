@@ -456,6 +456,29 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// Collects stage DXIL slices after a pipeline creation failure and records permanent
+/// failures, returning `None` when the failure was a deferred `memguard` gate.
+fn refusal_dxils<'a>(
+    stage: &'static str,
+    shaders: &[Arc<Shader>],
+    stages: &[(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    error: &windows::core::Error,
+) -> Option<Vec<&'a [u8]>> {
+    // A compile deferred by `compilemem` returns `memguard::refusal()` (`E_OUTOFMEMORY`);
+    // `Pending::make_with` retries it via `take_deferred()`, so do not record it as a
+    // permanent pipeline failure or bypass the memory gate with `refused::retry`.
+    if crate::memguard::deferred() {
+        return None;
+    }
+    let dxils: Vec<&[u8]> = stages
+        .iter()
+        .filter_map(|(s, _)| s.translated())
+        .map(|t| t.host.dxil.as_slice())
+        .collect();
+    super::refused::failed(stage, shaders, error, &dxils);
+    Some(dxils)
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -687,8 +710,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("compute", shaders, &e, &dxils);
+                    let dxils = refusal_dxils("compute", shaders, &stages, &e)?;
                     // SAFETY: as above.
                     super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
@@ -772,8 +794,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils);
+                    let _ = refusal_dxils("mesh", shaders, &stages, &e)?;
                     return None;
                 }
             };
@@ -878,8 +899,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("graphics", shaders, &e, &dxils);
+                let dxils = refusal_dxils("graphics", shaders, &stages, &e)?;
                 if depth_bounds {
                     return None;
                 }

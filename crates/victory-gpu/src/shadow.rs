@@ -798,6 +798,27 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum local DXGI VRAM budget percentage permitted for CPU-mapped BAR
+/// buffers: widens on small shared-memory GPUs (`92%` for `>= 4.5 GiB` budgets
+/// such as 6 GB ReBAR cards, `86%` below that) so mapped windows/buffers stay
+/// in dedicated VRAM without starving render targets on smaller cards.
+fn mapped_card_headroom_pct(small_shared: bool, budget: u64) -> u64 {
+    if !small_shared {
+        80
+    } else if budget >= (4608 << 20) {
+        92
+    } else {
+        86
+    }
+}
+
+/// Returns whether allocating `size` bytes of CPU-mapped BAR card memory stays
+/// within [`mapped_card_headroom_pct`] of the local DXGI VRAM budget.
+fn mapped_card_headroom_ok(host: &crate::host::Host, size: u64) -> bool {
+    let small_shared = crate::residency::shared_is_small();
+    !matches!(host.video_memory(), Some([budget, used, ..]) if used + size > budget / 100 * mapped_card_headroom_pct(small_shared, budget))
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -806,9 +827,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
+    if !mapped_card_headroom_ok(host, size) {
         return None;
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
@@ -2037,6 +2056,7 @@ fn give_back(v: Vec<u8>) {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|mb| mb.min(512) << 20)
+            .or_else(|| crate::residency::low_host_ram().then_some(64 << 20))
     });
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
@@ -3890,9 +3910,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
+    if !mapped_card_headroom_ok(host, size) {
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
@@ -9574,6 +9592,15 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    /// Small shared-memory GPUs widen mapped BAR headroom (`92%` on `>= 4.5 GiB`
+    /// budgets, `86%` below) before falling back to shared system RAM.
+    #[test]
+    fn mapped_card_headroom_expands_on_small_shared_budgets() {
+        assert_eq!(super::mapped_card_headroom_pct(false, 5152 << 20), 80);
+        assert_eq!(super::mapped_card_headroom_pct(true, 5152 << 20), 92);
+        assert_eq!(super::mapped_card_headroom_pct(true, 3400 << 20), 86);
     }
 }
 
