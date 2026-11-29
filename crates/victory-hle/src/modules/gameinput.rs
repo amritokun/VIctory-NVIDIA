@@ -212,7 +212,10 @@ struct PadState {
 /// `ms slot buttons lt rt lx ly rx ry`, all in hex (the floats' bits). In a
 /// replayed file a line `wait` holds the readings until the file
 /// `<file>.go` exists; the times after it count from that moment.
-/// A malformed or empty tape is rejected before any of its readings are used.
+/// Replay skips blank lines and accepts slots 0 through 3. A malformed row,
+/// including one with the wrong number of fields or an invalid hexadecimal
+/// value, causes replay to reject the entire tape before using any readings.
+/// Replay also rejects empty tapes.
 mod padtape {
     use super::{PADS, PadState};
     use std::io::Write;
