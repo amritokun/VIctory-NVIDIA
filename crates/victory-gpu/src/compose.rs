@@ -158,7 +158,9 @@ float4 ps(V v) : SV_Target {
     float3 y = pow(saturate(light / 10000.0), M1);
     return float4(pow((C1 + C2 * y) / (1 + C3 * y), M2), 1);
 #else
-    return float4(pow(saturate(mul(BT2020_TO_BT709, light / paper_white)), 1 / 2.2), 1);
+    // Windows in HDR reads an SDR swap chain with the sRGB curve.
+    float3 l = saturate(mul(BT2020_TO_BT709, light / paper_white));
+    return float4(l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055, 1);
 #endif
 }
 #else
