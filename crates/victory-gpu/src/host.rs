@@ -10633,15 +10633,16 @@ impl HostList {
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
-    /// the list is reset, and its name noted, the first time only (a kept
-    /// object's address names no other).
+    /// the list is reset, the first time only (a kept object's address names
+    /// no other). Every binding advances the timing boundary, including A
+    /// after A -> B -> A; lifetime deduplication must not charge A's second
+    /// interval to B.
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
-            if !deferred.bound.insert(pso.as_raw() as usize) {
-                return;
+            if deferred.bound.insert(pso.as_raw() as usize) {
+                deferred.kept.push(pso.clone().into());
             }
-            deferred.kept.push(pso.clone().into());
             if deferred.bound.insert(root.as_raw() as usize) {
                 deferred.kept.push(root.clone().into());
             }
