@@ -6183,6 +6183,13 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    /// Where the title buffer this copy holds starts, how long it is, and
+    /// whether its memory is write-watched (1 or guarded) — for the refresh
+    /// census ([`crate::host`] `refresh_census`).
+    pub(crate) fn census_key(&self) -> (u64, u64, bool) {
+        (self.start, self.len, matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED))
+    }
+
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let n = self.update_ranges(address, len);
         #[cfg(feature = "diagnostics")]
