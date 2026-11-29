@@ -1339,7 +1339,6 @@ fn log_heap_elsewhere() {
         elsewhere.saturating_sub(named.iter().sum()),
         HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
-    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     tracing::info!(
