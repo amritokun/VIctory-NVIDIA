@@ -3130,7 +3130,10 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                // Only the unmapped-only sweep asks for wholly unmapped title
+                // memory ([`card_sweep_wins`]); a sweep for the card takes
+                // mapped idle copies too, as without host pressure.
+                let pressure_gone = if needs_unmapped(host_idle.is_some(), unmapped_only, card_sweep_wins()) {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3283,6 +3286,28 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// `VICTORY_CARD_SWEEP_WINS=1` (off by default): when [`idle_sweep_policy`]
+/// lets the card's eviction win over host memory pressure, [`let_go_idle`]
+/// takes mapped idle copies too. Without it the take still asked, under any
+/// host pressure, for title memory wholly unmapped (0efd23e3, from before
+/// the policy), so on a 16 GB PC, whose free RAM is under 8 GiB in all of
+/// play (`residency::host_texture_idle_ms` always `Some`), a full card got
+/// almost nothing back: a few MB in a 10-minute run on an RTX 3060 Laptop
+/// with 7.2 GB in use of a 5.2 GB budget.
+#[cfg(windows)]
+fn card_sweep_wins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SWEEP_WINS").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`let_go_idle`] takes a copy only if its title memory is wholly
+/// unmapped: with host pressure (`host_pressed`), always, as before; with
+/// [`card_sweep_wins`], only in the unmapped-only sweep.
+#[cfg(any(windows, test))]
+fn needs_unmapped(host_pressed: bool, unmapped_only: bool, card_wins: bool) -> bool {
+    if card_wins { unmapped_only } else { host_pressed }
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -7211,6 +7236,18 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
         resource_release(buf);
+    }
+
+    #[test]
+    fn a_sweep_for_the_card_takes_mapped_copies_only_with_the_switch() {
+        // As before: host pressure alone asks for unmapped memory, whatever the policy.
+        assert!(needs_unmapped(true, false, false));
+        assert!(needs_unmapped(true, true, false));
+        assert!(!needs_unmapped(false, false, false));
+        // VICTORY_CARD_SWEEP_WINS=1: the card's sweep (unmapped_only false) takes mapped copies.
+        assert!(!needs_unmapped(true, false, true));
+        assert!(needs_unmapped(true, true, true));
+        assert!(!needs_unmapped(false, false, true));
     }
 
     #[test]
