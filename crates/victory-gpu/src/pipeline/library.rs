@@ -1174,10 +1174,18 @@ fn keep_bytes() -> u64 {
 /// world's. That RTX run used about 2,700.
 const COMPACT_LEAST: usize = 1000;
 
-/// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
-fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+/// A run shorter than this leaves the library as it is, however many
+/// pipelines it used. The count alone does not tell a run that ended at
+/// the menu: the early list's pipelines are started from the book at the
+/// title's first pipeline (`make::prefetch`), so a run closed a minute
+/// after a preload (2026-11-29, at the menu) had 4,477 of them live and
+/// rebuilt a 1.48 GB library of 14,663 pipelines into 241 MB of 3,662.
+const COMPACT_AFTER_MS: u64 = 10 * 60 * 1000;
+
+/// Whether a library of `bytes`, at the end of a run of `ran_ms` that used
+/// `used` pipelines, is rebuilt from those alone.
+fn compacts(bytes: u64, used: usize, keep: u64, ran_ms: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST && ran_ms >= COMPACT_AFTER_MS
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1230,12 +1238,14 @@ fn compact() {
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
-    if !compacts(before, live.len(), keep_bytes()) {
+    let ran_ms = crate::host::now_ms();
+    if !compacts(before, live.len(), keep_bytes(), ran_ms) {
         if keep_bytes() != 0 && before > keep_bytes() {
             tracing::info!(
                 bytes = before,
                 used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
+                ran_s = ran_ms / 1000,
+                "host pipeline library not rebuilt: this run was too short or used too few pipelines"
             );
         }
         return;
@@ -1489,10 +1499,13 @@ mod tests {
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
         let gb = 1u64 << 30;
-        assert!(compacts(5 * gb, 2700, gb));
-        assert!(!compacts(gb / 2, 2700, gb), "small enough");
-        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
-        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+        let hour = 60 * 60 * 1000;
+        assert!(compacts(5 * gb, 2700, gb, hour));
+        assert!(!compacts(gb / 2, 2700, gb, hour), "small enough");
+        assert!(!compacts(5 * gb, 200, gb, hour), "a run that ended at the menu");
+        assert!(!compacts(5 * gb, 2700, 0, hour), "switched off");
+        assert!(!compacts(5 * gb, 4477, gb, 66_000), "closed a minute in, the early list started from the book");
+        assert!(compacts(5 * gb, 2700, gb, COMPACT_AFTER_MS), "ten minutes is long enough");
     }
 
     /// A rebuilt library holds what it was given, each name once, and
