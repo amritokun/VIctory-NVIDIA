@@ -61,7 +61,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WIDE_BACK", "1"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
-    ("VICTORY_CARD_STEPS", "2"),
+    // Keep GPU constant-buffer fills. Let the ordinary copy path publish
+    // material records before they are sampled (VIctory-NVIDIA #218).
+    ("VICTORY_CARD_STEPS", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
@@ -103,6 +105,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
     ("VICTORY_AMBIENT_REFLECT", "1"),
+    // Rays miss every node while the structure builder is off (no garbage
+    // light from unbuilt structures: purple/magenta plants)
+    ("VICTORY_BVH_MISS", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
