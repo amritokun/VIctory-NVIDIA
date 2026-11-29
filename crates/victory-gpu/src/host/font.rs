@@ -207,7 +207,16 @@ impl Drop for SystemFonts {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CHINESE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn supports_chinese() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CHINESE_HERE.with(|value| value.get()) {
+        return on;
+    }
     static PRESENT: OnceLock<bool> = OnceLock::new();
     *PRESENT.get_or_init(|| SystemFonts::new().and_then(|fonts| fonts.bitmap('简')).is_some())
 }
