@@ -584,20 +584,33 @@ function Show-RunSummary($s) {
     if ($s.Stalls -gt 5) { Write-Host '         Many seconds under 10 fps: a shader preload (-Preload yes) makes those pipelines ahead.' }
 }
 
+# Numbers in rig-runs.csv. Export-Csv writes a [double] the way the PC's culture does ("23,8" on a
+# French Windows), and a [double] cast reads the comma as a thousands separator: 238 fps and 338 GB in
+# -Compare (2026-11-29). Written with a dot from now on; read either way, so earlier rows still count.
+function ConvertTo-RunText($value) {
+    if ($null -eq $value -or "$value" -eq '') { return '' }
+    ([double]$value).ToString([Globalization.CultureInfo]::InvariantCulture)
+}
+function ConvertFrom-RunText([string]$text) {
+    $t = ($text -replace '[\s\u00A0\u202F]', '') -replace ',', '.'
+    if ($t -eq '') { return $null }
+    [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Add-RunRow($s, [string]$cores, [hashtable]$extra) {
-    $gb = { param($mb) if ($null -ne $mb -and "$mb" -ne '') { [math]::Round([double]$mb / 1024, 1) } else { '' } }
+    $gb = { param($mb) if ($null -ne $mb -and "$mb" -ne '') { [math]::Round((ConvertFrom-RunText "$mb") / 1024, 1) } else { '' } }
     $row = [ordered]@{
         When = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Log = $s.Log; Console = $s.Console; Res = $s.Res; Dlss = $s.Dlss
         FrameGen = $s.FrameGen; Cores = $cores; Workers = $s.Workers; Room = $s.Room; GameSeconds = $s.GameSeconds
-        FpsMedian = if ($null -ne $s.FpsMedian) { [math]::Round($s.FpsMedian, 1) } else { '' }
-        FpsLow = if ($null -ne $s.FpsLow) { [math]::Round($s.FpsLow, 1) } else { '' }
+        FpsMedian = if ($null -ne $s.FpsMedian) { ConvertTo-RunText ([math]::Round($s.FpsMedian, 1)) } else { '' }
+        FpsLow = if ($null -ne $s.FpsLow) { ConvertTo-RunText ([math]::Round($s.FpsLow, 1)) } else { '' }
         Stalls = $s.Stalls; MinCommitMB = $s.MinCommitMB; OutOfMemory = $s.OutOfMemory; Ended = $s.Ended
         # Added for A/B tests and the commit thresholds (rows written before have these empty).
         Variant = $extra.Variant
-        CommitStartGB = $extra.CommitStartGB
-        CommitLimitGB = $extra.CommitLimitGB
-        MinCommitFreeGB = & $gb $extra.MinCommitFreeMB
-        PeakGameGB = & $gb $extra.PeakGameMB
+        CommitStartGB = ConvertTo-RunText $extra.CommitStartGB
+        CommitLimitGB = ConvertTo-RunText $extra.CommitLimitGB
+        MinCommitFreeGB = ConvertTo-RunText (& $gb $extra.MinCommitFreeMB)
+        PeakGameGB = ConvertTo-RunText (& $gb $extra.PeakGameMB)
     }
     # The file is written whole, so rows from before a column was added line up under the new header.
     $old = if (Test-Path -LiteralPath $runsFile) { @(Import-Csv -LiteralPath $runsFile) } else { @() }
@@ -644,8 +657,8 @@ function Show-Compare {
         [pscustomobject]@{
             Settings = $g.Name
             Runs = $long.Count
-            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsMedian })) } else { '-' }
-            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsLow })) } else { '-' }
+            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertFrom-RunText $_.FpsMedian })) } else { '-' }
+            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertFrom-RunText $_.FpsLow })) } else { '-' }
             'Stalls/min' = if ($secs) { '{0:N2}' -f (60.0 * $stalls / $secs) } else { '-' }
             Crashes = @($g.Group | Where-Object { $_.Ended -eq 'crashed' }).Count
         }
@@ -659,7 +672,8 @@ function Show-Compare {
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
         if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
         $a = $pair[0]; $b = $pair[1]
-        $diff = 100.0 * ([double]$b.'Fps median' - [double]$a.'Fps median') / [double]$a.'Fps median'
+        $fa = ConvertFrom-RunText $a.'Fps median'; $fb = ConvertFrom-RunText $b.'Fps median'
+        $diff = 100.0 * ($fb - $fa) / $fa
         if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
         else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }
     }
@@ -667,9 +681,9 @@ function Show-Compare {
     # $CommitTightGB) came from one crashed run; these replace guesswork once there are a few runs.
     $mem = @($rows | Where-Object { $_.PSObject.Properties['CommitStartGB'] -and "$($_.CommitStartGB)" -ne '' -and "$($_.MinCommitFreeGB)" -ne '' })
     if ($mem.Count) {
-        $used = @($mem | ForEach-Object { [double]$_.CommitStartGB - [double]$_.MinCommitFreeGB })
+        $used = @($mem | ForEach-Object { (ConvertFrom-RunText $_.CommitStartGB) - (ConvertFrom-RunText $_.MinCommitFreeGB) })
         $peak = ($used | Measure-Object -Maximum).Maximum
-        $low = ($mem | ForEach-Object { [double]$_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
+        $low = ($mem | ForEach-Object { ConvertFrom-RunText $_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
         Write-Host ("  Memory: the game took up to {0:N1} GB of commit in {1} run(s) (median {2:N1}); the least left free was {3:N1} GB." -f $peak, $mem.Count, (Get-Median $used), $low)
         Write-Host ("          The launcher wants {0} GB free; from these runs {1} GB would be enough (the most used plus 15 %)." -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
         if ($mem.Count -lt 3) { Write-Host '          (Fewer than three runs: keep the current threshold until there are more.)' }
