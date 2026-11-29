@@ -165,6 +165,21 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// The last address the console's own field in `flags` allows, without the
+/// by-address directory's cap: where a reservation goes when nothing below
+/// 128 GiB has room for it (#2081). On native Windows the title's 6,236 MB
+/// TileHeap (flags 0x23) found no hole below 2^37 (RTX 4090 and RTX 3090 Ti
+/// hosts, 32 GB each: the largest one left was 3.46 GiB), the reservation was
+/// refused (os error 8) and the title stopped at its start at +0x1e6c284.
+/// Before #1041 the same request landed at 0x2000000000 and the game ran.
+fn console_top(flags: u64) -> usize {
+    match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
+        (0, 0) => (1 << 40) - 1,
+        (0, field) => (1 << (47 - field)) - 1,
+        _ => u32::MAX as usize,
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -250,6 +265,22 @@ pub extern "system" fn XMemVirtualAlloc(
         )
     };
     let mut at = allocate(kind);
+    // No room below the by-address directory's reach: placed as the
+    // console's field allows, as before #1041, rather than failing the
+    // title's request (#2081). shortcut: what lands above 128 GiB is read as
+    // 0 by shaders that reach it by address (#218), as it was before #1041.
+    if at.is_null() && constrained && console_top(flags) > requirements.HighestEndingAddress as usize {
+        requirements.HighestEndingAddress = console_top(flags) as *mut c_void;
+        at = allocate(kind);
+        if !at.is_null() {
+            tracing::warn!(
+                size,
+                at = format_args!("{at:p}"),
+                flags = format_args!("{flags:#x}"),
+                "XMemVirtualAlloc: no room below 128 GiB, placed above it as before #1041"
+            );
+        }
+    }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
@@ -3786,6 +3817,20 @@ mod tests {
         }
         // 32-bit requests keep the low 4 GiB.
         assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    #[test]
+    fn the_fallback_reaches_where_the_tile_heap_went_before_the_cap() {
+        // Every 64-bit field: the fallback's range ends above the capped one.
+        for field in 0..8u64 {
+            let (_, capped) = address_range(field << 12);
+            assert!(console_top(field << 12) > capped, "field {field}");
+        }
+        // The TileHeap's request (flags 0x23, no field): 6,236 MB fit at
+        // 0x2000000000, where the releases before #1041 placed it.
+        assert!(console_top(0x23) >= 0x20_0000_0000 + 6236 * (1 << 20));
+        // 32-bit requests have nowhere further to go.
+        assert_eq!(console_top(ADDRESS_32BIT), address_range(ADDRESS_32BIT).1);
     }
 
     #[test]
