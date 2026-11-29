@@ -98,8 +98,9 @@ enum Redraw {
     /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
     /// The back shape becomes a tag and the two front shapes, the title's
-    /// two letters, the two characters on it; the shapes between (a hold
-    /// ring) stay.
+    /// two letters, the two characters on it; the shapes between (the rest
+    /// of the Xbox trigger) go. A hold ring is not one of them: the title
+    /// draws one around some of the prompts that use this icon.
     Trigger(&'static str),
     /// The back shape becomes a plain disc in the frame's colour, as large
     /// as the disc of the sticks' own icons, and the front shape the
@@ -584,11 +585,19 @@ fn redrawn(
             let (tag, room) = tag(frame, letters, 1.0);
             let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
             let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
-            vec![
+            let mut bodies = vec![
                 gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
                 gfx::shape(left, left_rgba, &rounded(&first))?,
                 gfx::shape(right, right_rgba, &rounded(&second))?,
-            ]
+            ];
+            // The shapes between the frame and the two letters.
+            let rest = &shapes[1..shapes.len() - 2];
+            bodies.extend(
+                rest.iter()
+                    .map(|&shape| gfx::shape(shape, rgba, &[]))
+                    .collect::<Option<Vec<_>>>()?,
+            );
+            bodies
         }
     })
 }
@@ -894,6 +903,54 @@ mod tests {
             (gone.low, gone.high),
             (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
         );
+    }
+
+    #[test]
+    fn a_trigger_drawn_in_four_shapes_keeps_nothing_of_the_xbox_trigger() {
+        use PadControl as C;
+        // The left trigger as a frame, a piece of the Xbox trigger, then
+        // its two letters.
+        let mut icons = known_icons();
+        let trigger = icons
+            .iter_mut()
+            .find(|(number, _)| controls(*number) == Some(&[C::LeftTrigger][..]))
+            .unwrap();
+        let first = trigger.1[0];
+        trigger.1 = vec![first, first + 1, first + 2, first + 3];
+        let fixture = icon_movie(&icons);
+        let bodies: Vec<_> = icons
+            .iter()
+            .flat_map(|(_, shapes)| {
+                let last = shapes.len() - 1;
+                shapes.iter().enumerate().map(move |(at, &shape)| match at {
+                    0 => solid(shape, WHITE, [0, 0, 1280, 1280]),
+                    _ if at == last => solid(shape, LETTERS, [680, 320, 980, 960]),
+                    _ if at == last - 1 && shapes.len() == 4 => {
+                        solid(shape, LETTERS, [300, 320, 600, 960])
+                    }
+                    _ => solid(shape, LETTERS, [1100, 200, 1180, 1080]),
+                })
+            })
+            .collect();
+        let original = Movie::parse(&fixture)
+            .unwrap()
+            .replace_shapes(&bodies)
+            .unwrap();
+
+        let redrawn = playstation(&original, &square).unwrap();
+
+        // The piece between the frame and the letters is drawn empty.
+        let piece = look(&redrawn, first + 1).unwrap();
+        assert_eq!(
+            (piece.low, piece.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
+        // And the letters still read L2 on the tag.
+        let (left, right) = (
+            look(&redrawn, first + 2).unwrap(),
+            look(&redrawn, first + 3).unwrap(),
+        );
+        assert!(left.high.x < right.low.x);
     }
 
     #[test]

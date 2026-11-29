@@ -62,7 +62,9 @@ a shape, give it a colour and empty it, but not add one.
   R2 are set on it in Segoe UI Bold (the host's font, as the key caps
   are), in the colour of the title's letters, as tall as the title's own
   lettering. Its two letters are two shapes, so each gets one character;
-  the shapes between them and the frame (a hold ring) stay. A bumper's tag
+  the shapes between them and the frame (the rest of the Xbox trigger) go.
+  A hold ring the title draws around some of these prompts is not part of
+  the icon, and stays. A bumper's tag
   reading L1 or R1 is half as large again, as tall as a capital letter of
   the title's text beside it.
 - A stick click's frame becomes a plain disc in the frame's colour,
@@ -85,10 +87,16 @@ a shape, give it a colour and empty it, but not add one.
 - An icon that does not look as expected (a letter that is not one solid
   colour, a shape drawn elsewhere too) keeps its Xbox picture.
 
-Not changed, because it would need an image rather than shapes drawn in
-code: the picture of an Xbox pad on the controls page in Settings. The
-title's animated hold prompts are not in the icon movie and keep their own
-pictures, as they do with the key caps.
+Known differences from a PlayStation pad's own prompts:
+
+- The original icons have a thin dark outline around their shapes. The
+  hook redraws the shapes an icon already has and cannot add one, so the
+  outline is not drawn.
+- The picture of an Xbox pad on the controls page in Settings stays: it
+  would need an image rather than shapes drawn in code.
+- The sticks' direction icons (a disc with L or R) keep their pictures.
+- The title's animated hold prompts are not in the icon movie and keep
+  their own pictures, as they do with the key caps.
 
 The log says `prompts: PlayStation symbols drawn into the icon movie` once
 the copy is made; the start prints `prompts        PlayStation symbols:
