@@ -8,6 +8,18 @@
   refused request spends nothing now, and those faces still go. The past-budget guard that
   shares this reproduction — first uploads fit a free range that exists now — is on main
   already (`pool::texture_widest_free`).
+- **#1520 again, the card's share of the RAM itself: a guard, and the CPU mirrors out of it on
+  small hosts.** A 16 GB PC (RTX 3060 Laptop 6 GB) still died a minute into the world in two
+  runs of three, at 7,426 of the 7,359 MB the card may use of the PC's memory: the host copies
+  of title memory come to 5.6-5.9 GB of it in ~75 s, and no guard looked at that budget
+  (commit counted the pagefile's growth, 41 GB "left"). `VICTORY_SHARED_GUARD` (85 % by
+  default under 24 GiB of RAM; `0` off): past it new textures wait, windows of title memory
+  may take the card's room up to its budget less 256 MB, and it counts as host pressure.
+  `VICTORY_CARD_CPU_HEAP` is on by default there too (`0` off): 942 MiB of mirrors went to the
+  process's own memory, the most came to 6,151 MB, no crash in 11 minutes, the same frame rate.
+  The guard alone held a run at 6,915 MB. Bigger hosts are as before. Also
+  `VICTORY_CARD_SWEEP_WINS=1` (off): the card's sweep takes mapped copies under host pressure
+  as `idle_sweep_policy` meant; better textures there, but twice the uploads and ~3 fps.
 
 ## 2026-11-28, local time
 

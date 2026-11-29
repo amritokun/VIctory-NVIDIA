@@ -422,7 +422,12 @@ pub(crate) fn critical_commit() -> bool {
 /// `VICTORY_SHARED_GUARD` (off unless set): the share of the PC's memory
 /// Windows lets the card use (the non-local budget, about half the RAM) at
 /// which the guard holds: `1` is 85 %, another number that percent (50 to
-/// 98); unset or `0`, off.
+/// 98), `0` off; unset, 85 % on a host of under 24 GiB of RAM
+/// ([`small_host_ram`], whose budget here is under 12 GiB) and off on bigger
+/// ones. On the 16 GB PC below it held a run with the CPU mirrors in the
+/// shared memory (`VICTORY_CARD_CPU_HEAP=0`) at 6,915 MB, under the budget, in
+/// 10 of 112 lines; with them in the process's memory it never had to
+/// (6,151 MB at the most).
 ///
 /// On a 16 GB PC (RTX 3060 Laptop, a budget of 7,359 MB) the host copies of
 /// title memory came to 5.6 to 5.9 GB of it in the first 75 s of world load
@@ -434,17 +439,26 @@ pub(crate) fn critical_commit() -> bool {
 pub(crate) fn shared_guard_percent() -> Option<u64> {
     static PERCENT: OnceLock<Option<u64>> = OnceLock::new();
     *PERCENT.get_or_init(|| {
-        let percent = guard_percent_from(std::env::var("VICTORY_SHARED_GUARD").ok().as_deref());
+        let text = std::env::var("VICTORY_SHARED_GUARD").ok();
+        let percent = guard_percent_from(text.as_deref(), small_host_ram());
         if let Some(percent) = percent {
-            tracing::info!(percent, "PC memory the card may use is guarded (VICTORY_SHARED_GUARD): past it new textures wait and windows of title memory may go to card memory");
+            tracing::info!(
+                percent,
+                by_host_size = text.is_none(),
+                "PC memory the card may use is guarded (VICTORY_SHARED_GUARD; 0: off): past it new textures wait and windows of title memory may go to card memory"
+            );
         }
         percent
     })
 }
 
-/// [`shared_guard_percent`] from the switch's text.
-fn guard_percent_from(text: Option<&str>) -> Option<u64> {
-    match text?.trim().parse::<u64>().ok()? {
+/// [`shared_guard_percent`] from the switch's text (`None`: unset) and
+/// whether the host's RAM is small.
+fn guard_percent_from(text: Option<&str>, small_ram: bool) -> Option<u64> {
+    let Some(text) = text else {
+        return small_ram.then_some(85);
+    };
+    match text.trim().parse::<u64>().ok()? {
         0 => None,
         1 => Some(85),
         percent => Some(percent.clamp(50, 98)),
@@ -569,14 +583,19 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_guard_is_off_unless_set_and_one_means_85() {
-        assert_eq!(guard_percent_from(None), None);
-        assert_eq!(guard_percent_from(Some("0")), None);
-        assert_eq!(guard_percent_from(Some("x")), None);
-        assert_eq!(guard_percent_from(Some("1")), Some(85));
-        assert_eq!(guard_percent_from(Some(" 90 ")), Some(90));
-        assert_eq!(guard_percent_from(Some("20")), Some(50));
-        assert_eq!(guard_percent_from(Some("100")), Some(98));
+    fn the_shared_guard_is_on_by_itself_on_a_small_host_and_one_means_85() {
+        // Unset: by the host's RAM.
+        assert_eq!(guard_percent_from(None, true), Some(85));
+        assert_eq!(guard_percent_from(None, false), None);
+        // Set: the value decides on any host.
+        for small in [true, false] {
+            assert_eq!(guard_percent_from(Some("0"), small), None);
+            assert_eq!(guard_percent_from(Some("x"), small), None);
+            assert_eq!(guard_percent_from(Some("1"), small), Some(85));
+            assert_eq!(guard_percent_from(Some(" 90 "), small), Some(90));
+            assert_eq!(guard_percent_from(Some("20"), small), Some(50));
+            assert_eq!(guard_percent_from(Some("100"), small), Some(98));
+        }
     }
 
     #[test]

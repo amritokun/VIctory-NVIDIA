@@ -135,9 +135,37 @@ enum CardCpu {
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// [`CardCpu::asked`]'s answer from what the switch asked (`None`: unset)
+/// and whether the host's RAM is small.
+fn cpu_heap_default(asked: Option<bool>, small_ram: bool) -> bool {
+    asked.unwrap_or(small_ram)
+}
+
 impl CardCpu {
     fn private_enabled() -> bool {
-        crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
+        Self::asked() && crate::host::own_sends() && !crate::host::upcheck::on()
+    }
+
+    /// `VICTORY_CARD_CPU_HEAP`: `1` on, another value off; unset, on with
+    /// under 24 GiB of RAM ([`crate::residency::small_host_ram`], issue
+    /// #1520) and off otherwise, as before. Windows lets the card use about
+    /// half the RAM, and the CPU sides of the copies of title memory are most
+    /// of what fills it: on a 16 GB PC (RTX 3060 Laptop 6 GB) two runs of
+    /// three passed that budget a minute into the world and ended on a host
+    /// command list (`0x8007000E`), at 7,426 of 7,359 MB. With this on, 942
+    /// MiB of mirrors were in the process's own memory instead, the most
+    /// came to 6,151 MB in an 11-minute run with no crash, and the frame rate
+    /// was what it was without it (10.8 fps against 11.3, 2026-11-29).
+    fn asked() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let set = std::env::var_os("VICTORY_CARD_CPU_HEAP").is_some();
+            let on = cpu_heap_default(set.then(|| crate::asked_for!("VICTORY_CARD_CPU_HEAP")), crate::residency::small_host_ram());
+            if on && !set {
+                tracing::info!("CPU mirrors of copies on the card go to the process's own memory on a host of under 24 GiB of RAM (VICTORY_CARD_CPU_HEAP=0: in the memory the card may use, as on bigger hosts)");
+            }
+            on
+        })
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -7305,6 +7333,16 @@ mod land_tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+    #[test]
+    fn cpu_mirrors_go_to_process_memory_by_default_on_a_small_host_only() {
+        use super::cpu_heap_default;
+        assert!(cpu_heap_default(None, true));
+        assert!(!cpu_heap_default(None, false));
+        // An explicit value decides on any host.
+        assert!(!cpu_heap_default(Some(false), true));
+        assert!(cpu_heap_default(Some(true), false));
+    }
+
     /// Run this test alone, once with VICTORY_CARD_CPU_HEAP=0 and once with 1.
     /// Each process retains and touches exactly the same eight CPU mirrors.
     #[test]
@@ -7314,7 +7352,8 @@ mod land_tests {
         const MIB: usize = 1 << 20;
         const SIZE: usize = 32 * MIB;
         let host = crate::host::host().expect("D3D12 device for this measurement");
-        let expected_private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
+        // (Unset, the host's RAM decides: `CardCpu::asked`.)
+        let expected_private = CardCpu::private_enabled();
         let nonlocal = || host.video_memory_groups().expect("DXGI memory groups")[1][1];
         let before = nonlocal();
         let mut mirrors = Vec::new();
