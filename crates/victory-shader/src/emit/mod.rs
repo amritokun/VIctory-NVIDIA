@@ -662,10 +662,20 @@ fn emit_once(
         strict
     };
     if refused(&strict) && lds::last_resort_on() {
-        return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
-            Ok(shader) => Ok(shader),
-            Err(_) => strict,
-        };
+        if let Ok(shader) = lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
+            return Ok(shader);
+        }
+    }
+    // Last, a first-lane read that sized the wave (`lower::with_first_lane_per_host_wave`): each
+    // host wave reads its own first lane, as main lowers it, rather than the program and its
+    // draws being dropped.
+    if refused(&strict) {
+        if let Ok(shader) = lower::with_first_lane_per_host_wave(|| emit_strict(c, native, p, st, io, res)) {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("FIRST-LANE per host wave: the program translates that way");
+            }
+            return Ok(shader);
+        }
     }
     strict
 }

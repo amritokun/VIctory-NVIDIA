@@ -1956,6 +1956,24 @@ pub(super) fn with_per_lane_compare_joins<R>(translate: impl FnOnce() -> R) -> R
     result
 }
 
+thread_local! {
+    /// See [`with_first_lane_per_host_wave`].
+    static FIRST_LANE_PER_HOST_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` with a first-lane read (`v_readfirstlane_b32`) not sizing the wave: on a host
+/// of 32-lane waves each host wave then reads its own first lane, as main lowers it. Only for a
+/// wave64 program that otherwise does not translate at all (`emit_once`'s last fallback): a
+/// first-lane read that needs the whole console wave there leaves it at 64 lanes, with shared
+/// memory and a group barrier in a branch a lane takes on its own, and its draws would be
+/// dropped. Exact where the value read is the same in both halves of the console wave.
+pub(super) fn with_first_lane_per_host_wave<R>(translate: impl FnOnce() -> R) -> R {
+    let before = FIRST_LANE_PER_HOST_WAVE.replace(true);
+    let result = translate();
+    FIRST_LANE_PER_HOST_WAVE.set(before);
+    result
+}
+
 /// `VICTORY_SCALAR_SPLITS=0`: no branch is taken wave-wide for the scalars it writes
 /// ([`scalar_splits`]), in no caller of `widen`.
 pub(super) fn scalar_splits_on() -> bool {
@@ -2244,7 +2262,8 @@ impl<'a> Lower<'a> {
         // Descriptor waterfall reads are deliberately lowered to each lane's
         // own descriptor, so they need no wave layout or cross-half exchange.
         let first_lane_crosses = |i: &Inst| {
-            i.name() == "v_readfirstlane_b32"
+            !FIRST_LANE_PER_HOST_WAVE.get()
+                && i.name() == "v_readfirstlane_b32"
                 && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32)
                 && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
         };
