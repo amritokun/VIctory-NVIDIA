@@ -774,7 +774,29 @@ impl HostPipeline {
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
-                    return None;
+                    // A mesh pipeline is refused with E_OUTOFMEMORY while an
+                    // upload burst holds the card's budget, and the draw then
+                    // stays dropped for the rest of the run (#2464). Give idle
+                    // texture memory back and ask again a few times before
+                    // giving up.
+                    if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
+                        return None;
+                    }
+                    let mut made = Err(e);
+                    for wait in 1..=4u64 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        crate::resource::let_go_idle();
+                        crate::host::trim_spare_chunks();
+                        made = mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name);
+                        if made.is_ok() {
+                            tracing::info!(?shaders, wait, "host mesh pipeline after making room");
+                            break;
+                        }
+                    }
+                    match made {
+                        Ok(pso) => pso,
+                        Err(_) => return None,
+                    }
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
