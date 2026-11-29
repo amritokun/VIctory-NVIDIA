@@ -14078,6 +14078,20 @@ impl Meter {
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
+            {
+                // The frame line's dropped draws and dispatches by cause (`draw::count_drop`).
+                let why = crate::draw::take_drop_why();
+                let frames = table_slot_frames.max(1) as f64;
+                let causes: Vec<String> = why
+                    .iter()
+                    .zip(crate::draw::DROP_WHY_NAMES)
+                    .filter(|(n, _)| **n != 0)
+                    .map(|(n, name)| format!("{name} {:.1}", *n as f64 / frames))
+                    .collect();
+                if !causes.is_empty() {
+                    tracing::info!("dropped draws and dispatches by cause, per frame: {}", causes.join(", "));
+                }
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
