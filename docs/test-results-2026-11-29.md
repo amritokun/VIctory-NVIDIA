@@ -295,3 +295,49 @@ Repris de G et H. **Une seule chose change d'une partie à l'autre** : l'exe ou 
 
    Rapport : fps médiane / p10, thread d'envoi (dont remises à jour), manques de VRAM, privé max et RAM libre min, textures dues,
    freezes observés.
+
+## Partie I (29/11, 14:00) : v2026.11.29.01 seule, la base de H
+
+Exe `D:\VIctory-release-2026.11.29.01\victory.exe`, même ligne de commande que H (`--series-s --res 1440 --dlss quality
+--framegen 2 --fg-type auto --fps 1000` et les mêmes `--set`), même parcours, lancée par `scripts/bench-run.ps1` et fermée
+proprement après 12 min 30 (dont environ 5 min de chargement sans ligne de log, comme pour H). `victory preload --used` a été lancé
+avant la partie : les 3 032 pipelines étaient déjà là, car la release et la PR ont le même traducteur. Le log tient sur 7 min 31,
+contre 12 min 17 pour H. Pour comparer des parcours de même longueur, la colonne « H, 7 min 31 » garde les 7 min 31 du début du
+log de H. Les chiffres viennent de `scripts/bench.py` (qui lit maintenant le format v2026.11.29.01), le privé de `mem-watch.ps1`.
+
+| | H entière (.01 + PR) | H, 7 min 31 | **I (.01 seule)** |
+|---|---|---|---|
+| Fin | fermée | — | **fermée** |
+| fps p10 / médiane / p90 | 3,6 / 12,7 / 15,7 | 3,6 / 12,3 / 15,9 | **3,6 / 10,3 / 13,2** |
+| ms/image moyenne | 126 | 145 | **151** |
+| copies ms (monde) | 50,1 | 57,2 | **91,6** |
+| Thread d'envoi ms/image | 88,5 | 94,5 | **120,1** |
+| dont remises à jour | 44,8 | 50,3 | **72,8** |
+| Manques de VRAM | 0 | 0 | **1 (à 3:38)** |
+| Pipelines refusés (mesh, 0x8007000e) | 0 | — | **8** |
+| Mémoire de la carte moy. / max Mo | 5 346 / 6 383 | 4 906 / 5 871 | **6 262 / 6 869** |
+| File des textures pleine | 125 / 135 | 71 / 81 | **74 / 81** |
+| Textures dues moy. / max | 11 506 / 22 260 | 11 114 / 22 260 | **3 677 / 18 301** |
+| Images de frame gen montrées /s | 19,3 | 16,5 | **14,3** |
+| Privé max (`mem-watch.ps1`) | 21,5 Go | — | **21,7 Go** |
+| RAM libre min | 152 Mo | — | **63 Mo** |
+
+Ce que la release règle autrement que la PR (lu dans les switches de l'en-tête) : `VICTORY_TEXTURE_POOL=1` (0 avec la PR),
+`VICTORY_HELPER_PRIORITY=1` (`on`), et ni `VICTORY_WINDOW_KB` ni `VICTORY_WINDOW_TAILS`.
+
+- **Le recul de H vient de la release v2026.11.29.01, pas de la PR.** Seule et sur le même parcours, la release fait pire que H :
+  le thread d'envoi passe à 120 ms (94,5 pour H sur la même durée), dont 73 ms de remises à jour (50), et la médiane à 10,3 fps
+  (12,3). La PR enlève donc environ un quart du temps du thread d'envoi, sans revenir aux 33 ms de G (.03).
+- **La seule chose que la release fait mieux, c'est la file des textures** (3 677 dues en moyenne, contre 11 114). C'est
+  vraisemblablement l'effet de son `VICTORY_TEXTURE_POOL=1` : elle garde plus de mémoire de carte (6,3 Go en moyenne, 268 Mo libres
+  dans les blocs de textures), au prix d'un manque de VRAM et de 8 pipelines mesh refusés par manque de mémoire.
+- **Le privé engagé est le même** (21,7 Go contre 21,5), et la RAM libre tombe à 63 Mo : le paging sur 16 Go vient de la release,
+  pas de la PR.
+- Limites : une seule partie de chaque côté, et pas exactement le même chemin dans le jeu ; les écarts (+27 % sur le thread
+  d'envoi, +45 % sur les remises à jour) vont tous dans le même sens que les fps. Pour
+  retrouver G, il faut chercher ce qui a changé entre la .03 et la .01 dans les remises à jour (`refreshes`).
+
+Le log et le relevé de mémoire de I restent hors du dépôt, dans `%LOCALAPPDATA%\victory\logs` :
+`victory-nvidia-play-20261129-130029-19252.log` et `victory-mem-20261129-140029.csv`. `cargo xtask policy` refuse les `.gz` et les
+`.csv` (types hors liste, binaire, plus de 1 Mo). Les deux fichiers de H déjà dans `docs/logs/` (commit da37c74c) sont refusés de la
+même façon.
