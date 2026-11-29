@@ -67,8 +67,9 @@ pub(crate) struct Shader {
     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// Its translation, or why it does not translate ([`Shader::refusal`]).
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Result<Translated, String>>,
     /// A pixel shader translated for draws under the console's sample mask
     /// ([`Shader::masked`]).
     #[cfg(windows)]
@@ -213,9 +214,16 @@ impl Shader {
                         )
                     }
                 }
-                done.ok()
+                done
             })
             .as_ref()
+            .ok()
+    }
+
+    /// Why it does not translate, once its translation was tried
+    /// ([`Shader::translated`]) and failed.
+    pub(crate) fn refusal(&self) -> Option<&str> {
+        self.translated.get()?.as_ref().err().map(String::as_str)
     }
 }
 

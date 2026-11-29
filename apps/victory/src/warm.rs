@@ -168,13 +168,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, |n, ms, why| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
                             let mut state = lock(&state);
                             state.0.push(ms);
-                            state.1 += usize::from(!there);
+                            state.1 += usize::from(why.is_some());
                             let count = state.0.len();
                             if count.is_multiple_of(1000) {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
@@ -186,10 +186,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             // builder) or refused: not done, so that a warm
                             // with other switches still makes it.
                             // Shared: marked once the library has it (`fill_library`).
-                            if there && shared {
-                                lock(&made).push(n);
-                            } else if there {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            // Which and why are told here, the count at the end.
+                            match why {
+                                None if shared => lock(&made).push(n),
+                                None => {
+                                    let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                }
+                                Some(why) => println!("pipeline {n} {}: no host pipeline: {why}", keys[n]),
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -303,8 +306,8 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
                 let mut last = None;
                 known::make(dir, &these, |n, came| match came {
                     None => last = Some(n),
-                    Some((_, there)) => {
-                        if there && last == Some(n) {
+                    Some((_, why)) => {
+                        if why.is_none() && last == Some(n) {
                             stored.fetch_add(1, Ordering::Relaxed);
                             lock(pending).push(n);
                         }
@@ -371,8 +374,8 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             let (count, made, total, dir) = (&count, &made, all.len(), &dir);
             s.spawn(move || {
                 known::make(dir, &these, |_, came| {
-                    let Some((_, there)) = came else { return };
-                    made.fetch_add(usize::from(there), Ordering::Relaxed);
+                    let Some((_, why)) = came else { return };
+                    made.fetch_add(usize::from(why.is_none()), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
@@ -396,7 +399,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+/// `each` is told each one made, its milliseconds and, when it got no host
+/// pipeline, why.
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, Option<String>)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -434,7 +439,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
-                each(n, ms, there == "1");
+                // (The rest of the line of one with no host pipeline: why.)
+                each(n, ms, (there != "1").then(|| words.collect::<Vec<_>>().join(" ")));
             }
         }
         over.store(true, Ordering::Relaxed);
@@ -461,7 +467,8 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, None)) => writeln!(out, "made {n} {ms:.2} 1"),
+            Some((ms, Some(why))) => writeln!(out, "made {n} {ms:.2} 0 {}", why.replace(['\r', '\n'], " ")),
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.
