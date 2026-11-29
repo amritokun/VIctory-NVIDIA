@@ -660,6 +660,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Snapshots of promoted constant buffers in this list (`VICTORY_CBV_ROOT`):
+    /// (address, bytes, bytes read) → GPU address. Taken at submission, so one
+    /// per range serves every draw of the list, as a fresh table does.
+    promoted_snapshots: std::collections::HashMap<(usize, usize, usize), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -755,6 +759,7 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.clear();
+        self.promoted_snapshots.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1930,6 +1935,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
+        self.promoted_snapshots.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.root_views.clear();
@@ -5565,7 +5571,7 @@ impl State {
     /// The GPU address of a snapshot of the constant buffer the table entry
     /// `p` names, taken when the list is submitted (as a table's constant
     /// buffer is, [`State::tables`]): for its root SRV.
-    fn promoted_constants(&self, list: &HostList, p: &victory_shader::emit::PromotedCbv, compute: bool) -> Option<u64> {
+    fn promoted_constants(&mut self, list: &HostList, p: &victory_shader::emit::PromotedCbv, compute: bool) -> Option<u64> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(p.table_slot)) else {
             return None;
         };
@@ -5576,6 +5582,17 @@ impl State {
         // At least what the shader reads; zeros past the buffer's own bytes
         // (the console's bounds), as a root SRV has none.
         let need = size.max(p.max_end as usize);
+        if let Some(&gpu) = self.promoted_snapshots.get(&(address, size, need)) {
+            return Some(gpu);
+        }
+        let gpu = self.promoted_snapshot(list, address, size, need)?;
+        self.promoted_snapshots.insert((address, size, need), gpu);
+        Some(gpu)
+    }
+
+    /// [`State::promoted_constants`]' snapshot of `size` bytes at `address`,
+    /// `need` bytes long (zeros past `size`).
+    fn promoted_snapshot(&self, list: &HostList, address: usize, size: usize, need: usize) -> Option<u64> {
         if size >= need
             && let Some((buffer, gpu)) = list.place_constant(address, size)
         {
