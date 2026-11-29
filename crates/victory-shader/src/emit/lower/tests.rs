@@ -1152,3 +1152,12 @@ fn a_flag_is_put_back_when_the_translation_under_it_panics() {
     assert!(with_half_meets(|| HALF_MEETS.get()));
     assert!(!HALF_MEETS.get());
 }
+
+#[test]
+fn folding_is_put_back_when_the_translation_under_it_panics() {
+    // As above, for `with_folded` (`VICTORY_WAVE_FOLDED=1`).
+    use super::{FOLDED, with_folded};
+    let panicked = std::panic::catch_unwind(|| with_folded(|| panic!("a folded translation that panics")));
+    assert!(panicked.is_err());
+    assert!(!FOLDED.get(), "folding stayed on for the programs after");
+}

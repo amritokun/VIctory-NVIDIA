@@ -725,10 +725,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// written in a block every lane runs is a ballot of every console lane's bit, whatever
 /// lanes it holds outside EXEC ([`Lower::mask_dword`]).
 pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
-    let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
+    with_flag(&FOLDED, f)
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {

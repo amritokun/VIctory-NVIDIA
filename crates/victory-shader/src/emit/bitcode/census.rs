@@ -70,10 +70,7 @@ thread_local! {
 /// (see [`take`]), as `VICTORY_SHADER_CENSUS` does for the whole process.
 #[cfg(test)]
 pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
-    let old = COUNTING.replace(true);
-    let r = f();
-    COUNTING.set(old);
-    r
+    crate::emit::lower::with_flag(&COUNTING, f)
 }
 
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
