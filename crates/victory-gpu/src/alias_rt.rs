@@ -876,12 +876,20 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
-        let mut dev: Option<ID3D12Device> = None;
-        // SAFETY: probe default D3D12 adapter; skip gracefully if unavailable.
-        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
-            return;
-        }
-        let Some(device) = dev else { return };
+        let _warp_turn = crate::switch::on("VICTORY_D3D12_WARP")
+            .then(crate::indirect::tests::warp_turn);
+        let device = if _warp_turn.is_some() {
+            let Some(d) = crate::inplace::tests::warp() else { return };
+            d
+        } else {
+            let mut dev: Option<ID3D12Device> = None;
+            // SAFETY: probe default D3D12 adapter; skip gracefully if unavailable.
+            if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+                return;
+            }
+            let Some(d) = dev else { return };
+            d
+        };
         let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: plain feature query.
         if unsafe {
@@ -895,8 +903,20 @@ mod tests {
             || opts.ResourceHeapTier.0 < D3D12_RESOURCE_HEAP_TIER_2.0
             || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
         {
+            eprintln!(
+                "alias_rt D3D12 test skipped: warp={} heap_tier={} tiled_tier={}",
+                _warp_turn.is_some(),
+                opts.ResourceHeapTier.0,
+                opts.TiledResourcesTier.0,
+            );
             return;
         }
+        eprintln!(
+            "alias_rt D3D12 test running: warp={} heap_tier={} tiled_tier={}",
+            _warp_turn.is_some(),
+            opts.ResourceHeapTier.0,
+            opts.TiledResourcesTier.0,
+        );
 
         // SAFETY: self-contained synthetic D3D12 test exercising two reserved
         // 64x64 RGBA8 render targets aliased to the same 64 KiB Tier-2 heap tile.
