@@ -686,8 +686,16 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
-        show_keys_in_prompts(&image, build);
+    // `VICTORY_PROMPTS`: unset or `auto`, key caps while the keyboard or mouse is the device in
+    // use and the title's own pictures while a pad is; `keys`, key caps always; else (`gamepad`)
+    // the title's own pictures always.
+    #[cfg(windows)]
+    if execute {
+        match std::env::var("VICTORY_PROMPTS").as_deref().map(str::trim) {
+            Err(_) | Ok("" | "auto") => show_keys_in_prompts(&image, build, victory_hle::modules::gameinput::keys_in_prompts, "while the keyboard or mouse is in use, a pad's pictures while a pad is"),
+            Ok("keys") => show_keys_in_prompts(&image, build, || true, "always (VICTORY_PROMPTS=keys)"),
+            Ok(_) => println!("prompts        gamepad pictures (VICTORY_PROMPTS)"),
+        }
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -827,6 +835,8 @@ pub fn run(
 fn show_keys_in_prompts(
     image: &victory_loader::LoadedImage,
     build: Option<&victory_game::KnownBuild>,
+    keys_now: fn() -> bool,
+    when: &str,
 ) {
     let Some(build) = build else {
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
@@ -838,8 +848,8 @@ fn show_keys_in_prompts(
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
-    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
-        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts, keys_now) } {
+        Ok(()) => println!("prompts        keyboard keys {when}: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
 }

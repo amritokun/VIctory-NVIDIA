@@ -55,9 +55,12 @@
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
-The supported Xbox Series build shows the stock Victory keyboard prompts by
-default. Animated hold prompts retain their original icons.
-Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
+The supported Xbox Series build shows keyboard prompts while you play with
+the keyboard or mouse and the Xbox button prompts while you play with a pad;
+a change of device shows from the next screen that loads its prompts.
+Animated hold prompts retain their original icons. Use
+`--set VICTORY_PROMPTS=keys` with `victory play` to always show keyboard
+prompts, or `--set VICTORY_PROMPTS=gamepad` to always show Xbox prompts.
 The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame

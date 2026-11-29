@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -816,6 +816,7 @@ impl State {
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
         let mouse = mouse.filter(|_| !pads_only);
+        note_used(&pads, &keys, mouse);
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
@@ -967,6 +968,104 @@ fn pads_only_for(controls: Controls, mnk: bool) -> bool {
 fn mnk_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
     *ON
+}
+
+/// Which kind of device the player used last ([`keys_in_prompts`]): none yet,
+/// the keyboard or mouse, a pad.
+const NOT_YET: u8 = 0;
+const USED_KEYS: u8 = 1;
+const USED_PAD: u8 = 2;
+static LAST_USED: AtomicU8 = AtomicU8::new(NOT_YET);
+/// Whether a pad was connected at the last poll.
+static PAD_THERE: AtomicBool = AtomicBool::new(false);
+/// The mouse's buttons and position at the last poll: changed since, it is in use.
+static LAST_MOUSE: Mutex<Option<(u32, i64, i64)>> = Mutex::new(None);
+
+/// Whether a pad's reading is a player's: a button down, or a trigger or a
+/// stick well past its rest (a stick at rest reads a little off centre).
+fn pad_in_use(pad: &PadState) -> bool {
+    const TRIGGER: f32 = 0.2;
+    const STICK: f32 = 0.35;
+    pad.buttons != 0
+        || pad.left_trigger > TRIGGER
+        || pad.right_trigger > TRIGGER
+        || [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > STICK)
+}
+
+/// Whether a key held down is the player's at the title: not F1 to F12, our
+/// own shortcuts (the settings menu, the panels, captures), which a player with
+/// a pad in hand presses too.
+fn key_in_use(key: &KeyState) -> bool {
+    !(0x70..=0x7b).contains(&key.virtual_key)
+}
+
+/// Of one poll: the kind of device the player used ([`USED_PAD`],
+/// [`USED_KEYS`]), a pad first when both were; `None` when neither was.
+fn used_in(pads: &[Option<PadState>], keys: &[KeyState], mouse_used: bool) -> Option<u8> {
+    if pads.iter().flatten().any(pad_in_use) {
+        Some(USED_PAD)
+    } else if mouse_used || keys.iter().any(key_in_use) {
+        Some(USED_KEYS)
+    } else {
+        None
+    }
+}
+
+/// Notes what one poll says of the device in use ([`keys_in_prompts`]).
+/// `mouse` is the one the title is given (none while it sees pads only).
+fn note_used(pads: &[Option<PadState>], keys: &[KeyState], mouse: Option<MouseState>) {
+    let mouse_used = mouse.is_some_and(|m| {
+        let now = (m.buttons, m.position_x, m.position_y);
+        let mut last = LAST_MOUSE.lock().unwrap_or_else(PoisonError::into_inner);
+        // (The first reading is where the mouse stands, not a use of it.)
+        let changed = last.is_some_and(|was| was != now);
+        *last = Some(now);
+        changed
+    });
+    PAD_THERE.store(pads.iter().any(Option::is_some), Ordering::Relaxed);
+    if let Some(used) = used_in(pads, keys, mouse_used) {
+        let was = LAST_USED.swap(used, Ordering::Relaxed);
+        static CHANGES: AtomicU32 = AtomicU32::new(0);
+        if was != used && CHANGES.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                device = if used == USED_PAD { "a pad" } else { "the keyboard or mouse" },
+                "input: the device in use changed (prompts follow it from the next screen that loads them)"
+            );
+        }
+    }
+}
+
+/// [`keys_in_prompts`] for a CONTROLS mode, the last kind of device used and
+/// whether a pad is connected.
+#[cfg(windows)]
+fn prompt_keys(controls: Controls, last: u8, pad_there: bool) -> bool {
+    match controls {
+        Controls::Gamepad | Controls::DualSense => false,
+        Controls::Keyboard => true,
+        Controls::Auto => match last {
+            USED_KEYS => true,
+            USED_PAD => false,
+            // Nothing used yet: a pad's pictures if one is there.
+            _ => !pad_there,
+        },
+    }
+}
+
+/// Whether the title's prompts are to show key caps now
+/// (`victory_game::prompts::hook`, with `VICTORY_PROMPTS` unset or `auto`):
+/// with CONTROLS AUTO, while the keyboard or the mouse was used last, and
+/// before anything was, when no pad is connected; never with GAMEPAD or
+/// DUALSENSE, always with KEYBOARD.
+///
+/// Why: the title has pictures for a pad's controls only, and they were
+/// redrawn as key caps for every player (`VICTORY_PROMPTS` unset meant keys):
+/// playing with a pad, the prompts named keys almost everywhere (RTX 5070
+/// session, 2026-11-29). With CONTROLS AUTO the keyboard plays as a stand-in
+/// pad ([`fallback_for_seat`]), so both kinds of player are seen here, in
+/// every poll of the title's.
+#[cfg(windows)]
+pub fn keys_in_prompts() -> bool {
+    prompt_keys(controls(), LAST_USED.load(Ordering::Relaxed), PAD_THERE.load(Ordering::Relaxed))
 }
 #[cfg(not(windows))]
 pub(crate) fn pads_only() -> bool {
@@ -3134,6 +3233,58 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn a_pad_counts_as_used_past_its_rest_only() {
+        // A stick at rest reads a little off centre.
+        assert!(!pad_in_use(&PadState { left_x: 0.08, right_y: -0.12, ..PadState::default() }));
+        assert!(pad_in_use(&PadState { buttons: 0x1000, ..PadState::default() }));
+        assert!(pad_in_use(&PadState { left_y: 0.6, ..PadState::default() }));
+        assert!(pad_in_use(&PadState { right_trigger: 0.5, ..PadState::default() }));
+    }
+
+    #[test]
+    fn our_function_key_shortcuts_are_no_keyboard_play() {
+        let key = |virtual_key| KeyState { virtual_key, ..KeyState::default() };
+        // F1 (the settings menu), F2, F3, F9, F12.
+        for vk in [0x70, 0x71, 0x72, 0x78, 0x7b] {
+            assert!(!key_in_use(&key(vk)), "{vk:#x}");
+        }
+        // W, the space bar, Escape.
+        for vk in [0x57, 0x20, 0x1b] {
+            assert!(key_in_use(&key(vk)), "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn a_poll_names_the_device_played_with() {
+        let rest = Some(PadState::default());
+        let pressed = Some(PadState { buttons: 1, ..PadState::default() });
+        let w = [KeyState { virtual_key: 0x57, ..KeyState::default() }];
+        let f1 = [KeyState { virtual_key: 0x70, ..KeyState::default() }];
+        assert_eq!(used_in(&[rest, None], &[], false), None);
+        assert_eq!(used_in(&[rest, None], &w, false), Some(USED_KEYS));
+        assert_eq!(used_in(&[None, None], &[], true), Some(USED_KEYS));
+        assert_eq!(used_in(&[rest, None], &f1, false), None);
+        // Both in one poll: the pad.
+        assert_eq!(used_in(&[pressed, None], &w, true), Some(USED_PAD));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompts_follow_the_device_in_use_with_controls_auto() {
+        // Nothing used yet: a pad's pictures when one is connected, key caps when none is.
+        assert!(!prompt_keys(Controls::Auto, NOT_YET, true));
+        assert!(prompt_keys(Controls::Auto, NOT_YET, false));
+        assert!(prompt_keys(Controls::Auto, USED_KEYS, true));
+        assert!(!prompt_keys(Controls::Auto, USED_PAD, false));
+        // GAMEPAD and DUALSENSE never, KEYBOARD always.
+        for last in [NOT_YET, USED_KEYS, USED_PAD] {
+            assert!(!prompt_keys(Controls::Gamepad, last, false));
+            assert!(!prompt_keys(Controls::DualSense, last, false));
+            assert!(prompt_keys(Controls::Keyboard, last, true));
+        }
+    }
 
     /// The eight entries after the table's first `old_len` (what it had
     /// before they were added) are there, are all different and answer like

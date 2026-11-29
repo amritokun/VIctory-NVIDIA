@@ -5,8 +5,12 @@
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`hook`] hands the redrawn movie to
 //! the title. The movie is recognised by its structure, and nothing of it is
-//! kept here. Prompts do not follow rebinding or a device change, and the
-//! title's animated prompts keep their own pictures.
+//! kept here. With `VICTORY_PROMPTS` unset (or `auto`) a movie gets the key
+//! caps only while the keyboard or mouse is the device in use, the title's
+//! own pictures while a pad is (`victory_hle`'s `keys_in_prompts`), from the
+//! next screen that loads them on; `keys` keeps the key caps always. Prompts
+//! do not follow rebinding, and the title's animated prompts keep their own
+//! pictures.
 
 use std::collections::{HashMap, HashSet};
 

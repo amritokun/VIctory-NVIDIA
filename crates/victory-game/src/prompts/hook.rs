@@ -157,13 +157,15 @@ pub enum Refused {
 
 /// Replaces the title's movie address pointer with [`movie_address`]. The
 /// pointer is read and checked, and the title's functions kept, before it
-/// is written.
+/// is written. `keys_now` says, at each movie that loads the icon movie,
+/// whether that movie gets the key caps or the title's own pictures
+/// ([`KEYS_NOW`]).
 ///
 /// # Safety
 ///
 /// `image` is the mapped and bound image of the build `offsets` belong to,
 /// and no title thread runs yet.
-pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<(), Refused> {
+pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets, keys_now: fn() -> bool) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -185,6 +187,7 @@ pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<(), R
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    let _ = KEYS_NOW.set(keys_now);
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -387,8 +390,22 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
         .map(|stored| stored.redrawn)
 }
 
-/// Answers a movie that loads the icon movie by name with our copy.
+/// Whether a movie that loads the icon movie now gets the key caps
+/// ([`install`]'s `keys_now`: the device the player uses, or always); before
+/// it is set (the tests), always.
+///
+/// Why: a player with a pad in hand saw key caps almost everywhere, the copy
+/// having been given to every movie whatever was played with (2026-11-29). A
+/// movie is answered as it loads, so prompts follow a change of device from
+/// the next screen that loads them; those on screen keep theirs.
+static KEYS_NOW: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Answers a movie that loads the icon movie by name with our copy, while
+/// key caps are wanted ([`KEYS_NOW`]); else it keeps the title's.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
+    if !KEYS_NOW.get().is_none_or(|keys_now| keys_now()) {
+        return;
+    }
     let Some(movie) = served(memory) else {
         return;
     };
