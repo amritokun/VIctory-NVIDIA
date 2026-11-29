@@ -28,8 +28,10 @@ use crate::watch::PAGE;
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    /// at them ([`Shadow::take_landed`]); not there until then. Bits and not
+    /// a list under a lock: a refresh of scattered pages looks at them from
+    /// every helper at once ([`Shadow::take_all`]).
+    landings: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -1731,6 +1733,13 @@ fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mu
     if at < to {
         out.push((at - from, to - from));
     }
+}
+
+thread_local! {
+    /// While this thread takes title memory into a copy for
+    /// [`Shadow::telling_once`]: the copy (its address), and the offsets it
+    /// is to tell the card's side of when that is done.
+    static TOLD_LATER: std::cell::RefCell<Option<(usize, Vec<(usize, usize)>)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item = (usize, usize)>) {
@@ -5255,7 +5264,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
-            landings: Mutex::default(),
+            landings: std::sync::OnceLock::new(),
             landing: Default::default(),
             width: Default::default(),
             buffer,
@@ -6589,28 +6598,87 @@ impl Shadow {
                 at = next;
             }
         }
+        // The parts in tasks of about `PART` bytes. A part was a task: of
+        // pages written here and there a run is a page or two, and a refresh
+        // of 14 MiB was 2,754 tasks.
+        let mut tasks: Vec<std::ops::Range<usize>> = Vec::with_capacity(bytes / PART + 1);
+        let (mut first, mut held) = (0, 0);
+        for (i, part) in parts.iter().enumerate() {
+            held += part.1 - part.0;
+            if held >= PART {
+                tasks.push(first..i + 1);
+                (first, held) = (i + 1, 0);
+            }
+        }
+        if first < parts.len() {
+            tasks.push(first..parts.len());
+        }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
+        wide_each(tasks.len(), move |i| {
+            // SAFETY: `wide_each` returns when every task is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
-            this.take(from, to, known);
+            // What the parts tell the card's side is told once, when the
+            // task's bytes are all in ([`Shadow::telling_once`]).
+            this.telling_once(|| {
+                for &(from, to, known) in &parts[tasks[i].clone()] {
+                    this.take(from, to, known);
+                }
+            });
         });
         bytes
+    }
+
+    /// Runs `work`, which takes title memory into this copy on this thread
+    /// ([`Shadow::take`]), and tells the card's side of what changed
+    /// ([`Shadow::card_changed_runs`]) once, afterwards, where `work` would
+    /// have told it piece by piece.
+    ///
+    /// Each telling takes the lock of the copy's list of what is to go up,
+    /// and [`Shadow::take_all`] has every helper at one copy: 2,754 tellings
+    /// for 14 MiB of scattered pages, 8 to 12 ms of the threads' time waiting
+    /// for one another, and the refresh 1.3 to 1.6 ms where a copy with one
+    /// side took 0.75 for the same pages (`host::placement`, RTX 5080 and
+    /// Ryzen 9 9950X3D).
+    ///
+    /// What stays as it was: a byte is told of only after it is in the CPU's
+    /// side, and before the refresh that took it returns. Nothing reads the
+    /// list in between for these bytes: what goes up is taken when the
+    /// submission's refreshes are done (`card_dirty`), and a landing looks
+    /// only at ranges flights declared, which no refresh takes.
+    fn telling_once(&self, work: impl FnOnce()) {
+        if self.card.is_none() {
+            return work();
+        }
+        let this = std::ptr::from_ref(self) as usize;
+        let before = TOLD_LATER.with_borrow_mut(|told| told.replace((this, Vec::new())));
+        // (Put back even if `work` unwinds: a thread of the pool lives on.)
+        struct Back(Option<(usize, Vec<(usize, usize)>)>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let before = self.0.take();
+                TOLD_LATER.with_borrow_mut(|told| *told = before);
+            }
+        }
+        let back = Back(before);
+        work();
+        let runs = TOLD_LATER.with_borrow_mut(|told| told.take()).map_or_else(Vec::new, |told| told.1);
+        drop(back);
+        self.card_changed_runs(runs.into_iter());
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-        if bits.is_empty() {
+        let bits = self.landings.get_or_init(|| {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
-            bits.resize(all.div_ceil(64), 0);
-        }
+            (0..all.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+        });
         for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+            if let Some(word) = bits.get(page / 64) {
+                word.fetch_or(1 << (page % 64), Ordering::Relaxed);
+            }
         }
         self.landing.store(true, Ordering::Release);
     }
@@ -6626,17 +6694,31 @@ impl Shadow {
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
+        //
+        // No lock: every part of a refresh came here, 2,770 of them for
+        // 14 MiB of scattered pages, and the helpers waited 6.5 ms for one
+        // another in all (`host::placement`). A bit set between the look and
+        // the clearing is of a page that a landing wrote and a refresh takes
+        // at once, which no page is whole: a refresh leaves out the ranges
+        // flights declared, and a landing writes nothing else. A page looked
+        // at in part keeps its bit. Were one lost, the page would be copied
+        // and sent up at its next refresh as it was before pages were noted.
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let bits = self.landings.get().map_or(&[][..], |bits| &bits[..]);
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let bit = 1u64 << (page % 64);
+                let word = bits.get(page / 64);
+                let noted = word.is_some_and(|word| word.load(Ordering::Relaxed) & bit != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+                if noted
+                    && next - at == KERNEL_PAGE
+                    && let Some(word) = word
+                {
+                    word.fetch_and(!bit, Ordering::Relaxed);
                 }
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
@@ -6791,6 +6873,19 @@ impl Shadow {
         };
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
+            return;
+        }
+        // Kept for one telling at the end of this thread's task
+        // ([`Shadow::telling_once`]), if it is this copy's.
+        let this = std::ptr::from_ref(self) as usize;
+        let later = TOLD_LATER.with_borrow_mut(|told| match told {
+            Some((copy, kept)) if *copy == this => {
+                kept.extend(&mut runs);
+                true
+            }
+            _ => false,
+        });
+        if later {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
