@@ -460,6 +460,17 @@ repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
      **View** quickly several times.
   4. Repeat a few times until the view stays in first person. Back to third
      person only by loading a save.
+- **WEATHER FIX** (`VICTORY_WEATHER_FIX=1`, off by default), live: the
+  weather's season follows the story's progress, so it no longer stays in
+  winter weather (hardly any rain, no storms) for days. After VI-Patch by ZiZc3
+  (https://github.com/ZiZc3/VI-Patch), its PS5 "Weather fix", the findings
+  behind it by idarius and TaPiOn-: before each run of the weather's update,
+  the first of five story flags that is set picks a season, and the game's own
+  setter puts the weather there when the game is not changing the weather
+  itself. Missions and scripts that set the weather come first. Found in this
+  build's code and data, not tried in the game yet; once a minute the log says
+  the weather's season and list (`weather fix: the weather now`), on or off.
+  Rockstar's own fix is in update 1.0.2.2.
 
 All of these change the running game in memory only; no game file is
 touched. Each checks the bytes it changes first and shows NOT ACTIVE instead

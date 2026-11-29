@@ -25,6 +25,11 @@
 //!   (`victory_hle::hiddenrows`). The game keeps what is set there itself; nothing of ours is
 //!   written into its settings.
 //!
+//! - WEATHER FIX (`VICTORY_WEATHER_FIX=1`: on; else off, the game's): the season of the weather
+//!   follows the story's progress, after VI-Patch's PS5 "Weather fix" (ZiZc3; findings by idarius
+//!   and TaPiOn-), so it no longer stays in winter, without rain or storms
+//!   (`victory_hle::weatherfix`). Live: read at each run of the weather's update.
+//!
 //! Whether each hook is in (`State`) is said by the menu, so a line that cannot work says so
 //! instead of seeming to.
 
@@ -41,6 +46,8 @@ pub const VIGNETTE_VAR: &str = "VICTORY_VIGNETTE";
 pub const DOF_VAR: &str = "VICTORY_DOF";
 /// The hidden settings rows' switch (`1`: shown).
 pub const HIDDEN_VAR: &str = "VICTORY_HIDDEN_SETTINGS";
+/// The weather fix's switch (`1`: on).
+pub const WEATHER_VAR: &str = "VICTORY_WEATHER_FIX";
 /// The factor's range, the slider's step, and the game's own (no change).
 pub const FOV_MIN: f64 = 0.70;
 pub const FOV_MAX: f64 = 1.50;
@@ -88,6 +95,8 @@ struct Live {
     dof_state: AtomicU8,
     hidden_on: AtomicBool,
     hidden_state: AtomicU8,
+    weather_on: AtomicBool,
+    weather_state: AtomicU8,
 }
 
 /// What puts the hidden rows' switch into the title (`victory_hle::hiddenrows`), once it has
@@ -116,6 +125,8 @@ fn live() -> &'static Live {
             dof_state: AtomicU8::new(State::NotInstalled as u8),
             hidden_on: AtomicBool::new(std::env::var(HIDDEN_VAR).as_deref() == Ok("1")),
             hidden_state: AtomicU8::new(State::NotInstalled as u8),
+            weather_on: AtomicBool::new(std::env::var(WEATHER_VAR).as_deref() == Ok("1")),
+            weather_state: AtomicU8::new(State::NotInstalled as u8),
         }
     })
 }
@@ -149,6 +160,23 @@ pub fn hidden_state() -> State {
 
 pub fn set_hidden_state(s: State) {
     live().hidden_state.store(s as u8, Ordering::Relaxed);
+}
+
+/// Whether the weather fix is asked on (live: the hook reads it at each run of the update).
+pub fn weather_fix_on() -> bool {
+    live().weather_on.load(Ordering::Relaxed)
+}
+
+pub fn set_weather_fix(on: bool) {
+    live().weather_on.store(on, Ordering::Relaxed);
+}
+
+pub fn weather_state() -> State {
+    State::of(live().weather_state.load(Ordering::Relaxed))
+}
+
+pub fn set_weather_state(s: State) {
+    live().weather_state.store(s as u8, Ordering::Relaxed);
 }
 
 /// A factor typed or saved (empty: the game's own), checked as the GAME SETTINGS input checks a
@@ -348,5 +376,7 @@ mod tests {
         // The value published for this name (VI-Patch's PS5 "No lens flare", the same build).
         assert_eq!(LENS_FLARES_MIN, 0x17e9_ad94);
         assert_eq!(joaat("photomode_lensflaresmin"), LENS_FLARES_MIN);
+        // The seasons of the game's weather data, by the hashes it stores (and VI-Patch uses).
+        assert_eq!([joaat("winter"), joaat("spring"), joaat("summer"), joaat("autumn")], [0x3eac_282a, 0x6a4f_dbc9, 0x91f6_d955, 0x6c51_f409]);
     }
 }

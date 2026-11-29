@@ -26,6 +26,8 @@
 //! NAMES, under it, closes the box for a list of those rows' names at the right edge
 //! (`super::names`), the game's menu usable beside it, F1 back; with the rows off or not found it
 //! only says so (a list of rows the game's menu does not have would mislead).
+//! WEATHER FIX (on or off, `VICTORY_WEATHER_FIX`), under them: the weather's season follows the
+//! story (`victory_hle::weatherfix`, after VI-Patch's PS5 "Weather fix"), live, saved at once.
 //! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
 use std::path::PathBuf;
@@ -46,13 +48,15 @@ const VIGNETTE: usize = 2;
 const DOF: usize = 3;
 const HIDDEN: usize = 4;
 const NAMES: usize = 5;
-pub(super) const OWN: usize = 6;
+const WEATHER: usize = 6;
+pub(super) const OWN: usize = 7;
 const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
 const LENS_LABEL: &str = "LENS FLARES";
 const VIGNETTE_LABEL: &str = "VIGNETTE";
 const DOF_LABEL: &str = "DEPTH OF FIELD (DOF)";
 const HIDDEN_LABEL: &str = "UNLOCK HIDDEN SETTINGS";
 const NAMES_LABEL: &str = "SHOW MENU NAMES";
+const WEATHER_LABEL: &str = "WEATHER FIX";
 /// Said after each change of them.
 const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
@@ -105,6 +109,15 @@ pub(super) const ABOUT_NAMES: [&str; 3] = [
     "AT THE RIGHT EDGE, NUMBERED, BESIDE THE GAME'S MENU. F1",
     "BRINGS THIS BOX BACK. ONLY WITH THE LINE ABOVE ON.",
 ];
+#[rustfmt::skip]
+const HELP_WEATHER: [&str; 2] = [
+    "AN: die Jahreszeit des Wetters folgt dem Story-Fortschritt. Sonst bleibt es oft im Winter-Wetter hängen: kaum Regen, kein Sturm, wie ein Kalender, den keiner umblättert. Kommt ein neues Kapitel, wechselt sie. Missionen, die das Wetter selbst setzen, haben Vorrang. Nach VI-Patch (PS5) von ZiZc3, github.com/ZiZc3/VI-Patch, Funde von idarius und TaPiOn-. Wirkt sofort. AUS: wie das Spiel. Nicht im Spiel getestet.",
+    "ON: the weather's season follows the story's progress. Else it often stays stuck in winter weather: hardly any rain, no storms, like a calendar no one turns over. A new chapter turns it. Missions that set the weather themselves come first. After VI-Patch (PS5) by ZiZc3, github.com/ZiZc3/VI-Patch, findings by idarius and TaPiOn-. Applies at once. OFF: as the game has it. Not tested in the game."];
+pub(super) const ABOUT_WEATHER: [&str; 3] = [
+    "ON: THE WEATHER'S SEASON FOLLOWS THE STORY (RAIN, STORMS,",
+    "FOG COME BACK), AFTER VI-PATCH (PS5). OFF: THE GAME'S.",
+    "APPLIES AT ONCE AND IS SAVED. NOT TRIED IN THE GAME.",
+];
 pub(super) const ABOUT_HIDDEN: [&str; 3] = [
     "ON: THE GAME'S MENU SHOWS ITS HIDDEN FIRST PERSON ROWS",
     "(CAMERA, CONTROLLER). THE GAME SAVES THEIR VALUES ITSELF.",
@@ -132,6 +145,16 @@ pub(super) const ABOUT_NOT_ACTIVE: [&str; 3] = [
 fn hidden_note(state: State, saved: &'static str) -> &'static str {
     match (saved == OWN_SAVED, state) {
         (true, State::Active) => HIDDEN_SAVED,
+        (true, _) => HIDDEN_SAVED_NOT_ACTIVE,
+        (false, _) => saved,
+    }
+}
+
+/// The note after the weather fix's switch: saved and the hook in, at once; saved and not in,
+/// that nothing changes; else the save's own.
+fn weather_note(state: State, saved: &'static str) -> &'static str {
+    match (saved == OWN_SAVED, state) {
+        (true, State::Active) => OWN_SAVED,
         (true, _) => HIDDEN_SAVED_NOT_ACTIVE,
         (false, _) => saved,
     }
@@ -270,6 +293,7 @@ pub(super) struct Page {
     /// The depth of field asked off (for the next start, if not as this run has it).
     dof_off: bool,
     hidden_on: bool,
+    weather_on: bool,
     /// Why the game's file is not there (the page shows only the VIEW lines' work then).
     no_file: Option<&'static str>,
 }
@@ -357,6 +381,7 @@ impl Page {
             vignette_off: vfx::vignette_off(),
             dof_off: vfx::dof_off(),
             hidden_on: vfx::hidden_on(),
+            weather_on: vfx::weather_fix_on(),
             no_file: None,
         }
     }
@@ -406,6 +431,14 @@ impl Page {
         vfx::set_hidden(self.hidden_on);
         let saved = self.saved(vfx::HIDDEN_VAR, if self.hidden_on { "1" } else { "0" });
         Done::say(hidden_note(vfx::hidden_state(), saved))
+    }
+
+    /// The weather fix on or off from now on, and saved (`1`: on, `0`: the game's).
+    fn toggle_weather(&mut self) -> Done {
+        self.weather_on = !self.weather_on;
+        vfx::set_weather_fix(self.weather_on);
+        let saved = self.saved(vfx::WEATHER_VAR, if self.weather_on { "1" } else { "0" });
+        Done::say(weather_note(vfx::weather_state(), saved))
     }
 
     /// SHOW MENU NAMES: the list, if the game's menu has the rows; else why not (on, but not
@@ -553,6 +586,7 @@ impl Page {
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == DOF => return self.toggle_dof(),
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == HIDDEN => return self.toggle_hidden(),
             VK_RETURN if self.at == NAMES => return self.names(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == WEATHER => return self.toggle_weather(),
             VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
                 return Done::say(self.no_file.unwrap_or_default());
             }
@@ -702,6 +736,10 @@ impl Page {
         if row == NAMES {
             return format!("{cursor} {}", tr(lang, NAMES_LABEL));
         }
+        if row == WEATHER {
+            let mark = state_mark(vfx::weather_state());
+            return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, WEATHER_LABEL), tr(lang, if self.weather_on { "ON" } else { "OFF" }), tr(lang, mark));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -794,6 +832,7 @@ impl Page {
             None if self.at == DOF => HELP_DOF,
             None if self.at == HIDDEN => HELP_HIDDEN,
             None if self.at == NAMES => HELP_NAMES,
+            None if self.at == WEATHER => HELP_WEATHER,
             None if self.at == self.header() => HELP_ADVANCED,
             None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
@@ -822,6 +861,7 @@ impl Page {
             None if self.at == DOF => own(vfx::dof_state(), ABOUT_DOF),
             None if self.at == HIDDEN => own(vfx::hidden_state(), ABOUT_HIDDEN),
             None if self.at == NAMES => fixed(ABOUT_NAMES),
+            None if self.at == WEATHER => own(vfx::weather_state(), ABOUT_WEATHER),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let i = self.spec().unwrap_or_default();
@@ -867,6 +907,7 @@ impl Page {
                 None if self.at == VIGNETTE => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.vignette_off { "OFF" } else { "ON" })),
                 None if self.at == DOF => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.dof_off { "OFF" } else { "ON" })),
                 None if self.at == HIDDEN => Some(format!("DEFAULT: {}  NOW: {}", "OFF", if self.hidden_on { "ON" } else { "OFF" })),
+                None if self.at == WEATHER => Some(format!("DEFAULT: {}  NOW: {}", "OFF", if self.weather_on { "ON" } else { "OFF" })),
                 None => self.spec().map(|i| (self.specs[i], i)).map(|(spec, i)| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[i]))),
             }
             .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
@@ -1078,6 +1119,39 @@ pub(super) mod tests {
         assert!(p.lines(Lang::En, false, "", 20).iter().any(|l| l == ABOUT_NAMES[0]));
         assert!(p.lines(Lang::De, true, "", 20).iter().any(|l| l.starts_with("Zeigt rechts am Bildrand")));
         vfx::set_hidden_state(State::NotInstalled);
+    }
+
+    /// WEATHER FIX, under SHOW MENU NAMES: off by default, switched by Left/Right and Enter,
+    /// live into `view_fx` and saved; LIVE with its hook in, NOT ACTIVE (and said so) without.
+    #[test]
+    fn the_weather_fix_is_off_by_default_switches_live_and_says_where_it_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        assert_eq!(WEATHER, NAMES + 1, "right under SHOW MENU NAMES");
+        assert_eq!(OWN, WEATHER + 1, "the last of our lines");
+        vfx::set_weather_fix(false);
+        p.weather_on = false;
+        p.at = WEATHER;
+        vfx::set_weather_state(State::Active);
+        assert_eq!(p.row(Lang::En, WEATHER), format!("> {:<LABEL$} < OFF > LIVE", "WEATHER FIX"));
+        assert!(p.row(Lang::De, WEATHER).starts_with("> WETTER-FIX") && p.row(Lang::De, WEATHER).ends_with("< AUS > LIVE"), "{}", p.row(Lang::De, WEATHER));
+        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(OWN_SAVED));
+        assert!(p.weather_on && vfx::weather_fix_on());
+        assert!(p.lines(Lang::En, true, "", 20).iter().any(|l| l == "DEFAULT: OFF  NOW: ON"));
+        assert!(p.lines(Lang::En, false, "", 20).iter().any(|l| l == ABOUT_WEATHER[0]));
+        assert!(p.lines(Lang::De, true, "", 20).iter().any(|l| l.contains("VI-Patch")));
+        p.key(VK_RETURN);
+        assert!(!p.weather_on && !vfx::weather_fix_on());
+        // Without its hook: said so, on the line, under it and after a change.
+        vfx::set_weather_state(State::Refused);
+        assert!(p.row(Lang::En, WEATHER).ends_with("< OFF > NOT ACTIVE"), "{}", p.row(Lang::En, WEATHER));
+        assert!(p.lines(Lang::En, false, "", 20).iter().any(|l| l == ABOUT_NOT_ACTIVE[0]));
+        assert_eq!(p.key(VK_LEFT).note.as_deref(), Some(HIDDEN_SAVED_NOT_ACTIVE));
+        assert_eq!(weather_note(State::Active, OWN_NOT_SAVED), OWN_NOT_SAVED);
+        // Not the file's: nothing to save.
+        assert!(p.changes().is_empty());
+        vfx::set_weather_fix(false);
+        vfx::set_weather_state(State::NotInstalled);
     }
 
     /// VIGNETTE switches live, as LENS FLARES; DEPTH OF FIELD is saved for the next start and says

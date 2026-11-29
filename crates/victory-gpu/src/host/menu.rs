@@ -2960,7 +2960,8 @@ mod tests {
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
             game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
-            game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_HIDDEN, game::ABOUT_NAMES, game::ABOUT_NOT_ACTIVE,
+            game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_HIDDEN, game::ABOUT_NAMES, game::ABOUT_WEATHER,
+            game::ABOUT_NOT_ACTIVE,
         ]);
         all
     }
@@ -3130,6 +3131,7 @@ mod tests {
             crate::view_fx::set_vignette_state(state);
             crate::view_fx::set_dof_state(state);
             crate::view_fx::set_hidden_state(state);
+            crate::view_fx::set_weather_state(state);
             // The depth of field as this run has it, and waiting for the next start.
             for pending in [false, true] {
                 crate::view_fx::set_dof_off_now(pending != crate::view_fx::dof_off());
@@ -3147,6 +3149,7 @@ mod tests {
         crate::view_fx::set_vignette_state(State::NotInstalled);
         crate::view_fx::set_dof_state(State::NotInstalled);
         crate::view_fx::set_hidden_state(State::NotInstalled);
+        crate::view_fx::set_weather_state(State::NotInstalled);
         page.at = 0;
         use crate::game_settings::{Kind, Reject};
         let mut refusals: Vec<String> = Vec::new();
