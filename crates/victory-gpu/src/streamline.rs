@@ -2417,6 +2417,34 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first.map(|c| c.texture)
 }
 
+/// The width and height of `texture`.
+fn texture_size(texture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    [desc.Width as u32, desc.Height]
+}
+
+/// Of a present of two planes, whether the scene plane (as the colour without
+/// the interface) and the interface plane (as its colour and alpha) are tagged
+/// for frame generation, by their sizes and the back buffer's: each only when
+/// it is the back buffer's size.
+///
+/// Why: a tag's extent is the back buffer's, and frame generation reads the
+/// texture from its corner over that extent, as if it lay over the picture
+/// pixel for pixel. The composer scales a plane of another size to the whole
+/// picture (`crate::compose`, the placements' source rectangles). The Series X
+/// title at a 2560x1440 output presents its interface as a 3840x2160 plane
+/// (`display output: compositing the planes ... source: Some([0, 0, 3840,
+/// 2160])`, RTX 5070, 2026-11-29): tagged, frame generation took the corner
+/// two thirds of it for the interface over the whole picture, and the
+/// generated frames, which are all the screen shows between rendered ones and
+/// none of which a screenshot takes, came out with noise where the two
+/// disagreed. Left untagged, frame generation finds the interface from the
+/// colour without it and the presented picture, as on Series X's one plane.
+fn plane_tags(scene: [u32; 2], interface: [u32; 2], back_buffer: [u32; 2]) -> (bool, bool) {
+    (scene == back_buffer, interface == back_buffer)
+}
+
 /// The planes a present shows (Series S: the scene and the interface over
 /// it), the host states they are in, and the back buffer's size.
 pub(crate) struct Planes<'a> {
@@ -2546,10 +2574,27 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         ];
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
-        // blends it).
+        // blends it); each only where it is the back buffer's size
+        // ([`plane_tags`]).
         if let Some((over, over_state)) = planes.overlay {
-            resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-            resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+            let (scene, interface) = plane_tags(texture_size(planes.base.0), texture_size(over), planes.size);
+            if scene {
+                resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
+            }
+            if interface {
+                resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+            }
+            if !(scene && interface) {
+                once!(
+                    info,
+                    scene = ?texture_size(planes.base.0),
+                    interface = ?texture_size(over),
+                    back_buffer = ?planes.size,
+                    scene_tagged = scene,
+                    interface_tagged = interface,
+                    "DLSS Frame Generation: a plane that is not the back buffer's size is not tagged (the composer scales it; frame generation reads tags at the back buffer's size)"
+                );
+            }
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
@@ -3854,6 +3899,18 @@ mod framegen_tests {
             "DLSS-G options back buffer count must match host swap chain buffer count"
         );
         assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn only_planes_of_the_back_buffers_size_are_tagged() {
+        let back = [2560, 1440];
+        // Series X at a 1440p output: the interface plane is 3840x2160.
+        assert_eq!(plane_tags([2560, 1440], [3840, 2160], back), (true, false));
+        // Series S: both planes are the picture's 1920x1080.
+        assert_eq!(plane_tags([1920, 1080], [1920, 1080], [1920, 1080]), (true, true));
+        // A scene plane of another size is not the colour of this picture either.
+        assert_eq!(plane_tags([1920, 1080], [2560, 1440], back), (false, true));
+        assert_eq!(plane_tags([1920, 1080], [3840, 2160], back), (false, false));
     }
 
     #[test]
