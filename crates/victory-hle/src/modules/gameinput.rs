@@ -975,7 +975,85 @@ pub(crate) fn pads_only() -> bool {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    let host = Box::new(host::Host::default());
+    if std::env::var_os("VICTORY_AUTOPILOT").is_some_and(|v| v == "1") {
+        tracing::info!("the autopilot plays pad 1: A while the title loads, then a walk (VICTORY_AUTOPILOT=1)");
+        return Box::new(Autopilot { host, began: std::time::Instant::now() });
+    }
+    host
+}
+
+/// Seconds the autopilot only presses A, while the title loads (its title
+/// screens wait for a press).
+const AUTOPILOT_LOADING: f32 = 50.0;
+/// Seconds of the autopilot's walk, played again and again.
+const AUTOPILOT_CYCLE: f32 = 24.0;
+
+/// `VICTORY_AUTOPILOT=1`: pad 1 is played by [`autopilot_pad`] when the
+/// host's own pad 1 is idle, so that a measured run moves through the world
+/// the same way each time, with nobody at the controls.
+///
+/// Why: runs measured standing still on one spot leave out what streaming in
+/// new scenery costs, and a person playing makes no two runs alike.
+struct Autopilot {
+    host: Box<dyn Source>,
+    began: std::time::Instant,
+}
+
+impl Source for Autopilot {
+    fn mouse(&mut self) -> Option<MouseState> {
+        self.host.mouse()
+    }
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let own = self.host.pad(slot);
+        if slot != 0 || own.is_some_and(|p| p != PadState::default()) {
+            return own;
+        }
+        Some(autopilot_pad(self.began.elapsed().as_secs_f32()))
+    }
+    fn pad_overlay(&mut self) -> PadState {
+        self.host.pad_overlay()
+    }
+    fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
+        self.host.overlay(pads, keys)
+    }
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.host.keys()
+    }
+    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        self.host.rumble(slot, low, high);
+    }
+}
+
+/// The autopilot's pad `seconds` after the title began: a press of A every
+/// two seconds while it loads, then a walk forward with turns of the camera,
+/// strafes, a run (A pressed again and again) and a step back.
+fn autopilot_pad(seconds: f32) -> PadState {
+    let mut pad = PadState::default();
+    let pressed = |every: f32, long: f32, at: f32| at % every < long;
+    if seconds < AUTOPILOT_LOADING {
+        if pressed(2.0, 0.1, seconds) {
+            pad.buttons = A;
+        }
+        return pad;
+    }
+    let at = (seconds - AUTOPILOT_LOADING) % AUTOPILOT_CYCLE;
+    pad.left_y = 1.0;
+    match at {
+        t if t < 6.0 => {}
+        t if t < 7.5 => pad.right_x = 0.6,
+        t if t < 11.0 => {
+            if pressed(0.5, 0.1, t) {
+                pad.buttons = A;
+            }
+        }
+        t if t < 12.0 => (pad.left_x, pad.left_y) = (1.0, 0.3),
+        t if t < 16.0 => pad.right_x = -0.3,
+        t if t < 17.0 => (pad.left_x, pad.left_y) = (-1.0, 0.3),
+        t if t < 21.0 => {}
+        _ => (pad.left_y, pad.right_x) = (-1.0, 0.8),
+    }
+    pad
 }
 
 #[cfg(not(windows))]
@@ -4161,5 +4239,28 @@ mod raw {
         assert!(!raw_report(std::ptr::null(), &mut report));
         assert!(report.is_null());
         assert!(!raw_report(std::ptr::null(), std::ptr::null_mut()));
+    }
+}
+
+#[cfg(test)]
+mod autopilot_tests {
+    use super::*;
+
+    /// The autopilot's pad: only short presses of A while the title loads,
+    /// then the stick forward with turns, strafes and runs, the same at the
+    /// same time of every run.
+    #[test]
+    fn the_autopilot_taps_a_while_loading_then_walks() {
+        let loading = autopilot_pad(2.05);
+        assert_eq!(loading.buttons, A);
+        assert_eq!((loading.left_x, loading.left_y, loading.right_x), (0.0, 0.0, 0.0));
+        assert_eq!(autopilot_pad(1.5), PadState::default());
+        let walking = autopilot_pad(AUTOPILOT_LOADING + 1.0);
+        assert_eq!((walking.left_y, walking.buttons), (1.0, 0));
+        let turning = autopilot_pad(AUTOPILOT_LOADING + 6.5);
+        assert!(turning.right_x > 0.0 && turning.left_y > 0.0);
+        // Again, the same.
+        assert_eq!(autopilot_pad(AUTOPILOT_LOADING + 6.5), turning);
+        assert_eq!(autopilot_pad(AUTOPILOT_LOADING + 6.5 + AUTOPILOT_CYCLE), turning);
     }
 }
