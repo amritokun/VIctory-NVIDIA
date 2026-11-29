@@ -238,12 +238,17 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// Find a fitting range without changing the free list.
+    fn fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.fit(len, align)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -374,22 +379,21 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
-        }
+        // The fullest ripe block with room first, else the first with room.
+        // Select without allocating or sorting while the pool lock is held.
+        let mut found = if fullest_first() {
+            self.fullest_ripe_block(len, align, ripe).and_then(|i| {
+                Some((i, self.blocks[i].as_mut()?.free.take(len, align)?))
+            })
+        } else {
+            self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
+                let block = b.as_mut()?;
+                if !ripe.is(block) {
+                    return None;
+                }
+                Some((i, block.free.take(len, align)?))
+            })
+        };
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -401,6 +405,22 @@ impl<B: Clone> Pool<B> {
             self.free_bytes -= len;
         }
         Some(found)
+    }
+
+    /// Same preference as a stable descending sort by `held`: when two
+    /// fitting blocks are equally full, the lower slot wins.
+    fn fullest_ripe_block(&self, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if !ripe.is(block) || best.is_some_and(|(_, held)| block.held <= held) {
+                continue;
+            }
+            if block.free.fit(len, align).is_some() {
+                best = Some((i, block.held));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -1577,6 +1597,113 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    // The old stable sort, with a read-only fit check rather than consuming
+    // the selected range, so both selectors can inspect the same pool.
+    fn sorted_ripe_block(pool: &Pool<u32>, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        let mut order: Vec<usize> = (0..pool.blocks.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(pool.blocks[i].as_ref().map_or(0, |b| b.held)));
+        order.into_iter().find(|&i| {
+            pool.blocks[i].as_ref().is_some_and(|block| {
+                ripe.is(block) && block.free.fit(len, align).is_some()
+            })
+        })
+    }
+
+    fn selection_fixture(n: usize, seed: u64) -> Pool<u32> {
+        let mut pool = Pool::new(SPARE_KEPT);
+        for i in 0..n {
+            pool.add(i as u32, (i as u64 + seed) % 7);
+        }
+        for (i, slot) in pool.blocks.iter_mut().enumerate() {
+            let x = i as u64 + seed;
+            if x.is_multiple_of(11) {
+                *slot = None;
+                pool.free_bytes -= BLOCK;
+                continue;
+            }
+            let block = slot.as_mut().unwrap();
+            // Four free/occupied pairs, with ties and alignment padding.
+            let size = BLOCK / 4;
+            let mut ranges = BTreeMap::new();
+            let mut free = 0;
+            for part in 0..4u64 {
+                let len = ((x + part * 3) % 16) * (size / 16);
+                let start = part * size + (size - len);
+                if len != 0 {
+                    ranges.insert(start, len);
+                    free += len;
+                }
+            }
+            block.free = Ranges(ranges);
+            block.held = BLOCK - free;
+            block.used_to = BLOCK;
+            pool.free_bytes -= block.held;
+        }
+        pool
+    }
+
+    #[test]
+    fn linear_ripe_selection_matches_stable_sort() {
+        for n in [0, 1, 8, 32, 128] {
+            for seed in 0..13 {
+                let pool = selection_fixture(n, seed);
+                for len in [512, 64 << 10, 2 << 20, 9 << 20, 32 << 20] {
+                    for align in [512, 64 << 10, 4 << 20] {
+                        for ripe in [Ripe::ALL, Ripe { started: 8, finished: 2, ahead: 2 }] {
+                            assert_eq!(
+                                pool.fullest_ripe_block(len, align, ripe),
+                                sorted_ripe_block(&pool, len, align, ripe),
+                                "n={n} seed={seed} len={len} align={align}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic pool selection benchmark"]
+    fn bench_pool_ripe_selection() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for n in [8, 32, 128] {
+            let pool = selection_fixture(n, 3);
+            let mut sorted = Vec::new();
+            let mut linear = Vec::new();
+            let run = |old: bool| {
+                let began = Instant::now();
+                for i in 0..20_000u64 {
+                    let len = black_box([512, 64 << 10, 2 << 20, 9 << 20, 32 << 20][i as usize % 5]);
+                    let align = black_box(64 << 10);
+                    let ripe = black_box(Ripe { started: 8, finished: i % 7, ahead: 2 });
+                    let p = black_box(&pool);
+                    let _ = black_box(if old {
+                        sorted_ripe_block(p, len, align, ripe)
+                    } else {
+                        p.fullest_ripe_block(len, align, ripe)
+                    });
+                }
+                began.elapsed().as_secs_f64() * 1e9 / 20_000.0
+            };
+            black_box(run(true));
+            black_box(run(false));
+            for i in 0..7 {
+                if i % 2 == 0 {
+                    sorted.push(run(true));
+                    linear.push(run(false));
+                } else {
+                    linear.push(run(false));
+                    sorted.push(run(true));
+                }
+            }
+            sorted.sort_by(f64::total_cmp);
+            linear.sort_by(f64::total_cmp);
+            eprintln!("pool selection {n} slots: sorted {:.2} ns, linear {:.2} ns, speedup {:.2}x; samples {sorted:?} / {linear:?}",
+                sorted[3], linear[3], sorted[3] / linear[3]);
+        }
     }
 
     /// A piece is cut from the fullest block with room, so that a sparse
