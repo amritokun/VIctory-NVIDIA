@@ -154,6 +154,7 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
+    _gpu: u64,
     size: u64,
 }
 
@@ -235,6 +236,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     Some(Memory {
         buffer,
         data: data as usize,
+        _gpu: gpu,
         size,
     })
 }
