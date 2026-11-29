@@ -106,8 +106,10 @@ pub(crate) struct Shadow {
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
-    /// A window in card memory the CPU maps ([`window_mapped_for`]).
+    /// A window or single-sided buffer in card memory the CPU maps (`GPU_UPLOAD`).
     mapped: bool,
+    /// Wholly inside GPU-read-only title memory (`VICTORY_RO_BAR=1`).
+    ro: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3759,6 +3761,20 @@ pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
     all.get(i).is_some_and(|&(a, _)| a < end)
 }
 
+/// Whether the entire `[start, start + len)` lies inside a GPU-read-only region.
+pub(crate) fn is_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) < end
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) > start
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, b)| a <= start && end <= b)
+}
+
 /// Subtracts GPU-read-only regions from `[start, start + len)`.
 /// Returns `None` when nothing overlaps (fast path, zero allocation), or
 /// `Some(remaining)` with the GPU-writable sub-ranges inside `[start, end)`.
@@ -3880,6 +3896,16 @@ fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
         Some("2") => true,
         _ => false,
     }
+}
+
+/// Whether a title buffer wholly inside GPU-read-only memory gets one copy
+/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, `VICTORY_RO_BAR=1`;
+/// off by default): no CPU mirror, no staging-to-card upload pass before submit,
+/// and no GPU hashes or compare passes.
+fn ro_bar(len: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_RO_BAR").is_some_and(|v| v == "1"));
+    on && gpu_ro_skip() && len >= card_limits().0
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -5319,6 +5345,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            ro: false,
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -5356,6 +5383,10 @@ impl Shadow {
             list.note_batch_write(address, len);
             return;
         }
+        if self.mapped && !self.window && self.ro {
+            self.written.store(true, Ordering::Relaxed);
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -5380,6 +5411,10 @@ impl Shadow {
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
+            return;
+        }
+        if self.mapped && !self.window && self.ro {
+            GPU_RO_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
@@ -7919,6 +7954,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        // GPU-read-only memory with `VICTORY_RO_BAR=1`: one buffer in CPU-mapped
+        // card memory (ReBAR), no CPU mirror, no staging copies or GPU hashes.
+        if ro_bar(len)
+            && is_gpu_readonly(key.0, len)
+            && let Some((buffer, data)) = wc_mapped_for(size)
+        {
+            crate::host::name(&buffer, || {
+                format!("title RO buffer {:#x}+{len:#x} mapped on the card", key.0)
+            });
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a GPU-read-only buffer's host copy is in card memory the CPU maps (VICTORY_RO_BAR=1)"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            shadow.ro = true;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
         let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -9114,8 +9171,8 @@ mod write_combined_tests {
 #[cfg(test)]
 mod gpu_readonly_tests {
     use super::{
-        gpu_readonly_freed, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable,
-        writable_subranges,
+        gpu_readonly_freed, is_gpu_readonly, overlaps_gpu_readonly, title_memory_gpu_readonly,
+        title_memory_gpu_writable, writable_subranges,
     };
 
     /// Simulates a single placed buffer spanning a GPU-read-only CPU constant
@@ -9202,6 +9259,26 @@ mod gpu_readonly_tests {
         // Clean up both halves.
         gpu_readonly_freed(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    #[test]
+    fn is_gpu_readonly_requires_whole_coverage() {
+        let base = 0x7e40_0000_0000usize;
+        title_memory_gpu_readonly(base + 0x1_0000, 0x4_0000);
+        assert!(is_gpu_readonly((base + 0x1_0000) as u64, 0x4_0000));
+        assert!(is_gpu_readonly((base + 0x2_0000) as u64, 0x1_0000));
+        assert!(!is_gpu_readonly(base as u64, 0x2_0000));
+        assert!(!is_gpu_readonly((base + 0x4_0000) as u64, 0x2_0000));
+        assert!(!is_gpu_readonly((base + 0x1_0000) as u64, 0));
+
+        // Carving a hole in the middle breaks whole-range coverage.
+        title_memory_gpu_writable(base + 0x2_0000, 0x1_0000);
+        assert!(!is_gpu_readonly((base + 0x1_0000) as u64, 0x4_0000));
+        assert!(is_gpu_readonly((base + 0x1_0000) as u64, 0x1_0000));
+        assert!(is_gpu_readonly((base + 0x3_0000) as u64, 0x2_0000));
+
+        gpu_readonly_freed(base + 0x1_0000, 0x4_0000);
+        assert!(!is_gpu_readonly((base + 0x1_0000) as u64, 0x1_0000));
     }
 
     /// A zero-length `MEM_RELEASE` at a reservation's base (`title_memory_freed(base, 0)`)
