@@ -332,7 +332,10 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    // RAM and commit alone: [`pressured`] also counts the shared guard's
+    // pressure, which would hold this one on longer and say it cleared at
+    // every look.
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
