@@ -643,6 +643,11 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    /// Which words of `user` are descriptor tables' byte offsets into the
+    /// view heap (bit `i`: word `i`), for that report to name their slots
+    /// and not take a root constant for one.
+    #[cfg(feature = "diagnostics")]
+    user_tables: u16,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -1923,7 +1928,10 @@ impl State {
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
-        self.user.clear();
+        {
+            self.user.clear();
+            self.user_tables = 0;
+        }
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2330,6 +2338,13 @@ impl State {
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
+        }
+        if kind == victory_shader::emit::USER_TITLE_VIEWS {
+            let host = match self.heaps[0] {
+                0 => None,
+                h => Some(crate::descriptor::heap(h as This)).filter(|h| !h.samplers()).and_then(|h| h.host()),
+            };
+            return title_views_word(host.map(|h| h.count()), crate::toggled!("VICTORY_TITLE_VIEWS"));
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
@@ -2810,6 +2825,9 @@ impl State {
                 {
                     self.user.clear();
                     self.user.extend_from_slice(values);
+                    self.user_tables = crate::host::indirects::table_words(
+                        t.host.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.index),
+                    );
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -5440,7 +5458,7 @@ impl State {
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user, self.user_tables);
                     }
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
@@ -6826,7 +6844,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user, self.user_tables);
         if kind == DISPATCH {
             if crate::barstat::on() {
                 let access = self.barstat_access(p, true).map(|mut a| {
@@ -6898,6 +6916,29 @@ fn thread_dimensions() -> bool {
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+/// The host's word for `victory_shader::emit::USER_TITLE_VIEWS`: the title
+/// slots the bound view heap has host slots for (`title_slots`), past which
+/// a view the shader picks by an index it computes reads the null slot.
+/// Without a title heap of ours bound (the host's fallback heap), or with
+/// `VICTORY_TITLE_VIEWS=0` (`on` false), `u32::MAX`: every index as before,
+/// up to the null slot.
+///
+/// The slots past the title's are the dynamic ones, the tables made afresh
+/// for draws. On a heap capped at 1,000,000 views (NVIDIA) the title has
+/// 606,783 slots of its 1,245,184 there (d7c2d8a7 gave the dynamic ones
+/// 393,216), and before this an index between them and the null slot read
+/// whatever another draw's table had there, a texture's view as a buffer's
+/// among them. From v2026.11.29.02 on the card hung in a program that picks
+/// buffers from the heap by indices it reads from memory (#3222's
+/// device-removed data: an indirect dispatch of 4fb416369fc50b6e, no page
+/// fault).
+fn title_views_word(title_slots: Option<u32>, on: bool) -> u32 {
+    match title_slots {
+        Some(slots) if on => slots,
+        _ => u32::MAX,
+    }
 }
 
 /// Where a compute pipeline's user data has a word the host computes: the
@@ -7880,7 +7921,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedTables, staging_budget_per_frame};
+    use super::{SharedTables, staging_budget_per_frame, title_views_word};
+
+    /// The word that keeps picked view indices to the title's slots: the
+    /// bound heap's title slots on the host, or no bound at all without a
+    /// heap of ours or with the switch off.
+    #[test]
+    fn picked_views_are_kept_to_the_bound_heaps_title_slots() {
+        // The capped NVIDIA heap of the title's 1,245,184 views.
+        assert_eq!(title_views_word(Some(606_783), true), 606_783);
+        assert_eq!(title_views_word(Some(606_783), false), u32::MAX);
+        assert_eq!(title_views_word(None, true), u32::MAX);
+        assert_eq!(title_views_word(Some(0), true), 0);
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {

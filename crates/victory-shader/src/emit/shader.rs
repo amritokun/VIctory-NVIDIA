@@ -142,6 +142,17 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets at every bind
+/// of a program that picks views from the resource heap by an index it
+/// computes: how many of the bound view heap's slots are the title's own on
+/// the host (`u32::MAX`: no bound). A picked index at or past it reads the
+/// null slot at the heap's end ([`set_view_heap_limit`]) instead of what the
+/// host keeps past the title's slots. Past them lie the host's dynamic slots,
+/// the tables it makes afresh for draws: on a heap capped at 1,000,000 views
+/// (NVIDIA) the title's 1,245,184 do not fit, and an index of the title's
+/// between the 606,783 that do and the null slot read whatever table another
+/// draw had there, a texture's view read as a buffer's among them.
+pub const USER_TITLE_VIEWS: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -203,8 +214,18 @@ pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`view_heap_limit`].
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(null) = VIEW_LIMIT_HERE.get() {
+        return null;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
