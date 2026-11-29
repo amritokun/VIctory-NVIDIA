@@ -147,16 +147,6 @@ fn small_card(bytes: Option<u64>) -> bool {
     bytes.is_some_and(|n| n > 0 && n < (10 << 30) + (512 << 20))
 }
 
-#[test]
-fn sampled_eviction_recognises_nominal_ten_gb_cards() {
-    for bytes in [None, Some(0), Some((10 << 30) + (512 << 20)), Some(12 << 30)] {
-        assert!(!small_card(bytes));
-    }
-    for bytes in [8 << 30, 10 << 30, (10 << 30) + (1 << 20)] {
-        assert!(small_card(Some(bytes)));
-    }
-}
-
 /// Slots picked by index that slot eviction put back to null, by index,
 /// with the heaps (addresses) they are of.
 static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
@@ -362,6 +352,17 @@ fn seen_since(stamp: u32, cutoff: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampled_eviction_recognises_nominal_ten_gb_cards() {
+        use super::small_card;
+        for bytes in [None, Some(0), Some((10 << 30) + (512 << 20)), Some(12 << 30)] {
+            assert!(!small_card(bytes));
+        }
+        for bytes in [8 << 30, 10 << 30, (10 << 30) + (1 << 20)] {
+            assert!(small_card(Some(bytes)));
+        }
+    }
+
     #[test]
     fn the_used_words_cover_the_heap_in_whole_parts() {
         use super::{PARTS, SAMPLED_MARKS, used_words_for};
