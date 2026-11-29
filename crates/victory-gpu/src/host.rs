@@ -1449,6 +1449,8 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        give_kept(&self.mesh_out);
+        give_kept(&self.mesh_args);
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -4698,8 +4700,32 @@ fn hand_back(back: &[Declared]) {
 }
 
 /// The most the mesh fallback's output buffer holds at once: a mesh
-/// dispatch of more groups goes in parts (`crate::draw` `mesh_fallback`).
-pub(crate) const MESH_OUT_BYTES: u64 = 32 << 20;
+/// dispatch of more groups goes in parts (`crate::draw` `mesh_fallback`),
+/// an indirect record of more is cut. Every list drawing mesh programs
+/// holds one while it records and runs, so it stays small: a GTX 1080 Ti
+/// with 32 MiB a list had 17 GB of the card's memory in use for its 11
+/// (indirect records asked for at most some 300 groups).
+pub(crate) const MESH_OUT_BYTES: u64 = 8 << 20;
+
+/// The most bytes of mesh fallback buffers kept while no list holds them
+/// ([`SPARE_MESH`]).
+const SPARE_MESH_MOST: u64 = 256 << 20;
+
+/// Mesh fallback buffers no list holds ([`HostList::mesh_out`],
+/// [`HostList::mesh_args`]), by size (powers of two), for the next list.
+/// A list gives its own back when it is reset or dropped: before, each list
+/// kept its own for as long as it lived, and the host makes over a thousand.
+static SPARE_MESH: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// The buffer of `slot` back to [`SPARE_MESH`] (or freed past
+/// [`SPARE_MESH_MOST`]): its list is done with it.
+fn give_kept(slot: &Mutex<Option<KeptBuffer>>) {
+    let Some(k) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let back = SPARE_MESH.lock().unwrap_or_else(|e| e.into_inner()).give(k.buffer, k.size, SPARE_MESH_MOST);
+    drop(back);
+}
 
 /// Whether the title's mesh programs run as compute shaders whose output a
 /// plain draw then draws (`victory_shader::emit::translate_mesh_as_compute`,
@@ -7323,6 +7349,9 @@ impl HostList {
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
+        // Nor reads its mesh fallback buffers.
+        give_kept(&self.mesh_out);
+        give_kept(&self.mesh_args);
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
@@ -8341,9 +8370,10 @@ impl HostList {
         self.kept_state(&self.mesh_args, buffer, wanted);
     }
 
-    /// A device-local buffer of ours in `slot`, at least `size` bytes,
-    /// reused by the list from recording to recording; a smaller one
-    /// replaced mid-list stays alive until [`HostList::reset`].
+    /// A device-local buffer of ours in `slot`, at least `size` bytes, a
+    /// power of two: one no list holds ([`SPARE_MESH`]) or a new one, the
+    /// list's until it is reset; a smaller one replaced mid-list stays
+    /// alive until then too.
     fn kept_buffer(&self, slot: &Mutex<Option<KeptBuffer>>, size: u64, what: &str) -> Option<ID3D12Resource> {
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = &*slot
@@ -8351,9 +8381,16 @@ impl HostList {
         {
             return Some(k.buffer.clone());
         }
-        let alloc = size.max(64 << 10).next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
-        name(&buffer, || format!("{what} {alloc:#x}"));
+        let alloc = size.max(64 << 10).next_power_of_two();
+        let spare = SPARE_MESH.lock().unwrap_or_else(|e| e.into_inner()).take(alloc);
+        let buffer = match spare {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = host()?.uav_buffer(alloc)?;
+                name(&buffer, || format!("{what} {alloc:#x}"));
+                buffer
+            }
+        };
         let old = slot.replace(KeptBuffer { buffer: buffer.clone(), size: alloc, state: None });
         drop(slot);
         if let Some(old) = old {
