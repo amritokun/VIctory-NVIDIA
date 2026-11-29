@@ -42,11 +42,10 @@ fn allow_modded() -> bool {
 
 /// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
 /// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
-/// same height (the monitor's, if lower) with the width of that shape, so
-/// the title draws a picture of the monitor's shape and nothing is stretched
-/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
-/// 2560x1600 one (1920x1200 on a 1920x1200 one).
+/// monitor: 2560x1440 on a 16:9 one (as before), the same height (capped at
+/// 1440) and the monitor's width on wider screens (3440x1440 on 21:9,
+/// 5120x1440 on 32:9), and 16:9 on taller screens such as 16:10 (1920x1080
+/// on 1920x1200, 2560x1440 on 2560x1600).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -76,6 +75,15 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     // 16:9 within 1%: as before.
     if (u64::from(w) * 9).abs_diff(u64::from(h) * 16) * 100 <= u64::from(h) * 16 {
         return DEFAULT;
+    }
+    // Taller than 16:9 (e.g. 16:10 1920x1200 or 2560x1600): pick a matching
+    // 16:9 output instead of a taller non-16:9 target.
+    if u64::from(w) * 9 < u64::from(h) * 16 {
+        return if (1920..2560).contains(&w) && h >= 1080 {
+            (1920, 1080)
+        } else {
+            DEFAULT
+        };
     }
     let height = h.min(DEFAULT.1) / 8 * 8;
     let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
@@ -175,6 +183,37 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     Ok(texture.size.next_multiple_of(64 * 1024))
 }
 
+/// The 16:9 UI target dimensions the title's setup at `0x247AD10` allocates
+/// inside the `output` size: capped at 2560x1440 (`DEFAULT`), and clamped to
+/// 16:9 inside `(w, h)`.
+fn ui_target_size((w, h): (u32, u32)) -> (u32, u32) {
+    let (w, h) = (w.min(DEFAULT.0), h.min(DEFAULT.1));
+    if u64::from(w) * 9 > u64::from(h) * 16 {
+        ((u64::from(h) * 16 / 9) as u32, h)
+    } else {
+        (w, (u64::from(w) * 9 / 16) as u32)
+    }
+}
+
+/// Bytes of the UI pool at `0x247AD4A` for `output`: two 3840x2160 legacy
+/// surfaces plus two 16:9 UI targets (`ui_target_size(output)`), rounded up
+/// to 2 MiB.
+///
+/// The title asserts at `0x247AF25` (`int3` at `0x247AF2D`) that no more than
+/// `0x1FFFFF` bytes of the pool remain unused:
+/// - At 2560x1440 and wider outputs (3024x1440, 3440x1440, 5120x1440), it
+///   allocates 2560x1440 UI targets (`0x5DC0000` used -> `0x5E00000` pool,
+///   `0x40000` unused).
+/// - At 1920x1080 or 1920x1200, it allocates 1920x1080 UI targets
+///   (`0x50A0000` used -> `0x5200000` pool, `0x160000` unused; sizing for
+///   1920x1200 made an 84 MiB `0x5400000` pool leaving `0x360000` unused, and
+///   hardcoding 94 MiB `0x5E00000` would leave `0xD60000` unused).
+fn ui_pool_bytes(output: (u32, u32)) -> Result<u64> {
+    let (tw, th) = ui_target_size(output);
+    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(tw, th)? * 2)
+        .next_multiple_of(2 << 20))
+}
+
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
@@ -189,15 +228,11 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
 
     // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    // UI surfaces and two 16:9 UI targets in one pool, and asserts that
+    // no more than 0x1FFFFF of it is left over (`0x247AF25`). The stock
+    // Series X 64 MiB had no room for the legacy surfaces (the title's
+    // allocator asserted, `int3` at `0x56A2AFD`).
+    let pool_size = u32::try_from(ui_pool_bytes(size())?)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -343,9 +378,31 @@ mod tests {
         assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
         assert_eq!(for_monitor((2560, 1080)), (2560, 1080));
         assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
-        assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
-        assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
+        assert_eq!(for_monitor((1920, 1200)), (1920, 1080));
+        assert_eq!(for_monitor((2560, 1600)), (2560, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
+    }
+
+    #[test]
+    fn ui_pool_size_fits_within_assert_slack_for_all_output_shapes() {
+        let legacy = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT).unwrap() * 2;
+        assert_eq!(legacy, 0x3fc_0000);
+
+        let used_1440 = legacy + ui_surface_bytes(2560, 1440).unwrap() * 2;
+        assert_eq!(used_1440, 0x5dc_0000);
+        for output in [(2560, 1440), (3024, 1440), (3032, 1440), (3440, 1440), (5120, 1440)] {
+            let pool = ui_pool_bytes(output).unwrap();
+            assert_eq!(pool, 0x5e0_0000, "{output:?}");
+            assert!(pool >= used_1440 && pool - used_1440 <= 0x1f_ffff, "{output:?}");
+        }
+
+        let used_1080 = legacy + ui_surface_bytes(1920, 1080).unwrap() * 2;
+        assert_eq!(used_1080, 0x50a_0000);
+        for output in [(1920, 1080), (1920, 1200)] {
+            let pool = ui_pool_bytes(output).unwrap();
+            assert_eq!(pool, 0x520_0000, "{output:?}");
+            assert!(pool >= used_1080 && pool - used_1080 <= 0x1f_ffff, "{output:?}");
+        }
     }
 
     #[test]
