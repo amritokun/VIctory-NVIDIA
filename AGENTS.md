@@ -43,6 +43,7 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 | `crates/victory-pipeline` | `Converter` trait + content-addressed `Cache` |
 | `crates/victory-game` | the only title-specific crate (build identities, SGD5) |
 | `xtask`, `.githooks` | asset policy, git hooks |
+| `tools/victory-probe-mod` | a mod DLL (own crate, outside the workspace): F4 menu, teleports, clock, and test plans that run in the game by themselves; driven through files, see `docs/victory-probe-mod.md` ("For developers and AI agents") |
 | `scripts/`, `*.cmd` | PowerShell/cmd launchers and vendor-SDK fetchers |
 
 ## Development Commands
