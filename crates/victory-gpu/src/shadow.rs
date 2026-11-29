@@ -152,6 +152,13 @@ impl CardCpu {
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if Self::private_enabled()
+            && lazy_mirror::on()
+            && let Some(data) = usize::try_from(size).ok().and_then(lazy_mirror::reserve)
+        {
+            PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+            return Some((Self::Private { address: data as usize, size }, data));
+        }
         if Self::private_enabled() {
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -173,6 +180,8 @@ impl Drop for CardCpu {
     fn drop(&mut self) {
         if let Self::Private { address, size } = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // Out of the lazy table first: no fault may commit into it once released.
+            lazy_mirror::forget(*address);
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
@@ -6931,6 +6940,9 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
+            if self.card.is_some() {
+                lazy_mirror::before_kernel_write(at, to.saturating_sub(from));
+            }
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
@@ -10065,3 +10077,219 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+/// CPU mirrors committed only where touched (`VICTORY_CARD_CPU_LAZY=1`; off
+/// by default, and only with `VICTORY_CARD_CPU_HEAP=1`, whose mirrors the
+/// card never reads). Run H (2026-11-29, `docs/ram-prive-2026-11-29.md`):
+/// 21.2 GB private on a 16 GB PC, 1.14 GB of it the CPU sides of copies in
+/// the card's memory, which hold the title's bytes again; and of windows, of
+/// which these are many, 1,988 of 3,236 MB were ever copied (run of
+/// `docs/unified-memory-audit.md`, U4). A mirror is reserved, and each 64 KiB
+/// of it committed when it is first touched: by a fault our handler takes
+/// (the first in the process once a mirror is made), or ahead of the
+/// kernel's copies into it ([`Shadow::copy`]), which report a page that is
+/// not there instead of faulting. A page committed so reads zeros, as a
+/// fresh committed mirror's does, so nothing that reads it sees otherwise.
+/// shortcut: what was committed stays so until the mirror goes; decommit
+/// what was sent if this one shows a gain.
+pub(crate) mod lazy_mirror {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// What is committed at a time.
+    pub(crate) const GRAIN: usize = 64 << 10;
+    /// Each lazy mirror by its base: its end, and a bit per grain committed.
+    static MIRRORS: Mutex<BTreeMap<usize, (usize, Vec<u64>)>> = Mutex::new(BTreeMap::new());
+    /// Whether a lazy mirror was ever made (the handler's and copies' quick no).
+    static ANY: AtomicBool = AtomicBool::new(false);
+    /// Of the lazy mirrors alive, the bytes reserved and committed.
+    pub(crate) static RESERVED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn on() -> bool {
+        crate::asked_for!("VICTORY_CARD_CPU_LAZY")
+    }
+
+    /// Reserves a mirror of `size` bytes, committed only as it is touched.
+    pub(crate) fn reserve(size: usize) -> Option<*mut u8> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        install();
+        // SAFETY: a fresh reservation, ours until `forget` and its release.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        if base == 0 {
+            return None;
+        }
+        let grains = size.div_ceil(GRAIN);
+        MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (base + size, vec![0; grains.div_ceil(64)]));
+        RESERVED.fetch_add(size as u64, Ordering::Relaxed);
+        ANY.store(true, Ordering::Release);
+        Some(base as *mut u8)
+    }
+
+    /// Commits the grains of `[at, at + len)` (cut to its mirror's end):
+    /// `None` when `at` lies in no lazy mirror, else whether all of it is
+    /// committed now.
+    pub(crate) fn commit(at: usize, len: usize) -> Option<bool> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        if !ANY.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut map = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let (&base, (end, bits)) = map.range_mut(..=at).next_back()?;
+        if at >= *end {
+            return None;
+        }
+        let to = (at + len.max(1)).min(*end);
+        for g in (at - base) / GRAIN..=(to - 1 - base) / GRAIN {
+            if (bits[g / 64] >> (g % 64)) & 1 != 0 {
+                continue;
+            }
+            let from = base + g * GRAIN;
+            let n = GRAIN.min(*end - from);
+            // SAFETY: inside this mirror's reservation, which the lock keeps alive.
+            if unsafe { VirtualAlloc(from as *const _, n, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Some(false);
+            }
+            bits[g / 64] |= 1 << (g % 64);
+            COMMITTED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Some(true)
+    }
+
+    /// Commits ahead of a write the kernel makes into `[at, at + len)`.
+    pub(crate) fn before_kernel_write(at: *mut u8, len: usize) {
+        if len != 0 {
+            commit(at as usize, len);
+        }
+    }
+
+    /// The bytes committed of the lazy mirror at `base` (0: none there).
+    #[cfg(test)]
+    pub(crate) fn committed_of(base: usize) -> u64 {
+        let map = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&base).map_or(0, |(end, bits)| committed_bytes(base, *end, bits))
+    }
+
+    fn committed_bytes(base: usize, end: usize, bits: &[u64]) -> u64 {
+        (0..(end - base).div_ceil(GRAIN))
+            .filter(|g| (bits[g / 64] >> (g % 64)) & 1 != 0)
+            .map(|g| GRAIN.min(end - base - g * GRAIN) as u64)
+            .sum()
+    }
+
+    /// The mirror at `base` is about to be released.
+    pub(crate) fn forget(base: usize) {
+        if !ANY.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some((end, bits)) = MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base) {
+            COMMITTED.fetch_sub(committed_bytes(base, end, &bits), Ordering::Relaxed);
+            RESERVED.fetch_sub((end - base) as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn install() {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // The guards' handler first, so ours goes in front of it: a fault on a
+            // mirror inside a safe copy must be committed, not sent to its failing exit.
+            let _ = crate::safecopy::on();
+            // SAFETY: the handler only commits pages of the mirrors kept here.
+            unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+        });
+    }
+
+    unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        // No allocation here, and only MIRRORS' lock, which no thread holds while touching a mirror: then VirtualAlloc(MEM_COMMIT) and return.
+        // (8: an execute fault, which no commit cures.)
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] == 8 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        match commit(r.ExceptionInformation[1], 1) {
+            Some(true) => EXCEPTION_CONTINUE_EXECUTION,
+            _ => EXCEPTION_CONTINUE_SEARCH,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_lazy_mirror_commits_only_the_grains_it_touches() {
+            let size = 4 * GRAIN + 4096;
+            let data = reserve(size).expect("reserve");
+            let base = data as usize;
+            assert_eq!(committed_of(base), 0);
+            // SAFETY: inside the reservation; the handler commits the grain.
+            unsafe { data.add(2 * GRAIN + 5).write_volatile(7) };
+            assert_eq!(committed_of(base), GRAIN as u64);
+            // SAFETY: as above; a grain never written reads zeros.
+            let read = |at: usize| unsafe { data.add(at).read_volatile() };
+            assert_eq!(read(GRAIN / 2), 0);
+            assert_eq!(read(2 * GRAIN + 5), 7);
+            assert_eq!(committed_of(base), 2 * GRAIN as u64);
+            // Ahead of a kernel copy over the end: the short tail grain too.
+            assert_eq!(commit(base + 3 * GRAIN + 10, GRAIN + 100), Some(true));
+            assert_eq!(committed_of(base), (3 * GRAIN + 4096) as u64, "grain 1 never touched");
+            assert_eq!(commit(base + size, 1), None, "past the mirror");
+            let mut copied = 0;
+            let src = [9u8; 64];
+            // SAFETY: the kernel writes committed pages of our own process.
+            let ok = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    data.add(3 * GRAIN) as *const _,
+                    src.as_ptr().cast(),
+                    src.len(),
+                    &mut copied,
+                )
+            };
+            assert!(ok != 0 && copied == 64);
+            forget(base);
+            assert_eq!(committed_of(base), 0);
+            // SAFETY: the reservation, released once.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(data.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+
+        /// As the kept threads' copies of a send read it (`copy_beside`): on
+        /// another thread, through `copy_snapshot` (its AVX2 path, 64 KiB and
+        /// up), from grains not committed yet and one written.
+        #[test]
+        fn another_thread_reads_a_lazy_mirror_through_copy_snapshot() {
+            let size = 4 * GRAIN;
+            let data = reserve(size).expect("reserve");
+            let base = data as usize;
+            // SAFETY: inside the reservation; the handler commits the grain.
+            unsafe { data.add(GRAIN + 3).write_volatile(5) };
+            let got = std::thread::spawn(move || {
+                let mut out = vec![1u8; 3 * GRAIN];
+                // SAFETY: the mirror's first three grains and a buffer of theirs.
+                unsafe { super::super::copy_snapshot(base as *const u8, out.as_mut_ptr(), out.len()) };
+                out
+            })
+            .join()
+            .expect("the reading thread");
+            assert!(got[..GRAIN].iter().all(|&b| b == 0), "never written: zeros");
+            assert_eq!(got[GRAIN + 3], 5);
+            assert_eq!(got.iter().filter(|&&b| b != 0).count(), 1);
+            assert_eq!(committed_of(base), 3 * GRAIN as u64);
+            // A safe copy faulting on the last grain is committed, not failed:
+            // our handler is in front of the guards'.
+            let mut tail = [1u8; 256];
+            // SAFETY: the mirror's last grain and a buffer of ours.
+            assert!(unsafe { crate::safecopy::copy(tail.as_mut_ptr(), (base + 3 * GRAIN) as *const u8, tail.len()) });
+            assert!(tail.iter().all(|&b| b == 0));
+            assert_eq!(committed_of(base), 4 * GRAIN as u64);
+            forget(base);
+            // SAFETY: the reservation, released once.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(data.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    }
+}
