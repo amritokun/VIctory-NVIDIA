@@ -1148,7 +1148,11 @@ mod copy_at {
     pub(super) const SIFT: usize = ASK + 1;
     /// Fills and refreshes inside a title or placed copy's time, ns.
     pub(super) const TWICE: usize = SIFT + 1;
-    pub(super) const LEN: usize = TWICE + 1;
+    /// Textures refreshed in front of a submission ([`super::Batch::refresh_front`]),
+    /// whose time goes to the copies, not the textures: how many, ns summed
+    /// over the threads (from microseconds).
+    pub(super) const FRONT_TEXTURES: usize = TWICE + 1;
+    pub(super) const LEN: usize = FRONT_TEXTURES + 2;
 }
 
 /// Adds `value` to [`COPY_SPLIT`] at `at`.
@@ -1172,8 +1176,9 @@ fn copy_split_line(frames: f64) {
          refreshes {count:.0} in {:.2} ms {:.1} MB, of copies: windows in card memory the CPU maps {}, buffers there {}, \
          with two sides {}, windows in the PC's memory {}, write-combined with one side {}, others {}; asking the write \
          watch ahead {:.2} ms, looking for those that copy nothing {:.2} ms; title copies {}, placed copies {}, fills one \
-         at a time {}, fills together {:.0} in {:.0} batches {:.2} ms; {:.2} ms of fills and refreshes that title and \
-         placed copies did first are in the frame line's copies twice (it less this is their time)",
+         at a time {}, fills together {:.0} in {:.0} batches {:.2} ms; textures refreshed in front of submissions, counted \
+         as copies and not as textures: {:.0} in {:.2} ms; {:.2} ms of fills and refreshes that title and placed copies did \
+         first are in the frame line's copies twice (it less this is their time)",
         ms(ns),
         mb(bytes),
         kinds[0],
@@ -1190,6 +1195,8 @@ fn copy_split_line(frames: f64) {
         s[copy_at::FILLED + 2],
         s[copy_at::FILLED],
         ms(s[copy_at::FILLED + 1]),
+        s[copy_at::FRONT_TEXTURES],
+        ms(s[copy_at::FRONT_TEXTURES + 1]),
         ms(s[copy_at::TWICE]),
     );
 }
@@ -12666,6 +12673,10 @@ impl Batch {
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        if !due.is_empty() {
+            split_add(copy_at::FRONT_TEXTURES, due.len() as u64);
+            split_add(copy_at::FRONT_TEXTURES + 1, summed[1] * 1000);
+        }
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
