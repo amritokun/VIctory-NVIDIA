@@ -344,10 +344,9 @@ pub(super) fn ready() -> bool {
 pub(super) struct Guides {
     textures: Vec<(ID3D12Resource, u32, u32)>,
     packed: bool,
+    /// The title's textures, held until the upscaling is recorded ([`gather`]).
+    _held: Vec<crate::resource::Held>,
 }
-
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Guides {}
 
 /// How many frames old the last binding of the G-buffer pass may be.
 const FRESH_FRAMES: u64 = 4;
@@ -379,15 +378,21 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         ));
     }
     let mut textures = Vec::new();
+    let mut held = Vec::new();
     for (slot, kind, check) in map.guides() {
         let name = buffer_name(kind);
         let Some(&resource) = bound.slots.get(slot) else {
             return fallback(&format!("{name}: slot {slot} is not in the bound pass"));
         };
-        let resource = resource as crate::object::This;
-        if resource.is_null() || !crate::resource::is_resource(resource) {
+        // The address is as old as the binding (up to `FRESH_FRAMES` frames, and a list
+        // recorded on another thread may reach its upscaling before this frame's G-buffer
+        // pass is bound): the title may have released the texture since, and its memory is
+        // freed with the last reference. Pinned before anything reads it.
+        let Some(pinned) = crate::resource::held_texture(resource) else {
             return fallback(&format!("{name}: the texture of slot {slot} is gone"));
-        }
+        };
+        let resource = pinned.get();
+        held.push(pinned);
         if crate::external::prepare_input(host, resource).is_none() {
             return fallback(&format!("{name}: the texture of slot {slot} has no host copy"));
         }
@@ -411,7 +416,7 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         }
         textures.push((texture, legal, kind));
     }
-    Some(Guides { textures, packed: map.roughness == Roughness::Packed })
+    Some(Guides { textures, packed: map.roughness == Roughness::Packed, _held: held })
 }
 
 /// Says (once per change of reason) why this upscaling goes to SR; always `None`.
