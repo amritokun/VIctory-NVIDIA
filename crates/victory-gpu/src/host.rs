@@ -1819,6 +1819,14 @@ const BATCH_SPARES_KEPT: usize = 512;
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// A device-local buffer a list keeps for work of ours ([`HostList::mesh_out`]):
+/// its size and the state the list left it in (none: common).
+pub(crate) struct KeptBuffer {
+    buffer: ID3D12Resource,
+    size: u64,
+    state: Option<D3D12_RESOURCE_STATES>,
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
@@ -1875,6 +1883,10 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The mesh fallback's output buffer ([`HostList::mesh_out`]).
+    mesh_out: Mutex<Option<KeptBuffer>>,
+    /// The mesh fallback's argument buffer ([`HostList::mesh_args`]).
+    mesh_args: Mutex<Option<KeptBuffer>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -1943,6 +1955,8 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        give_kept(&self.mesh_out);
+        give_kept(&self.mesh_args);
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -6623,6 +6637,78 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// The most the mesh fallback's output buffer holds at once: a mesh
+/// dispatch of more groups goes in parts (`crate::draw` `mesh_fallback`),
+/// an indirect record of more is cut. Every list drawing mesh programs
+/// holds one while it records and runs, so it stays small: a GTX 1080 Ti
+/// with 32 MiB a list had 17 GB of the card's memory in use for its 11
+/// (indirect records asked for at most some 300 groups).
+pub(crate) const MESH_OUT_BYTES: u64 = 8 << 20;
+
+/// The most bytes of mesh fallback buffers kept while no list holds them
+/// ([`SPARE_MESH`]).
+const SPARE_MESH_MOST: u64 = 256 << 20;
+
+/// Mesh fallback buffers no list holds ([`HostList::mesh_out`],
+/// [`HostList::mesh_args`]), by size (powers of two), for the next list.
+/// A list gives its own back when it is reset or dropped: before, each list
+/// kept its own for as long as it lived, and the host makes over a thousand.
+static SPARE_MESH: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// The buffer of `slot` back to [`SPARE_MESH`] (or freed past
+/// [`SPARE_MESH_MOST`]): its list is done with it.
+fn give_kept(slot: &Mutex<Option<KeptBuffer>>) {
+    let Some(k) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let back = SPARE_MESH.lock().unwrap_or_else(|e| e.into_inner()).give(k.buffer, k.size, SPARE_MESH_MOST);
+    drop(back);
+}
+
+/// Whether the title's mesh programs run as compute shaders whose output a
+/// plain draw then draws (`victory_shader::emit::translate_mesh_as_compute`,
+/// `crate::draw` `dispatch_mesh`): on a host without mesh shaders (GTX 10
+/// series, RX 5000 and older), or always with `VICTORY_MESH_FALLBACK=1`
+/// (to compare the two on a card that has them). `VICTORY_MESH_FALLBACK=0`
+/// leaves mesh pipelines refused on such a host, as before. Logged once.
+/// Whether the mesh fallback runs all records of an indirect mesh draw in
+/// one dispatch call and one draw call (`VICTORY_MESH_BATCH=1`), each
+/// record writing at its own place in the output buffer; else (the
+/// default) one record after the other, a dispatch and a draw each.
+pub(crate) fn mesh_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_BATCH").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "mesh fallback: indirect mesh records in one call (VICTORY_MESH_BATCH)");
+        on
+    })
+}
+
+pub(crate) fn mesh_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let asked = std::env::var("VICTORY_MESH_FALLBACK").ok();
+    let on = match asked.as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        // (Asked again once there is a host to ask.)
+        _ => match host() {
+            Some(h) => !h.mesh_shaders(),
+            None => return false,
+        },
+    };
+    let on = *ON.get_or_init(|| on);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!("mesh programs run as compute shaders, their output drawn by a vertex shader of ours");
+        });
+    }
+    on
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -6787,6 +6873,8 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_out: Mutex::default(),
+                mesh_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -9804,6 +9892,8 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
+        self.kept_common(&self.mesh_out);
+        self.kept_common(&self.mesh_args);
         self.card_budget_out();
         if !coming_at_submit() {
             self.take_coming();
@@ -10035,6 +10125,9 @@ impl HostList {
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
+        // Nor reads its mesh fallback buffers.
+        give_kept(&self.mesh_out);
+        give_kept(&self.mesh_args);
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
@@ -11227,6 +11320,99 @@ impl HostList {
             self.deferred().retired_uavs.push((old_buf, old_cap));
         }
         Some(buffer)
+    }
+
+    /// The mesh fallback's output buffer (`crate::draw` `mesh_fallback`),
+    /// at least `size` bytes, reused by every mesh dispatch of the list and
+    /// across its recordings.
+    pub(crate) fn mesh_out(&self, size: u64) -> Option<ID3D12Resource> {
+        self.kept_buffer(&self.mesh_out, size, "mesh fallback records")
+    }
+
+    /// The mesh fallback's argument buffer for indirect mesh dispatches
+    /// (`crate::indirect::mesh_fallback_args`), likewise.
+    pub(crate) fn mesh_args(&self, size: u64) -> Option<ID3D12Resource> {
+        self.kept_buffer(&self.mesh_args, size, "mesh fallback arguments")
+    }
+
+    /// The mesh fallback's output buffer into `wanted`.
+    pub(crate) fn mesh_out_state(&self, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        self.kept_state(&self.mesh_out, buffer, wanted);
+    }
+
+    /// The mesh fallback's argument buffer into `wanted`.
+    pub(crate) fn mesh_args_state(&self, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        self.kept_state(&self.mesh_args, buffer, wanted);
+    }
+
+    /// A device-local buffer of ours in `slot`, at least `size` bytes, a
+    /// power of two: one no list holds ([`SPARE_MESH`]) or a new one, the
+    /// list's until it is reset; a smaller one replaced mid-list stays
+    /// alive until then too.
+    fn kept_buffer(&self, slot: &Mutex<Option<KeptBuffer>>, size: u64, what: &str) -> Option<ID3D12Resource> {
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = &*slot
+            && k.size >= size
+        {
+            return Some(k.buffer.clone());
+        }
+        let alloc = size.max(64 << 10).next_power_of_two();
+        let spare = SPARE_MESH.lock().unwrap_or_else(|e| e.into_inner()).take(alloc);
+        let buffer = match spare {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = host()?.uav_buffer(alloc)?;
+                name(&buffer, || format!("{what} {alloc:#x}"));
+                buffer
+            }
+        };
+        let old = slot.replace(KeptBuffer { buffer: buffer.clone(), size: alloc, state: None });
+        drop(slot);
+        if let Some(old) = old {
+            if let Some(state) = old.state {
+                // SAFETY: an open list; the list keeps the buffer.
+                unsafe {
+                    self.list
+                        .ResourceBarrier(&[transition(&old.buffer, state, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+            }
+            self.keep(&old.buffer);
+        }
+        Some(buffer)
+    }
+
+    /// The buffer of `slot` into `wanted`, from the state the list left it
+    /// in (the common state its first use promotes it from).
+    fn kept_state(&self, slot: &Mutex<Option<KeptBuffer>>, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(k) = slot.as_mut() else {
+            return;
+        };
+        if k.buffer.as_raw() != buffer.as_raw() {
+            return;
+        }
+        if let Some(now) = k.state
+            && now != wanted
+        {
+            // SAFETY: an open list; the list keeps the buffer.
+            unsafe { self.list.ResourceBarrier(&[transition(buffer, now, wanted)]) };
+        }
+        k.state = Some(wanted);
+    }
+
+    /// Before the list closes: the buffer of `slot` back to the common
+    /// state the next recording finds it in.
+    fn kept_common(&self, slot: &Mutex<Option<KeptBuffer>>) {
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = slot.as_mut()
+            && let Some(now) = k.state.take()
+        {
+            // SAFETY: an open list; the list keeps the buffer.
+            unsafe {
+                self.list
+                    .ResourceBarrier(&[transition(&k.buffer, now, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        }
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer

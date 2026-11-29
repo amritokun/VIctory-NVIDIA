@@ -122,6 +122,28 @@ impl Default for GraphicsState {
     }
 }
 
+impl GraphicsState {
+    /// The title's state for the draw that stands for its mesh dispatch on
+    /// a host without mesh shaders (`crate::host::mesh_fallback`): a
+    /// triangle list without vertex inputs.
+    fn for_mesh_fallback(&self) -> GraphicsState {
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -454,6 +476,25 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// A mesh pipeline on a host without mesh shaders: this is the draw of
+    /// the mesh program's output (a vertex shader of ours and the title's
+    /// pixel shader), and the mesh program runs first as this compute
+    /// pipeline (`crate::host::mesh_fallback`).
+    pub(crate) fallback: Option<Box<MeshFallback>>,
+}
+
+/// The compute half of a mesh pipeline on a host without mesh shaders.
+pub(crate) struct MeshFallback {
+    /// The mesh program as a compute shader.
+    pub(crate) compute: HostPipeline,
+    /// Primitive slots per group: the draw draws three vertices a slot.
+    pub(crate) primitives: u32,
+    /// Bytes of a group's record in the output buffer.
+    pub(crate) group_bytes: u32,
+    /// The command signature that runs all records of an indirect mesh
+    /// draw in one call, each record setting the compute shader's first
+    /// record and dispatching (`crate::draw::mesh_batch_signature`).
+    pub(crate) batch: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -469,14 +510,73 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader.
+    /// state `g`, or for one compute shader. A mesh pipeline on a host
+    /// without mesh shaders gets the mesh fallback ([`MeshFallback`]).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
+            && crate::host::mesh_fallback()
+        {
+            let ps = shaders.iter().find(|s| s.stage == "pixel");
+            return Self::mesh_fallback(shaders, ms, ps, g);
+        }
+        Self::build(shaders, g, false)
+    }
+
+    /// The draw that stands for a mesh pipeline, with the mesh program as
+    /// its compute half.
+    fn mesh_fallback(
+        shaders: &[Arc<Shader>],
+        ms: &Arc<Shader>,
+        ps: Option<&Arc<Shader>>,
+        g: Option<&GraphicsState>,
+    ) -> Option<HostPipeline> {
+        if shaders.iter().any(|s| !matches!(s.stage, "mesh" | "pixel")) {
+            return refuse("mesh fallback: only mesh and pixel stages are translated", shaders);
+        }
+        let Some(g) = g else {
+            return refuse("graphics state not kept (plain description)", shaders);
+        };
+        let t = ms.translated()?;
+        let Some(layout) = victory_shader::emit::MeshOutLayout::of(&t.host.dxil) else {
+            return refuse("mesh fallback: a mesh program without its record layout", shaders);
+        };
+        let compute = Self::build(std::slice::from_ref(ms), None, true)?;
+        let ps_code = match ps {
+            Some(ps) => Some(ps.translated()?.host.dxil.clone()),
+            None => None,
+        };
+        let vs = match victory_shader::emit::mesh_fallback_vs(&t.host.dxil, ps_code.as_deref()) {
+            Ok(vs) => Shader::ours("vertex", vs),
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "no mesh fallback vertex shader");
+                return refuse("mesh fallback: no vertex shader", shaders);
+            }
+        };
+        let mut stages = vec![vs];
+        stages.extend(ps.cloned());
+        let mut p = Self::build(&stages, Some(&g.for_mesh_fallback()), false)?;
+        p.mesh = true;
+        p.name = format!("{shaders:?} (mesh fallback)");
+        p.fallback = Some(Box::new(MeshFallback {
+            compute,
+            primitives: layout.primitives,
+            group_bytes: layout.group_bytes(),
+            batch: std::sync::OnceLock::new(),
+        }));
+        tracing::info!(?shaders, "host mesh fallback pipeline");
+        Some(p)
+    }
+
+    /// [`HostPipeline::new`] without the mesh fallback; `mesh_compute`:
+    /// `shaders` is a mesh program translated as a compute shader, made as
+    /// a compute pipeline.
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, mesh_compute: bool) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" => Some(cs),
+            [cs] if cs.stage == "compute" || (mesh_compute && cs.stage == "mesh") => Some(cs),
             _ => None,
         };
         if compute.is_none()
@@ -502,7 +602,7 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && compute.is_none() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
@@ -568,7 +668,8 @@ impl HostPipeline {
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
-                    let ours = if uav {
+                    let ours = slot == victory_shader::emit::SLOT_MESH_OUT
+                        || if uav {
                         slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_MEET
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
@@ -577,7 +678,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
-                    };
+                        };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
@@ -706,6 +807,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                fallback: None,
             });
         }
         let Some(g) = g else {
@@ -790,6 +892,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                fallback: None,
             });
         }
 
@@ -937,6 +1040,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            fallback: None,
         })
     }
 }

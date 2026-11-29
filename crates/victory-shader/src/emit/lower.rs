@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{MeshOutLayout, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -23,6 +23,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
+mod mesh_out;
+pub(crate) use mesh_out::with_mesh_as_compute;
+use mesh_out::{MeshOut, mesh_as_compute};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -383,6 +386,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as compute: the buffer its outputs go to.
+    mesh_out: Option<MeshOut>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -641,6 +646,7 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
 pub(super) fn half_meets() -> bool {
     HALF_MEETS.get()
 }
+
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
@@ -1606,6 +1612,7 @@ impl<'a> Lower<'a> {
             group_blocks,
             pair_safe: true,
             flat: None,
+            mesh_out: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2443,6 +2450,17 @@ impl<'a> Lower<'a> {
         if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
             inspect(&self.s.m);
         }
+        if self.mesh_out.take().is_some() {
+            // A compute shader from here on: the outputs are the layout's,
+            // in its own part, and no signature of the container.
+            let mesh = self.s.mesh.take().expect("mesh as compute");
+            self.s.mesh_out = Some(MeshOutLayout {
+                vertices: mesh.max_vertices,
+                primitives: mesh.max_primitives,
+                outputs: std::mem::take(&mut self.s.outputs),
+                prims: std::mem::take(&mut self.s.prims),
+            });
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2596,9 +2614,13 @@ impl<'a> Lower<'a> {
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                let Val::I32(mut g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                if let Some(mo) = &self.mesh_out {
+                    let first = mo.first_group;
+                    g = self.s.m.bin(self.s.entry, Bin::Add, g, first);
+                }
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -5357,6 +5379,9 @@ impl<'a> Lower<'a> {
         }
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
+        }
+        if mesh_as_compute() {
+            return self.mesh_out_prologue(mesh, threads);
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
@@ -13486,6 +13511,10 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            if self.mesh_out.is_some() {
+                self.mesh_out_value(primitive, id, col, x);
+                continue;
+            }
             let is_ps = !mesh && matches!(self.x.native.stage, HwStage::Ps);
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
@@ -13582,9 +13611,13 @@ impl<'a> Lower<'a> {
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.mesh_out.is_some() {
+            self.mesh_out_indices([args[1], args[2], args[3]]);
+        } else {
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }

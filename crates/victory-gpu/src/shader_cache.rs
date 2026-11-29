@@ -368,6 +368,26 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     Ok(shader)
 }
 
+/// [`host_shader`] for a mesh program translated as the compute shader of
+/// the mesh fallback (`crate::host::mesh_fallback`), cached under a key of
+/// its own.
+pub(crate) fn host_shader_mesh_as_compute(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_mesh_as_compute(c).map_err(|e| e.to_string());
+    let shader = match CACHE.get() {
+        Some(cache) => {
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"mesh as compute");
+            cached(cache, key.finalize().as_bytes(), container, translate)
+        }
+        None => translate(container),
+    }?;
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out, retaining the shader for the caller.
 struct Translate<F> {

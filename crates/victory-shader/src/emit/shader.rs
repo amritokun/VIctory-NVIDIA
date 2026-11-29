@@ -143,6 +143,161 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
 
+/// The raw buffer of a mesh program run as a compute shader, for hosts
+/// without mesh shaders (`crate::emit::translate_mesh_as_compute`): the root
+/// UAV `u<SLOT_MESH_OUT>` of that compute shader, and the root SRV
+/// `t<SLOT_MESH_OUT>` of the vertex shader that draws what it wrote
+/// (`crate::emit::mesh_fallback_vs`), both in [`ROOT_CBV_SPACE`].
+///
+/// The buffer holds one record per group of the dispatch, of
+/// `MeshOutLayout::group_bytes`: first each vertex's outputs, then each
+/// primitive's three vertex indices and its own outputs, every output
+/// channel a dword, in signature order. The program sees its group as
+/// its own number plus the user-data word [`USER_MESH_FIRST_GROUP`], and
+/// writes record [`USER_MESH_RECORD_BASE`] plus its own number.
+pub const SLOT_MESH_OUT: u8 = 249;
+/// `RootType::Other` code of a user-data dword the host sets at a mesh
+/// dispatch run as a compute shader ([`SLOT_MESH_OUT`]): the number of the
+/// title's group that the dispatch's group 0 stands for (0 unless the host
+/// splits the title's dispatch).
+pub const USER_MESH_FIRST_GROUP: u32 = 0x120;
+/// `RootType::Other` code of a user-data dword the host sets at a mesh
+/// dispatch run as a compute shader ([`SLOT_MESH_OUT`]): the record of the
+/// output buffer that the dispatch's group 0 writes (0 unless the host runs
+/// several of the title's dispatches into one buffer, as it does for the
+/// records of an indirect mesh draw).
+pub const USER_MESH_RECORD_BASE: u32 = 0x121;
+/// The container part that carries a mesh-as-compute shader's
+/// [`MeshOutLayout`]: private data, which the runtime does not read.
+pub(crate) const MESH_OUT_PART: &[u8; 4] = b"PRIV";
+/// The first dword of that part.
+pub(crate) const MESH_OUT_MAGIC: u32 = u32::from_le_bytes(*b"VMSH");
+
+/// Where a mesh program run as a compute shader leaves each group's
+/// vertices and primitives in the [`SLOT_MESH_OUT`] buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshOutLayout {
+    /// The group's vertices and primitives (lane n writes vertex n and
+    /// primitive n: at most the group's lanes).
+    pub vertices: u32,
+    pub primitives: u32,
+    /// The mesh stage's vertex outputs and per-primitive outputs, as its
+    /// signatures declare them.
+    pub(crate) outputs: Vec<SigElement>,
+    pub(crate) prims: Vec<SigElement>,
+}
+
+impl MeshOutLayout {
+    /// Dwords a vertex takes: a dword per output channel.
+    pub fn vertex_dwords(&self) -> u32 {
+        self.outputs.iter().map(|e| u32::from(e.cols)).sum()
+    }
+
+    /// Dwords a primitive takes: its three indices, then a dword per
+    /// per-primitive output channel.
+    pub fn primitive_dwords(&self) -> u32 {
+        3 + self.prims.iter().map(|e| u32::from(e.cols)).sum::<u32>()
+    }
+
+    /// Bytes from a group's record to its first primitive.
+    pub fn primitives_at(&self) -> u32 {
+        4 * self.vertices * self.vertex_dwords()
+    }
+
+    /// Bytes a group's record takes.
+    pub fn group_bytes(&self) -> u32 {
+        self.primitives_at() + 4 * self.primitives * self.primitive_dwords()
+    }
+
+    /// The dword of element `id`'s first channel in a vertex (`prim`
+    /// false) or after a primitive's indices (`prim` true).
+    pub(crate) fn element_dword(&self, prim: bool, id: usize) -> u32 {
+        let els = if prim { &self.prims } else { &self.outputs };
+        els[..id].iter().map(|e| u32::from(e.cols)).sum()
+    }
+
+    /// The layout as the [`MESH_OUT_PART`] part holds it: the magic, the
+    /// two counts, the two element counts, then each element (outputs
+    /// first) in order, its fields a dword each and its name, zero-padded
+    /// to dwords. Element order is the record's channel order, which a
+    /// signature part does not keep (it sorts by register).
+    pub(crate) fn to_part(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let counts = [
+            MESH_OUT_MAGIC,
+            self.vertices,
+            self.primitives,
+            self.outputs.len() as u32,
+            self.prims.len() as u32,
+        ];
+        for n in counts {
+            out.extend(n.to_le_bytes());
+        }
+        for e in self.outputs.iter().chain(&self.prims) {
+            let fields = [
+                e.index,
+                u32::from(e.kind),
+                u32::from(e.comp),
+                u32::from(e.interp),
+                e.row.unwrap_or(u32::MAX),
+                u32::from(e.col),
+                u32::from(e.cols),
+                u32::from(e.usage),
+                u32::from(e.half),
+                e.name.len() as u32,
+            ];
+            for n in fields {
+                out.extend(n.to_le_bytes());
+            }
+            out.extend(e.name.as_bytes());
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    /// The layout of a mesh-as-compute shader's DXIL container, if it has
+    /// one.
+    pub fn of(dxil: &[u8]) -> Option<MeshOutLayout> {
+        let c = crate::dxbc::Container::parse(dxil).ok()?;
+        let part = c.part(crate::dxbc::FourCC(*MESH_OUT_PART))?.data;
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(part.get(at..at + 4)?.try_into().ok()?))
+        };
+        if word(0)? != MESH_OUT_MAGIC {
+            return None;
+        }
+        let (n_out, n_prim) = (word(12)? as usize, word(16)? as usize);
+        let mut at = 20;
+        let mut elements = Vec::with_capacity(n_out + n_prim);
+        for _ in 0..n_out + n_prim {
+            let f = |k: usize| word(at + 4 * k);
+            let byte = |k: usize| f(k).and_then(|v| u8::try_from(v).ok());
+            let len = f(9)? as usize;
+            let name = part.get(at + 40..at + 40 + len)?;
+            elements.push(SigElement {
+                name: String::from_utf8(name.to_vec()).ok()?,
+                index: f(0)?,
+                kind: byte(1)?,
+                comp: byte(2)?,
+                interp: byte(3)?,
+                row: Some(f(4)?).filter(|&r| r != u32::MAX),
+                col: byte(5)?,
+                cols: byte(6)?,
+                usage: byte(7)?,
+                half: f(8)? != 0,
+            });
+            at += (40 + len).next_multiple_of(4);
+        }
+        let prims = elements.split_off(n_out);
+        Some(MeshOutLayout {
+            vertices: word(4)?,
+            primitives: word(8)?,
+            outputs: elements,
+            prims,
+        })
+    }
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -299,6 +454,8 @@ pub(crate) struct Shader {
     pub lds_dwords: u32,
     /// Of those, the program's own (the first ones; ours follow).
     pub title_lds_dwords: u32,
+    /// A [`MESH_OUT_PART`] part to add to the container.
+    pub mesh_out: Option<MeshOutLayout>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -353,6 +510,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             title_lds_dwords: 0,
+            mesh_out: None,
             lds: None,
             main,
             entry,
@@ -1034,6 +1192,11 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        // Private data last, as DXC places it.
+        let private = self.mesh_out.as_ref().map(MeshOutLayout::to_part);
+        if let Some(private) = &private {
+            parts.push((MESH_OUT_PART, private));
+        }
         container::build(&parts)
     }
 

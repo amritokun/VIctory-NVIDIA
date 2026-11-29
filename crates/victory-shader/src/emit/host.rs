@@ -784,6 +784,19 @@ pub struct Draw<'a> {
     pub mesh_groups: u32,
 }
 
+/// Work recorded before a [`Host::draw_with`] draw, and what the draw then
+/// reads of it: a mesh program run as a compute shader, whose records the
+/// draw's vertex shader reads (`super::mesh_fallback`).
+#[cfg(test)]
+pub struct Before<'b> {
+    /// Records the work into the list, after the heaps are set.
+    pub run: &'b dyn Fn(&ID3D12GraphicsCommandList) -> Result<(), String>,
+    /// A root SRV the draw binds: root parameter and GPU address.
+    pub srv: (u32, u64),
+    /// Vertices the draw draws instead of three.
+    pub vertices: u32,
+}
+
 #[cfg(test)]
 impl Host {
     /// Draws one triangle into an RGBA32F target and returns its texels.
@@ -792,6 +805,17 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Draw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_with(root, pso, d, None)
+    }
+
+    /// As [`Host::draw`], with `before` recorded ahead of the draw.
+    pub fn draw_with(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        before: Option<&Before>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -984,7 +1008,14 @@ impl Host {
                 Some(vb)
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
+            if let Some(b) = before {
+                (b.run)(&list)?;
+                list.SetPipelineState(pso);
+            }
             list.SetGraphicsRootSignature(root);
+            if let Some(b) = before {
+                list.SetGraphicsRootShaderResourceView(b.srv.0, b.srv.1);
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
@@ -1029,7 +1060,9 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
+            if let Some(b) = before {
+                list.DrawInstanced(b.vertices, 1, 0, 0);
+            } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {

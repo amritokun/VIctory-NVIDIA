@@ -104,6 +104,7 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod mesh_fallback;
 mod rect;
 mod sampler;
 mod shader;
@@ -133,10 +134,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use mesh_fallback::{mesh_fallback_vs, translate_mesh_as_compute};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP, USER_MESH_RECORD_BASE, MeshOutLayout, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -2722,7 +2724,6 @@ mod tests {
     }
 
     /// A pixel shader writing a constant colour.
-    #[cfg(windows)]
     fn constant_color() -> Vec<u8> {
         let mut s = Shader::new(true);
         s.outputs.push(SigElement {
@@ -3280,6 +3281,181 @@ mod tests {
         if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
         }
+    }
+
+    /// A mesh program translated as a compute shader for hosts without mesh
+    /// shaders: a compute container (no signatures) that writes the
+    /// [`SLOT_MESH_OUT`] buffer and carries its record layout, the counts
+    /// capped at the lanes. The vertex shader that draws the records reads
+    /// that buffer and outputs the position; dxil.dll, where there is one,
+    /// takes both.
+    #[test]
+    fn mesh_programs_translate_as_compute_shaders() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for prim in [TRIANGLE, TRIANGLE | CULL] {
+            let cs = super::lower::with_mesh_as_compute(|| triangle_mesh(prim))
+                .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let layout = MeshOutLayout::of(&cs.dxil).expect("a layout part");
+            assert_eq!((layout.vertices, layout.primitives), (32, 32));
+            assert_eq!(layout.vertex_dwords(), 4);
+            assert_eq!(layout.primitive_dwords(), 3);
+            assert!(cs.root_uavs.contains(&SLOT_MESH_OUT));
+            assert!(
+                cs.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_FIRST_GROUP)),
+                "the first group is a host word"
+            );
+            assert!(
+                cs.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_RECORD_BASE)),
+                "the first record is a host word"
+            );
+            let c = Container::parse(&cs.dxil).unwrap();
+            let dxil = c.part(FourCC::DXIL).unwrap().data;
+            assert_eq!(crate::dxbc::u32_at(dxil, 0).unwrap() >> 16, 5, "a compute program");
+            assert!(c.part(FourCC(*b"PSG1")).is_none());
+            let ps = constant_color();
+            let vs = mesh_fallback_vs(&cs.dxil, Some(&ps)).unwrap();
+            assert_eq!(vs.root_srvs, [SLOT_MESH_OUT]);
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut cs.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, compute: {e}"));
+                v.validate(&mut vs.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, vertex: {e}"));
+            }
+            // The plain translation is still a mesh shader.
+            let ms = triangle_mesh(prim).unwrap();
+            assert!(MeshOutLayout::of(&ms.dxil).is_none());
+        }
+    }
+
+    /// The mesh fallback draws what the mesh shader draws: the triangle
+    /// mesh program run as a compute shader, then its records drawn with
+    /// the fallback vertex shader, on the host GPU and on WARP. Triangle
+    /// (0, 1, 2) covers the target; with the culling bit nothing is lit.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_fallback_draws_what_the_mesh_shader_draws() {
+        use super::host::{Before, Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            for (prim, culled) in [(TRIANGLE, false), (TRIANGLE | CULL, true)] {
+                let cs = super::lower::with_mesh_as_compute(|| triangle_mesh(prim)).unwrap();
+                let layout = MeshOutLayout::of(&cs.dxil).unwrap();
+                let vs = mesh_fallback_vs(&cs.dxil, Some(&ps)).unwrap();
+                let (cs_root, cs_pso) = host
+                    .compute_pipeline(&cs)
+                    .unwrap_or_else(|e| panic!("{label}: compute pipeline: {e}"));
+                let root = host
+                    .root_signature_for(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX)])
+                    .unwrap_or_else(|e| panic!("{label}: root signature: {e}"));
+                let pso = host
+                    .pipeline_with(&root, &vs.dxil, &ps)
+                    .unwrap_or_else(|e| panic!("{label}: fallback pipeline: {e}"));
+                let bytes = u64::from(layout.group_bytes());
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: a buffer description that outlives the call.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut out,
+                    )
+                }
+                .unwrap_or_else(|e| panic!("{label}: output buffer: {e}"));
+                let out = out.unwrap();
+                // SAFETY: a live buffer.
+                let va = unsafe { out.GetGPUVirtualAddress() };
+                let run = |list: &ID3D12GraphicsCommandList| -> Result<(), String> {
+                    // SAFETY: an open list; the root signature, pipeline and
+                    // buffer outlive the draw.
+                    unsafe {
+                        list.SetComputeRootSignature(&cs_root);
+                        list.SetPipelineState(&cs_pso);
+                        let zero = vec![0u32; cs.user_data_dwords().max(1) as usize];
+                        list.SetComputeRoot32BitConstants(0, zero.len() as u32, zero.as_ptr().cast(), 0);
+                        list.SetComputeRootUnorderedAccessView(1, va);
+                        list.Dispatch(1, 1, 1);
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&out),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    },
+                                ),
+                            },
+                        }]);
+                    }
+                    Ok(())
+                };
+                let texels = host
+                    .draw_with(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(0, Root::Constants(vec![0]))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 0,
+                        },
+                        Some(&Before {
+                            run: &run,
+                            srv: (1, va),
+                            vertices: 3 * layout.primitives,
+                        }),
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                if culled {
+                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                    continue;
+                }
+                assert!(
+                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                    "{label}, {prim:#x}: {lit} of 256 texels lit"
+                );
+            }
+            eprintln!("{label}: the mesh fallback drew");
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device: WARP has one");
     }
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
