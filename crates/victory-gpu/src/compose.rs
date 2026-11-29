@@ -225,9 +225,9 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         base: (&ID3D12Resource, DXGI_FORMAT, Placement),
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
-        back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        target: (&ID3D12Resource, (u32, u32)),
     ) -> windows::core::Result<()> {
+        let (back, (width, height)) = target;
         let mut constants = [0u32; CONSTANTS as usize];
         let planes = [Some(base), overlay];
         for (i, plane) in planes.iter().enumerate() {
@@ -661,8 +661,7 @@ mod tests {
                     cmds,
                     (&base, view(&base.GetDesc()).expect("sampled display plane"), Placement::WHOLE),
                     Some((&overlay, format, Placement::WHOLE)),
-                    &output,
-                    (3, 1),
+                    (&output, (3, 1)),
                 )
                 .unwrap();
             crate::barstat::rb(&cmds, &[crate::host::transition(
@@ -747,7 +746,7 @@ mod tests {
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
                 cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
-                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                composer.record(host, 0, cmds, (&base, format, placement), None, (&output, (2, 1))).unwrap();
                 cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
