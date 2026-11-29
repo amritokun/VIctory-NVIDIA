@@ -2520,6 +2520,15 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // (entry EXEC stays with upstream's own machinery: a program
+                    // dispatched with a thread count takes the count's mask there,
+                    // and their test holds it against ours)
+                    None if n == crate::ir::VCC
+                        || n == crate::ir::VCC + 1
+                        || n == crate::ir::M0 =>
+                    {
+                        Val::I32(self.s.m.i32(0))
+                    }
                     // A user-data dword the records do not name, every read
                     // of which feeds the heap the code picks descriptors
                     // from by an index it computes: the base the records of

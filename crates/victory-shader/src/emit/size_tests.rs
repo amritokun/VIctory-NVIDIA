@@ -123,6 +123,23 @@ fn loads_through_a_descriptor_built_over_memory() {
     );
 }
 
+/// The compare mask (VCC) the code reads before any compare wrote it: no
+/// program depends on what the wave was given, and the machine's register
+/// reads zero, as the uninitialized ones do.
+#[test]
+fn the_compare_mask_nobody_set_reads_zero() {
+    let words = [
+        TABLE,
+        &[
+            0xB005_00FF, // s_movk_i32 s5, 255
+            0x8704_056A, // s_and_b32 s4, s106 (vcc), s5
+        ][..],
+        STORE,
+    ]
+    .concat();
+    build(&words, (0, 0)).expect("translates");
+}
+
 /// Stores s4 and s5 at bytes 0 and 4 of the UAV.
 const STORE: &[u32] = &[
     0x7E08_0204, // v_mov_b32 v4, s4
