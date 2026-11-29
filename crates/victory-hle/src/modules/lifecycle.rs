@@ -456,8 +456,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
+    let (ex_style, x, y, width, height) = window_at_creation(parent, x, y, width, height, style, ex_style, menu);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -484,8 +483,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
+    let (ex_style, x, y, width, height) = window_at_creation(parent, x, y, width, height, style, ex_style, menu);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -514,13 +512,16 @@ fn offscreen() -> bool {
 /// Where [`offscreen`] puts a window.
 const OFFSCREEN: i32 = -32000;
 
-/// [`offscreen`]: a top-level window's extended style and place at creation.
-fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
-    if !offscreen() || !parent.is_null() {
-        return (ex_style, x, y);
+/// Fit the window with the same styles Windows will use to create its frame.
+fn window_at_creation(parent: HWND, x: i32, y: i32, width: i32, height: i32, style: u32, ex_style: u32, menu: HMENU) -> (u32, i32, i32, i32, i32) {
+    let off = parent.is_null() && offscreen();
+    let ex_style = if off { ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE } else { ex_style };
+    let (x, y, w, h) = fit(parent, x, y, width, height, style, ex_style, menu);
+    if off {
+        tracing::info!("the title's window is kept off the screen (VICTORY_WINDOW_OFFSCREEN=1)");
+        return (ex_style, OFFSCREEN, OFFSCREEN, w, h);
     }
-    tracing::info!("the title's window is kept off the screen (VICTORY_WINDOW_OFFSCREEN=1)");
-    (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
+    (ex_style, x, y, w, h)
 }
 
 /// A console title sizes its window to its render target (
@@ -529,29 +530,44 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    if parent.is_null() && width >= 320 && height >= 200 {
+fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32, style: u32, ex_style: u32, menu: HMENU) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::{Graphics::Gdi as gdi, UI::HiDpi as dpi};
+    if !parent.is_null() || width <= 0 || height <= 0 {
+        return (x, y, width, height);
+    }
+    let picture = width >= 320 && height >= 200;
+    if picture {
         ensure_dpi_aware();
     }
-    let mut area = RECT::default();
-    // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 {
-        return (x, y, width, height);
-    }
-    if fitted == (width, height) {
-        if x == 0 && y == 0 && width >= 320 && height >= 200 {
-            let left = area.left + (area.right - area.left - width) / 2;
-            let top = area.top + (area.bottom - area.top - height) / 2;
-            return (left, top, width, height);
+    // SAFETY: monitor queries and sizing a local rectangle for the style passed to CreateWindowEx.
+    let (area, frame) = unsafe {
+        let point = if x == wm::CW_USEDEFAULT { POINT::default() } else { POINT { x, y } };
+        let monitor = gdi::MonitorFromPoint(point, gdi::MONITOR_DEFAULTTONEAREST);
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        if gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
+            return (x, y, width, height);
         }
-        return (x, y, width, height);
+        let mut frame = RECT::default();
+        if picture {
+            let (mut dpi_x, mut dpi_y) = (0, 0);
+            if dpi::GetDpiForMonitor(monitor, dpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) < 0 {
+                dpi_x = dpi::GetDpiForSystem();
+            }
+            if dpi::AdjustWindowRectExForDpi(&mut frame, style, i32::from(!menu.is_null()), ex_style, dpi_x) == 0 {
+                return (x, y, width, height);
+            }
+        }
+        (info.rcWork, (frame.right - frame.left, frame.bottom - frame.top))
+    };
+    // Keep the outer window inside both limits. Reserve its non-client pixels
+    // first so the swap chain scales into a client of the picture's proportions.
+    let client = fit_with_limit(&area, width, height, window_limit(), frame);
+    let (w, h) = (client.0 + frame.0, client.1 + frame.1);
+    if client == (width, height) && !(x == 0 && y == 0 && picture) {
+        return (x, y, w, h);
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
-    let (w, h) = fitted;
+    tracing::info!(width, height, ?client, outer = ?(w, h), "title window fitted to the screen");
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
@@ -583,15 +599,14 @@ fn fit_with_limit(
     width: i32,
     height: i32,
     limit: Option<(i32, i32)>,
+    frame: (i32, i32),
 ) -> (i32, i32) {
-    let Some((max_width, max_height)) = limit else {
-        return fit_into(area, width, height);
-    };
+    let (max_width, max_height) = limit.unwrap_or((i32::MAX, i32::MAX));
     let bounded = RECT {
         left: 0,
         top: 0,
-        right: (area.right - area.left).min(max_width),
-        bottom: (area.bottom - area.top).min(max_height),
+        right: ((area.right - area.left).min(max_width) - frame.0).max(1),
+        bottom: ((area.bottom - area.top).min(max_height) - frame.1).max(1),
     };
     fit_into(&bounded, width, height)
 }
@@ -608,8 +623,8 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
         f64::from(ah) / f64::from(height),
     );
     (
-        (f64::from(width) * scale) as i32,
-        (f64::from(height) * scale) as i32,
+        ((f64::from(width) * scale) as i32).max(1),
+        ((f64::from(height) * scale) as i32).max(1),
     )
 }
 
@@ -1093,9 +1108,9 @@ mod tests {
             right: 2660,
             bottom: 1490,
         };
-        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((1920, 1080))), (1920, 1080));
-        assert_eq!(fit_with_limit(&area, 640, 480, Some((1920, 1080))), (640, 480));
-        assert_eq!(fit_with_limit(&area, 3840, 2160, None), (2560, 1440));
+        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((1920, 1080)), (0, 0)), (1920, 1080));
+        assert_eq!(fit_with_limit(&area, 640, 480, Some((1920, 1080)), (0, 0)), (640, 480));
+        assert_eq!(fit_with_limit(&area, 3840, 2160, None, (0, 0)), (2560, 1440));
     }
 
     #[test]
@@ -1106,9 +1121,9 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((2560, 1440))), (1848, 1040));
+        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((2560, 1440)), (0, 0)), (1848, 1040));
         assert_eq!(
-            fit_with_limit(&area, wm::CW_USEDEFAULT, 0, Some((1920, 1080))),
+            fit_with_limit(&area, wm::CW_USEDEFAULT, 0, Some((1920, 1080)), (0, 0)),
             (wm::CW_USEDEFAULT, 0)
         );
     }
@@ -1121,7 +1136,32 @@ mod tests {
             right: 2560,
             bottom: 1440,
         };
-        assert_eq!(fit_with_limit(&area, 1600, 1200, Some((1920, 1080))), (1440, 1080));
+        assert_eq!(fit_with_limit(&area, 1600, 1200, Some((1920, 1080)), (0, 0)), (1440, 1080));
+    }
+
+    #[test]
+    fn bordered_window_keeps_the_picture_in_its_client_area() {
+        let area = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let frame = (16, 39);
+        assert_eq!(fit_with_limit(&area, 1920, 1080, None, frame), (1920, 1080));
+        assert_eq!(fit_with_limit(&area, 1920, 1080, Some((1296, 759)), frame), (1280, 720));
+
+        // Let Windows measure the actual client with this monitor's DPI and frame.
+        let null = std::ptr::null_mut();
+        let style = wm::WS_OVERLAPPEDWINDOW;
+        let (x, y, w, h) = fit(null, 0, 0, 1920, 1080, style, 0, null);
+        // SAFETY: a hidden window on the current thread, measured and then destroyed here.
+        unsafe {
+            let hwnd = wm::CreateWindowExW(0, w!("STATIC"), w!(""), style, x, y, w, h,
+                null, null, null, std::ptr::null());
+            assert!(!hwnd.is_null());
+            let mut client = RECT::default();
+            assert_ne!(wm::GetClientRect(hwnd, &mut client), 0);
+            wm::DestroyWindow(hwnd);
+            assert!(client.right > 0 && client.bottom > 0);
+            assert!((client.right * 9 - client.bottom * 16).abs() <= 16,
+                "outer {w}x{h}, client {}x{}", client.right, client.bottom);
+        }
     }
 
     #[test]
