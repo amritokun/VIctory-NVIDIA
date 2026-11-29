@@ -12904,12 +12904,11 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide_refresh() && self.refreshes.len() >= 2 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
@@ -12920,28 +12919,40 @@ impl Batch {
                 let ahead_snap = &self.ahead_snap;
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
+                    let mut copied = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
                         }
-                        Self::update_with_ahead(ahead_snap, ahead_asked, shadow, *from, *to);
+                        #[cfg(feature = "diagnostics")]
+                        let item_started = std::time::Instant::now();
+                        copied += shadow.update_with_ahead(ahead_snap, ahead_asked, *from, *to - *from) as u64;
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::range(*from, *to - *from, item_started.elapsed().as_micros() as u64, 0);
+                    }
+                    if copied > 0 {
+                        PREPARING[1].fetch_add(copied, Ordering::Relaxed);
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 self.refreshes.clear();
+                let us = started.elapsed().as_micros() as u64;
+                PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                crate::cores::log::note(crate::cores::log::COPIES, us);
             } else {
+                let before = PREPARING[0].load(Ordering::Relaxed);
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
                     .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
+                let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+                PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             if light && !self.refreshes.is_empty() && (ahead || ahead_asked == 0) {
                 ahead_asked = crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap);

@@ -1680,17 +1680,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
-    let changed = host.buffer_changes();
+    let mut changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let all_active = !all && !heap_spread();
+    let mut active_sorted = Vec::new();
     let mut slots = if all {
         ranges.clear();
+        changed.sort_unstable();
+        active_sorted = changed;
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
+        slots.extend(changed.iter().copied());
+        changed.sort_unstable();
+        active_sorted = changed;
         slots
     } else {
         changed
@@ -1750,8 +1756,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
         }
         // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
+        // view's range alone would find. Only slots written since the last
+        // sweep touch LRU `used`; background re-scans stay passive so cold
+        // bindless windows/buffers can be demoted under VRAM pressure.
+        let active = all_active || active_sorted.binary_search(&index).is_ok();
+        let copy_of = |v: &View| {
+            if active {
+                crate::descriptor::host::buffer_copy(v)
+            } else {
+                crate::descriptor::host::buffer_copy_passive(v)
+            }
+        };
+        let (mut shadow, mut address, mut len) = copy_of(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1775,7 +1791,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
-            (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+            (shadow, address, len) = copy_of(&view)?;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_STILL_ELSEWHERE.fetch_add(1, Ordering::Relaxed);

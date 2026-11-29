@@ -5911,20 +5911,36 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_inner(view, true)
+}
+
+/// Like [`buffer_copy`], without updating `Shadow::used` / `Shadow::frames`.
+/// Used by background `BufferSweep` passes over unchanged descriptor slots so
+/// cold bindless windows/buffers remain eligible for VRAM LRU demotion.
+pub(crate) fn buffer_copy_passive(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_inner(view, false)
+}
+
+fn buffer_copy_inner(view: &View, touch: bool) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    let find = if touch {
+        crate::shadow::find
+    } else {
+        crate::shadow::find_passive
+    };
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = find(base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 

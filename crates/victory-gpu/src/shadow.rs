@@ -2684,13 +2684,28 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
 /// non-last helpers, 0 heap allocations). Falls back inline if nested.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    if !try_wide_each_scoped(len, grain, f) {
+        let grain = grain.max(1);
+        let mut lo = 0;
+        while lo < len {
+            let hi = (lo + grain).min(len);
+            f(lo, hi);
+            lo = hi;
+        }
+    }
+}
+
+/// Like [`wide_each_scoped`], returning `false` without running `f` if a scoped
+/// batch is already active on the pool (so callers with huge work can fall back
+/// to [`wide_each`] on the job queue instead of running inline).
+fn try_wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) -> bool {
     let grain = grain.max(1);
     if len == 0 {
-        return;
+        return true;
     }
     if len <= grain || wide_threads() == 0 {
         f(0, len);
-        return;
+        return true;
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
@@ -2718,13 +2733,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         }
     };
     if !claimed {
-        let mut lo = 0;
-        while lo < len {
-            let hi = (lo + grain).min(len);
-            f(lo, hi);
-            lo = hi;
-        }
-        return;
+        return false;
     }
     let wake = (chunks - 1).min(wide_threads());
     if wake >= wide_threads() {
@@ -2761,6 +2770,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         std::panic::resume_unwind(panic);
     }
     assert!(!panicked, "a scoped wide job panicked");
+    true
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
@@ -6686,7 +6696,11 @@ impl Shadow {
                 let parts = crate::watch::parts_written(&again_at);
                 by_parts(runs, &again_at, &parts)
             };
-            self.take_all(runs)
+            let copied = self.take_all(runs);
+            if copied > 0 {
+                touch_used(self);
+            }
+            copied
         };
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
@@ -6715,9 +6729,10 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        const LONG: usize = 256 << 10;
+        const NESTED_LONG: usize = 1 << 20;
+        const PART: usize = 64 << 10;
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
@@ -6734,10 +6749,29 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
+        if try_wide_each_scoped(parts.len(), 1, &|lo, hi| {
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }
+        }) {
+            return bytes;
+        }
+        // Already inside an outer `wide_each_scoped`: run medium copies inline
+        // to avoid job-queue allocation, but still hand >=1 MiB copies to idle
+        // helpers via `wide_each`.
+        if bytes < NESTED_LONG {
+            for (from, to, known) in parts {
+                self.take(from, to, known);
+            }
+            return bytes;
+        }
+        let this = std::ptr::from_ref(self) as usize;
+        wide_each(parts.len(), move |i| {
+            // SAFETY: `wide_each` returns when every part is done, before
+            // the borrow of `self` ends. The parts lie apart.
+            let this = unsafe { &*(this as *const Shadow) };
+            let (from, to, known) = parts[i];
+            this.take(from, to, known);
         });
         bytes
     }
@@ -7840,7 +7874,14 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup_inner(address, len, false, true)
+}
+
+/// Like [`find`], without advancing `Shadow::used` / `Shadow::frames`.
+/// Used by background descriptor sweeps (`BufferSweep`) so unchanged cold
+/// bindless slots do not mask idle VRAM windows/buffers from LRU demotion.
+pub(crate) fn find_passive(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup_inner(address, len, false, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -7921,9 +7962,30 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
     out
 }
 
+/// Updates `shadow.used` and `shadow.frames` with a read-first check so shared
+/// cache lines are not dirtied on hot paths unless `moment()` actually advanced.
+#[inline]
+fn touch_used(shadow: &Shadow) {
+    let now = crate::host::moment();
+    let was = shadow.used.load(Ordering::Relaxed);
+    if was != now {
+        shadow.used.store(now, Ordering::Relaxed);
+        if was >> 32 != now >> 32 {
+            shadow.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_inner(address, len, any, true)
+}
+
+fn lookup_inner(address: u64, len: u64, any: bool, touch: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        if touch {
+            touch_used(&shadow);
+        }
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -7932,6 +7994,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                if touch {
+                    touch_used(shadow);
+                }
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7941,7 +8006,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose_inner(address, end, len <= 1, any, touch);
             }
         }
     }
@@ -7954,7 +8019,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose_inner(address, end, len <= 1, any, touch);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -8434,19 +8499,14 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose_inner(address: u64, end: u64, unsized_ask: bool, any: bool, touch: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        let was = shadow.used.load(Ordering::Relaxed);
-        if was != now {
-            shadow.used.store(now, Ordering::Relaxed);
-            if was >> 32 != now >> 32 {
-                shadow.frames.fetch_add(1, Ordering::Relaxed);
-            }
+        if touch {
+            touch_used(shadow);
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -10092,6 +10152,38 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod passive_find_tests {
+    use super::{PAGE, Shadow};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn find_passive_preserves_idle_timestamp_while_find_advances_it() {
+        let addr = 0x5_0000_0000u64;
+        let len = PAGE as u64;
+        let mut mem = vec![0u8; PAGE];
+        let shadow = Shadow::unbacked(addr, mem.as_mut_ptr(), len, false);
+        shadow.used.store(123, Ordering::Relaxed);
+        shadow.frames.store(1, Ordering::Relaxed);
+        {
+            let mut map = super::buffers();
+            map.insert((addr, 999_999), super::Entry { end: addr + len, shadow: Some(shadow.clone()) });
+        }
+        let passive = super::find_passive(addr, len).expect("passive find");
+        assert!(std::sync::Arc::ptr_eq(&passive, &shadow));
+        assert_eq!(shadow.used.load(Ordering::Relaxed), 123, "find_passive must not advance used");
+        assert_eq!(shadow.frames.load(Ordering::Relaxed), 1, "find_passive must not increment frames");
+
+        let active = super::find(addr, len).expect("active find");
+        assert!(std::sync::Arc::ptr_eq(&active, &shadow));
+        assert_eq!(shadow.used.load(Ordering::Relaxed), crate::host::moment(), "find must advance used");
+
+        let mut map = super::buffers();
+        map.remove(&(addr, 999_999));
+        super::BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     }
 }
 

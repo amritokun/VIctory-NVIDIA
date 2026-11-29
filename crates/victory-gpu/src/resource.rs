@@ -1386,6 +1386,13 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Lock-free mirror of `made.is_some()` so [`let_go_idle`] skips tens of
+    /// thousands of unuploaded or already-reclaimed textures without sorting
+    /// or locking `made`.
+    has_made: std::sync::atomic::AtomicBool,
+    /// `now_ms()` deadline until which [`let_go_idle`] skips re-locking a
+    /// slot-pinned texture (`references > 1`) during normal sweeps.
+    pinned_until: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1554,6 +1561,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.has_made.store(false, Relaxed);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1981,6 +1989,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
+        r.host.has_made.store(true, Relaxed);
+        r.host.pinned_until.store(0, Relaxed);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -3013,7 +3023,8 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if !streamed_out_candidate(
+            if !r.host.has_made.load(Relaxed)
+                || !streamed_out_candidate(
                 r.host.placed.load(Relaxed),
                 fills(&r.desc),
                 used,
@@ -3033,6 +3044,8 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
+                    r.host.has_made.store(false, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3055,11 +3068,18 @@ pub(crate) fn let_go_idle() {
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
+    let sweep_now_ms = crate::host::now_ms();
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
+            if !r.host.has_made.load(Relaxed) {
+                continue;
+            }
+            if flush == 0 && r.host.pinned_until.load(Relaxed) > sweep_now_ms {
+                continue;
+            }
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
@@ -3071,6 +3091,7 @@ pub(crate) fn let_go_idle() {
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
     const PART: usize = 8192;
+    const BY_AGE_BUDGET_US: u128 = 2_000;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
@@ -3084,8 +3105,12 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let bounded_sweep = flush == 0 && !whole && most != u64::MAX;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        if bounded_sweep && (looked & 127) == 127 && began.elapsed().as_micros() >= BY_AGE_BUDGET_US {
             break;
         }
         looked += 1;
@@ -3096,6 +3121,9 @@ pub(crate) fn let_go_idle() {
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
+        if !r.host.has_made.load(Relaxed) {
+            continue;
+        }
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
@@ -3122,11 +3150,22 @@ pub(crate) fn let_go_idle() {
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
+            let mut slot_pinned = false;
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    || std::sync::Arc::strong_count(host) != 1
+                {
+                    return false;
+                }
+                if crate::host::references(&host.texture) != 1 {
+                    slot_pinned = true;
+                    return false;
+                }
+                true
             });
+            if slot_pinned {
+                r.host.pinned_until.store(sweep_now_ms.saturating_add(5_000), Relaxed);
+            }
             if idle {
                 let pressure_gone = if host_idle.is_some() {
                     let Backing::Address(address) = r.backing else { continue };
@@ -3145,6 +3184,7 @@ pub(crate) fn let_go_idle() {
                     }
                     // Detach before the remap guard goes away. The guard is
                     // released before taking the staging lock.
+                    r.host.has_made.store(false, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3159,6 +3199,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                r.host.has_made.store(false, Relaxed);
                 pressure_gone.or_else(|| made.take())
             } else {
                 None
@@ -3194,7 +3235,8 @@ pub(crate) fn let_go_idle() {
             // SAFETY: table lock `all` is held.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used == 0
+            if !r.host.has_made.load(Relaxed)
+                || used == 0
                 || fills(&r.desc)
                 || !r.host.placed.load(Relaxed)
                 || !crate::host::long_ago(used, 30_000, 60)
@@ -3212,6 +3254,7 @@ pub(crate) fn let_go_idle() {
                 if idle {
                     r.host.used.store(0, Relaxed);
                     r.host.twin_tried.store(false, Relaxed);
+                    r.host.has_made.store(false, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3531,7 +3574,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
+        if !r.host.has_made.load(Relaxed) || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
         let back = r.host.slot_returned.load(Relaxed);
@@ -3591,6 +3634,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                        r.host.has_made.store(false, Relaxed);
                         made.take()
                     } else {
                         None
@@ -4381,6 +4425,8 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            has_made: std::sync::atomic::AtomicBool::new(false),
+            pinned_until: std::sync::atomic::AtomicU64::new(0),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
