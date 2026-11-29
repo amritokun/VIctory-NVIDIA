@@ -87,7 +87,13 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.data_phis, &mut t.data_phis);
         std::mem::swap(&mut self.handles, &mut t.handles);
         std::mem::swap(&mut self.strides, &mut t.strides);
-        std::mem::swap(&mut self.clane, &mut t.clane);
+        // `clane` is the console lane of the currently lowered half, not a
+        // lane-state value: never reuse the lower half's cached SSA value for
+        // the upper half (whose console lane is 32 higher).
+        self.clane = None;
+        if let Some(t) = self.twin.as_deref_mut() {
+            t.clane = None;
+        }
         self.upper = !self.upper;
     }
 

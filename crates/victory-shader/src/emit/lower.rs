@@ -4606,11 +4606,14 @@ impl<'a> Lower<'a> {
     /// wave holds a 32-aligned run of console lanes (in the paired form, the lane being
     /// lowered). Without `exchange` or the paired form: the host lane.
     fn console_lane(&mut self) -> V {
+        if self.exchange.is_none() && self.halves.is_none() && self.twin.is_none() {
+            return self.lane_index();
+        }
         if let Some(v) = self.clane {
             return v;
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let cl = if self.exchange.is_none() && self.halves.is_none() {
+        let cl = if self.exchange.is_none() && self.halves.is_none() && self.twin.is_none() {
             if self.s.mesh.is_some() {
                 self.lane_index()
             } else {
