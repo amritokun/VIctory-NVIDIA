@@ -646,3 +646,15 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+## After the merge with main of 2026-11-29: the send spares let go every second
+
+The merged build (main 829188e9) stood at 14.8-17.1 fps at the save point where the branch had 22.3,
+the submitting thread 51-55 ms a frame against 36. A profile of that thread: 9.9 % of its samples in
+`ID3D12Resource::Map` of new send memory (`send::take` -> `upload_buffer_own`) and 7.2 % releasing it
+(`sweep` -> `send::trim`). The sweep, once a second, lets the spares of every pool go under host memory
+pressure (`residency::pressured`: under 3 GiB of RAM free), and with the title at 20 GB of a 32 GB PC the
+pressure never ends: the send memory every frame takes was released and made again each second. Now
+`send::trim` lets go only the spares no submission gave back since the sweep before (all of them when
+commit is critical, as before): 19.6 and 20.7 fps in two release runs (6,500-7,400 draws), copies in the
+card's memory 16.9 -> 9.6 ms a frame, the heaps' records and what is swept 6.8 -> 0.3-1.9 ms.
