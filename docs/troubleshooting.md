@@ -34,6 +34,22 @@ in `crashes.log`), add your logs to that issue rather than opening a new one.
 
 ## Crashes at start
 
+### Windows error 206 while loading a title DLL under PIX
+
+If the process exits before the first frame, check its native error output for
+`Error loading xboxbvhbuilder.dll` and `os error 206` (filename or extension
+too long). PIX may show only that the target exited. On one Windows 11 RTX
+4070 system the Windows loader reported the error while creating the
+activation context for the cached image of the DLL.
+
+For that launch, point `VICTORY_CACHE_DIR` to a short, writable directory
+dedicated to the test. To keep cache state comparable, use a copy of the
+existing cache there. Check the play log for the DLL mapping and a successful
+DLSS evaluation if DLSS was enabled. Both occurred on the repeat launch.
+Remove the environment override to return to your usual cache. This addresses
+the observed startup error only. PIX capture completion is a separate check.
+
+
 ### `0x887E0003`, "The D3D12 SDK version configuration of the host exe is invalid"
 
 Often seen with `D3D12SerializeVersionedRootSignature` in the log. Windows
