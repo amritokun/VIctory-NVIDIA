@@ -12525,18 +12525,31 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        let ask_us = crate::shadow::Shadow::last_ask_us();
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us);
-        if copied > 0 && refresh_census_on() {
-            let (start, len, watched) = shadow.census_key();
-            let mut census = REFRESH_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
-            let e = census.entry(start).or_insert((len, watched, 0, 0, 0));
-            e.2 += copied as u64;
-            e.3 += us;
-            e.4 += 1;
+        if refresh_census_on() {
+            if copied > 0 {
+                let (start, len, watched) = shadow.census_key();
+                let mut census = REFRESH_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+                let e = census.entry(start).or_insert((len, watched, 0, 0, 0));
+                e.2 += copied as u64;
+                e.3 += us;
+                e.4 += 1;
+            }
+            // By kind (guarded or write-watched, in the card's memory or not):
+            // calls, calls that copied, bytes, all microseconds, of them asking.
+            let (guarded, carded) = shadow.census_kind();
+            let k = usize::from(guarded) * 2 + usize::from(carded);
+            let c = &REFRESH_KINDS[k];
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(u64::from(copied > 0), Ordering::Relaxed);
+            c[2].fetch_add(copied as u64, Ordering::Relaxed);
+            c[3].fetch_add(us, Ordering::Relaxed);
+            c[4].fetch_add(ask_us, Ordering::Relaxed);
         }
     }
 
@@ -12898,6 +12911,11 @@ impl Batch {
 static REFRESH_CENSUS: Mutex<std::collections::BTreeMap<u64, (u64, bool, u64, u64, u64)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// The refresh census by kind: [watched, watched in the card, guarded, guarded
+/// in the card] x [updates, updates that copied, bytes, microseconds, of them
+/// asking the write watch and the guards].
+static REFRESH_KINDS: [[std::sync::atomic::AtomicU64; 5]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 4];
+
 fn refresh_census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CENSUS").is_none_or(|v| v != "0"))
@@ -12910,10 +12928,30 @@ fn refresh_census_line(frames: u64) {
         return;
     }
     let taken = std::mem::take(&mut *REFRESH_CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let frames = frames.max(1) as f64;
+    let kinds: Vec<String> = ["write-watched", "write-watched, card copy", "guarded", "guarded, card copy"]
+        .iter()
+        .zip(&REFRESH_KINDS)
+        .filter_map(|(name, c)| {
+            let v: Vec<u64> = c.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+            (v[0] != 0).then(|| {
+                format!(
+                    "{name}: {:.0} updates ({:.0} copied) {:.1} MB {:.2} ms, of it asking {:.2} ms",
+                    v[0] as f64 / frames,
+                    v[1] as f64 / frames,
+                    v[2] as f64 / 1048576.0 / frames,
+                    v[3] as f64 / 1000.0 / frames,
+                    v[4] as f64 / 1000.0 / frames
+                )
+            })
+        })
+        .collect();
+    if !kinds.is_empty() {
+        tracing::info!("refresh census by kind per frame: {}", kinds.join("; "));
+    }
     if taken.is_empty() {
         return;
     }
-    let frames = frames.max(1) as f64;
     let total: u64 = taken.values().map(|v| v.2).sum();
     let unwatched: u64 = taken.values().filter(|v| !v.1).map(|v| v.2).sum();
     let mut all: Vec<(u64, (u64, bool, u64, u64, u64))> = taken.into_iter().collect();
