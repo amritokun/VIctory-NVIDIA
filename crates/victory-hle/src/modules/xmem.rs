@@ -43,6 +43,12 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+/// Reservations of at least this much are said before the host is asked, so
+/// that a run which stops inside `VirtualAlloc2` names the range it was
+/// reserving. The title's own large ranges are far above it; the many small
+/// reservations stay quiet.
+const LOUD_RESERVE: usize = 256 * MIB;
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -249,6 +255,20 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    // Said before the host is asked, not after. `VirtualAlloc2` of a large
+    // range can take a long time, and every other line here is written once it
+    // has come back. A run that stops inside it leaves no sign of which
+    // reservation it was in: the log simply ends two lines earlier, at whatever
+    // was said last. Only the large ones, so the many small reservations do not
+    // drown the log.
+    if size >= LOUD_RESERVE {
+        tracing::info!(
+            size,
+            at = format_args!("{:#x}", base as usize),
+            kind = format_args!("{kind:#x}"),
+            "XMemVirtualAlloc of a large range: asking the host now"
+        );
+    }
     let mut at = allocate(kind);
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
