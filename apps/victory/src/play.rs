@@ -119,6 +119,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
+    // Ray tests miss inverted boxes, as the console's own software form of the test does: the
+    // title's builder writes them, and walking them cost a quarter of the frame rate with ray tracing
+    ("VICTORY_BVH_INVERTED_MISS", "1"),
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
