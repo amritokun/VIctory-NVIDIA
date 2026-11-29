@@ -610,6 +610,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// [`making`], and the host pipelines ever queued.
+#[cfg(windows)]
+pub(crate) fn making_of_queued() -> (u64, u64) {
+    make::waiting_of_queued()
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

@@ -660,6 +660,99 @@ impl Notice {
     }
 }
 
+/// The shaders-being-made box: its characters in a line, and lines.
+const BUILDING: Shape = Shape { columns: 36, lines: 2, graphs: 0 };
+/// Pipelines queued for the workers from which the box is shown (fewer are made in a
+/// moment and do not slow the frame).
+const BUILDING_FROM: u64 = 8;
+/// How long the box stays after the queue fell under [`BUILDING_FROM`].
+const BUILDING_AFTER: Duration = Duration::from_secs(2);
+
+/// The box's lines for `done` of `total` pipelines made in this stretch: the count, and
+/// the share made in whole percent (100 only once all are).
+fn building_lines(done: u64, total: u64) -> Vec<String> {
+    const MOST: u64 = 99_999;
+    let total = total.max(done);
+    let percent = if total == 0 { 100 } else { (u128::from(done) * 100 / u128::from(total)) as u64 };
+    let (done, total) = (done.min(MOST), total.min(MOST));
+    vec![format!("COMPILING SHADERS {done}/{total} {percent}%"), "LOW FPS AND STUTTER UNTIL DONE".to_owned()]
+}
+
+/// What of a stretch of shader making is done, from the pipelines ever queued
+/// (`queued`) and not made yet (`left`), and the count ever queued when the stretch
+/// began less those then left (`from`): (made, queued) in the stretch.
+fn stretch(left: u64, queued: u64, from: u64) -> (u64, u64) {
+    let total = queued.saturating_sub(from).max(left);
+    (total - left, total)
+}
+
+/// While the pipeline workers have shaders queued (`crate::pipeline::making`), a box at the
+/// bottom of the picture says how many of this stretch are made, of how many, so that a
+/// slow stretch is known for what it is. A stretch begins when the box
+/// comes up; pipelines queued while it shows add to its total. `VICTORY_SHADER_NOTICE=0`:
+/// never shown.
+pub(super) struct Building {
+    buffers: Option<Buffers>,
+    /// When the text was written last, and the counts it said.
+    written: Option<(Instant, (u64, u64))>,
+    /// When the queue was last seen at or over [`BUILDING_FROM`].
+    seen: Option<Instant>,
+    /// Pipelines ever queued when the stretch shown began, less those then left.
+    from: u64,
+    off: bool,
+}
+
+impl Building {
+    pub(super) fn new() -> Building {
+        let off = std::env::var_os("VICTORY_SHADER_NOTICE").is_some_and(|v| v == "0");
+        Building { buffers: None, written: None, seen: None, from: 0, off }
+    }
+
+    /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the bottom in the
+    /// middle, while shaders are being made.
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        if self.off {
+            return;
+        }
+        let (left, queued) = crate::pipeline::making_of_queued();
+        let now = Instant::now();
+        let hidden = |seen: Option<Instant>| seen.is_none_or(|t| now.duration_since(t) > BUILDING_AFTER);
+        if left >= BUILDING_FROM {
+            if hidden(self.seen) {
+                // A new stretch: what is left now is all of it so far.
+                self.from = queued - left;
+            }
+            self.seen = Some(now);
+        }
+        if hidden(self.seen) {
+            return;
+        }
+        let counts = stretch(left, queued, self.from);
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            // (What the card may still read stays: a picture's size changes once or twice in a run.)
+            std::mem::forget(self.buffers.take());
+            self.buffers = Buffers::new(host, BUILDING, format, scale);
+            self.written = None;
+            if self.buffers.is_none() {
+                self.off = true;
+                return;
+            }
+        }
+        let Some(buffers) = &mut self.buffers else { return };
+        // A new text at most every EVERY: the card reads each upload until UPLOADS later.
+        if self.written.is_none_or(|(at, said)| said != counts && now.duration_since(at) >= EVERY) {
+            buffers.write(&building_lines(counts.0, counts.1), &[]);
+            self.written = Some((now, counts));
+        }
+        let (w, h) = size(BUILDING, scale);
+        let at = (width.saturating_sub(w) / 2, height.saturating_sub(h + 24 * scale));
+        buffers.copy(&list.list, back, at, (width, height));
+    }
+}
+
 /// Whether the performance explainer is shown (`VICTORY_ADVISOR=1`; the settings menu's
 /// "WHAT LIMITS FPS" changes it).
 pub(super) fn advisor_shown() -> &'static AtomicBool {
@@ -940,6 +1033,35 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shaders box's lines fit it and use only characters with a picture.
+    #[test]
+    fn building_lines_fit() {
+        for (done, total) in [(0, 8), (1234, 2100), (99_999, 99_999), (5, u64::MAX), (u64::MAX, u64::MAX), (9, 3)] {
+            let lines = building_lines(done, total);
+            assert_eq!(lines.len() as u32, BUILDING.lines);
+            for l in &lines {
+                assert!(l.len() as u32 <= BUILDING.columns, "{l}");
+                assert!(l.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || b"./-% ".contains(&c)), "{l}");
+            }
+        }
+        assert_eq!(building_lines(1234, 2100)[0], "COMPILING SHADERS 1234/2100 58%");
+        assert_eq!(building_lines(2099, 2100)[0], "COMPILING SHADERS 2099/2100 99%");
+        assert_eq!(building_lines(0, 0)[0], "COMPILING SHADERS 0/0 100%");
+    }
+
+    /// A stretch counts what was left when it began and what is queued during it.
+    #[test]
+    fn a_stretch_counts_from_its_start() {
+        // 500 ever queued, 300 of them left when the box came up: from = 200.
+        assert_eq!(stretch(300, 500, 200), (0, 300));
+        // 100 made, 50 more queued.
+        assert_eq!(stretch(250, 550, 200), (100, 350));
+        // All made.
+        assert_eq!(stretch(0, 550, 200), (350, 350));
+        // Counts read a moment apart never give more made than queued.
+        assert_eq!(stretch(400, 500, 200), (0, 400));
+    }
 
     /// Every character the lines use has its own picture, and no two look
     /// alike.

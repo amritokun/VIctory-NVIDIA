@@ -13525,6 +13525,8 @@ struct Presenter {
     panel: panel::Panel,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
+    /// While shaders are being made, how many of how many.
+    building: panel::Building,
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
@@ -14697,6 +14699,7 @@ impl Host {
             present_seen::read(&self.device, list, &back);
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
+            p.building.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -14957,6 +14960,7 @@ impl Host {
                 single: None,
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
+                building: panel::Building::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
                 tearing,
