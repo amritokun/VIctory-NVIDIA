@@ -653,6 +653,9 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// Final arguments sent to each host root signature (graphics, compute),
+    /// for `VICTORY_ROOT_BIND_CACHE=1`.
+    root_bindings: [RootBindings; 2],
     /// The host list's [`HostList::rests`] when this state last bound: a
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
@@ -710,6 +713,145 @@ pub(crate) struct State {
     pub(crate) bar: crate::barstat::Track,
 }
 
+#[derive(Default)]
+struct RootBindings {
+    constants: Vec<Option<Vec<u32>>>,
+    resources: Vec<Option<RootResource>>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum RootResource {
+    Table(u64),
+    Cbv(u64),
+    Srv(u64),
+    Uav(u64),
+}
+
+/// `VICTORY_ROOT_BIND_CACHE=1` omits repeated host root setters when the
+/// resolved argument matches what is already bound on the current host root
+/// signature (ported from `stellarr-studio/kelvaroq` patch 0031).
+fn root_bind_cache() -> bool {
+    crate::asked_for!("VICTORY_ROOT_BIND_CACHE")
+}
+
+fn bind_argument<T: PartialEq>(
+    slots: &mut Vec<Option<T>>,
+    param: u32,
+    value: T,
+    cache: bool,
+    emit: impl FnOnce(&T),
+) {
+    if !cache {
+        // Forgotten, so a cache switched on later (VICTORY_AB) cannot skip a
+        // binding made while it was off.
+        if let Some(slot) = slots.get_mut(param as usize) {
+            *slot = None;
+        }
+        emit(&value);
+        return;
+    }
+    let index = param as usize;
+    if index >= slots.len() {
+        slots.resize_with(index + 1, || None);
+    }
+    if slots[index].as_ref() != Some(&value) {
+        emit(&value);
+        slots[index] = Some(value);
+    }
+}
+
+fn bind_constants_slice(
+    slots: &mut Vec<Option<Vec<u32>>>,
+    param: u32,
+    values: &[u32],
+    cache: bool,
+    emit: impl FnOnce(&[u32]),
+) {
+    if !cache {
+        // As in `bind_argument`.
+        if let Some(slot) = slots.get_mut(param as usize) {
+            *slot = None;
+        }
+        emit(values);
+        return;
+    }
+    let index = param as usize;
+    if index >= slots.len() {
+        slots.resize_with(index + 1, || None);
+    }
+    if slots[index].as_deref() != Some(values) {
+        emit(values);
+        let buf = slots[index].get_or_insert_with(|| Vec::with_capacity(values.len()));
+        buf.clear();
+        buf.extend_from_slice(values);
+    }
+}
+
+impl RootBindings {
+    fn clear(&mut self) {
+        self.constants.clear();
+        self.resources.clear();
+    }
+}
+
+#[cfg(test)]
+mod root_binding_tests {
+    use super::{RootResource, State, bind_argument, bind_constants_slice};
+
+    #[test]
+    fn only_identical_resolved_arguments_in_one_domain_are_reused() {
+        let mut state = State::default();
+        let mut calls = 0;
+        let mut bind = |state: &mut State, compute, param, resource| {
+            let resources = &mut state.root_bindings[usize::from(compute)].resources;
+            bind_argument(resources, param, resource, true, |_| calls += 1);
+        };
+        assert!(state.change_root(false, 11));
+        bind(&mut state, false, 0, RootResource::Table(42));
+        assert!(!state.change_root(false, 11));
+        bind(&mut state, false, 0, RootResource::Table(42));
+        bind(&mut state, false, 1, RootResource::Table(42));
+        bind(&mut state, false, 0, RootResource::Table(43));
+        assert!(state.change_root(true, 11));
+        bind(&mut state, true, 0, RootResource::Table(43));
+        assert!(state.change_root(false, 12));
+        bind(&mut state, false, 0, RootResource::Table(43));
+        bind(&mut state, true, 0, RootResource::Table(43));
+        // The indirect clamp invalidates the compute signature. Its next
+        // installation must re-emit even though it uses the same object.
+        state.host_roots[1] = 0;
+        assert!(state.change_root(true, 11));
+        bind(&mut state, true, 0, RootResource::Table(43));
+        bind(&mut state, true, 0, RootResource::Srv(43));
+        state.reset(std::ptr::null());
+        assert!(state.change_root(true, 11));
+        bind(&mut state, true, 0, RootResource::Srv(43));
+        assert_eq!(calls, 8);
+    }
+
+    #[test]
+    fn constants_compare_every_word_and_length_and_can_be_replayed() {
+        let mut state = State::default();
+        let words: &[&[u32]] = &[&[1, 2], &[1, 2], &[1, 3], &[1], &[1, 2]];
+        for (cache, expected) in [(false, 5usize), (true, 4)] {
+            let mut emitted: Vec<Vec<u32>> = Vec::new();
+            for &value in words {
+                bind_constants_slice(&mut state.root_bindings[0].constants, 2, value, cache, |v| {
+                    emitted.push(v.to_vec());
+                });
+            }
+            assert_eq!(emitted.len(), expected);
+            assert_eq!(emitted.last().map(Vec::as_slice), words.last().copied());
+            state.tables_done(false);
+            bind_constants_slice(&mut state.root_bindings[0].constants, 2, &[1, 2], cache, |v| {
+                emitted.push(v.to_vec());
+            });
+            assert_eq!(emitted.len(), expected + 1);
+            state.reset(std::ptr::null());
+        }
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
@@ -742,6 +884,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
+        self.root_bindings.iter_mut().for_each(RootBindings::clear);
         if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
@@ -1927,6 +2070,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_bindings.iter_mut().for_each(RootBindings::clear);
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
@@ -2254,6 +2398,7 @@ impl State {
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_bindings.iter_mut().for_each(RootBindings::clear);
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2707,7 +2852,7 @@ impl State {
         }
         self.rested(list);
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.change_root(compute, root) {
             #[cfg(test)]
             {
                 self.root_binds[usize::from(compute)] += 1;
@@ -2720,7 +2865,6 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2811,29 +2955,27 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
+                bind_constants_slice(
+                    &mut self.root_bindings[usize::from(compute)].constants,
+                    param,
+                    values,
+                    root_bind_cache(),
+                    |values| unsafe {
+                        // SAFETY: an open list; `values` covers the parameter.
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
+                    },
+                );
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            self.bind_resource(list, compute, param, RootResource::Srv(m.directory));
                         }
                         continue;
                     }
@@ -2841,15 +2983,7 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            Some(gpu) => self.bind_resource(list, compute, param, RootResource::Srv(gpu)),
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -2862,15 +2996,7 @@ impl State {
                             0
                         };
                         match self.heap_strides(list).map(|gpu| gpu + offset) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            Some(gpu) => self.bind_resource(list, compute, param, RootResource::Srv(gpu)),
                             None => {
                                 once!("a shader reads descriptor metadata without a view heap set");
                                 if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -2908,15 +3034,8 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
-                    }
+                    let resource = if srv { RootResource::Srv(gpu) } else { RootResource::Cbv(gpu) };
+                    self.bind_resource(list, compute, param, resource);
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
@@ -2935,43 +3054,24 @@ impl State {
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_MEET {
-                    if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
-                        // SAFETY: an open list; the buffer lives for the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                    if let Some(gpu) = crate::host::bind_defrag_counter(&list.list)
+                        && compute
+                    {
+                        self.bind_resource(list, true, param, RootResource::Uav(gpu));
                     }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        self.bind_resource(list, compute, param, RootResource::Uav(m.faults));
                     }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
                     if let Some(gpu) = crate::sampled::gpu() {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        self.bind_resource(list, compute, param, RootResource::Uav(gpu));
                     }
                     continue;
                 }
@@ -2990,6 +3090,49 @@ impl State {
             crate::copystat::stage("bind.roots", &mut mark);
         }
         true
+    }
+
+    /// Reinstalling a signature invalidates all its arguments. This includes
+    /// a fresh list after a cut, a heap change, and foreign compute state used
+    /// by clamps/ambient, all of which reset `host_roots`.
+    fn change_root(&mut self, compute: bool, root: usize) -> bool {
+        let side = usize::from(compute);
+        if self.host_roots[side] == root {
+            return false;
+        }
+        self.host_roots[side] = root;
+        self.root_bindings[side].clear();
+        true
+    }
+
+    /// Only the final D3D12 command can be redundant. The caller has already
+    /// refreshed the resource and recorded any shader writes.
+    fn bind_resource(&mut self, list: &HostList, compute: bool, param: u32, resource: RootResource) {
+        let l = &list.list;
+        bind_argument(
+            &mut self.root_bindings[usize::from(compute)].resources,
+            param,
+            resource,
+            root_bind_cache(),
+            |&value| unsafe {
+                // SAFETY: our signature supplies the parameter's kind. The
+                // resolved address or descriptor heap is held by the list.
+                match (compute, value) {
+                    (false, RootResource::Table(ptr)) => {
+                        l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr })
+                    }
+                    (true, RootResource::Table(ptr)) => {
+                        l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr })
+                    }
+                    (false, RootResource::Cbv(gpu)) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                    (true, RootResource::Cbv(gpu)) => l.SetComputeRootConstantBufferView(param, gpu),
+                    (false, RootResource::Srv(gpu)) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                    (true, RootResource::Srv(gpu)) => l.SetComputeRootShaderResourceView(param, gpu),
+                    (false, RootResource::Uav(gpu)) => l.SetGraphicsRootUnorderedAccessView(param, gpu),
+                    (true, RootResource::Uav(gpu)) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                }
+            },
+        );
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -3047,14 +3190,7 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
-            }
+            self.bind_resource(list, compute, param, RootResource::Uav(gpu));
             return true;
         }
         let heap = match self.heaps[0] {
@@ -3100,14 +3236,7 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.bind_resource(list, compute, param, RootResource::Table(handle.ptr));
         true
     }
 
@@ -3186,14 +3315,7 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.bind_resource(list, compute, param, RootResource::Table(handle.ptr));
         true
     }
 
