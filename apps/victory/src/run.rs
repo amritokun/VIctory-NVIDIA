@@ -480,6 +480,15 @@ pub fn run(
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
+        // An output the stock mode does not hold (5120x1440): the mode patched
+        // in the image is the output's, and the same is reported to the title.
+        if let Some((mode_w, mode_h)) = native_1440p::mode_for((native_1440p::width(), native_1440p::height())) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe {
+                std::env::set_var("VICTORY_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
+            }
+            println!("display        mode {mode_w}x{mode_h} reported to the title (the output does not fit the stock 3840x2160)");
+        }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
