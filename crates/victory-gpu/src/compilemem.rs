@@ -146,6 +146,7 @@ struct State {
 impl State {
     /// Admits a compile if the rule says so; the figures are the system's now.
     /// Returns the verdict and, if admitted, the compile's id.
+    #[cfg(test)]
     fn try_start(
         &mut self,
         name: &str,
@@ -155,11 +156,32 @@ impl State {
         gated: bool,
         just_failed: bool,
     ) -> (Verdict, u64) {
+        self.try_start_for(name, figures, floors, private, gated, just_failed, false)
+    }
+
+    /// Evaluates shader-compile admission, serializing to one concurrent compile on
+    /// `<= 16 GiB` RAM hosts (`low_ram`) to prevent overlapping multi-GB commit spikes.
+    #[allow(clippy::too_many_arguments)]
+    fn try_start_for(
+        &mut self,
+        name: &str,
+        figures: Option<Figures>,
+        floors: Floors,
+        private: u64,
+        gated: bool,
+        just_failed: bool,
+        low_ram: bool,
+    ) -> (Verdict, u64) {
         let mut verdict = if gated {
             admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
         } else {
             Verdict::Allow
         };
+        // On <= 16 GiB machines, serialize NVIDIA shader compiles to one at a time
+        // so overlapping 1-5 GB compiler spikes do not thrash pagefile.sys.
+        if verdict == Verdict::Allow && gated && low_ram && !self.running.is_empty() {
+            verdict = Verdict::Throttle;
+        }
         // Short of free physical memory (a soft floor): compiles go one at a
         // time, never refused for that alone.
         if verdict == Verdict::Throttle && self.running.is_empty() {
@@ -249,7 +271,15 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     loop {
         let figures = crate::memguard::figures_now();
         let private = process_memory().private;
-        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
+        let (verdict, id) = state.try_start_for(
+            name,
+            figures,
+            floors,
+            private,
+            gated,
+            crate::residency::upload_refused(),
+            crate::residency::low_host_ram(),
+        );
         if verdict == Verdict::Allow {
             if waited {
                 state.waited += 1;
