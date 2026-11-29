@@ -406,9 +406,13 @@ replaces the game's own denoising, from the game's G-buffer (albedo, normals,
 roughness, specular). It is off by default (`VICTORY_RR=1` or **F1 > RAY
 RECONSTRUCTION > ON**, applies after a restart) and needs DLSS on. Whenever a
 guide is missing or refused, that frame is upscaled by DLSS SR as before and
-the log says why; RR never leaves a frame without upscaling. It is not proven
-in the game yet: until the log says `first upscaling recorded in place of DLSS
-SR`, DLSS SR does the work.
+the log says why; RR never leaves a frame without upscaling. A pass of ours
+turns the game's G-buffer into RR's guides each frame (linear albedo, specular
+albedo from the game's F0, world-space normals with roughness from the game's
+packed octahedral normals and gloss). Tried in the game on 2026-11-30 (RTX
+5090, DLSS Quality 1706x960 to 2560x1440): RR took every frame from the first
+in the world on, with no fallback, and the picture looked right. The log says
+`first upscaling recorded in place of DLSS SR` when it takes over.
 
 RR needs two more NVIDIA files from the same official Streamline 2.14.16
 archive. They are fetched and signature-checked like the others:
@@ -474,7 +478,7 @@ when they differ (another build of the title).
    flicker (F1 switch).
 4. **SWAP CHAIN BUFFERS** 2 to 8 in F1.
 5. **NVIDIA REFLEX** off / on / boost, also without DLSS or frame generation.
-6. **DLSS Ray Reconstruction** with a G-buffer probe (F1 > RAY RECONSTRUCTION).
+6. **DLSS Ray Reconstruction** (F1 > RAY RECONSTRUCTION), with a pass that turns the game's G-buffer into its guides; tried in the game.
 7. **F1 LANGUAGE**: the whole F1 menu in ENGLISH or DEUTSCH.
 8. **F1 HELP** on/off: a longer plain-language explanation of every line,
    with its default and current value.
