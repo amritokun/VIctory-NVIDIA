@@ -69,11 +69,22 @@ fn bucket(run: u32) -> usize {
     }
 }
 
-/// Records `barriers` on `list`, counted by kind when the statistics are on.
+/// Records `barriers` on `list`, counted by kind when the statistics are on,
+/// flushing any batched texture transitions on `list` first.
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    crate::list::flush_transitions(list);
+    // SAFETY: the caller's.
+    unsafe { rb_raw(list, barriers) };
+}
+
+/// Records `barriers` on `list` without flushing [`crate::list::flush_transitions`].
+///
+/// # Safety
+/// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+pub(crate) unsafe fn rb_raw(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     if on() {
         add(CALLS, 1);
         for b in barriers {

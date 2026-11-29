@@ -197,6 +197,8 @@ unsafe fn buffer_barriers(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_BU
             pBufferBarriers: barriers.as_ptr(),
         },
     }];
+    crate::list::flush_transitions(list);
+    crate::barstat::enhanced(0, barriers.len(), 0);
     // SAFETY: caller guarantees open list and live buffer resources.
     unsafe { list7.Barrier(&group) };
     NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
