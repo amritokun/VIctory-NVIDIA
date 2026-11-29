@@ -133,15 +133,47 @@ const ABOUT_NO_DLSS: [&str; 3] = [
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
     "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
 ];
-/// Frame generation that this run did not start with: it is made ready only at a start with it
-/// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
-/// a restart; a run started with it on changes it, or turns it off, live.
-const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
-    "RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN",
-    "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
-    "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
-];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+
+/// The lines under the settings while FRAME GENERATION or FRAME GEN TYPE is picked: both change
+/// frame generation while the game runs ([`crate::streamline::request_framegen`]), and these say
+/// what came of the last change.
+fn framegen_about(status: crate::streamline::FramegenStatus) -> [String; 3] {
+    use crate::streamline::{FgKind, FramegenStatus};
+    let live = || "IT TURNS ON, CHANGES AND TURNS OFF WHILE YOU PLAY.".to_owned();
+    match status {
+        FramegenStatus::Pending => ["FRAME GENERATION IS BEING CHANGED ...".to_owned(), live(), String::new()],
+        FramegenStatus::Applied { kind: None, .. } => ["FRAME GENERATION IS OFF.".to_owned(), live(), String::new()],
+        FramegenStatus::Applied { times, kind: Some(kind) } => {
+            let name = match kind {
+                FgKind::Fsr if crate::streamline::fsr::ml_active() => "AMD FSR 4",
+                FgKind::Fsr => "AMD FSR 3",
+                FgKind::Dlss | FgKind::Auto => "DLSS",
+            };
+            [format!("FRAME GENERATION IS ON: {name}, {times}X."), live(), String::new()]
+        }
+        FramegenStatus::Failed(why) => {
+            // The reason in the two lines left, split between words.
+            let mut lines = ["FRAME GENERATION WAS NOT CHANGED:".to_owned(), String::new(), String::new()];
+            let mut at = 1;
+            for word in why.to_ascii_uppercase().split_whitespace() {
+                if !lines[at].is_empty() && lines[at].len() + 1 + word.len() > COLUMNS as usize {
+                    at += 1;
+                    if at == lines.len() {
+                        break;
+                    }
+                }
+                if !lines[at].is_empty() {
+                    lines[at].push(' ');
+                }
+                lines[at].push_str(word);
+            }
+            lines
+        }
+    }
+}
+
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
@@ -232,9 +264,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: true },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    // Live between those two; experimental FSR 4 (its PC upscaler in DLSS's place) only at a
+    // start (`Menu::live`).
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: true },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
@@ -686,12 +720,6 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
     Ok(())
 }
 
-/// Whether a change of `item` shows at once. Frame generation does when this run started with
-/// it ready (the launcher asks for that whenever Streamline is there).
-fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
-}
-
 /// Whether the frame-rate line is shown at the top while the menu is closed
 /// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
 fn fps_line_on() -> &'static AtomicBool {
@@ -916,6 +944,8 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
+    /// What came of the last change of frame generation, as the box shows it ([`framegen_about`]).
+    framegen: Option<crate::streamline::FramegenStatus>,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
     buffers: Option<Buffers>,
@@ -948,7 +978,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -958,6 +988,12 @@ impl Menu {
     /// The value of the setting `var` as the menu holds it now.
     fn value(&self, var: &str) -> &str {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
+    }
+
+    /// Whether a change of row `i` shows at once: its item's, except FRAME GEN TYPE to experimental
+    /// FSR 4 or in a run of it ([`crate::streamline::fg_type_live`]), taken at the next start.
+    fn live(&self, i: usize) -> bool {
+        ITEMS[i].live && (ITEMS[i].var != FG_TYPE || crate::streamline::fg_type_live(&self.values[i]))
     }
 
     /// Row `row` is left out: the picture row of the console not picked.
@@ -1008,7 +1044,8 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let live = self.live(row);
+                let mark = if *value != self.started[row] { if live { " *LIVE" } else { " *" } } else if live { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
@@ -1019,6 +1056,10 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
+        let framegen = ITEMS
+            .get(self.at)
+            .is_some_and(|i| i.var == FRAMEGEN || i.var == FG_TYPE && self.live(self.at))
+            .then(|| framegen_about(crate::streamline::framegen_status()));
         let about = if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
         } else if self.at == ITEMS.len() + CLEAR {
@@ -1040,10 +1081,8 @@ impl Menu {
             && !streamline_configured
         {
             ABOUT_NO_DLSS
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
-            && !matches!(self.values[self.at].as_str(), "" | "0")
-        {
-            ABOUT_FRAMEGEN_RESTART
+        } else if let Some(lines) = &framegen {
+            [lines[0].as_str(), lines[1].as_str(), lines[2].as_str()]
         } else if self.at == ITEMS.len() + SAVE_RESTART {
             ABOUT_SAVE_RESTART
         } else if self.at == ITEMS.len() + SAVE_NEXT {
@@ -1140,13 +1179,10 @@ impl Menu {
             next = (next + step.signum()).rem_euclid(n);
         }
         self.values[i] = item.values()[next as usize].0.to_owned();
-        if live(item) {
+        if self.live(i) {
             self.apply_live(i);
         }
         self.note.clear();
-        if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
-            "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
-        }
         self.match_series_s(item.var);
     }
 
@@ -1191,8 +1227,12 @@ impl Menu {
             }
         }
         match var {
-            // Off (0) or the frames shown for each one rendered, from the next present on.
-            "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            // Off (0) or the frames shown for each one rendered, and which frame generation: applied
+            // at the next presents (our swap chain is made again when it turns on or off).
+            FRAMEGEN | FG_TYPE => crate::streamline::request_framegen(
+                self.value(FRAMEGEN).parse().unwrap_or(0),
+                crate::streamline::fg_kind_for(self.value(FG_TYPE)),
+            ),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
@@ -1416,7 +1456,7 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
+        if self.save() && self.live(i) {
             self.note = "SAVED. ON NOW".to_owned();
         }
     }
@@ -1424,6 +1464,14 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        // What came of a change of frame generation shows as soon as it is known.
+        if Self::open() {
+            let status = crate::streamline::framegen_status();
+            if self.framegen != Some(status) {
+                self.framegen = Some(status);
+                self.changed = true;
+            }
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -1863,9 +1911,9 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
-        assert!(live(&ITEMS[row]));
+        assert!(menu.live(row));
         for percent in 1..=10 {
             menu.change_and_save(row, 1);
             // The same value reader feeds every newly recorded composition.
@@ -1975,7 +2023,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2003,7 +2051,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -2018,7 +2066,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2047,9 +2095,11 @@ mod tests {
                     assert_eq!(about, ABOUT_FORCE_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_SHADOW_LIFT" {
                     assert_eq!(about, ABOUT_SHADOW_LIFT);
+                } else if at < ITEMS.len() && [FRAMEGEN, FG_TYPE].contains(&ITEMS[at].var) {
+                    assert_eq!(about, framegen_about(crate::streamline::framegen_status()));
                 } else if at < ITEMS.len() {
-                    // DLSS and FRAME GENERATION may show their own notes instead.
-                    if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
+                    // DLSS may show its own note instead.
+                    if ITEMS[at].var != DLSS {
                         assert_eq!(about, about_item(ITEMS[at].var));
                     }
                 } else if at == ITEMS.len() + SAVE_RESTART {
@@ -2099,28 +2149,50 @@ mod tests {
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
         }
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
-        // Frame generation turned on in a run started without it (no Streamline in tests): a
-        // restart is required, and the menu says so; OFF needs no word.
-        for line in ABOUT_FRAMEGEN_RESTART {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        // Frame generation and its type change while the game runs; their lines say what came of
+        // the last change, in the box's width and letters.
+        assert!(ITEMS.iter().filter(|i| [FRAMEGEN, FG_TYPE].contains(&i.var)).all(|i| i.live));
+        use crate::streamline::{FgKind, FramegenStatus};
+        for status in [
+            FramegenStatus::Pending,
+            FramegenStatus::Applied { times: 0, kind: None },
+            FramegenStatus::Applied { times: 4, kind: Some(FgKind::Dlss) },
+            FramegenStatus::Applied { times: 2, kind: Some(FgKind::Fsr) },
+            FramegenStatus::Failed("the driver refused DLSS: DLSS and frame generation are off for this run"),
+            FramegenStatus::Failed("it needs the line of submissions (THIN or ASYNC SUBMIT)"),
+        ] {
+            let lines = framegen_about(status);
+            assert!(!lines[0].is_empty());
+            for line in &lines {
+                assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            }
         }
-        let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
-        menu.at = fg;
-        menu.values[fg] = "0".to_owned();
-        menu.change(fg, 1);
-        assert_eq!(menu.values[fg], "2");
-        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
-        let lines = menu.lines();
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
-        menu.change(fg, -1);
-        assert!(menu.note.is_empty());
-        let lines = menu.lines();
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(FRAMEGEN));
+        assert_eq!(
+            framegen_about(FramegenStatus::Failed("it was not loaded at this start: save, then restart"))[1],
+            "IT WAS NOT LOADED AT THIS START: SAVE, THEN RESTART"
+        );
+        // FRAME GEN TYPE to experimental FSR 4 is not live (its PC upscaler takes DLSS's place only
+        // at a start, as in a run of it): marked as such, and the lines say what the setting is.
+        let fg_type = ITEMS.iter().position(|i| i.var == FG_TYPE).expect("in the menu");
+        menu.at = fg_type;
+        for (value, live) in [("fsr", true), ("dlss", true), ("fsr4", false)] {
+            menu.values[fg_type] = value.to_owned();
+            assert_eq!(menu.live(fg_type), live, "{value}");
+            let lines = menu.lines();
+            let row = lines.iter().find(|l| l.contains("FRAME GEN TYPE")).expect("shown");
+            assert_eq!(row.ends_with(" *LIVE"), live, "{row}");
+            let about = &lines[lines.len() - 5..lines.len() - 2];
+            if live {
+                assert_eq!(about, framegen_about(crate::streamline::framegen_status()));
+            } else {
+                assert_eq!(about, about_item(FG_TYPE));
+            }
+        }
     }
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2184,7 +2256,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2206,7 +2278,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2241,7 +2313,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

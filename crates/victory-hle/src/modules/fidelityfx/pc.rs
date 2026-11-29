@@ -198,7 +198,7 @@ fn get(slot: *mut *mut c_void) -> Option<(usize, Arc<Context>)> {
 
 pub(super) fn destroy(slot: *mut *mut c_void) -> Option<u32> {
     let (key, context) = get(slot)?;
-    streamline::finish_host_upscale();
+    streamline::upscaler_destroyed(key);
     CONTEXTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

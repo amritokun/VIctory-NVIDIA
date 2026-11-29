@@ -367,6 +367,8 @@ pub(crate) fn ml_requested() -> bool {
     *ENABLED.get_or_init(|| std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "4"))
 }
 
+/// Whether AMD's DLLs are in: FSR 3 frame generation can run (the title's
+/// upscalings are noted for it while it does or is asked).
 pub(crate) fn loaded() -> bool {
     FFX.get().is_some()
 }
@@ -492,27 +494,14 @@ fn active_provider(query: Query, context: &mut Context, id: u64, version: &[u8])
     unsafe { CStr::from_ptr(asked.name) }.to_bytes() == version
 }
 
-/// Whether the title's upscalings are to be noted for us: the DLLs are in and
-/// DLSS Frame Generation does not have the presents.
-pub(crate) fn noting() -> bool {
-    FFX.get().is_some() && !super::FG_READY.load(Acquire)
-}
-
-/// Whether the presents go through FidelityFX's swap chain (frame generation
-/// can be switched while the title runs).
-pub(crate) fn live_swap_chain() -> bool {
-    SWAP_CHAIN.load(Acquire)
-}
-
 /// Frames shown for each one rendered: 2 while frame generation runs.
 pub(crate) fn shown_per_frame() -> Option<u32> {
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
 }
 
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
-/// interpolation swap chain); `None` to make it as before (FSR 3 frame
-/// generation not asked or not loaded, DLSS Frame Generation has it, or it
-/// failed: then logged).
+/// interpolation swap chain); `None` if the DLLs are not in or FidelityFX did
+/// not make it (then logged).
 pub(crate) fn swap_chain(
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
@@ -521,10 +510,6 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
     let ffx = FFX.get()?;
-    if super::FG_READY.load(Acquire) {
-        tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
-        return None;
-    }
     let ml = if ml_requested() {
         let selected = ffx.query.and_then(|query| {
             Some(MlProviders {
@@ -630,10 +615,6 @@ fn make_swap_chain(
     });
     ML_ACTIVE.store(ml.is_some(), Release);
     SWAP_CHAIN.store(true, Release);
-    // The colour without the interface is copied in front of the title's interface composite, as for DLSS
-    // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
-    let hudless = std::env::var("VICTORY_FRAMEGEN_HUDLESS").map_or(true, |v| v.trim() != "0");
-    super::HUDLESS_WANTED.store(hudless, Release);
     tracing::info!(
         width = desc.Width,
         height = desc.Height,
@@ -648,25 +629,39 @@ fn make_swap_chain(
 /// size at the next present with an upscaling.
 pub(crate) fn resizing() {
     camera::clear();
+    retire_now("its context goes with the swap chain's buffers");
+}
+
+/// Frame generation is turned off on FidelityFX's swap chain, which goes next
+/// ([`release`]): its context goes, once the presents in flight ran.
+pub(crate) fn leaving() {
+    retire_now("off; its context went");
+}
+
+fn retire_now(said: &str) {
     let Some(ffx) = FFX.get() else { return };
     let mut live = live();
     if let Some(live) = live.as_mut()
         && retire(ffx, live)
     {
-        tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
+        tracing::info!("FSR 3 frame generation: {said}");
     }
 }
 
-/// Shut down the diagnostic's FidelityFX contexts while the host still
-/// owns the interpolation swap chain and before Streamline shuts down.
-pub(crate) fn drop_swap_chain() {
+/// FidelityFX's swap chain went from our presenter (frame generation off, or
+/// DLSS's on, or the presenter let go before Streamline shuts down): its
+/// context goes, whose reference was the last to it, and the frame
+/// interpolation swap chain with it.
+pub(crate) fn release() {
     let Some(ffx) = FFX.get() else { return };
     let Some(mut live) = live().take() else { return };
     retire(ffx, &mut live);
-    // SAFETY: all presents have settled, and frame generation has retired.
+    // SAFETY: our swap chain context; nothing presents through its swap chain any more.
     let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
-    tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
     SWAP_CHAIN.store(false, Release);
+    ML_ACTIVE.store(false, Release);
+    ON.store(false, Relaxed);
+    tracing::info!(code, "FSR 3 frame generation: FidelityFX's swap chain went");
 }
 
 /// The frame generation context goes: the swap chain is told to stop calling
@@ -1221,6 +1216,7 @@ mod tests {
             fsr_asked: true,
             fsr_loaded,
             fsr_needs_dlss: !dlss,
+            on_at_start: true,
         }
     }
 
@@ -1332,6 +1328,10 @@ mod tests {
         assert_eq!(dlssg_generated_frames(true, 4, || 3), (3, None));
         assert_eq!(dlssg_generated_frames(true, 6, || 3), (3, Some(5)));
         assert_eq!(dlssg_generated_frames(true, 3, || 0), (1, Some(2)));
+        // Made ready but off at the start (for the settings menus): nothing said either.
+        let mut ready = facts(true, true, true, false);
+        ready.on_at_start = false;
+        assert!(notice_of(&ready, false, false).is_empty());
     }
 
     #[test]

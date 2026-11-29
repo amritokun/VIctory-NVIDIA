@@ -10,13 +10,19 @@
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
-//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
-//!   device's direct queue and the swap chain are made through Streamline's
-//!   proxies; every present tags the depth and motion vectors of the last
-//!   upscaling submitted before it, with constants made from it, and sends
-//!   the latency markers Frame Generation needs (Reflex on while it is).
-//!   Needs the line of submissions (`VICTORY_THIN=1` or
-//!   `VICTORY_ASYNC_SUBMIT=1`).
+//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x to 6x) on our present,
+//!   `VICTORY_FRAMEGEN_X=0` keeping it off until a settings menu asks
+//!   ([`request_framegen`]). The device's direct queue is made through
+//!   Streamline's device proxy; only while frame generation is on is the
+//!   swap chain made through its factory proxy, with the feature loaded
+//!   (`slSetFeatureLoaded`) and Reflex low latency on: every present then
+//!   tags the depth and motion vectors of the last upscaling submitted
+//!   before it, with constants made from it, and sends the latency markers.
+//!   Off, the feature is unloaded and the swap chain is our own again: off,
+//!   nothing of it runs (#515, #574). So it is across the title's device
+//!   reset, which destroys its upscaler, until the title upscales again
+//!   ([`upscaler_destroyed`]). Needs the line of submissions
+//!   (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
 //!
@@ -41,8 +47,8 @@ pub use plan::Mode;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -248,6 +254,7 @@ struct Sl {
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
+    set_feature_loaded: abi::SlSetFeatureLoaded,
     shutdown: abi::SlShutdown,
 }
 
@@ -275,7 +282,13 @@ struct Functions {
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
-static FG_READY: AtomicBool = AtomicBool::new(false);
+/// DLSS Frame Generation can run in this run: Streamline loaded it, its
+/// functions are there and the direct queue was made through Streamline's
+/// device proxy ([`device_made`]).
+static FG_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// DLSS Frame Generation is loaded in Streamline ([`dlssg_load`]): as it is
+/// after `slInit`, then only while our swap chain is its proxy.
+static DLSSG_LOADED: AtomicBool = AtomicBool::new(true);
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -290,8 +303,8 @@ unsafe impl Send for Proxies {}
 unsafe impl Sync for Proxies {}
 
 static PROXIES: OnceLock<Proxies> = OnceLock::new();
-/// Our present goes through Streamline's swap chain.
-static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+/// What our swap chain is now ([`Chain`] as a `u8`).
+static CHAIN: AtomicU8 = AtomicU8::new(Chain::Plain as u8);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -310,8 +323,6 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
-    /// Whether Reflex low latency is on ([`set_reflex`]).
-    reflex_on: bool,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -320,7 +331,6 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
-    reflex_on: false,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -377,7 +387,7 @@ fn ngx_evaluate_failed(text: &str) {
             "DLSS: the driver refused nearly every upscaling, which leaves the picture black; DLSS and frame generation are off for this run and the game's own FSR upscales.              If the NVIDIA App has a DLSS override on for this game (Graphics > the program > DLSS Override), turn it off"
         );
         // Frame generation stops too (see `upscale`): with nothing noted it would show stale frames.
-        FG_WANTED.store(0, Relaxed);
+        ask(0, kind_wanted());
     }
 }
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
@@ -463,6 +473,11 @@ pub fn init(asked: &Asked) -> Available {
         );
     }
     let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    let on_at_start = framegen_times() != 0;
+    if on_at_start && (available.framegen || fsr_framegen) {
+        // Frame generation's room in the card's memory, before the textures take it.
+        crate::resource::hold_back_for_framegen(true);
+    }
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -473,6 +488,7 @@ pub fn init(asked: &Asked) -> Available {
         fsr_asked: asked.fsr_framegen,
         fsr_loaded: fsr_framegen,
         fsr_needs_dlss,
+        on_at_start,
     });
     Available { fsr_framegen, ..available }
 }
@@ -502,6 +518,9 @@ struct Facts {
     fsr_loaded: bool,
     /// FSR 3 frame generation was asked and stays off: DLSS upscaling is not running.
     fsr_needs_dlss: bool,
+    /// Frame generation is on from the start (`VICTORY_FRAMEGEN_X` is not 0); off, it is only made
+    /// ready for the settings menus, and nothing is said of it.
+    on_at_start: bool,
 }
 
 /// Why DLSS upscaling is not running: the notice must not blame a card that
@@ -575,17 +594,20 @@ static FACTS: OnceLock<Facts> = OnceLock::new();
 
 /// What this card does for frame generation, in a few lines of at most 52
 /// characters: printed at the start and shown on the picture for its first
-/// seconds. Nothing if no frame generation was asked or made ready.
+/// seconds. Nothing if no frame generation was asked on.
 pub fn notice() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire), fsr::live_swap_chain())
+    let chain = Chain::now();
+    notice_of(f, chain == Chain::Dlss, chain == Chain::Fsr)
 }
 
 /// [`notice`] as it is expected at the start, before the swap chain is made
-/// (DLSS Frame Generation where it is supported, else FSR 3 if loaded).
+/// (DLSS Frame Generation where it is supported, else FSR 3 if loaded, as
+/// FRAME GEN TYPE picks them).
 pub fn notice_at_start() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported)
+    let dlss = f.dlss_fg_supported && start_kind() != FgKind::Fsr;
+    notice_of(f, dlss, fsr::loaded() && !dlss && start_kind() != FgKind::Dlss)
 }
 
 /// Whether either frame-generation backend was actually made available.
@@ -594,7 +616,7 @@ pub(crate) fn framegen_available() -> bool {
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
-    if !f.dlss_fg_asked && !f.fsr_asked {
+    if !f.on_at_start || (!f.dlss_fg_asked && !f.fsr_asked) {
         return Vec::new();
     }
     let mut lines = Vec::new();
@@ -1167,6 +1189,7 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
+        set_feature_loaded: get!(c"slSetFeatureLoaded", abi::SlSetFeatureLoaded),
         shutdown: get!(c"slShutdown", abi::SlShutdown),
         _library: library,
     })
@@ -1185,7 +1208,7 @@ pub fn enable_host_fsr4(dir: &Path) -> bool {
 }
 
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::loaded()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -1266,38 +1289,21 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            // Only while frame generation is on: ready but off, Reflex's
-            // pacing put our submitting thread to sleep in the present
-            // (about a sixth of its time), with the card idle behind it.
-            if framegen_times() != 0 {
-                set_reflex(&functions, true);
-                calls().reflex_on = true;
-            }
+            // (Reflex's low latency only while frame generation runs: `chain_made`.)
             queue = proxied_queue(sl, device);
         }
-        FG_READY.store(have && queue.is_some(), Release);
-        if !(have && queue.is_some()) {
+        let available = have && queue.is_some();
+        FG_AVAILABLE.store(available, Release);
+        if !available {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
+        }
+        // Dormant unless the start turns it on: unloaded until its swap chain is made.
+        if !available || framegen_times() == 0 || start_kind() == FgKind::Fsr {
+            dlssg_load(false);
         }
     }
     let _ = FUNCTIONS.set(functions);
     queue
-}
-
-/// Reflex low latency on (frame generation needs it) or off.
-fn set_reflex(functions: &Functions, on: bool) {
-    let Some(reflex) = functions.reflex_set_options else { return };
-    let options = abi::ReflexOptions {
-        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
-        frame_limit_us: 0,
-        use_markers_to_optimize: false,
-        virtual_key: 0,
-        id_thread: 0,
-    };
-    // SAFETY: filled options.
-    let code = unsafe { reflex(&options) };
-    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -1352,27 +1358,6 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     Some(native)
 }
 
-/// For frame generation: Streamline's proxy of `factory` and the queue
-/// proxy to make the swap chain with; `None` to make it as before.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
-    if !FG_READY.load(Acquire) {
-        return None;
-    }
-    let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
-    let mut raw = factory.as_raw();
-    // SAFETY: as for the device: a new proxy with its own reference.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
-        FG_READY.store(false, Release);
-        return None;
-    }
-    // SAFETY: the proxy's reference, now ours.
-    let proxy = unsafe { IDXGIFactory2::from_raw(raw) };
-    Some((proxy, queue))
-}
-
 /// Let FidelityFX create its display swap chain through Streamline's DXGI
 /// factory. The app still presents to FidelityFX, which owns interpolation
 /// and reports its own Present result. Streamline sees the display presents
@@ -1395,33 +1380,16 @@ fn fsr_present_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
     // SAFETY: the new proxy supports IDXGIFactory2 and its reference is ours.
     Some(unsafe { IDXGIFactory2::from_raw(raw) })
 }
-
-/// The swap chain was made through the proxy (or not, after all: then
-/// frame generation stays off).
-pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
-    SWAP_CHAIN_PROXIED.store(proxied, Release);
-    HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
-    if proxied {
-        tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
-    } else {
-        FG_READY.store(false, Release);
-        tracing::warn!(
-            error = error.map(|e| e.to_string()).unwrap_or_default(),
-            "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
-        );
-    }
-}
-
 /// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
 /// keeps its video memory budget at each present; without it, it logs
 /// "presentCommon() was not observed" after 60 upscalings and frees nothing
-/// it retired). `swap_chain` itself if the switch is off, frame generation
-/// owns the swap chain, or the upgrade fails.
+/// it retired). `swap_chain` itself if the switch is off or the upgrade fails;
+/// only our own swap chain, frame generation off, is given here.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
-    if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
+    if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) {
         return swap_chain;
     }
     let mut raw = swap_chain.as_raw();
@@ -1454,6 +1422,7 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    upscaling_again();
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
@@ -1463,7 +1432,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
-    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
+    let framegen = noting();
     if !dlss && !framegen {
         return Taken::No(if plan.is_none() {
             "Streamline is not loaded"
@@ -1512,6 +1481,7 @@ pub fn record_host_upscale(
     up: Upscale,
     record: impl FnOnce(&ID3D12GraphicsCommandList, [Option<ID3D12Resource>; 7]) -> bool + Send + 'static,
 ) -> bool {
+    upscaling_again();
     if up.resources[OUTPUT].0.is_null()
         || up.resources.iter().any(|&(resource, state)| {
             !resource.is_null()
@@ -1541,18 +1511,13 @@ pub fn record_host_upscale(
         }
         if record(&host.list, textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
-            if fsr::noting() {
+            if noting() {
                 note(host, &up, id);
             }
         }
         // The SDK may have changed bindings before reporting a dispatch error.
         true
     }))
-}
-
-/// Waits for submitted host-upscaler work before destroying its context.
-pub fn finish_host_upscale() {
-    crate::external::finish_submitted();
 }
 
 /// What an upscaling's textures must be for DLSS, checked on the title's
@@ -2186,18 +2151,46 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     })
 }
 
-/// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
-/// for it goes once submitted work has run.
+/// The title's FidelityFX upscaler `context` is destroyed (the PC upscaler's too, `victory_hle`'s
+/// `fidelityfx::pc`): the title resets its graphics device (the Settings rows: Resolution, Refresh
+/// Rate, Window Mode, the graphics settings) or stops upscaling. Once what was sent has run, frame
+/// generation's swap chain is put away: ours is made our own again, frame generation off
+/// ([`crate::host::Host::put_away_framegen`]), until the title upscales again
+/// ([`upscaling_again`]). Streamline's guide requires it (DLSS-G guide, section 12): "when the
+/// host is changing resolution, switching between full-screen and windowed mode, or performing any
+/// other operation that could cause `SwapChain::Present` to deadlock, DLSS-G must be turned off".
+/// Then what DLSS made for the upscaler goes.
 pub fn upscaler_destroyed(context: usize) {
-    let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
+    let (put_away, hold) = reset_steps(Chain::now(), framegen_live());
+    if hold {
+        RESET_HELD.store(true, Release);
+        // The last upscaling noted for frame generation names the title's old depth and motion vectors.
+        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if put_away && let Some(host) = crate::host::host_made() {
+        tracing::info!(
+            "frame generation: the title resets its graphics device (its upscaler went): our swap chain is made our own, frame generation off until the title upscales again"
+        );
+        host.put_away_framegen();
+    }
+    let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
+}
+
+/// What the title's upscaler going ([`upscaler_destroyed`]) does to frame generation whose swap
+/// chain is `chain`, in a run where frame generation can run at all (`live`): whether that swap
+/// chain is put away (it is frame generation's), and whether no swap chain of frame generation's
+/// is made until the title upscales again (a request made meanwhile, or one waiting for room in
+/// the card's memory, waits for that too).
+fn reset_steps(chain: Chain, live: bool) -> (bool, bool) {
+    (chain != Chain::Plain, live)
 }
 
 /// The title's interface composite where the interface is no plane of the
@@ -2433,7 +2426,7 @@ pub(crate) struct Presenting {
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    if Chain::now() != Chain::Dlss {
         return None;
     }
     // The tagged textures' states are those the submissions before this
@@ -2561,24 +2554,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
         false
     };
-    // What is asked right now (the F1 menu changes it while the title runs): off, or the frames
-    // shown for each one rendered. The swap chain stays Streamline's proxy either way.
-    // `VICTORY_FRAMEGEN_CYCLE=<presents>` (a check with nobody at the keys): the amount is asked
-    // anew every that many presents, in turn 2, 4, off and 6, as the settings menu would.
-    static CYCLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let every = *CYCLE.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if every > 0 {
-        static PRESENTS: AtomicU32 = AtomicU32::new(0);
-        let n = PRESENTS.fetch_add(1, Relaxed);
-        if n.is_multiple_of(every) {
-            set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
-        }
-    }
+    // What is asked right now (the settings menus change it while the title runs): the frames
+    // shown for each one rendered (off makes the swap chain our own again: `chain_due`).
     let wanted = framegen_wanted();
-    if (wanted != 0) != calls.reflex_on {
-        set_reflex(functions, wanted != 0);
-        calls.reflex_on = wanted != 0;
-    }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
@@ -2604,7 +2582,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             tracing::warn!(asked = asked + 1, given = generated + 1, "DLSS Frame Generation: more frames asked than this card generates");
         }
         options.num_frames_to_generate = generated;
-        FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
@@ -2624,13 +2601,18 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
         if on && code == abi::RESULT_WARN_OUT_OF_VRAM {
-            tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
+            tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the textures are held under a line that leaves it room while it runs)");
         }
         if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
             FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
+            // What it gives, for the settings menus (unless another request waits).
+            let mut status = lock(&STATUS);
+            if on && !ASKED.load(Acquire) && matches!(*status, FramegenStatus::Applied { .. }) {
+                *status = FramegenStatus::Applied { times: generated + 1, kind: Some(FgKind::Dlss) };
+            }
         }
     }
     if calls.framegen_on {
@@ -2720,25 +2702,121 @@ fn dlssg_generated_frames(on: bool, wanted: u32, max_supported: impl FnOnce() ->
 }
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
-/// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0: ready but off until the settings menu asks.
+/// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0: off until a settings menu asks.
 pub(crate) fn framegen_times() -> u32 {
-    static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *TIMES.get_or_init(|| {
+    static TIMES: LazyLock<u32> = LazyLock::new(|| {
         std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
-    })
+    });
+    *TIMES
 }
 
-/// Frames shown for each one rendered, as last given to frame generation.
-static FG_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+/// Which frame generation a settings menu asks for (FRAME GEN TYPE): DLSS Frame Generation where
+/// it runs, else AMD's FSR 3 (`Auto`); or either alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FgKind {
+    Auto = 0,
+    Dlss = 1,
+    Fsr = 2,
+}
+
+impl FgKind {
+    /// The kind of its name in the settings (`auto`, `dlss`, `fsr`: `VICTORY_MENU_FG_TYPE`).
+    pub fn from_name(name: &str) -> Option<FgKind> {
+        match name.trim() {
+            "auto" => Some(FgKind::Auto),
+            "dlss" => Some(FgKind::Dlss),
+            "fsr" => Some(FgKind::Fsr),
+            _ => None,
+        }
+    }
+
+    /// Its name in the settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            FgKind::Auto => "auto",
+            FgKind::Dlss => "dlss",
+            FgKind::Fsr => "fsr",
+        }
+    }
+
+    fn from_u8(n: u8) -> Option<FgKind> {
+        [FgKind::Auto, FgKind::Dlss, FgKind::Fsr].get(usize::from(n)).copied()
+    }
+}
+
+/// What became of the last [`request_framegen`], or of the start's frame generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramegenStatus {
+    /// Asked; applied at one of the next presents.
+    Pending,
+    /// Applied: on with `times` frames shown for each one rendered (as many as the card gives, once
+    /// it was asked; FSR 3 shows 2) by `kind`, `Dlss` or `Fsr`; `kind` `None`: off.
+    Applied { times: u32, kind: Option<FgKind> },
+    /// Not applied, for this reason (a short English sentence); frame generation runs as before.
+    Failed(&'static str),
+}
+
+/// What our swap chain is: our own, frame generation off (`Plain`); Streamline's proxy, with DLSS
+/// Frame Generation loaded (`Dlss`); FidelityFX's frame interpolation swap chain (`Fsr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Chain {
+    Plain = 0,
+    Dlss = 1,
+    Fsr = 2,
+}
+
+impl Chain {
+    fn now() -> Chain {
+        match CHAIN.load(Acquire) {
+            1 => Chain::Dlss,
+            2 => Chain::Fsr,
+            _ => Chain::Plain,
+        }
+    }
+
+    fn kind(self) -> Option<FgKind> {
+        match self {
+            Chain::Plain => None,
+            Chain::Dlss => Some(FgKind::Dlss),
+            Chain::Fsr => Some(FgKind::Fsr),
+        }
+    }
+}
 
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
 static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
-// The driver returns a u32. Two values outside that range distinguish an
-// accepted change of mode from a measurement of zero or one shown frame.
+/// The kind asked now ([`FgKind`] as a `u8`; `u8::MAX`: not asked yet, then [`start_kind`]).
+static KIND_WANTED: AtomicU8 = AtomicU8::new(u8::MAX);
+/// The amount frame generation runs with now (0: off), as last applied.
+static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// A request waits for [`chain_due`] (the start's waits for the first present).
+static ASKED: AtomicBool = AtomicBool::new(true);
+/// From the title's upscaler going ([`upscaler_destroyed`]: its device is reset) until it upscales
+/// again ([`upscaling_again`]): no swap chain of frame generation's is made.
+static RESET_HELD: AtomicBool = AtomicBool::new(false);
+/// What became of the last request.
+static STATUS: Mutex<FramegenStatus> = Mutex::new(FramegenStatus::Pending);
+/// Since when frame generation, asked on, waits for room in the card's memory
+/// ([`crate::host::now_ms`] + 1; 0: it does not).
+static MEMORY_WAIT: AtomicU64 = AtomicU64::new(0);
+// Frames frame generation showed for the last frame presented. The driver
+// returns a u32. Two values outside that range distinguish an accepted change
+// of mode from a measurement of zero or one shown frame.
 const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
+/// Whether DLSS Frame Generation's build presents with a sync interval of 1, as its last state
+/// read said (`bIsVsyncSupportAvailable`; DLSS-G guide, section 22): not until one was read.
+static DLSSG_VSYNC: AtomicBool = AtomicBool::new(false);
+
+/// How long frame generation asked on waits for room in the card's memory before it is refused.
+const MEMORY_WAIT_MS: u64 = 5_000;
+/// Of the card's budget free, what lets frame generation start above the textures' line: what it
+/// takes (1.5 to 2 GB).
+const FG_MEMORY: u64 = 2 << 30;
 
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
@@ -2747,28 +2825,385 @@ fn framegen_wanted() -> u32 {
     }
 }
 
-/// Whether frame generation can be switched and changed while the title runs: it was planned
-/// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
-pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+/// The kind the start asked for: `VICTORY_MENU_FG_TYPE`, which the launchers set from FRAME GEN
+/// TYPE (auto unless named).
+fn start_kind() -> FgKind {
+    static KIND: LazyLock<FgKind> =
+        LazyLock::new(|| std::env::var("VICTORY_MENU_FG_TYPE").ok().and_then(|n| FgKind::from_name(&n)).unwrap_or(FgKind::Auto));
+    *KIND
 }
 
-/// Which frame generation provider is ready at the presenter.
-pub(crate) fn framegen_kind() -> Option<&'static str> {
-    if FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
-        Some("DLSS")
-    } else if fsr::live_swap_chain() {
-        Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
-    } else {
-        None
+fn kind_wanted() -> FgKind {
+    FgKind::from_u8(KIND_WANTED.load(Relaxed)).unwrap_or_else(start_kind)
+}
+
+/// Whether a settings menu's FRAME GEN TYPE `name` is taken while the title runs: all but
+/// experimental FSR 4, picked or the start's, whose PC upscaler takes DLSS's place only at a start.
+pub(crate) fn fg_type_live(name: &str) -> bool {
+    name.trim() != "fsr4" && !fsr::ml_requested()
+}
+
+/// The kind a settings menu asks for with FRAME GEN TYPE `name` while the title runs: its own, or,
+/// where the run does not take it ([`fg_type_live`]), the kind asked now.
+pub(crate) fn fg_kind_for(name: &str) -> FgKind {
+    FgKind::from_name(name).filter(|_| fg_type_live(name)).unwrap_or_else(kind_wanted)
+}
+
+/// Asks for frame generation off (`times` 0) or on with `times` frames shown for each one rendered
+/// (2 to 6; DLSS's gives no more than the card does, FSR 3's shows 2 for any), of `kind`. Applied
+/// at one of the next presents, on the presenting thread: our swap chain is made again there when
+/// frame generation turns on or off or changes kind, once the card's memory has room for it (the
+/// textures idle for a while are let go down to the line it runs with). Never waits; what came of
+/// it is logged and [`framegen_status`] says it.
+pub fn request_framegen(times: u32, kind: FgKind) {
+    let times = if times == 0 { 0 } else { times.clamp(2, 6) };
+    tracing::info!(times, kind = kind.name(), "frame generation asked (applied at the next presents)");
+    ask(times, kind);
+}
+
+/// What became of the last [`request_framegen`].
+pub fn framegen_status() -> FramegenStatus {
+    *lock(&STATUS)
+}
+
+fn ask(times: u32, kind: FgKind) {
+    FG_WANTED.store(times, Relaxed);
+    KIND_WANTED.store(kind as u8, Relaxed);
+    if times != 0 && Chain::now() == Chain::Plain {
+        // Only upscalings noted from now on are tagged; and the textures make room for it.
+        PRESENTED_ID.store(NEXT_ID.load(Relaxed), Relaxed);
+        if framegen_live() {
+            crate::resource::hold_back_for_framegen(true);
+        }
+    }
+    *lock(&STATUS) = FramegenStatus::Pending;
+    ASKED.store(true, Release);
+}
+
+/// At a present, before anything of it: the swap chain frame generation asks for, when ours (`now`)
+/// is to be made again as that; always for the first (`now` `None`). Frame generation turned on
+/// waits here, a present at a time, for room in the card's memory ([`room_for_framegen`]); and
+/// anything asked waits while the title resets its device ([`upscaler_destroyed`]).
+pub(crate) fn chain_due(now: Option<Chain>) -> Option<Chain> {
+    scripted();
+    // While the title resets its device nothing asked is taken, and a first swap chain is our own.
+    if RESET_HELD.load(Acquire) {
+        return now.is_none().then_some(Chain::Plain);
+    }
+    if !ASKED.swap(false, AcqRel) && now.is_some() {
+        return None;
+    }
+    let want = match chain_for(framegen_wanted(), kind_wanted()) {
+        Ok(chain) => chain,
+        Err(why) => {
+            refused(why, now.unwrap_or(Chain::Plain));
+            return now.is_none().then_some(Chain::Plain);
+        }
+    };
+    match now {
+        None => Some(want),
+        Some(now) if now == want => {
+            applied(now);
+            None
+        }
+        Some(Chain::Plain) if !room_for_framegen() => None,
+        Some(_) => Some(want),
     }
 }
 
-/// Asks frame generation off (0) or for `times` frames shown for each one rendered (2..6;
-/// FSR 3 frame generation shows 2 for any of them), from the next present on.
-pub(crate) fn set_framegen(times: u32) {
-    FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
-    tracing::info!(times, kind = framegen_kind().unwrap_or("none"), "frame generation: asked from the settings menu");
+/// The title upscales ([`upscale`], [`record_host_upscale`]). After its upscaler went
+/// ([`upscaler_destroyed`]), that ends its device reset: frame generation is asked again as it was
+/// ([`ask`]), its swap chain made at one of the next presents once the card has room for it (a
+/// wait of its own), and only the upscalings from now on are tagged.
+fn upscaling_again() {
+    if !RESET_HELD.load(Relaxed) || !RESET_HELD.swap(false, AcqRel) {
+        return;
+    }
+    let (times, kind) = (framegen_wanted(), kind_wanted());
+    if times != 0 {
+        tracing::info!(times, kind = kind.name(), "frame generation: the title upscales again after its device reset: it is asked again");
+        MEMORY_WAIT.store(0, Relaxed);
+        ask(times, kind);
+    }
+}
+
+/// The swap chain frame generation `times` (0: off) of `kind` runs on in this run, or why it
+/// cannot run.
+fn chain_for(times: u32, kind: FgKind) -> Result<Chain, &'static str> {
+    if times == 0 {
+        return Ok(Chain::Plain);
+    }
+    if DLSS_GIVEN_UP.load(Relaxed) {
+        return Err("the driver refused DLSS: DLSS and frame generation are off for this run");
+    }
+    let (dlss, fsr) = (FG_AVAILABLE.load(Acquire), fsr::loaded());
+    if !dlss && !fsr {
+        return Err(if PLAN.get().is_none() {
+            "it needs DLSS on: save, then restart"
+        } else if FACTS.get().is_some_and(|f| f.dlss_fg_asked) {
+            "DLSS Frame Generation does not run on this card"
+        } else {
+            "it was not loaded at this start: save, then restart"
+        });
+    }
+    if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
+        return Err("it needs the line of submissions (THIN or ASYNC SUBMIT)");
+    }
+    match kind {
+        FgKind::Auto | FgKind::Dlss if dlss => Ok(Chain::Dlss),
+        FgKind::Auto | FgKind::Fsr if fsr => Ok(Chain::Fsr),
+        FgKind::Dlss => Err("DLSS Frame Generation does not run on this card"),
+        _ => Err("AMD FSR 3 was not loaded at this start (its files?)"),
+    }
+}
+
+/// Whether the card's memory has room for frame generation to start: the textures under the line
+/// held back for it ([`crate::resource::room`]; those idle for a while are let go down to it), or
+/// [`FG_MEMORY`] of the budget free, or nothing tells. Past [`MEMORY_WAIT_MS`] it is refused.
+fn room_for_framegen() -> bool {
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let free = memory.map(|[budget, used, ..]| budget.saturating_sub(used));
+    if memory.is_none() || crate::resource::room(memory) || free.is_some_and(|f| f >= FG_MEMORY) {
+        MEMORY_WAIT.store(0, Relaxed);
+        return true;
+    }
+    let now = crate::host::now_ms() + 1;
+    let since = match MEMORY_WAIT.load(Relaxed) {
+        0 => {
+            MEMORY_WAIT.store(now, Relaxed);
+            tracing::info!(
+                free_mb = free.unwrap_or(0) >> 20,
+                "frame generation waits for room in the card's memory (textures idle for a while are let go)"
+            );
+            now
+        }
+        since => since,
+    };
+    if now - since < MEMORY_WAIT_MS {
+        ASKED.store(true, Release);
+        return false;
+    }
+    MEMORY_WAIT.store(0, Relaxed);
+    refused("not enough video memory for it: restart with it on", Chain::Plain);
+    false
+}
+
+/// The swap chain asked for is ours: the request is applied, unless another came since.
+fn applied(chain: Chain) {
+    RUNNING.store(if chain == Chain::Plain { 0 } else { framegen_wanted() }, Relaxed);
+    let times = match chain {
+        Chain::Plain => 0,
+        Chain::Fsr => 2,
+        Chain::Dlss => framegen_wanted(),
+    };
+    let mut status = lock(&STATUS);
+    if *status == FramegenStatus::Pending && !ASKED.load(Acquire) {
+        *status = FramegenStatus::Applied { times, kind: chain.kind() };
+    }
+}
+
+/// The request cannot be applied (`why`): frame generation stays as `now` runs it.
+fn refused(why: &'static str, now: Chain) {
+    FG_WANTED.store(if now == Chain::Plain { 0 } else { RUNNING.load(Relaxed) }, Relaxed);
+    if let Some(kind) = now.kind() {
+        KIND_WANTED.store(kind as u8, Relaxed);
+    } else {
+        crate::resource::hold_back_for_framegen(false);
+    }
+    *lock(&STATUS) = FramegenStatus::Failed(why);
+    tracing::warn!(why, now = ?now, "frame generation not changed");
+}
+
+/// `VICTORY_FRAMEGEN_SCRIPT=<seconds>:<times>[:<kind>],...` (a check with nobody at the keys): that
+/// many seconds after the first present frame generation is asked as a settings menu asks it
+/// ([`request_framegen`]), e.g. `240:2,300:4,360:0,420:2:fsr`.
+fn scripted() {
+    static SCRIPT: LazyLock<Vec<(u64, u32, Option<FgKind>)>> =
+        LazyLock::new(|| script_steps(&std::env::var("VICTORY_FRAMEGEN_SCRIPT").unwrap_or_default()));
+    static FIRST: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if SCRIPT.is_empty() {
+        return;
+    }
+    let at = NEXT.load(Relaxed);
+    if let Some(&(seconds, times, kind)) = SCRIPT.get(at)
+        && FIRST.elapsed().as_secs() >= seconds
+    {
+        NEXT.store(at + 1, Relaxed);
+        request_framegen(times, kind.unwrap_or_else(kind_wanted));
+    }
+}
+
+/// The steps of `VICTORY_FRAMEGEN_SCRIPT` ([`scripted`]); a step that does not read is left out.
+fn script_steps(text: &str) -> Vec<(u64, u32, Option<FgKind>)> {
+    text.split(',')
+        .filter_map(|step| {
+            let mut parts = step.split(':');
+            let seconds = parts.next()?.trim().parse().ok()?;
+            let times = parts.next()?.trim().parse().ok()?;
+            Some((seconds, times, parts.next().and_then(FgKind::from_name)))
+        })
+        .collect()
+}
+
+/// Whether frame generation can be turned on, changed and turned off while the title runs: DLSS
+/// Frame Generation or AMD's FSR 3 was loaded at the start (the F1 menu and the game's rows ask).
+pub(crate) fn framegen_live() -> bool {
+    FG_AVAILABLE.load(Acquire) || fsr::loaded()
+}
+
+/// Whether upscalings are noted for frame generation's presents: it runs, or is asked and can.
+fn noting() -> bool {
+    Chain::now() != Chain::Plain || framegen_wanted() != 0 && framegen_live()
+}
+
+/// The colour without the interface is copied for frame generation (`VICTORY_FRAMEGEN_HUDLESS` is
+/// not 0).
+fn hudless_asked() -> bool {
+    PLAN.get().map_or_else(|| std::env::var("VICTORY_FRAMEGEN_HUDLESS").is_ok_and(|v| v.trim() != "0"), |p| p.asked.hudless)
+}
+
+/// Loads DLSS Frame Generation in Streamline (`slSetFeatureLoaded`) for its swap chain, or unloads
+/// it. Unloaded, none of its hooks is in anything of ours and a swap chain made then is not its:
+/// its proxy renders off-screen, presents from a queue of its own and paces the presents even while
+/// frame generation is off (Streamline's guide, 18.0), which with Reflex on held some PCs at 14 fps
+/// (#515, #574). Called where nothing of Streamline's runs on another thread: at the device's
+/// hand-over, or at a present with no swap chain of its (the upscalings' calls wait on [`calls`]).
+/// Whether it is as asked now.
+fn dlssg_load(on: bool) -> bool {
+    if DLSSG_LOADED.load(Acquire) == on {
+        return true;
+    }
+    let Some(sl) = SL.get() else { return false };
+    let _calls = calls();
+    // SAFETY: a feature asked for at slInit; nothing goes through its hooks meanwhile.
+    let code = unsafe { (sl.set_feature_loaded)(abi::FEATURE_DLSS_G, on) };
+    if code == 0 {
+        DLSSG_LOADED.store(on, Release);
+    }
+    tracing::info!(
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation {}",
+        if on { "loaded for its swap chain" } else { "unloaded: nothing of it runs until it is turned on" }
+    );
+    code == 0
+}
+
+/// Reflex low latency on (DLSS Frame Generation needs it) or off: only while its swap chain is
+/// ours. On while frame generation was ready but off, its pacing held the presenting thread in
+/// the present with the card idle behind it (#515: 14 fps on an RTX 4070, 25 without; #250).
+fn set_reflex(on: bool) {
+    let Some(reflex) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    let code = unsafe { reflex(&options) };
+    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it runs)");
+}
+
+/// For DLSS Frame Generation's swap chain: the feature loaded, Streamline's proxy of `factory` and
+/// the queue proxy to make the swap chain on; else why not.
+pub(crate) fn dlss_factory(factory: &IDXGIFactory2) -> Result<(IDXGIFactory2, ID3D12CommandQueue), &'static str> {
+    let (Some(sl), Some(proxies)) = (SL.get(), PROXIES.get()) else {
+        return Err("DLSS Frame Generation did not load");
+    };
+    if !dlssg_load(true) {
+        return Err("Streamline did not load DLSS Frame Generation");
+    }
+    let mut raw = factory.as_raw();
+    // SAFETY: as for the device: a new proxy with its own reference.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
+        return Err("the factory proxy of Streamline was not made");
+    }
+    // SAFETY: the proxy's reference, now ours.
+    Ok((unsafe { IDXGIFactory2::from_raw(raw) }, proxies.queue.clone()))
+}
+
+/// Our swap chain is made as `chain` ([`chain_due`]'s, or our own after one of frame generation
+/// could not be made): frame generation runs on its presents from now on.
+pub(crate) fn chain_made(chain: Chain) {
+    CHAIN.store(chain as u8, Release);
+    if chain == Chain::Plain {
+        crate::resource::hold_back_for_framegen(false);
+    } else {
+        // Copies of the colour without the interface from before are not tagged.
+        lock(&HUD_PENDING).clear();
+        lock(&HUD_SUBMITTED).clear();
+        crate::resource::hold_back_for_framegen(true);
+        if chain == Chain::Dlss {
+            set_reflex(true);
+        }
+    }
+    HUDLESS_WANTED.store(chain != Chain::Plain && hudless_asked(), Release);
+    applied(chain);
+    tracing::info!(
+        "frame generation: our swap chain is {}",
+        match chain {
+            Chain::Plain => "our own (frame generation off)",
+            Chain::Dlss => "Streamline's proxy: DLSS Frame Generation runs on its presents",
+            Chain::Fsr if fsr::ml_active() => "FidelityFX's frame interpolation swap chain: FSR 4 frame generation runs on its presents",
+            Chain::Fsr => "FidelityFX's frame interpolation swap chain: FSR 3 frame generation runs on its presents",
+        }
+    );
+}
+
+/// The swap chain of frame generation `chain` could not be made (`why`): our own is made instead,
+/// frame generation off.
+pub(crate) fn chain_failed(chain: Chain, why: &'static str) {
+    if chain == Chain::Dlss {
+        dlssg_load(false);
+    }
+    refused(why, Chain::Plain);
+}
+
+/// Our swap chain, `old`, is about to go ([`chain_due`] asked for another): frame generation is
+/// turned off on it (DLSS: its options, then Reflex's low latency; FSR 3: its context, once its
+/// presents ran), and nothing more is copied for it.
+pub(crate) fn chain_leaving(old: Chain) {
+    match old {
+        Chain::Dlss => {
+            resizing();
+            set_reflex(false);
+        }
+        Chain::Fsr => fsr::leaving(),
+        Chain::Plain => return,
+    }
+    HUDLESS_WANTED.store(false, Release);
+    FG_PER.store(FG_DISABLED, Relaxed);
+}
+
+/// The swap chain `old` went (its last reference of ours): what frame generation held goes with it
+/// (DLSS: its resources, then the feature is unloaded until it runs again; FSR 3: its swap chain's
+/// context, the last reference to it), and so do the textures the colour without the interface was
+/// copied to.
+pub(crate) fn chain_left(old: Chain) {
+    match old {
+        Chain::Dlss => {
+            if let Some(sl) = SL.get() {
+                let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+                let code = {
+                    let _calls = calls();
+                    // SAFETY: frame generation's viewport; its swap chain is gone and everything sent ran.
+                    unsafe { (sl.free_resources)(abi::FEATURE_DLSS_G, &viewport) }
+                };
+                tracing::info!(code, result = abi::result_name(code), "DLSS Frame Generation: its resources let go with its swap chain");
+            }
+            dlssg_load(false);
+        }
+        Chain::Fsr => fsr::release(),
+        Chain::Plain => {}
+    }
+    *lock(&HUD_TEXTURES) = None;
+    CHAIN.store(Chain::Plain as u8, Release);
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
@@ -2832,6 +3267,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     status = format_args!("{:#x}", state.status),
                     presented = state.num_frames_actually_presented,
                     generate_max = state.num_frames_to_generate_max,
+                    vsync = state.is_vsync_support_available == abi::TRUE,
                     min_size = state.min_width_or_height,
                     vram_mb = state.estimated_vram_usage_in_bytes >> 20,
                     "DLSS Frame Generation: slDLSSGGetState after the present"
@@ -2839,6 +3275,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
+            note_vsync(state.is_vsync_support_available);
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2879,6 +3316,26 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         }
     }
     spent(T_AFTER, began);
+}
+
+/// What a state read of DLSS Frame Generation's says of VSync with it (`bIsVsyncSupportAvailable`),
+/// for [`dlssg_sync_most`]; said once where it does not run.
+fn note_vsync(available: u8) {
+    let available = available == abi::TRUE;
+    if !available {
+        once!(
+            info,
+            "DLSS Frame Generation: its build does not say VSync runs with it (bIsVsyncSupportAvailable): presents through it are shown at once, whatever the VSync row says"
+        );
+    }
+    DLSSG_VSYNC.store(available, Relaxed);
+}
+
+/// The largest `Present` sync interval DLSS Frame Generation's swap chain is given: 1 where its
+/// build says VSync runs with it, else 0 (DLSS-G guide, section 22: it takes 0 and 1, and a larger
+/// one as 1, with a warning).
+pub(crate) fn dlssg_sync_most() -> u32 {
+    u32::from(DLSSG_VSYNC.load(Relaxed))
 }
 
 /// Presents in a row in which DLSS Frame Generation, on and asked for 2 or more frames,
@@ -2934,7 +3391,7 @@ fn stuck_step(was: Stuck, asked: u32, shown: u32, limit: u32) -> (Stuck, bool) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    if Chain::now() != Chain::Dlss {
         return;
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
@@ -2982,12 +3439,12 @@ fn shut_down() -> Option<String> {
     }
     let sl = SL.get()?;
     if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
-        resizing();
         crate::host::settle_for_fence();
-        fsr::drop_swap_chain();
+        // (Frame generation off on its swap chain, and what it held let go with it, FidelityFX's
+        // swap chain context among them: `chain_leaving`, `chain_left`.)
         host.drop_presenter();
     }
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_AVAILABLE, &DLSS_READY, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
@@ -3042,7 +3499,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         return lines;
     };
     CHECK_DEVICE.store(true, Relaxed);
-    let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_READY.load(Acquire));
+    let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_AVAILABLE.load(Acquire));
     lines.push(format!("device handed over: DLSS ready {dlss}, frame generation ready {framegen} (queue through Streamline's device proxy)"));
     if check_fsr_framegen {
         if dlss {
@@ -3185,7 +3642,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             FG_SHOWN_ALL.load(Relaxed) - shown,
             HUD_COUNTS[HUD_TAGGED].load(Relaxed) - tagged,
             FG_STATUS.load(Relaxed),
-            if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; the swap chain is NOT Streamline's proxy" }
+            if Chain::now() == Chain::Dlss { "" } else { "; the swap chain is NOT Streamline's proxy" }
         ));
         // SAFETY: a plain query.
         if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
@@ -3355,14 +3812,15 @@ pub(crate) fn line(frames: f64) {
         );
     }
     if plan.framegen {
-        tracing::info!(
-            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
-            FG_STATUS.load(Relaxed),
-            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
-        );
-        // Where the time of a frame goes in Streamline's calls.
+        // Where the time of a frame goes in Streamline's calls (taken at every line: the
+        // upscalings are timed while frame generation is off too).
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
+        // (Only with its swap chain: off, nothing of it runs.)
         if on + off > 0 {
+            tracing::info!(
+                "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x})",
+                FG_STATUS.load(Relaxed)
+            );
             let ms = |slot: usize| t[slot] as f64 / 1000.0 / frames;
             tracing::info!(
                 "DLSS Frame Generation, time per frame: the presenting thread {:.2} ms before the present call, {:.2} ms in it (the longest {:.1} ms), {:.2} ms after it; of those {:.2} ms in the latency markers and {:.2} ms asking frame generation's state; an upscaling recorded in {:.2} ms ({:.2} ms of it waiting for the lock it shares with the present); the copy of the colour without the interface recorded in {:.3} ms",
@@ -3706,7 +4164,7 @@ mod framegen_tests {
 
     #[test]
     fn framegen_multiplier_mapping_and_clamping() {
-        // Multiplier clamp in set_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
+        // Multiplier clamp in request_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
         let clamp_multiplier = |times: u32| -> u32 {
             if times == 0 {
                 0
@@ -3772,5 +4230,38 @@ mod framegen_tests {
         assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
         assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
         assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
+    }
+
+    #[test]
+    fn kinds_go_by_their_settings_names() {
+        for kind in [FgKind::Auto, FgKind::Dlss, FgKind::Fsr] {
+            assert_eq!(FgKind::from_name(kind.name()), Some(kind));
+            assert_eq!(FgKind::from_u8(kind as u8), Some(kind));
+        }
+        assert_eq!(FgKind::from_name(" fsr "), Some(FgKind::Fsr));
+        assert_eq!(FgKind::from_name("xess"), None);
+        assert_eq!(FgKind::from_u8(u8::MAX), None);
+    }
+
+    #[test]
+    fn script_steps_read_seconds_amount_and_kind() {
+        assert_eq!(
+            script_steps("240:2, 300:4,360:0,420:2:fsr"),
+            [(240, 2, None), (300, 4, None), (360, 0, None), (420, 2, Some(FgKind::Fsr))]
+        );
+        // A step that does not read is left out; nothing set, no steps.
+        assert_eq!(script_steps("x:2,10:y,20:6:auto"), [(20, 6, Some(FgKind::Auto))]);
+        assert!(script_steps("").is_empty());
+    }
+
+    /// The title's upscaler going (its device reset): frame generation's swap chain, DLSS's or
+    /// FSR 3's, is put away, and wherever frame generation can run none of its is made until the
+    /// title upscales again, also while one waits for room with our own swap chain.
+    #[test]
+    fn a_device_reset_puts_frame_generations_swap_chain_away() {
+        assert_eq!(reset_steps(Chain::Dlss, true), (true, true));
+        assert_eq!(reset_steps(Chain::Fsr, true), (true, true));
+        assert_eq!(reset_steps(Chain::Plain, true), (false, true));
+        assert_eq!(reset_steps(Chain::Plain, false), (false, false), "no frame generation in this run");
     }
 }

@@ -13629,6 +13629,8 @@ impl SwapChainRetry {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// What the swap chain is: our own, or frame generation's ([`crate::streamline::chain_due`]).
+    chain: crate::streamline::Chain,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -13710,12 +13712,45 @@ const SETTINGS_POLL_MS: u64 = 250;
 /// where the swap chain allows it: `presents_tearing`, off once such a present was refused and
 /// always with `VICTORY_TEARING=0`) unless the game's VSync row is followed
 /// ([`crate::display_settings::poll`]). Its 0 is the stock present, 1 every refresh, 2 every
-/// second refresh, without the tearing flag (DXGI refuses it with a sync interval).
+/// second refresh, without the tearing flag (DXGI refuses it with a sync interval). Through DLSS
+/// Frame Generation's swap chain 1 at most, and that only where its build says VSync runs with it
+/// ([`crate::streamline::dlssg_sync_most`]).
 fn present_sync(p: &Presenter) -> (u32, DXGI_PRESENT) {
-    match p.vsync {
-        Some(sync @ 1..) => (sync.min(2), DXGI_PRESENT(0)),
-        _ if p.presents_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
+    let most = if p.chain == crate::streamline::Chain::Dlss { crate::streamline::dlssg_sync_most() } else { 2 };
+    sync_of(p.vsync, p.presents_tearing, most)
+}
+
+/// [`present_sync`] of the VSync row as it is followed (`vsync`), whether a present may tear, and
+/// the largest sync interval the swap chain is given (`most`; 0: the stock present).
+fn sync_of(vsync: Option<u32>, tearing: bool, most: u32) -> (u32, DXGI_PRESENT) {
+    match vsync.map(|sync| sync.min(most)) {
+        Some(sync @ 1..) => (sync, DXGI_PRESENT(0)),
+        _ if tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
         _ => (0, DXGI_PRESENT(0)),
+    }
+}
+
+#[cfg(test)]
+mod present_sync_tests {
+    use super::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, sync_of};
+
+    /// Our own swap chain takes the VSync row as it is; DLSS Frame Generation's every refresh at
+    /// most, and where its build has no VSync with it, the stock present.
+    #[test]
+    fn dlss_frame_generation_presents_every_refresh_at_most() {
+        let at_once = (0, DXGI_PRESENT_ALLOW_TEARING);
+        let synced = |sync| (sync, DXGI_PRESENT(0));
+        assert_eq!(sync_of(None, true, 2), at_once, "the row never changed");
+        assert_eq!(sync_of(None, false, 2), synced(0), "no tearing");
+        assert_eq!(sync_of(Some(0), true, 2), at_once);
+        assert_eq!(sync_of(Some(1), true, 2), synced(1));
+        assert_eq!(sync_of(Some(2), true, 2), synced(2));
+        assert_eq!(sync_of(Some(9), true, 2), synced(2), "past the row's three");
+        assert_eq!(sync_of(Some(2), true, 1), synced(1), "DLSS Frame Generation: every refresh");
+        assert_eq!(sync_of(Some(1), true, 1), synced(1));
+        assert_eq!(sync_of(Some(0), true, 1), at_once);
+        assert_eq!(sync_of(Some(1), true, 0), at_once, "no VSync in its build");
+        assert_eq!(sync_of(Some(2), false, 0), synced(0));
     }
 }
 
@@ -14591,6 +14626,11 @@ impl Host {
                 }
             };
         }
+        // Frame generation turned on, off or to its other kind (a settings menu asked it): our swap
+        // chain is made again for it here, between two frames.
+        if let Some(chain) = presenter.as_ref().and_then(|p| crate::streamline::chain_due(Some(p.chain))) {
+            self.remake_swap_chain(presenter, chain, (width, height, format), frame);
+        }
         let state_u32 = state;
         let p = presenter.as_mut()?;
         // The game's own Settings > DISPLAY rows (the PC settings feature), read a few times a
@@ -15038,11 +15078,36 @@ impl Host {
     }
 
     /// Lets the swap chain and what presents with it go, once everything
-    /// sent has run (`victory upscaler-check`: before Streamline is shut
+    /// sent has run, frame generation turned off on it first and what it held
+    /// let go with it (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presentation.presenter.take() {
+            let chain = p.chain;
+            crate::streamline::chain_leaving(chain);
+            drop(p);
+            crate::streamline::chain_left(chain);
+        }
+        *presentation = Presentation::default();
+    }
+
+    /// Frame generation's swap chain put away for the title's device reset
+    /// ([`crate::streamline::upscaler_destroyed`], on the title's thread): ours is made our own
+    /// again as a change of frame generation makes it ([`Host::remake_swap_chain`]), at the size
+    /// it has. Nothing while it is our own.
+    pub(crate) fn put_away_framegen(&self) {
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let presenter = &mut presentation.presenter;
+        let Some(size) = presenter
+            .as_ref()
+            .filter(|p| p.chain != crate::streamline::Chain::Plain)
+            .map(|p| (p.width, p.height, p.format))
+        else {
+            return;
+        };
+        self.remake_swap_chain(presenter, crate::streamline::Chain::Plain, size, crate::queue::presented());
     }
 
     /// DXGI's own present counters for the live swap chain (`victory
@@ -15121,11 +15186,59 @@ impl Host {
         // Window-mode changes (the game's Window Mode row) are posted to this window's thread.
         crate::window_mode::set_target(hwnd.0 as usize);
         self.log_video_memory("right before the swap chain is made");
+        // As the start asks for frame generation (on, or made ready for the settings menus).
+        let chain = crate::streamline::chain_due(None).unwrap_or(crate::streamline::Chain::Plain);
+        let made = self.make_swap_chain(hwnd, width, height, format, chain)?;
+        tracing::info!(tearing = made.tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
+        let copy = self.new_list()?;
+        copy.close();
+        tracing::info!(width, height, format = format.0, buffers = made.buffers, "presenting to a window");
+        self.log_video_memory("right after the swap chain is made");
+        Ok(Presenter {
+            swap_chain: made.swap_chain,
+            chain: made.chain,
+            width,
+            height,
+            format,
+            copy,
+            ahead: Vec::new(),
+            hwnd,
+            meter: Meter::new(),
+            composer: None,
+            single: None,
+            panel: panel::Panel::new(),
+            notice: panel::Notice::new(),
+            advisor: panel::Advisor::new(),
+            menu: menu::Menu::new(),
+            tearing: made.tearing,
+            presents_tearing: made.tearing,
+            present_refused: false,
+            settings_due: 0,
+            vsync: None,
+            buffers: made.buffers,
+            buffers_wanted: made.buffers,
+            buffers_kept: made.buffers_kept,
+        })
+    }
+
+    /// Our swap chain for `hwnd`, made as `chain`: FidelityFX's frame
+    /// interpolation swap chain for FSR 3 frame generation, Streamline's proxy
+    /// (on its queue proxy) for DLSS Frame Generation, else our own. One of
+    /// frame generation that cannot be made is our own after all, frame
+    /// generation off ([`crate::streamline::chain_failed`] says why).
+    fn make_swap_chain(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        chain: crate::streamline::Chain,
+    ) -> windows::core::Result<Made> {
+        use crate::streamline::Chain;
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
-            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -15140,76 +15253,102 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            // FSR 3 frame generation (where DLSS Frame Generation does not
-            // run): FidelityFX's frame interpolation swap chain.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc);
-            // With frame generation, through Streamline's factory proxy and
-            // on its queue proxy: the swap chain is its proxy.
-            let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
-                proxy
-                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            // Frame generation's swap chain keeps the count it was made with; our own has the game's
-            // Triple Buffering row's once the row is followed ([`buffer_count`]).
-            let buffers_kept = if fsr.is_some() {
-                Some("FSR 3 frame generation's swap chain keeps its own buffers")
-            } else if matches!(proxied, Some(Ok(_))) {
-                Some("DLSS Frame Generation's swap chain keeps the buffers its options name")
-            } else {
-                None
+            let made = match chain {
+                Chain::Plain => None,
+                Chain::Fsr => Some(
+                    crate::streamline::fsr::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc)
+                        .ok_or("FidelityFX did not make its swap chain"),
+                ),
+                // Through Streamline's factory proxy and on its queue proxy: the swap chain is its proxy.
+                Chain::Dlss => Some(crate::streamline::dlss_factory(&factory).and_then(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>()).map_err(|e| {
+                        tracing::warn!(error = %e, "Streamline: the swap chain could not be made through the proxy");
+                        "the proxy of Streamline did not make the swap chain"
+                    })
+                })),
             };
+            match made {
+                Some(Ok(swap_chain)) => {
+                    no_alt_enter(&swap_chain, hwnd);
+                    crate::streamline::chain_made(chain);
+                    // Frame generation's swap chain keeps the count it was made with.
+                    let kept = if chain == Chain::Fsr {
+                        "FSR 3 frame generation's swap chain keeps its own buffers"
+                    } else {
+                        "DLSS Frame Generation's swap chain keeps the buffers its options name"
+                    };
+                    return Ok(Made { swap_chain, chain, tearing, buffers: desc.BufferCount, buffers_kept: Some(kept) });
+                }
+                Some(Err(why)) => crate::streamline::chain_failed(chain, why),
+                None => {}
+            }
+            // Our own has the game's Triple Buffering row's count once the row is followed
+            // ([`buffer_count`]). (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation:
+            // Streamline's proxy of it, for its present hook.)
             let own = DXGI_SWAP_CHAIN_DESC1 {
                 BufferCount: buffer_count(crate::display_settings::triple_buffered()),
                 ..desc
             };
-            let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::streamline::swap_chain_made(true, None);
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?
-                }
-                // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
-                // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
-            } };
+            let swap_chain = crate::streamline::present_hooked(
+                factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?,
+            );
             no_alt_enter(&swap_chain, hwnd);
-            let buffers = if buffers_kept.is_some() { desc.BufferCount } else { own.BufferCount };
-            let copy = self.new_list()?;
-            copy.close();
-            tracing::info!(width, height, format = format.0, buffers, "presenting to a window");
-            self.log_video_memory("right after the swap chain is made");
-            Ok(Presenter {
-                swap_chain,
-                width,
-                height,
-                format,
-                copy,
-                ahead: Vec::new(),
-                hwnd,
-                meter: Meter::new(),
-                composer: None,
-                single: None,
-                panel: panel::Panel::new(),
-                notice: panel::Notice::new(),
-                advisor: panel::Advisor::new(),
-                menu: menu::Menu::new(),
-                tearing,
-                presents_tearing: tearing,
-                present_refused: false,
-                settings_due: 0,
-                vsync: None,
-                buffers,
-                buffers_wanted: buffers,
-                buffers_kept,
-            })
+            crate::streamline::chain_made(Chain::Plain);
+            Ok(Made { swap_chain, chain: Chain::Plain, tearing, buffers: own.BufferCount, buffers_kept: None })
         }
     }
+
+    /// Our swap chain made again as `chain` between two frames
+    /// ([`crate::streamline::chain_due`]; our own for the title's device reset,
+    /// [`Host::put_away_framegen`]): everything sent is waited for
+    /// (presents in the air hold its buffers), frame generation is turned off
+    /// on the old one, which goes, and what it held with it (a window has one
+    /// swap chain at a time); then the new one is made for this frame's size.
+    /// The presenter keeps all else (the menu, the panel, the meter); with no
+    /// swap chain at all it goes, and the next present makes it anew.
+    fn remake_swap_chain(
+        &self,
+        presenter: &mut Option<Presenter>,
+        chain: crate::streamline::Chain,
+        (width, height, format): (u32, u32, DXGI_FORMAT),
+        frame: u64,
+    ) {
+        let Some(mut p) = presenter.take() else { return };
+        let was = p.chain;
+        settle_now(WHY_SYNC);
+        crate::streamline::chain_leaving(was);
+        drop(p.swap_chain);
+        crate::streamline::chain_left(was);
+        match self.make_swap_chain(p.hwnd, width, height, format, chain) {
+            Ok(made) => {
+                tracing::info!(frame, was = ?was, now = ?made.chain, width, height, buffers = made.buffers, "frame generation: our swap chain was made again");
+                p.swap_chain = made.swap_chain;
+                p.chain = made.chain;
+                if p.format != format {
+                    p.composer = None;
+                }
+                (p.width, p.height, p.format) = (width, height, format);
+                p.tearing = made.tearing;
+                p.presents_tearing &= made.tearing;
+                (p.buffers, p.buffers_wanted, p.buffers_kept) = (made.buffers, made.buffers, made.buffers_kept);
+                self.log_video_memory("right after the swap chain was made again");
+                *presenter = Some(p);
+            }
+            Err(e) => {
+                crate::streamline::chain_failed(chain, "no swap chain could be made for it");
+                tracing::warn!(error = %e, frame, "no swap chain could be made again; the next present makes one anew");
+            }
+        }
+    }
+}
+
+/// What [`Host::make_swap_chain`] made.
+struct Made {
+    swap_chain: IDXGISwapChain3,
+    chain: crate::streamline::Chain,
+    tearing: bool,
+    buffers: u32,
+    buffers_kept: Option<&'static str>,
 }
 
 /// The system's own Alt+Enter (a switch to exclusive full screen) is not

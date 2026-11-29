@@ -36,9 +36,9 @@ param(
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
     # driver how many this card does and gives no more).
     [ValidateRange(2, 6)][int]$FrameGenX = 2,
-    # Frame generation is made ready at every start with Streamline, on or off, so that the F1 menu switches it
-    # and changes its amount while playing. Only with -FrameGenReady now: ready but off, Streamline's swap chain
-    # held this PC's frames at 14 a second (20 without), so frame generation off is off unless asked.
+    # Frame generation made ready but off at the start, so that the F1 menu turns it on, changes it and turns it
+    # off while playing. Off, it stays dormant: not loaded in Streamline, our own swap chain, nothing of it in the
+    # presents. Not by default.
     [switch]$FrameGenReady,
     # (The default now; still taken.)
     [switch]$NoFrameGenReady,
@@ -193,43 +193,39 @@ if ($Dlss -ne 'off') {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+        # -FrameGenReady: made ready but off, dormant (not loaded in Streamline, our own swap chain, Reflex off:
+        # nothing of it runs) until the F1 menu turns it on while playing. The layer holds the card's memory back
+        # for it only while it runs (VICTORY_TEXTURE_ROOM_PERCENT, set, would hold textures under it all the while).
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
         elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
-            # (held back only when a frame-generation backend was made available on this adapter)
-            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-        }
+        # More than 2x from the start keeps the textures under 74 % of the budget all the while, the headroom
+        # multi frame generation was given before; the layer's own hold back is 80 %. Frame generation asked marks
+        # the texture line as the launcher's: where neither frame generation is available on this adapter, the
+        # layer keeps the textures under 80 % (a VICTORY_TEXTURE_ROOM_PERCENT given below takes the mark away).
+        if ($FrameGen -and $timesWanted -gt 2) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '74' }
+        if ($settings.VICTORY_FRAMEGEN -eq '1') { $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1' }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
-# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
-# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is, whichever -FgType picks (the F1 menu switches
+# between the two while playing): auto, the layer uses it only where DLSS Frame Generation does not run; fsr,
+# wherever. Only with DLSS on: it never runs without DLSS's upscaling.
+if ($settings.VICTORY_FRAMEGEN_X) {
     $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
         @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
             Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
     }
     if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
-    # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
-    # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
-    # console: it needs DLSS for the upscaling.
-    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    $files = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+    # On from the start it is asked whatever is here: the layer checks the files and the card, and the start's
+    # notice (on the picture for its first 30 s, and in this window) says what runs and why not.
+    if ($files -or $FrameGen) { $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx }
+    if (-not $files -and $FrameGen -and $FgType -ne 'dlss') {
         Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
-    }
-    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
-    if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
     }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }

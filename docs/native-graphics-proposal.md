@@ -85,14 +85,12 @@ fn commit_dlss_frame_generation(
     let multiplier = choice as u32;
     save_f1_choice("VICTORY_MENU_FRAMEGEN", multiplier)?;
 
-    if crate::streamline::framegen_live() {
-        crate::streamline::set_framegen(multiplier);
-    }
+    crate::streamline::request_framegen(multiplier, crate::streamline::FgKind::Auto);
     Ok(())
 }
 ```
 
-The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
+The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. When frame generation was loaded at the start (on, or made ready with `--framegen-ready`), the choice takes effect at the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
 
 [F1 menu implementation](../crates/victory-gpu/src/host/menu.rs) ·
 [Upstream prototype](https://github.com/Marvisak/VIctory/pull/2863) ·

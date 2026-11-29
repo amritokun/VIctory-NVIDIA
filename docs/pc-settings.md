@@ -141,6 +141,11 @@ followed, and each value it takes is saved:
 | every refresh (1) | `Present(1)` |
 | every second refresh (2) | `Present(2)` |
 
+Through DLSS Frame Generation's swap chain, which takes no more than
+`Present(1)`, every second refresh is every refresh, and VSync runs only
+where its build says it does (see
+[dlss.md](dlss.md#turning-frame-generation-on-and-off-while-playing)).
+
 `VICTORY_TEARING=0` still keeps every present from tearing. Removing the
 `vsync=` line from `pc-settings.txt` (with the game closed) goes back to
 the stock presents until the row is changed again.
@@ -168,6 +173,13 @@ made again for another size or format`. The size is also saved as
 `resolution=WxH` in `pc-settings.txt`, and the next start begins at it.
 A saved size the row does not offer (a hand edit, another monitor) is
 ignored at the start with a line saying so.
+
+With frame generation running, the reset goes through VIctory's own swap
+chain: frame generation's is put away when the game destroys its upscaler
+and comes back once the game upscales again, as Streamline's guide
+requires across a change of resolution (see
+[dlss.md](dlss.md#turning-frame-generation-on-and-off-while-playing)). The
+same holds for a Refresh Rate or Window Mode change.
 
 Every Series X session with the rows runs the native output path, so
 that it can change: at the saved size, else at the size
