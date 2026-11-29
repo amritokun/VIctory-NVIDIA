@@ -775,10 +775,10 @@ fn main() -> Result<()> {
                 } else {
                     play::load_mfg_from_menu();
                 }
+                // The mods folder is every path's, not only play's: a script that runs the
+                // title directly loads the same DLLs.
+                play::load_mods();
             }
-            // The mods folder is every path's, not only play's: a script that runs the
-            // title directly loads the same DLLs.
-            play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
