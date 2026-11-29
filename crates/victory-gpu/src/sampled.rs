@@ -7,8 +7,8 @@
 //! from a zero `UPLOAD` buffer on the GPU, avoiding PCIe/BAR contention on
 //! GPUs without full-VRAM Resizable BAR. Slot eviction cannot tell otherwise
 //! whether a texture picked by index is used (`crate::resource::slot_evict`).
-//! The marks alone only count how many such textures it could let go; with
-//! `VICTORY_SAMPLED_EVICT=1` it lets them go ([`evict_on`]).
+//! With marks, eviction defaults on through 10 GB of dedicated video memory.
+//! `VICTORY_SAMPLED_EVICT=0/1` overrides the adapter default ([`evict_on`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use victory_shader::emit::SAMPLED_MARKS;
@@ -127,15 +127,34 @@ fn used_words_for(null: u32) -> usize {
     slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_MARKS as usize)
 }
 
-/// With `VICTORY_SAMPLED_EVICT=1` (and the marks): slot eviction lets go
+/// With sample marks and eviction enabled, slot eviction lets go
 /// of textures picked by index that no shader marked within its idle time
 /// (`crate::descriptor::evictable_slots`), and a slot of theirs a shader
 /// reads again is queued as a title write (see [`evicted`]).
 pub(crate) fn evict_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        victory_shader::emit::sampled_marks_on() && std::env::var_os("VICTORY_SAMPLED_EVICT").is_some_and(|v| v == "1")
+        victory_shader::emit::sampled_marks_on() && match std::env::var_os("VICTORY_SAMPLED_EVICT") {
+            Some(value) => value == "1",
+            None => small_card(crate::host::dedicated_video_memory()),
+        }
     })
+}
+
+// DXGI may report a little more than the nominal capacity. Use the same
+// nearest GiB convention as the F1 adapter list.
+fn small_card(bytes: Option<u64>) -> bool {
+    bytes.is_some_and(|n| n > 0 && n < (10 << 30) + (512 << 20))
+}
+
+#[test]
+fn sampled_eviction_recognises_nominal_ten_gb_cards() {
+    for bytes in [None, Some(0), Some((10 << 30) + (512 << 20)), Some(12 << 30)] {
+        assert!(!small_card(bytes));
+    }
+    for bytes in [8 << 30, 10 << 30, (10 << 30) + (1 << 20)] {
+        assert!(small_card(Some(bytes)));
+    }
 }
 
 /// Slots picked by index that slot eviction put back to null, by index,
@@ -305,7 +324,7 @@ fn consume_readback(m: &Marks, frame: u64) {
             bytes >> 20,
             if evict_on() {
                 format!(
-                    "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
+                    "; let go with them (sampled eviction on), since the start: {noted} slots picked by index put back to null, \
                      {queued} of them queued again as a shader read them, {waiting} null now"
                 )
             } else {
