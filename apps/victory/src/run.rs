@@ -686,7 +686,13 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    if execute
+        && keyboard_prompts(
+            std::env::var("VICTORY_PROMPTS").ok().as_deref(),
+            std::env::var("VICTORY_CONTROLS").ok().as_deref(),
+            std::env::var("VICTORY_MNK").ok().as_deref(),
+        )
+    {
         show_keys_in_prompts(&image, build);
     }
     if execute {
@@ -821,6 +827,23 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Whether the title should show keyboard prompts. VICTORY_PROMPTS, when set, wins;
+/// otherwise follow the F1 CONTROLS and MOUSE AND KEYBOARD choice so a gamepad-only
+/// run keeps its controller prompts after a restart (#2197).
+#[cfg(windows)]
+fn keyboard_prompts(prompts: Option<&str>, controls: Option<&str>, mnk: Option<&str>) -> bool {
+    match prompts {
+        Some(mode) => mode == "keys",
+        // Same rule as gameinput's pads_only_for: GAMEPAD/DUALSENSE are pads
+        // only, KEYBOARD is keyboard, AUTO follows MOUSE AND KEYBOARD.
+        None => match controls {
+            Some("keyboard") => true,
+            Some("gamepad") | Some("dualsense") => false,
+            _ => mnk == Some("1"),
+        },
+    }
 }
 
 #[cfg(windows)]
@@ -1251,6 +1274,22 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn prompts_follow_the_f1_controls_choice_unless_overridden() {
+        use super::keyboard_prompts;
+        // Controller-only runs keep their prompts without an explicit override.
+        assert!(!keyboard_prompts(None, Some("gamepad"), None));
+        assert!(!keyboard_prompts(None, Some("dualsense"), None));
+        assert!(!keyboard_prompts(None, None, None)); // AUTO, mouse off
+        // Keyboard prompts for a keyboard run or with MOUSE AND KEYBOARD on.
+        assert!(keyboard_prompts(None, Some("keyboard"), None));
+        assert!(keyboard_prompts(None, None, Some("1")));
+        assert!(!keyboard_prompts(None, Some("gamepad"), Some("1")));
+        // VICTORY_PROMPTS still decides when present.
+        assert!(keyboard_prompts(Some("keys"), Some("gamepad"), None));
+        assert!(!keyboard_prompts(Some("gamepad"), None, Some("1")));
+    }
 
     /// An executable the 1440p patch does not know is told what starts without it, the 4K
     /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).
