@@ -1698,6 +1698,10 @@ fn unlocked() -> bool {
     if UNLOCKED_IN_TEST.get() {
         return true;
     }
+    #[cfg(test)]
+    if LOCKED_IN_TEST.get() {
+        return false;
+    }
     crate::toggled!("VICTORY_FAULT_UNLOCKED")
 }
 
@@ -1705,6 +1709,8 @@ fn unlocked() -> bool {
 thread_local! {
     /// [`unlocked`], for this thread's faults.
     static UNLOCKED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Not [`unlocked`], for this thread's faults, whatever the switch says.
+    static LOCKED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Held by every test that maps, guards or asks about views of its own: the
@@ -4510,6 +4516,7 @@ mod tests {
             MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
         };
         assert_ne!(view, 0);
+        LOCKED_IN_TEST.set(true);
         let block = view / BLOCK;
         (block..block + 2).for_each(|b| FINE.set(b));
         assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
@@ -4527,6 +4534,7 @@ mod tests {
         assert_eq!(guard_parts(view, view + 2 * BLOCK), Some(vec![(block, WHOLE)]));
         title_memory_unmapping(view, 2 * BLOCK);
         (block..block + 2).for_each(|b| FINE.clear(b));
+        LOCKED_IN_TEST.set(false);
         // SAFETY: our view.
         unsafe {
             UnmapViewOfFile(
