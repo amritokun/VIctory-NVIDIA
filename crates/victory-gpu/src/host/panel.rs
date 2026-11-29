@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
+use super::font::{Palette, colours, glyph, palette};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
@@ -161,6 +161,7 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
 }
 
 /// The box as rows of `pitch` bytes.
+#[cfg(test)]
 fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
@@ -169,6 +170,165 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
             let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * bytes;
+                out[at..at + bytes].copy_from_slice(colour);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    out
+}
+
+fn panel_fg(lines: &[String], shape: Shape, x: u32, y: u32, p: &Palette) -> &'static [u8] {
+    let (Some(rx), Some(ry)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
+        return p.text;
+    };
+    if let Some(below) = ry.checked_sub(shape.lines * CELL.1) {
+        let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
+        if within == GRAPH - 1 {
+            return p.divider;
+        }
+        return match i {
+            0 => p.accent,
+            1 => p.cyan,
+            2 => p.amber,
+            _ => if within <= 2 { p.amber } else { p.cyan },
+        };
+    }
+    let row = (ry / CELL.1) as usize;
+    let col = (rx / CELL.0) as usize;
+    let Some(line) = lines.get(row) else {
+        return p.text;
+    };
+    if shape.graphs > 0 {
+        // F3 telemetry & stats panel.
+        return match row {
+            0 => if col >= 24 { p.amber } else { p.accent },
+            1 => p.cyan,
+            2..=5 => {
+                if line.contains(" OFF") && !line.starts_with("SCENE") && !line.starts_with("OUTPUT") {
+                    p.muted
+                } else if col >= 5 {
+                    p.cyan
+                } else {
+                    p.text
+                }
+            }
+            6 => if col >= 17 { p.cyan } else { p.text },
+            7 => if !line.ends_with("DROPPED 0") && col >= 11 { p.amber } else { p.text },
+            8..=10 => if col >= 4 { p.cyan } else { p.text },
+            11 => p.muted,
+            12 => {
+                // Legend: "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM"
+                if col < 14 {
+                    p.muted
+                } else if col < 21 {
+                    p.accent
+                } else if col < 25 {
+                    p.cyan
+                } else if col < 32 {
+                    p.amber
+                } else {
+                    p.cyan
+                }
+            }
+            _ => p.text,
+        };
+    }
+    // F2 performance advisor or startup notice.
+    if row == 0 {
+        if let Some(open) = line.find('(')
+            && col >= open
+        {
+            return p.cyan;
+        }
+        return p.accent;
+    }
+    if line.starts_with("LIMIT:") || line.starts_with("ALSO:") || line.starts_with("NOTE:") {
+        return p.amber;
+    }
+    if line.starts_with("  TRY:") {
+        return if col < 6 { p.accent } else { p.cyan };
+    }
+    if line.starts_with("SHOWN FOR 1 MINUTE") || line.starts_with("THE GAME IS DOING") {
+        return p.muted;
+    }
+    p.text
+}
+
+fn panel_bg(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32, dots_w: u32, dots_h: u32, p: &Palette) -> &'static [u8] {
+    if x > 0 && y > 0 && lit(lines, graphs, shape, x - 1, y - 1) {
+        return p.shadow;
+    }
+    if x == 0 || x == dots_w - 1 || y == 0 || y == dots_h - 1 {
+        return p.border;
+    }
+    let corner_x = x <= 5 || x >= dots_w - 6;
+    let corner_y = y <= 5 || y >= dots_h - 6;
+    if ((x == 1 || x == dots_w - 2) && corner_y) || ((y == 1 || y == dots_h - 2) && corner_x) {
+        return if shape == ADVISOR { p.amber } else { p.accent };
+    }
+    if shape.graphs > 0 {
+        let header_end = RIM + 2 * CELL.1;
+        if y == header_end - 1 && x >= RIM && x < dots_w - RIM {
+            return p.border;
+        }
+        if y < header_end {
+            return p.header_bg;
+        }
+        if let Some(below) = y.checked_sub(RIM + shape.lines * CELL.1) {
+            let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
+            if i < shape.graphs as usize && within < GRAPH && x >= RIM && x < dots_w - RIM {
+                if x == RIM || (within == GRAPH / 2 && x % 4 == 0) {
+                    return p.divider;
+                }
+                return p.well_bg;
+            }
+        }
+        return p.bg;
+    }
+    // F2 advisor or startup notice.
+    let header_end = RIM + CELL.1;
+    if y == header_end - 1 && x >= RIM && x < dots_w - RIM {
+        return p.border;
+    }
+    if y < header_end {
+        return p.header_bg;
+    }
+    let row = (y.saturating_sub(RIM) / CELL.1) as usize;
+    if let Some(line) = lines.get(row) {
+        if line.starts_with("LIMIT:") || line.starts_with("ALSO:") || line.starts_with("NOTE:") {
+            if x >= 2 && x <= 3 {
+                return p.amber;
+            }
+            return p.selected_bg;
+        }
+        if line.starts_with("  TRY:") && x >= 2 && x <= 3 {
+            return p.cyan;
+        }
+        if line.starts_with("SHOWN FOR 1 MINUTE") || line.starts_with("THE GAME IS DOING") {
+            return p.well_bg;
+        }
+    }
+    p.bg
+}
+
+fn painted_styled(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, p: &Palette, pitch: usize) -> Vec<u8> {
+    let (width, height) = size(shape, scale);
+    let (dots_w, dots_h) = (width / scale, height / scale);
+    let bytes = p.bg.len();
+    let mut out = vec![0; pitch * height as usize];
+    for y in 0..dots_h {
+        let top = pitch * (y * scale) as usize;
+        for x in 0..dots_w {
+            let colour = if lit(lines, graphs, shape, x, y) {
+                panel_fg(lines, shape, x, y, p)
+            } else {
+                panel_bg(lines, graphs, shape, x, y, dots_w, dots_h, p)
+            };
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -406,8 +566,8 @@ impl Buffers {
     }
 
     fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
+        let Some(p) = palette(self.format) else { return };
+        let picture = painted_styled(lines, graphs, self.shape, self.scale, &p, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -996,6 +1156,33 @@ mod tests {
             assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
             // Nothing past a line's end.
             assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
+        }
+    }
+
+    #[test]
+    fn a_styled_box_has_border_and_accent_text() {
+        let lines = vec![
+            "48 FPS  (20.8 MS PER FRAME)".to_owned(),
+            "LIMIT: YOUR GPU IS FULLY BUSY".to_owned(),
+            "  TRY: TURN ON FRAME GENERATION IN F1".to_owned(),
+        ];
+        let graphs = vec![vec![0.5, 1.0], vec![0.4], vec![0.6], vec![0.9]];
+        for format in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            let p = palette(format).unwrap();
+            let bpp = p.bg.len();
+            for shape in [PANEL, ADVISOR] {
+                let (width, height) = size(shape, 2);
+                let pitch = (width * bpp as u32).next_multiple_of(256) as usize;
+                let picture = painted_styled(&lines, &graphs, shape, 2, &p, pitch);
+                assert_eq!(picture.len(), pitch * height as usize);
+                // Top-left pixel is the outer border.
+                assert_eq!(&picture[..bpp], p.border);
+            }
         }
     }
 

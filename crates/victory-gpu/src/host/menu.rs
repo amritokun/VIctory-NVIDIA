@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
+use super::font::{Palette, colours, glyph, palette};
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -160,7 +160,7 @@ const ABOUT_S_RES: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA-GPU-WORK";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -821,14 +821,140 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn fg_colour(lines: &[String], x: u32, y: u32, p: &Palette) -> &'static [u8] {
+    let row = (y.saturating_sub(RIM) / CELL.1) as usize;
+    let col = (x.saturating_sub(RIM) / CELL.0) as usize;
+    let Some(line) = lines.get(row) else {
+        return p.text;
+    };
+    if lines.len() == 1 {
+        // Compact top-left FPS badge: base FPS in emerald, frame-gen shown FPS in cyan.
+        if let Some(split) = line.find("  ")
+            && col > split
+        {
+            return p.cyan;
+        }
+        return p.accent;
+    }
+    if row == 0 {
+        return if col < 14 { p.accent } else { p.cyan };
+    }
+    if row == 1 {
+        return p.muted;
+    }
+    let footer_start = (LINES - 5) as usize;
+    if row >= 3 && row < footer_start - 1 {
+        let selected = line.starts_with('>');
+        if col == 0 && selected {
+            return p.accent;
+        }
+        if let (Some(open), Some(close)) = (line.find('<'), line.rfind('>'))
+            && close > open
+        {
+            if col > close {
+                return p.amber;
+            }
+            if col == open || col == close {
+                return if selected { p.accent } else { p.muted };
+            }
+            if col > open && col < close {
+                return if selected { p.accent } else { p.cyan };
+            }
+            return if selected { p.accent } else { p.text };
+        }
+        if col >= 29 && !line.contains("SAVE") && !line.contains("PRELOAD") && !line.contains("CLEAR") && !line.contains("RESET") {
+            return p.cyan;
+        }
+        return if selected { p.accent } else { p.text };
+    }
+    if row >= footer_start && row < (LINES - 2) as usize {
+        if line.starts_with("RESTART REQUIRED") || line.starts_with("NVIDIA DLSS FILES MISSING") || line.starts_with("DELETES THE SHADERS") {
+            return p.amber;
+        }
+        return p.text;
+    }
+    if row == (LINES - 2) as usize {
+        if line.starts_with("* =") {
+            return if col == 0 { p.amber } else { p.muted };
+        }
+        return p.amber;
+    }
+    if row == (LINES - 1) as usize {
+        return p.cyan;
+    }
+    p.text
+}
+
+fn bg_colour(lines: &[String], x: u32, y: u32, dots_w: u32, dots_h: u32, p: &Palette) -> &'static [u8] {
+    if x > 0 && y > 0 && lit(lines, x - 1, y - 1) {
+        return p.shadow;
+    }
+    if lines.len() == 1 {
+        let badge_w = (lines[0].len() as u32 * CELL.0 + 2 * RIM).min(dots_w);
+        let badge_h = (CELL.1 + 2 * RIM).min(dots_h);
+        if x < badge_w && y < badge_h {
+            if x < 2 || y == badge_h - 1 || x == badge_w - 1 || y == 0 {
+                return p.border;
+            }
+            return p.header_bg;
+        }
+        return p.bg;
+    }
+    // Outer frame and corner brackets.
+    if x == 0 || x == dots_w - 1 || y == 0 || y == dots_h - 1 {
+        return p.border;
+    }
+    let corner_x = x <= 6 || x >= dots_w - 7;
+    let corner_y = y <= 6 || y >= dots_h - 7;
+    if ((x == 1 || x == dots_w - 2) && corner_y) || ((y == 1 || y == dots_h - 2) && corner_x) {
+        return p.accent;
+    }
+    let header_rule_y = RIM + 2 * CELL.1 + CELL.1 / 2;
+    let footer_rule_y = RIM + (LINES - 6) * CELL.1 + CELL.1 / 2;
+    let note_rule_y = RIM + (LINES - 2) * CELL.1 - 1;
+    if y == header_rule_y && x >= RIM && x < dots_w - RIM {
+        return p.border;
+    }
+    if y == footer_rule_y && x >= RIM && x < dots_w - RIM {
+        return p.divider;
+    }
+    if y == note_rule_y && x >= RIM && x < dots_w - RIM && x % 2 == 0 {
+        return p.divider;
+    }
+    if y < header_rule_y {
+        return p.header_bg;
+    }
+    if y > footer_rule_y {
+        if x == 2 || x == 3 {
+            return p.divider;
+        }
+        return p.well_bg;
+    }
+    if y >= RIM + 3 * CELL.1 && y < RIM + (LINES - 6) * CELL.1 {
+        let row = ((y - RIM) / CELL.1) as usize;
+        if lines.get(row).is_some_and(|l| l.starts_with('>')) {
+            if x >= 2 && x <= 3 {
+                return p.accent;
+            }
+            return p.selected_bg;
+        }
+    }
+    p.bg
+}
+
+fn painted(lines: &[String], scale: u32, p: &Palette, pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
-    let bytes = colours[0].len();
+    let (dots_w, dots_h) = (width / scale, height / scale);
+    let bytes = p.bg.len();
     let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
+    for y in 0..dots_h {
         let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+        for x in 0..dots_w {
+            let colour = if lit(lines, x, y) {
+                fg_colour(lines, x, y, p)
+            } else {
+                bg_colour(lines, x, y, dots_w, dots_h, p)
+            };
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -885,8 +1011,8 @@ impl Buffers {
     }
 
     fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let Some(p) = palette(self.format) else { return };
+        let picture = painted(lines, self.scale, &p, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };

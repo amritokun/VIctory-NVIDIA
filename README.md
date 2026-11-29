@@ -514,12 +514,12 @@ and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA-gpu-work
+cd VIctory-NVIDIA-gpu-work
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+scripts\play-nvidia.ps1 -Exe 'F:\game\Game\game_scarlett_master.exe'
 ```
 
 The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets

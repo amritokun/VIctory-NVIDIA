@@ -3237,16 +3237,21 @@ pub fn trim_spare_chunks() -> u64 {
 
 /// Every spare no list holds, at once: the scratch chunks and the pooled copy sources
 /// ([`UPLOAD_SPARE`]), whatever [`keeps_under_pressure`] would keep. For an upload buffer
-/// refused for want of memory ([`Host::upload_buffer`]): those spares are upload and shared
-/// buffers in the same budget, the PC's memory the card may use, which can run out while the
-/// PC still has memory free. The bytes freed.
-fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+/// refused for want of memory ([`Host::upload_buffer`]) or a shader compile refused by the
+/// memory guard: those spares are upload and shared buffers in the same budget, the PC's
+/// memory the card may use, which can run out while the PC still has memory free. The bytes
+/// freed.
+pub(crate) fn free_all_spares() -> u64 {
+    uav_pool::trim_uav_spare_pressure();
+    crate::texback::trim_read_backs();
+    send::trim();
+    let mut chunks: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
         spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
+        chunks.append(&mut spare.kept);
+    }
     let count = chunks.len() as u64;
     let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
