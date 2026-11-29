@@ -346,6 +346,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
         .unwrap_or(o.fps);
+    let language = saved("VICTORY_MENU_LANGUAGE")
+        .filter(|v| matches!(*v, "auto" | "en" | "zh"))
+        .unwrap_or("auto");
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -417,6 +420,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
+    set("VICTORY_MENU_LANGUAGE", language);
     (s, series_s)
 }
 
@@ -1166,6 +1170,22 @@ mod tests {
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
+    }
+
+    #[test]
+    fn menu_language_and_fps_reach_the_launch_environment() {
+        let menu = parse_menu("VICTORY_MENU_LANGUAGE=en\r\nVICTORY_MENU_FPS=60\r\n");
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_MENU_LANGUAGE"), Some("en"));
+        assert_eq!(get("VICTORY_MENU_FPS"), Some("60"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
+
+        for language in ["", "EN", "fr"] {
+            let menu = parse_menu(&format!("VICTORY_MENU_LANGUAGE={language}\r\n"));
+            let (s, _) = settings(&options(), &menu, None);
+            assert_eq!(s.get("VICTORY_MENU_LANGUAGE").map(String::as_str), Some("auto"));
+        }
     }
 
     #[test]

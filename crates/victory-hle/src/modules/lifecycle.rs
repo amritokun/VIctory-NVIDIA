@@ -259,6 +259,8 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
     }
 }
 
+/// When enabled, forces the English (US) keyboard layout while the title has the focus.
+/// Re-asserted whenever the window is activated, so switching back to another layout does not stick.
 fn english_input() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
     if !enabled("VICTORY_IME_ENGLISH") {
