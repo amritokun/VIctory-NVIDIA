@@ -276,7 +276,12 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
             Encoding: DXC_CP_UTF8.0,
         };
         let (target, entry) = (windows::core::HSTRING::from(target), windows::core::HSTRING::from(entry));
-        let arguments = [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3")];
+        // HLSL 2018: our helpers are written for the system compiler's rules, where
+        // `||` and `?:` work per component on vectors. DXC's default (2021) refuses
+        // them, and the ambient estimate's `raise` never built under Proton (#2769:
+        // "operands for short-circuiting logical binary operator must be scalar").
+        let arguments =
+            [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3"), w!("-HV"), w!("2018")];
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
             if let Ok(errors) = result.GetErrorBuffer() {
@@ -345,5 +350,28 @@ mod tests {
         } else {
             assert!(compile_compute("probe", PROBE).is_err());
         }
+    }
+
+    /// The system compiler's vector `||` and `?:`, as the ambient estimate's
+    /// `raise` has them, compile with DXC too (HLSL 2018); DXC's default,
+    /// 2021, refused them and `raise` never built under Proton (#2769).
+    /// Without a `dxcompiler.dll` to be found (`VICTORY_DXC`) nothing is
+    /// checked.
+    #[test]
+    fn dxc_takes_the_system_compilers_vector_logic() {
+        const LEGACY: &str = r#"
+            RWBuffer<float4> b : register(u0);
+            [numthreads(1, 1, 1)]
+            void main() {
+                float3 found = b[0].xyz;
+                found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+                b[0] = float4(found, 1);
+            }
+        "#;
+        if dxc_library().is_err() {
+            return;
+        }
+        let code = dxc_compile("legacy", LEGACY).expect("DXC takes HLSL 2018 vector logic");
+        assert_eq!(&code[..4], b"DXBC");
     }
 }
