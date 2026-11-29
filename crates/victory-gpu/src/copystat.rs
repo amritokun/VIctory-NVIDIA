@@ -257,6 +257,24 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
+/// With `VICTORY_GPU_TIMING`: of the dispatches by what they ran (as
+/// [`COMMANDS_BY_WORK`]), those whose threads are known (`dispatch XxYxZ of
+/// AxBxC`): threads, such dispatches, and whether the console program is a
+/// wave64 one (on a host of 32-lane waves, two halves).
+static THREADS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, bool)>>> = Mutex::new(None);
+
+/// The threads of a dispatch's note (`dispatch XxYxZ of AxBxC`), and whether
+/// it says `wave64`.
+fn dispatch_threads(op: &str) -> Option<(u64, bool)> {
+    let head = op.split(" | ").next().unwrap_or(op);
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let dims = |w: &str| -> Option<u64> { w.split('x').map(|d| d.parse::<u64>().ok()).product::<Option<u64>>() };
+    match words.as_slice() {
+        ["dispatch", groups, "of", size, ..] => Some((dims(groups)? * dims(size)?, words.contains(&"wave64"))),
+        _ => None,
+    }
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
@@ -269,10 +287,18 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.1 += us;
     drop(sizes);
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, 0));
+    let e = by.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);
+    drop(by);
+    if let Some((threads, wave64)) = dispatch_threads(op) {
+        let mut t = THREADS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let e = t.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, false));
+        e.0 += threads;
+        e.1 += 1;
+        e.2 |= wave64;
+    }
 }
 
 /// The commands of each key of [`COMMANDS_BY_WORK`] by their size (a
@@ -580,6 +606,22 @@ mod command_tests {
         );
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
+        // The group's size and the wave64 mark leave the name as it was.
+        assert_eq!(
+            command_key("dispatch 182x1x1 of 64x1x1 wave64 [compute 24f989b98dcb03f0] | x"),
+            "dispatch [compute 24f989b98dcb03f0]"
+        );
+    }
+
+    /// A dispatch's threads are its groups times the group's size; a note
+    /// without the size, or not a dispatch's, names none.
+    #[test]
+    fn a_dispatchs_threads_come_from_its_note() {
+        use super::dispatch_threads;
+        assert_eq!(dispatch_threads("dispatch 182x2x1 of 64x1x1 wave64 [compute 24f989b98dcb03f0] | x"), Some((182 * 2 * 64, true)));
+        assert_eq!(dispatch_threads("dispatch 4x4x1 of 8x8x1 [compute 24f989b98dcb03f0]"), Some((16 * 64, false)));
+        assert_eq!(dispatch_threads("dispatch 182x1x1 [compute 24f989b98dcb03f0]"), None);
+        assert_eq!(dispatch_threads("indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563]"), None);
     }
 }
 
@@ -1843,9 +1885,21 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let mut sizes = COMMAND_SIZES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let threads = THREADS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     for (i, (what, (n, us, longest))) in by.into_iter().take(40).enumerate() {
+        // Of dispatches whose threads are known: how many a call, and the time
+        // a thread took (a call of few threads leaves most of the card idle).
+        let work = match threads.get(&what) {
+            Some(&(t, calls, wave64)) if calls > 0 && t > 0 => format!(
+                "; {:.0} threads a call, {:.2} ns a thread{}",
+                t as f64 / calls as f64,
+                us as f64 * 1e3 / t as f64 * (calls as f64 / n as f64),
+                if wave64 { ", a wave64 program" } else { "" }
+            ),
+            _ => String::new(),
+        };
         tracing::info!(
-            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
+            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms{work}: {what}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             longest as f64 / 1e3

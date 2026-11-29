@@ -4774,8 +4774,19 @@ impl State {
             }
             return;
         }
+        // (With the group's size and whether the console program is a wave64
+        // one, for the timing run's threads by pipeline: `copystat`.)
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_op(|| {
+            let stage = p.stages.first();
+            let group = stage
+                .map(|s| s.translated())
+                .and_then(|t| t.threads)
+                .map(|[a, b, c]| format!(" of {a}x{b}x{c}"))
+                .unwrap_or_default();
+            let wave64 = stage.and_then(|s| s.shader.programs()).is_some_and(|ps| ps.iter().any(|p| p.wave64));
+            self.op_text(format!("dispatch {x}x{y}x{z}{group}{}", if wave64 { " wave64" } else { "" }), true)
+        });
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
