@@ -3715,10 +3715,21 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
     unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
 }
 
+fn exports_query_hooks(soft: Option<&std::ffi::OsStr>, lazy: Option<&std::ffi::OsStr>) -> bool {
+    soft.is_some_and(|v| v != "0") || lazy.is_some_and(|v| v == "1")
+}
+
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
-    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
+    let hook_queries = exports_query_hooks(
+        std::env::var_os("VICTORY_SOFT_VIEWS").as_deref(),
+        std::env::var_os("VICTORY_LAZY_VIEWS").as_deref(),
+    );
+    module_with(hook_queries)
+}
+
+fn module_with(hook_queries: bool) -> HleModule {
     let asks = [
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
@@ -3732,7 +3743,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-memory-*",
             "api-ms-win-core-sysinfo-*",
         ],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: hook_queries.then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -5495,6 +5506,24 @@ mod tests {
         assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
         // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+    }
+
+    #[test]
+    fn lazy_views_export_virtual_query_and_virtual_protect_without_soft_views() {
+        use std::ffi::OsStr;
+        let has_hooks = |m: &HleModule| {
+            m.exports.iter().any(|e| e.name == "VirtualQuery")
+                && m.exports.iter().any(|e| e.name == "VirtualProtect")
+        };
+
+        assert!(!exports_query_hooks(None, None));
+        assert!(!exports_query_hooks(Some(OsStr::new("0")), Some(OsStr::new("0"))));
+        assert!(exports_query_hooks(Some(OsStr::new("copies")), None));
+        assert!(exports_query_hooks(None, Some(OsStr::new("1"))));
+        assert!(exports_query_hooks(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+
+        assert!(!has_hooks(&module_with(exports_query_hooks(Some(OsStr::new("0")), None))));
+        assert!(has_hooks(&module_with(exports_query_hooks(None, Some(OsStr::new("1"))))));
     }
 }
 
