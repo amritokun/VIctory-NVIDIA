@@ -43,6 +43,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
+use victory_core::i18n;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -594,6 +595,19 @@ pub(crate) fn framegen_available() -> bool {
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
+    notice_of_english(f, dlss_live, fsr_live)
+        .into_iter()
+        .map(|line| {
+            if let Some(name) = line.strip_prefix("GPU: ") {
+                i18n::format("GPU: {name}", &[("name", name)])
+            } else {
+                i18n::tr(&line).into_owned()
+            }
+        })
+        .collect()
+}
+
+fn notice_of_english(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
     }

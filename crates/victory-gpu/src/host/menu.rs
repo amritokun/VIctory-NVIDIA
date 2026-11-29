@@ -36,15 +36,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use victory_core::i18n;
 
-use super::font::{colours, glyph};
+use super::font::{CELL, Text, colours, glyph};
+#[cfg(test)]
+use super::font::GLYPH;
 use super::{Host, HostList, transition};
 
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
-    0b10000, 0b11000, 0b11110, 0b11111, 0b11110, 0b11000, 0b10000,
-];
 const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
@@ -104,11 +102,11 @@ const IMPORT_NAME: usize = 56;
 
 /// A save's file name as the menu's letters can show it.
 fn shown_name(name: &str) -> String {
-    name.chars()
+    let shown: String = name.chars()
         .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
-        .take(IMPORT_NAME)
-        .collect()
+        .map(|c| if (c.is_ascii() && glyph(c as u8) == glyph(b'#')) || c.is_control() { '-' } else { c })
+        .collect();
+    i18n::truncate_to_width(&shown, IMPORT_NAME)
 }
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
@@ -161,6 +159,7 @@ const ABOUT_S_RES: [&str; 3] = [
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const UI_LANGUAGE: &str = "VICTORY_UI_LANGUAGE";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -176,8 +175,31 @@ struct Item {
 impl Item {
     /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
-        if self.var == ADAPTER { adapters() } else { self.values }
+        if self.var == ADAPTER {
+            adapters()
+        } else if self.var == UI_LANGUAGE {
+            ui_languages()
+        } else {
+            self.values
+        }
     }
+}
+
+/// AUTO, English, then every built-in or user-installed catalog.
+fn ui_languages() -> &'static [(&'static str, &'static str)] {
+    static ALL: Mutex<Option<(String, &'static [(&'static str, &'static str)])>> = Mutex::new(None);
+    let code = i18n::language();
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached, values)) = &*all && cached == &code {
+        return values;
+    }
+    let values: Vec<(&'static str, &'static str)> = i18n::languages()
+        .into_iter()
+        .map(|(code, name)| (Box::leak(code.into_boxed_str()) as &'static str, Box::leak(name.into_boxed_str()) as &'static str))
+        .collect();
+    let values: &'static [(&'static str, &'static str)] = Box::leak(values.into_boxed_slice());
+    all.replace((code, values));
+    values
 }
 
 /// The card the game runs on (`VICTORY_ADAPTER`, a part of its name; empty: the one the monitor
@@ -228,6 +250,7 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    Item { var: UI_LANGUAGE, label: "LANGUAGE", values: &[("auto", "AUTO"), ("en", "ENGLISH")], live: true },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
@@ -299,6 +322,11 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        UI_LANGUAGE => [
+            "CHANGES ONLY VICTORY'S F1/F2/F3 TEXT, NOT THE GAME.",
+            "AUTO FOLLOWS WINDOWS. MORE LANGUAGES CAN BE ADDED",
+            "AS TOML FILES IN %LOCALAPPDATA%/VICTORY/UI-LOCALES.",
+        ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -623,12 +651,13 @@ fn mark_written(mark: &std::path::Path) -> bool {
 
 /// The start's notice lines for the warm-up start ([`warmup_seconds`]).
 pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
+    let seconds = seconds.to_string();
     vec![
-        "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP".to_owned(),
-        format!("THE GAME RESTARTS BY ITSELF {seconds} SECONDS AFTER IT"),
-        "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)".to_owned(),
-        "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:".to_owned(),
-        "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS".to_owned(),
+        i18n::tr("FIRST START OF THIS VERSION: A ONE-TIME WARM-UP").into_owned(),
+        i18n::format("THE GAME RESTARTS BY ITSELF {seconds} SECONDS AFTER IT", &[("seconds", &seconds)]),
+        i18n::tr("LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)").into_owned(),
+        i18n::tr("THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:").into_owned(),
+        i18n::tr("WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS").into_owned(),
         String::new(),
     ]
 }
@@ -720,10 +749,20 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
-        Some(i) => item.values()[i].1.to_owned(),
-        None if value.is_empty() => "NOT SET".to_owned(),
+        Some(i) => i18n::tr(item.values()[i].1).into_owned(),
+        None if value.is_empty() => i18n::tr("NOT SET").into_owned(),
         None => value.to_ascii_uppercase(),
     }
+}
+
+/// Help text under the selected row. English keeps its exact line breaks;
+/// translated text is wrapped by display width because CJK has no spaces.
+fn localized_about(key: &str, english: [&str; 3]) -> [String; 3] {
+    if let Some(text) = i18n::translated(&format!("about:{key}")) {
+        let lines = i18n::wrap_to_width(&text, COLUMNS as usize, 3);
+        return lines.try_into().unwrap_or_else(|_| [String::new(), String::new(), String::new()]);
+    }
+    english.map(|line| i18n::tr(line).into_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -806,29 +845,21 @@ const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
 }
 
+#[cfg(test)]
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
-    };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
-    let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
-    (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else { return false };
+    Text::new(lines, COLUMNS, LINES, true).lit(x, y)
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
+    let text = Text::new(lines, COLUMNS, LINES, true);
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = colours[0];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -838,6 +869,7 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
             out.copy_within(top..top + pitch, top + i * pitch);
         }
     }
+    text.paint(&mut out, scale, colours[1], pitch, width, height, (RIM * scale, RIM * scale));
     out
 }
 
@@ -984,11 +1016,11 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
+        let pad_help = i18n::tr("D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS").into_owned();
         let (title, help) = match crate::settings_pad_mode() {
-            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
+            crate::SettingsPadMode::StickShortcut => (i18n::tr("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES").into_owned(), pad_help),
+            crate::SettingsPadMode::MenuOnly => (i18n::tr("SETTINGS       F1/ESC OR B/CIRCLE CLOSES").into_owned(), pad_help),
+            crate::SettingsPadMode::Off => (i18n::tr("SETTINGS                       F1 OR ESC CLOSES").into_owned(), i18n::tr("UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT").into_owned()),
         };
         let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         for &row in &rows[first..(first + ROWS).min(total)] {
@@ -996,62 +1028,70 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let live_mark = i18n::tr("LIVE");
+                let mark = if *value != self.started[row] { if live(item) { format!(" *{live_mark}") } else { " *".to_owned() } } else if live(item) { format!(" {live_mark}") } else { String::new() };
+                let label = i18n::pad_to_width(&i18n::tr(item.label), 27);
+                format!("{cursor} {label} < {shown} >{mark}")
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", i18n::tr(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(i18n::truncate_to_width(&line, COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
         let about = if self.at == ITEMS.len() + PRELOAD {
-            ABOUT_PRELOAD
+            localized_about("PRELOAD", ABOUT_PRELOAD)
         } else if self.at == ITEMS.len() + CLEAR {
-            ABOUT_CLEAR
+            localized_about("CLEAR", ABOUT_CLEAR)
         } else if self.at == ITEMS.len() + EXPORT {
-            ABOUT_EXPORT
+            localized_about("EXPORT", ABOUT_EXPORT)
         } else if self.at == ITEMS.len() + IMPORT {
-            ABOUT_IMPORT
+            localized_about("IMPORT", ABOUT_IMPORT)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
-            ABOUT_MFG
+            localized_about(MFG, ABOUT_MFG)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
-            ABOUT_S_RES
+            localized_about(S_RES, ABOUT_S_RES)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FORCE_MFG) {
-            ABOUT_FORCE_MFG
+            localized_about(FORCE_MFG, ABOUT_FORCE_MFG)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
-            ABOUT_SHADOW_LIFT
+            localized_about("VICTORY_SHADOW_LIFT", ABOUT_SHADOW_LIFT)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && !streamline_configured
         {
-            ABOUT_NO_DLSS
+            localized_about("NO_DLSS", ABOUT_NO_DLSS)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
-            ABOUT_FRAMEGEN_RESTART
+            localized_about("FRAMEGEN_RESTART", ABOUT_FRAMEGEN_RESTART)
         } else if self.at == ITEMS.len() {
-            ABOUT_SAVE_RESTART
+            localized_about("SAVE_RESTART", ABOUT_SAVE_RESTART)
         } else if self.at == ITEMS.len() + 1 {
-            ABOUT_SAVE_NEXT
+            localized_about("SAVE_NEXT", ABOUT_SAVE_NEXT)
         } else if self.at == ITEMS.len() + RESET {
-            ABOUT_RESET
+            localized_about("RESET", ABOUT_RESET)
         } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
-            ABOUT_CLOSE
+            localized_about("CLOSE", ABOUT_CLOSE)
         } else {
-            ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
+            let english = ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var));
+            localized_about(ITEMS.get(self.at).map_or("", |i| i.var), english)
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(about);
+        let note = if self.note.is_empty() {
+            i18n::tr("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE").into_owned()
+        } else {
+            i18n::tr(&self.note).into_owned()
+        };
+        out.push(i18n::truncate_to_width(&note, COLUMNS as usize));
         out.push(REPO.to_owned());
         out
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        let mut out = vec![i18n::tr(BINDS_TITLE).into_owned(), i18n::tr(BINDS_HELP).into_owned(), String::new()];
         let total = binds::ROWS.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
@@ -1059,18 +1099,25 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    let label = i18n::pad_to_width(&i18n::tr(label), 27);
+                    let value = if value.is_empty() { i18n::tr("NONE").into_owned() } else { value };
+                    format!("{cursor} {label} {value}")
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", i18n::tr(BINDS_BACK)),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(i18n::truncate_to_width(&line, COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(ABOUT_BINDS.iter().map(|line| i18n::tr(line).into_owned()));
+        let note = if self.note.is_empty() {
+            i18n::tr("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE").into_owned()
+        } else {
+            i18n::tr(&self.note).into_owned()
+        };
+        out.push(i18n::truncate_to_width(&note, COLUMNS as usize));
         out.push(REPO.to_owned());
         out
     }
@@ -1081,8 +1128,14 @@ impl Menu {
         let Some(vk) = b.heard() else { return };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
-        self.note = self.note.chars().take(COLUMNS as usize).collect();
+        self.note = if b.set(name, &key) {
+            let label = i18n::tr(label);
+            let key = key.to_ascii_uppercase();
+            i18n::format("{label}: {key}", &[("label", label.as_ref()), ("key", &key)])
+        } else {
+            "COULD NOT SAVE BINDINGS.INI".to_owned()
+        };
+        self.note = i18n::truncate_to_width(&self.note, COLUMNS as usize);
         self.changed = true;
     }
 
@@ -1093,24 +1146,30 @@ impl Menu {
         } else {
             (PICK_TITLE, PICK_HELP)
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![i18n::tr(title).into_owned(), i18n::tr(help).into_owned(), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(i18n::tr(PICK_NONE).into_owned());
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            let name = self.imports.get(row).map_or_else(|| i18n::tr(PICK_BACK).into_owned(), |n| shown_name(n));
+            out.push(i18n::truncate_to_width(&format!("{cursor} {name}"), COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(ABOUT_PICK.iter().map(|line| i18n::tr(line).into_owned()));
+        let note = if self.note.is_empty() {
+            let count = self.imports.len().to_string();
+            i18n::format("{count} IN SAVES", &[("count", &count)])
+        } else {
+            i18n::tr(&self.note).into_owned()
+        };
+        out.push(i18n::truncate_to_width(&note, COLUMNS as usize));
         out.push(REPO.to_owned());
         out
     }
@@ -1345,7 +1404,7 @@ impl Menu {
         match crate::save_share::export(&data, &share, &name) {
             Ok(to) => {
                 tracing::info!(to = %to.display(), "settings menu: save exported");
-                self.note = format!("EXPORTED TO SAVES: {}.ZIP", shown_name(&name));
+                self.note = i18n::format("EXPORTED TO SAVES: {name}.ZIP", &[("name", &shown_name(&name))]);
                 self.read_imports();
             }
             Err(e) => {
@@ -1488,14 +1547,16 @@ impl Menu {
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
+                                Some(v) => i18n::format("MOUSE SENSITIVITY: {value}", &[("value", &v)]),
                                 None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
                             };
                         }
                         VK_RETURN if !sensitivity => {
                             let label = binds::ROWS[b.at].1;
                             b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                            let label = i18n::tr(label);
+                            self.note = i18n::format("PRESS A KEY OR MOUSE BUTTON: {label}", &[("label", label.as_ref())]);
+                            self.note = i18n::truncate_to_width(&self.note, COLUMNS as usize);
                         }
                         _ => {}
                     }
@@ -1795,9 +1856,9 @@ mod tests {
             ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
         };
         let fits = |line: &str| {
-            assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
+            assert!(i18n::display_width(line) <= COLUMNS as usize, "too long: {line}");
             for c in line.chars() {
-                assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
+                assert!(!c.is_ascii() || c == ' ' || glyph(c as u8) != glyph(b'#'), "{c:?} in {line}");
             }
         };
         for item in ITEMS {
@@ -1981,9 +2042,9 @@ mod tests {
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
             for line in menu.lines() {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                for c in line.bytes() {
-                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+                assert!(i18n::display_width(&line) <= COLUMNS as usize, "{line}");
+                for c in line.chars() {
+                    assert!(!c.is_ascii() || glyph(c.to_ascii_uppercase() as u8) != glyph(b'#'), "{line}: {c}");
                 }
             }
         }
@@ -2095,8 +2156,12 @@ mod tests {
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
-        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        let shown = |menu: &Menu, label: &str| {
+            let label = i18n::tr(label);
+            menu.lines().iter().any(|line| line.contains(label.as_ref()))
+        };
         "series-x".clone_into(&mut menu.values[console]);
+        menu.at = console;
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
         menu.at = console;
@@ -2176,16 +2241,48 @@ mod tests {
     }
 
     #[test]
+    fn chinese_menu_uses_display_cells_and_wrapped_help() {
+        i18n::with_language("zh-CN", || {
+            let mut menu = Menu::new();
+            let dlss = ITEMS.iter().position(|item| item.var == DLSS).expect("DLSS row");
+            menu.at = dlss;
+            menu.values[dlss] = "quality".to_owned();
+            let lines = menu.lines_with_streamline(true);
+            assert!(lines.iter().any(|line| line.contains("DLSS")), "{lines:?}");
+            assert!(lines.iter().any(|line| line.contains("帧")), "{lines:?}");
+            for line in &lines {
+                assert!(i18n::display_width(line) <= COLUMNS as usize, "{line}");
+                assert!(line.chars().all(|c| !c.is_ascii() || glyph(c.to_ascii_uppercase() as u8) != glyph(b'#')), "{line}");
+            }
+            let last_help = &lines[lines.len() - 5..lines.len() - 2];
+            assert!(last_help.iter().any(|line| !line.is_empty()), "{last_help:?}");
+
+            for at in 0..ITEMS.len() + ACTIONS.len() {
+                menu.at = at;
+                for line in menu.lines_with_streamline(true) {
+                    assert!(i18n::display_width(&line) <= COLUMNS as usize, "row {at}: {line}");
+                    assert!(
+                        line.chars().all(|c| !c.is_ascii() || glyph(c.to_ascii_uppercase() as u8) != glyph(b'#')),
+                        "row {at}: {line}"
+                    );
+                }
+            }
+        });
+    }
+
+
+    #[test]
     fn values_cycle_both_ways() {
         let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
-        let n = ITEMS[0].values.len();
+        let row = ITEMS.iter().position(|item| item.var == "VICTORY_ADVISOR").expect("advisor row");
+        let n = ITEMS[row].values().len();
         for _ in 0..n {
-            menu.change(0, 1);
+            menu.change(row, 1);
         }
-        assert_eq!(menu.values[0], ITEMS[0].values[0].0);
-        menu.change(0, -1);
-        assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+        assert_eq!(menu.values[row], ITEMS[row].values()[0].0);
+        menu.change(row, -1);
+        assert_eq!(menu.values[row], ITEMS[row].values()[n - 1].0);
     }
 
     #[test]
@@ -2220,13 +2317,14 @@ mod tests {
             assert_eq!(lines[lines.len() - 1], REPO);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK);
             for line in &lines {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
+                assert!(i18n::display_width(line) <= COLUMNS as usize, "{line}");
+                assert!(line.chars().all(|c| !c.is_ascii() || glyph(c.to_ascii_uppercase() as u8) != glyph(b'#')), "{line}");
             }
             lines
         };
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == "> SAVE 2026-11-27 23-45-10.ZIP"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains('é')), "{lines:?}");
         assert!(lines.iter().any(|l| l == &format!("  {PICK_BACK}")), "{lines:?}");
         menu.import_at = 1;
         check(&menu);
