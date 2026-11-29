@@ -338,6 +338,30 @@ RenoDX DLSS 5 consumer 8.5.0-rc10. It works with the script launcher
    Streamline folder. It is taken only with a valid signature of NVIDIA
    Corporation. These files belong to NVIDIA and to the projects' authors,
    under their licences, and are not in this repository.
+
+   Where people get it: the RenoDX Discord, <https://discord.gg/renodx>, under
+   **dlss-5 downloads**, as `nvngx_dlssnr_2026_10_16.zip` (it holds
+   `nvngx_dlssnr.dll`, file version 310.9.16.0). The other files of a DLSS 5
+   setup are also collected by yumlevi's
+   [renodx-dlss-installer](https://github.com/yumlevi/renodx-dlss-installer).
+   Neither is ours or NVIDIA's own download page; the signature check above is
+   what decides whether a DLL is used. For DLSS Super Resolution and frame
+   generation this fork still takes Streamline from NVIDIA itself
+   (`Get-NVIDIA-DLSS.cmd`).
+
+   **Where every file goes** (`<repo>` is the folder of this repository):
+
+   | File | Folder | Put there by |
+   | --- | --- | --- |
+   | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll` | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd` |
+   | `nvngx_dlssnr.dll` (unpacked from the zip) | anywhere, for example `<repo>\nvidia-sdk\Streamline\bin\x64\`; then it is found without `-NeuralRuntime` | you |
+   | `dxgi.dll` (ReShade 6.8.0 add-on build), `dlss5-feed.addon64`, `renodx-dlss5.addon64`, a copy of `nvngx_dlssnr.dll` (and of `nvngx_dlss.dll`, if a signed one is in the Streamline folder), `ReShade.ini`, `ReShadePreset.ini`, `dlss5-feed.cfg` | `<repo>\experiment-feeder\runtime\` | `Get-DLSS5-Feeder.cmd` |
+   | `DLSS5_Feed.fx`, `ReShade.fxh`, `ReShadeUI.fxh` | `<repo>\experiment-feeder\runtime\reshade-shaders\Shaders\` | `Get-DLSS5-Feeder.cmd` |
+   | `victory-menu.exe` (a copy of the built `victory.exe`) | `<repo>\experiment-feeder\runtime\` | the launcher, at each feeder start |
+
+   Do not put any of these next to `game_scarlett_master.exe`, and do not copy
+   `dxgi.dll` into the game's folder: the feeder start runs from
+   `experiment-feeder\runtime`, so ReShade is loaded only there.
 3. In the game, **F1 > RENDER PATH > DLSS5 FEEDER EXPERIMENTAL**, then restart
    (SAVE AND RESTART NOW). The next start runs the same build with the same
    settings from the feeder's folder. **DLSS SR** goes back to the usual start.
