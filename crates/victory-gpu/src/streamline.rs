@@ -1019,10 +1019,11 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     device_shader_model(&device)
 }
 
-/// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`
+/// The PC's RAM in bytes, the commit limit now (RAM and the page files' size
+/// now, in bytes) and its page files as Windows keeps them (`PagingFiles`
 /// under Memory Management, one "path min max" a file, in MB), for the check
 /// before a start; `None` where either cannot be read.
-pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
+pub fn ram_and_page_files() -> Option<(u64, u64, Vec<String>)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -1050,7 +1051,7 @@ pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
         }
         value.truncate(size as usize / 2);
         let files = String::from_utf16_lossy(&value).split('\0').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect();
-        Some((status.ullTotalPhys, files))
+        Some((status.ullTotalPhys, status.ullTotalPageFile, files))
     }
 }
 

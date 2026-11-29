@@ -1106,25 +1106,59 @@ fn page_files_most_mb(files: &[String]) -> Option<u64> {
     Some(most)
 }
 
+/// Under this much RAM, in GB, a page file Windows manages is warned about by
+/// its size now (as `victory_gpu::residency::small_host_ram`, issue #1520).
+const SMALL_RAM_GB: u64 = 24;
+
 /// The warning before a start where Windows can give programs less memory than
 /// [`MEMORY_NEEDED_GB`] (`ram` bytes, the page files as [`page_files_most_mb`]
-/// reads them); `None` where there is enough or Windows manages the page file's size.
+/// reads them); `None` where there is enough.
+///
+/// Where Windows manages the page file's size it grows as needed, which is
+/// enough with RAM to spare; under [`SMALL_RAM_GB`] it is judged by the commit
+/// limit now (`limit`, bytes: RAM and the page files' size now). On a 16 GB PC
+/// (RTX 3060 Laptop, 2026-11-29) the managed page file stayed at 8.5 GB, a
+/// limit of 24.7 GB with the title committing ~21 GB: the driver compiles that
+/// `victory_gpu::memguard` keeps 4 GB of commit free for were put off all run
+/// (2,048 times), and 149 pipelines were never made. With a page file of
+/// 36,864-49,152 MB none were, and the frame rate was what it was (12.1 fps
+/// against 11.8).
+///
 /// (foxhound 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
 /// since its restarts open a console of their own where a question would wait.)
-fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
-    let most_mb = page_files_most_mb(files)?;
+fn memory_warning(ram: u64, limit: u64, files: &[String]) -> Option<String> {
     let ram_gb = ram as f64 / (1u64 << 30) as f64;
-    let total_gb = ram_gb + most_mb as f64 / 1024.0;
+    let small = ram_gb < SMALL_RAM_GB as f64;
+    let needed_mb = (MEMORY_NEEDED_GB as f64 - ram_gb).ceil() * 1024.0;
+    let (total_gb, file) = match page_files_most_mb(files) {
+        Some(most_mb) => (
+            ram_gb + most_mb as f64 / 1024.0,
+            if most_mb == 0 { "no page file".to_owned() } else { format!("a page file of at most {:.0} GB", most_mb as f64 / 1024.0) },
+        ),
+        None if small => {
+            let limit_gb = limit as f64 / (1u64 << 30) as f64;
+            (limit_gb, format!("a page file Windows manages, {:.0} GB now", (limit_gb - ram_gb).max(0.0)))
+        }
+        None => return None,
+    };
     if total_gb >= MEMORY_NEEDED_GB as f64 {
         return None;
     }
-    let file = if most_mb == 0 { "no page file".to_owned() } else { format!("a page file of at most {:.0} GB", most_mb as f64 / 1024.0) };
-    let needed_mb = (MEMORY_NEEDED_GB as f64 - ram_gb).ceil() * 1024.0;
+    let fix = if small {
+        // A managed page file does not grow in time here (above).
+        format!(
+            "Untick \"Automatically manage paging file size for all drives\", pick C:, Custom size:\n\
+             initial size {needed_mb:.0} MB, maximum size {:.0} MB, then Set, OK,",
+            needed_mb + 12288.0
+        )
+    } else {
+        format!("Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {needed_mb:.0} MB),")
+    };
     Some(format!(
         "Windows can give programs at most {total_gb:.0} GB of memory on this PC: {ram_gb:.0} GB of RAM and {file}.\n\
          While the game runs it can take about 48 GB; when Windows runs out, the game stops, often with \"Failed to allocate\".\n\
          Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change.\n\
-         Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {needed_mb:.0} MB),\n\
+         {fix}\n\
          then restart Windows."
     ))
 }
@@ -1194,8 +1228,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
-    if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
-        && let Some(warning) = memory_warning(ram, &files)
+    if let Some((ram, limit, files)) = victory_hle::streamline::ram_and_page_files()
+        && let Some(warning) = memory_warning(ram, limit, &files)
     {
         println!("{warning}");
     }
@@ -1912,17 +1946,38 @@ VICTORY_MENU_S_RES=360
         assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys some 2048"])), None);
     }
 
-    /// The warning before a start: RAM and page file under 52 GB, a size Windows manages never.
+    /// The warning before a start: RAM and page file under 52 GB; a size Windows
+    /// manages only under 24 GB of RAM, by the commit limit now.
     #[test]
     fn memory_warned_under_52_gb() {
         const GB: u64 = 1 << 30;
         let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let warning = memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 4096 8192"])).expect("40 GB in all");
+        let warning = memory_warning(32 * GB, 40 * GB, &files(&[r"C:\pagefile.sys 4096 8192"])).expect("40 GB in all");
         assert!(warning.contains("at most 40 GB") && warning.contains("32 GB of RAM and a page file of at most 8 GB"), "{warning}");
         assert!(warning.contains("at least 20480 MB"), "{warning}");
-        assert!(memory_warning(16 * GB, &[]).expect("16 GB in all").contains("no page file"));
-        assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
-        assert_eq!(memory_warning(64 * GB, &[]), None);
-        assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+        assert!(memory_warning(16 * GB, 16 * GB, &[]).expect("16 GB in all").contains("no page file"));
+        assert_eq!(memory_warning(32 * GB, 52 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
+        assert_eq!(memory_warning(64 * GB, 64 * GB, &[]), None);
+        // Managed, with RAM to spare: it grows as needed.
+        assert_eq!(memory_warning(32 * GB, 34 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    /// Under 24 GB of RAM a page file Windows manages is judged by its size now,
+    /// and the fix is a custom size, since a managed one did not grow in time.
+    #[test]
+    fn a_small_managed_page_file_is_warned_about_on_a_small_host() {
+        const GB: u64 = 1 << 30;
+        let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let managed = files(&[r"?:\pagefile.sys"]);
+        // The 16 GB PC of 2026-11-29: a commit limit of 24.7 GB.
+        let warning = memory_warning(16 * GB, 24 * GB + (700 << 20), &managed).expect("a managed page file of 8.5 GB");
+        assert!(warning.contains("at most 25 GB") && warning.contains("a page file Windows manages, 9 GB now"), "{warning}");
+        assert!(warning.contains("Untick") && warning.contains("initial size 36864 MB, maximum size 49152 MB"), "{warning}");
+        // Grown enough, or a custom size that is: no warning.
+        assert_eq!(memory_warning(16 * GB, 52 * GB, &managed), None);
+        assert_eq!(memory_warning(16 * GB, 25 * GB, &files(&[r"C:\pagefile.sys 36864 49152"])), None);
+        // A custom size too small on a small host: the custom-size fix as well.
+        let warning = memory_warning(16 * GB, 24 * GB, &files(&[r"C:\pagefile.sys 4096 8192"])).expect("24 GB in all");
+        assert!(warning.contains("initial size 36864 MB"), "{warning}");
     }
 }
