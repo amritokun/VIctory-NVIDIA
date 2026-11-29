@@ -1552,9 +1552,9 @@ pub(crate) fn take_table_slot_drops() -> u64 {
 }
 
 /// Marks the last traced draw as not run on the host.
-#[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
     crate::pipeline::note_drop(pipeline as This);
+    #[cfg(feature = "diagnostics")]
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -4697,9 +4697,11 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            if crate::pipeline::drop_reasons_on() {
+                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+            }
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -4710,9 +4712,9 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_drop(self.pipeline as This);
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -4726,6 +4728,9 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            if crate::pipeline::drop_reasons_on() {
+                crate::pipeline::note_why(format!("dispatch bindings unavailable: {}", p.name));
+            }
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4758,6 +4763,7 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        crate::cardmeter::dispatch_named(&p.name, [x, y, z], p.stages.first().and_then(|s| s.translated().threads));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if crate::barstat::on() {
@@ -5457,7 +5463,6 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -6128,7 +6133,6 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -6312,7 +6316,6 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -6536,18 +6539,21 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            if crate::pipeline::drop_reasons_on() {
+                crate::pipeline::note_why("indirect: ray-tracing structure builder is off".to_owned());
+            }
             return false;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        #[cfg(feature = "diagnostics")]
-        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = |what: &str| {
+            if crate::pipeline::drop_reasons_on() {
+                crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+            }
+        };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };

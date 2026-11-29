@@ -9225,7 +9225,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -9267,7 +9267,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if self::timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
@@ -9278,7 +9278,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if self::timing() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -10750,15 +10750,16 @@ impl HostList {
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
-    /// the list is reset, and its name noted, the first time only (a kept
-    /// object's address names no other).
+    /// the list is reset, the first time only (a kept object's address names
+    /// no other). Every binding advances the timing boundary, including A
+    /// after A -> B -> A; lifetime deduplication must not charge A's second
+    /// interval to B.
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
-            if !deferred.bound.insert(pso.as_raw() as usize) {
-                return;
+            if deferred.bound.insert(pso.as_raw() as usize) {
+                deferred.kept.push(pso.clone().into());
             }
-            deferred.kept.push(pso.clone().into());
             if deferred.bound.insert(root.as_raw() as usize) {
                 deferred.kept.push(root.clone().into());
             }
@@ -14061,7 +14062,6 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
@@ -14399,12 +14399,10 @@ impl Meter {
                 );
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
-                    );
-                }
+            }
+            for (why, n) in drops.iter().take(40) {
+                tracing::info!(reason = why, requests = *n, per_frame = *n as f64 / frames,
+                    "render requests skipped (sampled reporting interval)");
             }
         }
         if self.caption.is_none() {

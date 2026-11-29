@@ -877,6 +877,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let (Some(to), Some(from), Some(host)) =
         (crate::resource::host_resource(view), crate::resource::host_resource(source), host())
     else {
+        seed_not_recorded(view, source, "host resource unavailable");
         return false;
     };
     // SAFETY: live textures.
@@ -884,6 +885,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let layers = u32::from(of_to.DepthOrArraySize.max(1));
     let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
     if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+        seed_not_recorded(view, source, "mip or layer count mismatch");
         return false;
     }
     let mut parts = Vec::new();
@@ -900,6 +902,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             }
             let (fa, fb) = (a.Footprint, b.Footprint);
             if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
+                seed_not_recorded(view, source, "copy footprint mismatch");
                 return false;
             }
             at = at.next_multiple_of(512);
@@ -909,7 +912,10 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    let Some(buffer) = host.uav_buffer(at.max(512)) else {
+        seed_not_recorded(view, source, "temporary copy buffer unavailable");
+        return false;
+    };
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);
@@ -938,13 +944,24 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     true
 }
 
-/// A texture the title placed at `address` (description words `desc`) was
-/// made: says so once if it lies in the memory of a texture the host
-/// copied into ([`host_written`]). Its own host copy is filled from title
-/// memory, which the copy never reached: the copied texels are on the
-/// card in the other texture, where no shader that reads this view finds
-/// them.
-pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+/// A scheduled seed was consumed without recording its copy. Keep this
+/// distinct from finding overlapping title memory: overlap alone does not
+/// prove that a view read stale bytes. Bounded so a failing scene cannot
+/// turn this diagnostic into a logging bottleneck.
+fn seed_not_recorded(view: This, source: This, reason: &'static str) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        tracing::warn!(?view, ?source, reason, attempts = n, "texture seed consumed without a recorded copy");
+    }
+}
+
+/// The playable laptop run of 2026-11-29 showed views at nonzero offsets
+/// inside copied textures. Exact-base reuse does not cover these. Record
+/// their description and whether a seed is already scheduled instead of
+/// claiming that every overlap is an unhandled stale upload. Do not infer
+/// mip offsets from width alone: console tiling and packed tails matter.
+pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14], seed_scheduled: bool) {
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -968,7 +985,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_height = height,
                 copied_layers_levels = format_args!("{layers_levels:#x}"),
                 copied_format = format,
-                "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
+                seed_scheduled,
+                exact_base = address == at,
+                same_format_family = crate::resource::family(crate::resource::pc_format(desc[8])) == crate::resource::family(crate::resource::pc_format(format)),
+                view_description = ?desc,
+                "placed texture overlaps host-written memory; inspect offset and seed status before treating it as stale"
             );
         }
     }

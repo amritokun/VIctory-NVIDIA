@@ -4922,7 +4922,11 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect::<Vec<_>>();
+        if !gone.is_empty() && reuse_windows() {
+            WINDOW_ALIASES.write().unwrap_or_else(|e| e.into_inner()).prune(&map);
+        }
+        gone
     };
     card_late_windows();
     if !gone.is_empty() {
@@ -4944,6 +4948,112 @@ pub(crate) fn let_go_idle() {
 /// the always-on process memory: line, crate::procmem).
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
+/// The 2026-11-29 laptop run grew from 4.3 to 6.3 GiB of logical copies.
+/// The total alone cannot tell live title buffers from oversized windows or
+/// views kept by old descriptors. Opt-in, read-only metadata on procmem's
+/// worker: no buffer-byte reads, no eviction, no waiting for a cache lock.
+/// Categories are sampled separately, so they are not an atomic partition
+/// of LIVE. Extra references can include another cache, not just GPU work.
+pub(crate) fn log_copy_census() {
+    if !crate::asked_for!("VICTORY_COPY_CENSUS") { return; }
+    #[derive(Default)]
+    struct Census {
+        seen: std::collections::HashSet<usize>,
+        copies: u64,
+        logical: u64,
+        allocation: u64,
+        in_place: u64,
+        extra_arc: u64,
+        extra_buffer: u64,
+        before: u64,
+        busy_before: u64,
+        copied_pages: u64,
+        idle: u64,
+        unsized_bytes: u64,
+        below_asks: u64,
+        past_asks: u64,
+    }
+    impl Census {
+        fn add(&mut self, s: &Arc<Shadow>) {
+            if !self.seen.insert(Arc::as_ptr(s) as usize) { return; }
+            if s.place.is_some() { self.in_place += s.len; return; }
+            self.copies += 1;
+            self.logical += s.len;
+            self.allocation += s.width();
+            if Arc::strong_count(s) > 1 { self.extra_arc += s.len; }
+            if crate::host::references(&s.buffer) > 1 { self.extra_buffer += s.len; }
+            match s.before.try_lock() {
+                Ok(before) => self.before += before.as_ref().map_or(0, |b| b.capacity() as u64),
+                Err(_) => self.busy_before += 1,
+            }
+            self.copied_pages += (s.copied.iter().filter(|p| p.load(Ordering::Relaxed) != 0).count() as u64
+                * PAGE as u64).min(s.len);
+            // `used` is maintained for windows; exact views use a separate
+            // frame counter, and title buffers follow their owner's lifetime.
+            if s.window && crate::host::long_ago(s.used.load(Ordering::Relaxed), 5000, 4) { self.idle += s.len; }
+            let unsized_ask = s.unsized_asks.load(Ordering::Relaxed) > 0;
+            if unsized_ask { self.unsized_bytes += s.len; }
+            let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
+            let cut = trim(std::iter::once((s.start, s.len, asked, unsized_ask)));
+            self.below_asks += cut[0];
+            self.past_asks += cut[2];
+        }
+        fn log(self, kind: &str) {
+            tracing::info!(kind, copies = self.copies, logical_bytes = self.logical,
+                buffer_width_bytes = self.allocation, in_place_bytes = self.in_place,
+                extra_arc_bytes = self.extra_arc, extra_buffer_ref_bytes = self.extra_buffer,
+                snapshot_capacity_bytes = self.before, busy_snapshot_locks = self.busy_before,
+                ever_copied_page_bytes = self.copied_pages, window_idle_5s_4frames_bytes = self.idle,
+                unsized_ask_bytes = self.unsized_bytes, below_asks_bytes = self.below_asks,
+                past_sized_asks_bytes = self.past_asks,
+                "host copy census: logical extents and overlapping retention indicators, not physical residency");
+        }
+    }
+    let mut skipped = 0u32;
+    // One table lock at a time, dropped before logging. No strong references
+    // are cloned: the census does not itself delay release or skew counts.
+    if let Ok(map) = BUFFERS.try_read() {
+        let mut c = Census::default();
+        for s in map.values().filter_map(|e| e.shadow.as_ref()) { c.add(s); }
+        drop(map);
+        c.log("title_buffers");
+    } else { skipped += 1; }
+    if let Ok(map) = LOOSE.try_read() {
+        let mut c = Census::default();
+        for s in map.values() { c.add(s); }
+        // Match Census::logical: in-place ranges are not host copies.
+        let covered = cover(map.iter().filter(|(_, s)| s.place.is_none()).map(|(key, _)| *key));
+        let overlapping = c.logical.saturating_sub(covered);
+        // The same order as lookup and removal: LOOSE, then aliases.
+        let aliases = WINDOW_ALIASES.try_read().ok().map(|a| (a.keys.len(), a.made, a.avoided, a.full));
+        drop(map);
+        c.log("windows");
+        tracing::info!(covered_bytes = covered, overlapping_bytes = overlapping,
+            "host window coverage: logical overlap, not physical residency");
+        if let Some((live, made, avoided, full)) = aliases {
+            tracing::info!(enabled = reuse_windows(), live_aliases = live, bindings_created = made,
+                avoided_allocation_request_bytes = avoided, capacity_fallbacks = full,
+                "host window reuse: cumulative allocation requests avoided, not live bytes saved");
+        }
+    } else { skipped += 1; }
+    if let Ok(map) = EXACT.map.try_read() {
+        let mut c = Census::default();
+        for (s, _) in map.values() { c.add(s); }
+        drop(map);
+        c.log("exact_views");
+    } else { skipped += 1; }
+    if let Ok(map) = TAKEN_OVER.try_read() {
+        let mut c = Census::default();
+        for s in map.values() { c.add(s); }
+        drop(map);
+        c.log("replaced_windows");
+    } else { skipped += 1; }
+    if let Ok(pool) = EXACT.pool.try_lock() {
+        tracing::info!(bytes = pool.bytes, quarantined = pool.quarantined_count(), "host exact buffer pool");
+    } else { skipped += 1; }
+    if skipped > 0 { tracing::info!(skipped, "host copy census tables busy: incomplete sample"); }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -7630,6 +7740,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !gone.is_empty() && reuse_windows() {
+            WINDOW_ALIASES.write().unwrap_or_else(|e| e.into_inner()).prune(&map);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -7669,7 +7782,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// buffer objects it takes a window that is there already and holds the
 /// range ([`holder`]), and makes one of its own only if none does.
 ///
-/// [`find`] names a window by the ask alone, which a descriptor slot needs
+/// [`find`] gives a stable window for the ask, which a descriptor slot needs
 /// (the slot shows the window its view found when it was made, and the
 /// pass that brings it up to date must find the same one). A draw needs no
 /// such thing: it binds the copy it found and brings that copy up to date.
@@ -8255,6 +8368,78 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+type WindowKey = (u64, u64);
+
+/// Stable names for already existing windows. No Arc or COM reference is
+/// held here: an alias must not stop the normal idle sweep. Always lock
+/// LOOSE before this table, including when removing a target, so a target
+/// cannot disappear and be recreated under a stale alias.
+static WINDOW_ALIASES: std::sync::RwLock<WindowAliases> = std::sync::RwLock::new(WindowAliases {
+    keys: BTreeMap::new(), made: 0, avoided: 0, full: 0,
+});
+
+struct WindowAliases {
+    keys: BTreeMap<WindowKey, WindowKey>,
+    made: u64,
+    avoided: u64,
+    full: u64,
+}
+
+impl WindowAliases {
+    fn resolve<T>(&self, windows: &BTreeMap<WindowKey, T>, named: WindowKey) -> Option<WindowKey> {
+        // Prefer an established alias even if a transient ask has since
+        // made an exact or smaller window. Existing descriptor slots must
+        // keep receiving updates in the buffer they originally named.
+        self.keys.get(&named).copied().filter(|key| windows.contains_key(key))
+            .or_else(|| windows.contains_key(&named).then_some(named))
+    }
+
+    fn prune<T>(&mut self, windows: &BTreeMap<WindowKey, T>) {
+        self.keys.retain(|_, target| windows.contains_key(target));
+    }
+
+    fn choose<T>(&mut self, windows: &BTreeMap<WindowKey, T>, named: WindowKey, limit: usize) -> WindowKey {
+        if let Some(key) = self.resolve(windows, named) { return key; }
+        let Some(end) = named.0.checked_add(named.1) else { return named; };
+        let cell = named.0 & !(WINDOW - 1);
+        // Cover the entire canonical aligned window, not just this ask's
+        // bytes: subsequent asks with this name may use the rest of it.
+        // As with find_any, only look at windows beginning in this cell.
+        let held = windows.range((cell, 0)..=(named.0, u64::MAX))
+            .map(|(key, _)| *key)
+            .filter(|&(start, len)| start.checked_add(len).is_some_and(|to| to >= end))
+            .min_by_key(|&(start, len)| (len, start));
+        let Some(held) = held else { return named; };
+        if self.keys.len() >= limit { self.prune(windows); }
+        if self.keys.len() >= limit {
+            self.full += 1;
+            return named; // Keep normal allocation when bookkeeping is full.
+        }
+        self.keys.insert(named, held);
+        self.made += 1;
+        self.avoided = self.avoided.saturating_add(named.1);
+        held
+    }
+}
+
+/// Experimental stable reuse for descriptor-bound, known-length windows.
+/// Unknown root-view reach is unchanged. Growing windows and tails have
+/// their own replacement rules and do not use aliases. Off by default
+/// until comparable gameplay runs establish both correctness and cost.
+fn reuse_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Existing descriptor slots must keep resolving their original
+        // buffer. Switching aliases off mid-run would break that identity.
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        if crate::ab::bit("VICTORY_WINDOW_REUSE").is_some() {
+            tracing::warn!("window reuse disabled: compare separate runs, not VICTORY_AB phases");
+            return false;
+        }
+        crate::asked_for!("VICTORY_WINDOW_REUSE") && !grow() && !tails()
+    })
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -8282,16 +8467,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
+    let reuse = !unsized_ask && !any && reuse_windows();
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let key = if reuse {
+            WINDOW_ALIASES.read().unwrap_or_else(|e| e.into_inner()).resolve(&map, named).unwrap_or(named)
+        } else { named };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if reuse {
+        WINDOW_ALIASES.write().unwrap_or_else(|e| e.into_inner()).choose(&map, named, 16384)
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
     } else if any && (fine() || take_longer()) && !unsized_ask {
@@ -9443,6 +9634,103 @@ mod window_tests {
             (0x24_0000, 0x4_0000),
         ];
         assert_eq!(cover(over.into_iter()), 0x18_0000);
+    }
+
+    fn empty_window_aliases() -> super::WindowAliases {
+        super::WindowAliases { keys: std::collections::BTreeMap::new(), made: 0, avoided: 0, full: 0 }
+    }
+
+    #[test]
+    fn window_reuse_requires_the_whole_named_range() {
+        use std::collections::BTreeMap;
+        let named = (0x10_0000, 0x10_0000);
+        let partial = (0x8_0000, 0x10_0000);
+        let crossing = (0x18_0000, 0x20_0000);
+        let small = (0x8_0000, 0x18_0000);
+        let large = (0, 0x40_0000);
+        let mut windows = BTreeMap::from([(partial, ()), (crossing, ())]);
+        let mut aliases = empty_window_aliases();
+        assert_eq!(aliases.choose(&windows, named, 16), named);
+        assert!(aliases.keys.is_empty());
+        windows.extend([(small, ()), (large, ())]);
+        assert_eq!(aliases.choose(&windows, named, 16), small);
+        assert_eq!(aliases.made, 1);
+        assert_eq!(aliases.avoided, named.1);
+    }
+
+    #[test]
+    fn window_reuse_keeps_descriptor_identity_when_other_windows_arrive() {
+        use std::collections::BTreeMap;
+        let named = (0x10_0000, 0x10_0000);
+        let target = (0, 0x60_0000);
+        let mut windows = BTreeMap::from([(target, ())]);
+        let mut aliases = empty_window_aliases();
+        assert_eq!(aliases.choose(&windows, named, 16), target);
+        windows.insert(named, ());
+        windows.insert((0, 0x20_0000), ());
+        assert_eq!(aliases.resolve(&windows, named), Some(target));
+        assert_eq!(aliases.choose(&windows, named, 16), target);
+        assert_eq!(aliases.made, 1);
+        // Conversely an exact window already in use is never redirected.
+        let mut fresh = empty_window_aliases();
+        assert_eq!(fresh.choose(&windows, named, 16), named);
+        assert!(fresh.keys.is_empty());
+    }
+
+    #[test]
+    fn window_reuse_removal_does_not_pin_or_retarget_old_descriptors() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let named = (0x10_0000, 0x10_0000);
+        let target = (0, 0x60_0000);
+        let value = Arc::new(());
+        let mut windows = BTreeMap::from([(target, value.clone())]);
+        let mut aliases = empty_window_aliases();
+        aliases.choose(&windows, named, 16);
+        assert_eq!(Arc::strong_count(&value), 2); // Aliases hold only keys.
+        // Production removal first checks that no descriptor or list
+        // holds the buffer, then prunes aliases under the same map lock.
+        windows.remove(&target);
+        aliases.prune(&windows);
+        assert_eq!(Arc::strong_count(&value), 1);
+        assert!(aliases.keys.is_empty());
+        windows.insert(target, Arc::new(()));
+        windows.insert(named, Arc::new(()));
+        assert_eq!(aliases.choose(&windows, named, 16), named);
+    }
+
+    #[test]
+    fn window_reuse_capacity_preserves_old_bindings_and_falls_back() {
+        use std::collections::BTreeMap;
+        let a = (0, 0x10_0000);
+        let b = (0x10_0000, 0x10_0000);
+        let target = (0, 0x60_0000);
+        let windows = BTreeMap::from([(target, ())]);
+        let mut aliases = empty_window_aliases();
+        assert_eq!(aliases.choose(&windows, a, 1), target);
+        assert_eq!(aliases.choose(&windows, b, 1), b);
+        assert_eq!(aliases.choose(&windows, a, 1), target);
+        assert_eq!((aliases.keys.len(), aliases.full, aliases.made), (1, 1, 1));
+        // Dead names can be reclaimed before rejecting a new binding.
+        let new_target = (0, 0x40_0000);
+        let windows = BTreeMap::from([(new_target, ())]);
+        assert_eq!(aliases.choose(&windows, b, 1), new_target);
+        assert_eq!(aliases.keys.len(), 1);
+        assert!(!aliases.keys.contains_key(&a));
+    }
+
+    #[test]
+    fn window_reuse_rejects_overflow_and_other_cells() {
+        use std::collections::BTreeMap;
+        let mut aliases = empty_window_aliases();
+        let windows = BTreeMap::from([((0, u64::MAX), ())]);
+        let named = (u64::MAX - 16, 32);
+        assert_eq!(aliases.choose(&windows, named, 16), named);
+        let named = (WINDOW, 0x10_0000);
+        assert_eq!(aliases.choose(&windows, named, 16), named);
+        let windows = BTreeMap::from([((WINDOW, u64::MAX), ())]);
+        assert_eq!(aliases.choose(&windows, named, 16), named);
+        assert!(aliases.keys.is_empty());
     }
 
     /// What cut windows would not hold: below the lowest ask's step in every

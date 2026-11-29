@@ -224,6 +224,7 @@ fn log() {
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
     let copies = crate::shadow::live_copies();
+    crate::shadow::log_copy_census();
     let staging = crate::texture::live_staging_bytes();
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];

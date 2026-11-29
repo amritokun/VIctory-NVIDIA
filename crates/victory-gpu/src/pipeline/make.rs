@@ -468,13 +468,13 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
     }
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.retry_waits() => Some("waiting for memory before compiling".into()),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
