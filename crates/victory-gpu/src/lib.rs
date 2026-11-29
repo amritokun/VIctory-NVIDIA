@@ -139,6 +139,7 @@ mod memory;
 mod pairmiss;
 #[cfg(windows)]
 mod shadow;
+mod steal;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
