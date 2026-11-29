@@ -2708,3 +2708,51 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
         });
     }
 }
+
+const DS_ADD_RTN_U32: u8 = 0x20;
+
+#[test]
+fn ds_outside_the_programs_lds_reads_zero_and_drops_writes() {
+    // 512 bytes of LDS (128 dwords). LDS[0] = v1 and the last dword, at the
+    // byte address v4 = 508, = v1; at the byte address v2: write v3, read it
+    // back into v6, add v3 with the old value into v7;
+    // v0 = LDS[0] + LDS[508] + v6 + v7.
+    // Inside, at byte 4, that is 2 * v1 + 2 * v3 (the add returns what the
+    // write left); at byte 508 itself the last dword ends as 2 * v3:
+    // v1 + 4 * v3. Outside the console reads 0, drops the write and the add,
+    // and returns 0 from the add: 2 * v1, with both dwords as they were. (The
+    // last dword is looked at because a place outside is given as it: a
+    // write or an add that was not left out would land there.)
+    if std::env::var_os("VICTORY_LDS_BOUNDS").is_some_and(|v| v == "0") {
+        eprintln!("VICTORY_LDS_BOUNDS=0; skipped");
+        return;
+    }
+    let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+    body.extend(ds(DS_WRITE_B32, 0, 4, 1));
+    body.extend(ds(DS_WRITE_B32, 0, 2, 3));
+    body.extend(ds(DS_READ_B32, 6, 2, 0));
+    body.extend(ds(DS_ADD_RTN_U32, 7, 2, 3));
+    body.extend(ds(DS_READ_B32, 0, 5, 0));
+    body.extend(ds(DS_READ_B32, 5, 4, 0));
+    body.push(vop2(0x25, 0, vgpr(5), 0)); // v_add_nc_u32 v0, v5, v0
+    body.push(vop2(0x25, 0, vgpr(6), 0)); // v_add_nc_u32 v0, v6, v0
+    body.push(vop2(0x25, 0, vgpr(7), 0)); // v_add_nc_u32 v0, v7, v0
+    let shader = build_cs(&body, 1, 512);
+    let cases = [
+        [100, 4, 7, 508],
+        [100, 508, 7, 508],
+        [100, 512, 7, 508],
+        [100, 0x1_0000, 7, 508],
+        [100, 0xFFFF_FFFC, 7, 508],
+    ];
+    // One thread with LDS declares WaveSize(32), which WARP refuses.
+    run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+        let want = match inp[1] {
+            508 => inp[0] + 4 * inp[2],
+            at if at < 512 => 2 * inp[0] + 2 * inp[2],
+            _ => 2 * inp[0],
+        };
+        assert_eq!(got, want, "{backend}: LDS access at byte {:#x}", inp[1]);
+    });
+}
