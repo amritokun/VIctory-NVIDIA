@@ -1982,6 +1982,29 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     (Some(bytes), kind)
 }
 
+/// A buffer view's first three dwords as the console's buffer descriptor has them
+/// ([`victory_shader::emit::SLOT_BUFFER_WORDS`]): the title address of what it reads (low
+/// 32 bits; bits 32-47 with the stride from bit 16) and its records (bytes for a raw view,
+/// elements otherwise). Zeros for any other view.
+fn view_buffer_words(view: &View) -> [u32; 3] {
+    let (Some((stride, raw, format)), Some((address, bytes))) = (view_elements(view), buffer_range(view)) else {
+        return [0; 3];
+    };
+    let stride = if raw {
+        0
+    } else if stride > 0 {
+        stride
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    };
+    let records = if stride == 0 { bytes } else { bytes / u64::from(stride) };
+    [
+        address as u32,
+        (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16,
+        records.min(u64::from(u32::MAX)) as u32,
+    ]
+}
+
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
 fn view_stride_word(view: &View) -> u32 {
     let (stride, kind) = view_stride_and_kind(view);
@@ -2455,7 +2478,8 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // (the strides, then four dwords a slot: `SLOT_BUFFER_WORDS`)
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * (4 + 16);
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -3980,6 +4004,21 @@ impl HostHeap {
         stale
     }
 
+    /// Writes a buffer view's console descriptor dwords ([`view_buffer_words`]) for view-heap
+    /// slot `index` into the host's [`victory_shader::emit::SLOT_BUFFER_WORDS`] table.
+    #[inline]
+    fn write_buffer_words(&self, index: u32, words: [u32; 3]) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let at = (victory_shader::emit::SLOT_BUFFER_WORDS + 4 * index) as usize;
+            for (k, w) in words.into_iter().enumerate() {
+                // SAFETY: inside the mapping (as `write_stride`'s).
+                unsafe { (*data as *mut u32).add(at + k).write_volatile(w) };
+            }
+        }
+    }
+
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
@@ -4032,6 +4071,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_buffer_words(index, if kept.is_some() { view_buffer_words(view) } else { [0; 3] });
         self.keep(index, kept.flatten().or(stand_in));
     }
 
@@ -4064,6 +4104,7 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
+                self.write_buffer_words(index, made.buffer_words);
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
@@ -4079,13 +4120,14 @@ impl HostHeap {
             let twin = twinned(&view);
             let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
+            let buffer_words = view_buffer_words(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture: is_texture_view(&view),
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let entry = ListView { view, at, twin, stride_word, buffer_words, kept, listed };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -8514,6 +8556,8 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
+    /// [`view_buffer_words`] of `view`.
+    buffer_words: [u32; 3],
     kept: Kept,
     listed: Listed,
 }

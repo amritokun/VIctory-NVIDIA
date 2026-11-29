@@ -39,6 +39,13 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// From this dword of the [`SLOT_STRIDES`] buffer on, four dwords for each view heap
+/// slot: a buffer view's first three descriptor dwords as the console's buffer descriptor
+/// has them (the address's low 32 bits; its bits 32-47 and the stride from bit 16; the
+/// records: bytes for a raw view, elements otherwise), then 0; zeros for other views.
+/// Console code that picks a buffer's descriptor from the heap by an index it computes and
+/// reads only those dwords as numbers (to reach the buffer by address) reads them here.
+pub const SLOT_BUFFER_WORDS: u32 = SLOT_STRIDES_COUNT;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,

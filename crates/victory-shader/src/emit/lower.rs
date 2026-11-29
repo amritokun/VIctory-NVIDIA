@@ -7998,6 +7998,40 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A buffer's descriptor picked from the heap by an index the code computes and
+            // read only as numbers (its address and records, to reach the buffer by
+            // address: the shadow-ray tracer's): its dwords from the host's table by heap
+            // slot ([`super::shader::SLOT_BUFFER_WORDS`]). Not its fourth (format and
+            // channel selects), which the host does not keep.
+            let fourth =
+                count > 3 && inst.write(Reg::S(code + 3)).is_some_and(|v| self.read_as_number(v));
+            if count <= 4
+                && !fourth
+                && address
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+            {
+                let c = self.cur;
+                let slot = self.heap_index(site, 0, false)?;
+                let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+                let i32t = self.s.t.i32;
+                let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+                self.s.m.tag(slot, Tag::Clamp);
+                let (k16, base) =
+                    (self.s.m.i32(16), self.s.m.i32(4 * super::shader::SLOT_BUFFER_WORDS));
+                let byte = self.s.m.bin(c, Bin::Mul, slot, k16);
+                let byte = self.s.m.bin(c, Bin::Add, byte, base);
+                let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+                let words = self.raw_dwords(h, byte, count.min(3));
+                for k in 0..count {
+                    let x = match words.get(k as usize) {
+                        Some(&w) => w,
+                        None => self.s.m.i32(0),
+                    };
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
