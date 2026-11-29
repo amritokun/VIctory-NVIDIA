@@ -1924,6 +1924,40 @@ fn record_texture_copy(
         ),
     };
 
+    // A box D3D12 refuses and one reading of it that it takes
+    // (`crate::resource::copy_box_repaired`): the far edges of a box in a
+    // block-compressed source rounded to whole blocks, or a box given in
+    // the texels of a block-compressed destination brought to its raw
+    // source's. `VICTORY_COPY_REPAIR=0`: the box as the title gave it.
+    let mut repaired = windows::Win32::Graphics::Direct3D12::D3D12_BOX::default();
+    let (src_box, host_box) = match src_box
+        .filter(|_| crate::toggled!("VICTORY_COPY_REPAIR"))
+        .and_then(|b| crate::resource::copy_box_repaired(src_fmt, dst_fmt, src_size, b, (x, y, z), dst_size))
+    {
+        Some((b, how)) => {
+            static REPAIRED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let n = REPAIRED[how as usize].fetch_add(1, Relaxed) + 1;
+            if n <= 16 || n.is_multiple_of(1024) {
+                tracing::info!(
+                    count = n,
+                    how = ?how,
+                    src_fmt,
+                    dst_fmt,
+                    ?src_size,
+                    asked = ?src_box,
+                    made = ?b,
+                    dst_pos = ?(x, y, z),
+                    ?dst_size,
+                    "copy repair: a source box D3D12 refuses was brought to the one it takes"
+                );
+            }
+            let [left, top, front, right, bottom, back] = b;
+            repaired = windows::Win32::Graphics::Direct3D12::D3D12_BOX { left, top, front, right, bottom, back };
+            (Some(b), Some(&raw const repaired))
+        }
+        None => (src_box, host_box),
+    };
+
     if crate::toggled!("VICTORY_GEOMETRY_COPIES")
         && !crate::resource::copy_geometry_fits(src_fmt, dst_fmt, src_size, src_box, (x, y, z), dst_size)
     {
@@ -1976,7 +2010,7 @@ fn record_texture_copy(
         }
         // SAFETY: an open list; both locations in the host's layout, naming live resources.
         unsafe {
-            crate::checked::copy_texture(&list.list, 
+            crate::checked::copy_texture(&list.list,
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -1993,7 +2027,7 @@ fn record_texture_copy(
     if crate::resource::copy_compatible(src_fmt, dst_fmt) {
         // SAFETY: an open list and copy-compatible texture formats.
         unsafe {
-            crate::checked::copy_texture(&list.list, 
+            crate::checked::copy_texture(&list.list,
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -2083,8 +2117,25 @@ fn record_texture_copy(
             },
         },
     };
-    let to_buf = make_loc(src_desc.Format);
-    let from_buf = make_loc(dst_desc.Format);
+    // A footprint names a depth-stencil texture's plane by the plane's own
+    // format (`R32_TYPELESS`, `R8_TYPELESS`): D3D12 refuses the texture's.
+    let leg_format = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u64, own: u32| {
+        let plane = crate::checked::Res::of(texture).copy_format(sub as u32);
+        (crate::resource::element(plane) == crate::resource::element(own)).then_some(DXGI_FORMAT(plane as i32))
+    };
+    let (Some(leg1), Some(leg2)) = (
+        leg_format(src_tex, from.footprint.offset, src_fmt),
+        leg_format(to, to_location.footprint.offset, dst_fmt),
+    ) else {
+        static PLANES: AtomicU64 = AtomicU64::new(0);
+        let n = PLANES.fetch_add(1, Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(256) {
+            tracing::warn!(count = n, src_fmt, dst_fmt, "skipping cross-format copy of a depth-stencil plane of another texel size");
+        }
+        return;
+    };
+    let to_buf = make_loc(leg1);
+    let from_buf = make_loc(leg2);
 
     // SAFETY: an open list and live resources; `buffer` starts in COMMON and
     // returns to COMMON, and `list.keep(&buffer)` retains it until reset.
@@ -2093,12 +2144,15 @@ fn record_texture_copy(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)],
         );
-        crate::checked::copy_texture(&list.list, &to_buf, 0, 0, 0, (&raw const from).cast(), host_box);
+        let read = crate::checked::copy_texture(&list.list, &to_buf, 0, 0, 0, (&raw const from).cast(), host_box);
         crate::barstat::rb(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)],
         );
-        crate::checked::copy_texture(&list.list, (&raw const to_location).cast(), x, y, z, &from_buf, None);
+        // (Not what the buffer held before, if the first leg was refused.)
+        if read {
+            crate::checked::copy_texture(&list.list, (&raw const to_location).cast(), x, y, z, &from_buf, None);
+        }
         crate::barstat::rb(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)],
@@ -2154,6 +2208,40 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // The footprint format and the box D3D12 takes for this read
+    // (`crate::resource::read_back_repaired`); a host copy in a stand-in
+    // format has other texels than the title reads.
+    if crate::resource::stands_in(src.resource) {
+        return Err("a texture whose host copy is in a stand-in format");
+    }
+    let asked_box = (!source_box.is_null()).then(|| {
+        // SAFETY: the title's box, six words.
+        unsafe { source_box.read_unaligned() }
+    });
+    let (read_format, read_box) = if crate::toggled!("VICTORY_COPY_REPAIR") {
+        let res = crate::checked::Res::of(texture);
+        let sub = src.footprint.offset as u32;
+        // SAFETY: a live texture.
+        let size = mip_size(&unsafe { texture.GetDesc() }, sub);
+        crate::resource::read_back_repaired(res.format, res.plane(sub), size, &dst.footprint, asked_box)?
+    } else {
+        (dst.footprint.format, asked_box)
+    };
+    if (read_format, read_box) != (dst.footprint.format, asked_box) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static REPAIRED: AtomicU64 = AtomicU64::new(0);
+        let n = REPAIRED.fetch_add(1, Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(1024) {
+            tracing::info!(
+                count = n,
+                asked_format = dst.footprint.format,
+                read_format,
+                ?asked_box,
+                ?read_box,
+                "copy repair: a read back D3D12 refuses was brought to the one it takes"
+            );
+        }
+    }
     let buffer = host.read_back(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -2167,7 +2255,9 @@ fn read_back(
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    to.footprint.format = read_format;
+    let read_box = read_box.map(|[left, top, front, right, bottom, back]| D3D12_BOX { left, top, front, right, bottom, back });
+    let host_box = read_box.as_ref().map(std::ptr::from_ref);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
@@ -2178,9 +2268,14 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
-    unsafe {
+    let recorded = unsafe {
         crate::checked::copy_texture(&list.list, (&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    // Nothing was read into the buffer: the title's memory keeps what it has
+    // rather than getting what the buffer held before.
+    if !recorded {
+        return Err("a copy the host would refuse (see \"close guard\")");
+    }
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2240,15 +2335,19 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            // The sizes of the two subresources (the descriptions hold
+            // those of the top levels: a resolve into a lower level got a
+            // rectangle outside it, which D3D12 refuses).
+            let ((dst_w, dst_h, _), (src_w, src_h, _)) = (mip_size(&a, dst_sub), mip_size(&b, src_sub));
+            if (dst_w, dst_h) == (src_w, src_h) {
                 crate::checked::resolve(&list.list, to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dst_w.min(src_w) as i32,
+                    bottom: dst_h.min(src_h) as i32,
                 };
                 crate::checked::resolve_region(&list1, to, dst_sub, 0, 0, from, src_sub, Some(&rect), format);
             }
@@ -5138,8 +5237,11 @@ mod tests {
         assert!(copy_geometry_fits(76, 1, (128, 128, 1), None, (0, 0, 0), (32, 32, 1)));
         assert!(!copy_geometry_fits(76, 1, (256, 256, 1), None, (0, 0, 0), (32, 32, 1)));
 
-        // BC source box right/bottom edge exception on small mip, unaligned offset, depth overflow.
-        assert!(copy_geometry_fits(76, 76, (2, 2, 1), Some([0, 0, 0, 2, 2, 1]), (0, 0, 0), (2, 2, 1)));
+        // A BC source box ends on the block grid on a small mip too (the
+        // runtime refuses 0..2 on a 2x2 mip and takes 0..4: `crate::checked`'s
+        // oracle test); unaligned offset, depth overflow.
+        assert!(!copy_geometry_fits(76, 76, (2, 2, 1), Some([0, 0, 0, 2, 2, 1]), (0, 0, 0), (2, 2, 1)));
+        assert!(copy_geometry_fits(76, 76, (2, 2, 1), Some([0, 0, 0, 4, 4, 1]), (0, 0, 0), (2, 2, 1)));
         assert!(!copy_geometry_fits(1, 76, (16, 16, 1), None, (2, 0, 0), (128, 128, 1)));
         assert!(!copy_geometry_fits(76, 76, (16, 16, 2), None, (0, 0, 1), (16, 16, 2)));
     }

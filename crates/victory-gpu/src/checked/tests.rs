@@ -783,6 +783,108 @@ fn a_refused_command_is_not_recorded() {
     assert_eq!(refused() - before, 6);
 }
 
+/// The copy path's repairs (`crate::resource::copy_box_repaired`), from the
+/// measured cases: without a GPU, what each box becomes.
+#[test]
+fn boxes_d3d12_refuses_are_repaired_or_left() {
+    use crate::resource::{BoxRepair, copy_box_repaired};
+    let whole = |n: u64| (n, n, 1);
+    let b = |r: u32| [0, 0, 0, r, r, 1];
+    // A 2x2 and a 6x6 mip of a compressed texture: whole blocks.
+    assert_eq!(copy_box_repaired(77, 77, whole(2), b(2), (0, 0, 0), whole(2)), Some((b(4), BoxRepair::Rounded)));
+    assert_eq!(copy_box_repaired(77, 77, whole(6), b(6), (0, 0, 0), whole(6)), Some((b(8), BoxRepair::Rounded)));
+    assert_eq!(copy_box_repaired(77, 77, whole(256), b(6), (0, 0, 0), whole(256)), Some((b(8), BoxRepair::Rounded)));
+    assert_eq!(copy_box_repaired(97, 1, whole(256), b(6), (0, 0, 0), whole(64)), Some((b(8), BoxRepair::Rounded)));
+    // A near edge off the grid is no block's start: left alone (and refused).
+    assert_eq!(copy_box_repaired(77, 77, whole(256), [2, 2, 0, 10, 10, 1], (0, 0, 0), whole(256)), None);
+    // Upstream #2914's second case: R32G32B32A32 into BC3, the box in the
+    // destination's texels. Outside a 64x64 source...
+    assert_eq!(copy_box_repaired(1, 76, whole(64), b(256), (0, 0, 0), whole(256)), Some((b(64), BoxRepair::Blocks)));
+    // ...or inside a 256x256 one, and four times the 128x128 destination.
+    assert_eq!(copy_box_repaired(1, 76, whole(256), b(128), (0, 0, 0), whole(128)), Some((b(32), BoxRepair::Blocks)));
+    assert_eq!(
+        copy_box_repaired(1, 76, whole(256), [64, 64, 0, 128, 128, 1], (64, 64, 0), whole(128)),
+        Some(([16, 16, 0, 32, 32, 1], BoxRepair::Blocks))
+    );
+    // A quarter that still does not fit, and a box that was legal: as asked.
+    assert_eq!(copy_box_repaired(1, 76, whole(256), b(1024), (0, 0, 0), whole(128)), None);
+    assert_eq!(copy_box_repaired(1, 76, whole(64), b(64), (0, 0, 0), whole(256)), None);
+    assert_eq!(copy_box_repaired(28, 28, whole(256), b(300), (0, 0, 0), whole(256)), None);
+}
+
+/// And with one: each box the title could have asked fails `Close`, the
+/// repaired one passes. (Recorded unjudged, on the software adapter.)
+#[test]
+fn repaired_boxes_pass_close() {
+    use crate::resource::{PlacedFootprint, copy_box_repaired, read_back_repaired};
+    let Some(gpu) = WarpHarness::new() else { return };
+    let dev = &gpu.device;
+    let (bc3, bc3b, bc24, bc24b) = (t2(dev, 256, 256, 9, 77, 0), t2(dev, 256, 256, 9, 77, 0), t2(dev, 24, 24, 5, 77, 0), t2(dev, 24, 24, 5, 77, 0));
+    let (raw64, raw256, bc128) = (t2(dev, 64, 64, 1, 2, RT), t2(dev, 256, 256, 1, 2, RT), t2(dev, 128, 128, 1, 77, 0));
+    let (rgba8, d24s8, d32) = (t2(dev, 256, 256, 1, 28, RT), t2(dev, 256, 256, 1, 45, DS), t2(dev, 256, 256, 1, 40, DS));
+    let buffer = buf(dev, 1 << 20, 0);
+    let closes = |f: &dyn Fn(&ID3D12GraphicsCommandList)| {
+        let (_alloc, list) = fresh(dev);
+        f(&list);
+        // SAFETY: our list.
+        unsafe { list.Close() }.is_ok()
+    };
+    let d3d_box = |[left, top, front, right, bottom, back]: [u32; 6]| D3D12_BOX { left, top, front, right, bottom, back };
+    let size = |r: &ID3D12Resource, sub: u32| {
+        let s = Res::of(r).size(sub);
+        (s[0], s[1], s[2])
+    };
+    for (name, dst, dst_sub, at, src, src_sub, asked) in [
+        ("2x2 mip", &bc3b, 7u32, 0u32, &bc3, 7u32, [0u32, 0, 0, 2, 2, 1]),
+        ("6x6 mip", &bc24b, 2, 0, &bc24, 2, [0, 0, 0, 6, 6, 1]),
+        ("off the grid", &bc3b, 0, 0, &bc3, 0, [0, 0, 0, 6, 6, 1]),
+        ("destination texels, outside the source", &bc3, 0, 0, &raw64, 0, [0, 0, 0, 256, 256, 1]),
+        ("destination texels, inside the source", &bc128, 0, 0, &raw256, 0, [0, 0, 0, 128, 128, 1]),
+        ("destination texels, at a corner", &bc128, 0, 64, &raw256, 0, [64, 64, 0, 128, 128, 1]),
+    ] {
+        let (to, from) = (Res::of(dst), Res::of(src));
+        let (made, _) = copy_box_repaired(from.format, to.format, size(src, src_sub), asked, (at, at, 0), size(dst, dst_sub))
+            .unwrap_or_else(|| panic!("{name}: no repair"));
+        // SAFETY: an open list and live textures.
+        let record = |b: [u32; 6]| closes(&|l| unsafe { l.CopyTextureRegion(&sub(dst, dst_sub), at, at, 0, &sub(src, src_sub), Some(&d3d_box(b))) });
+        assert!(!record(asked), "{name}: the box as asked passes Close");
+        assert!(record(made), "{name}: the repaired box {made:?} fails Close");
+    }
+    // Read backs: the footprint as the title gave it fails, the repaired one passes.
+    for (name, texture, sub_index, format, width, pitch, asked) in [
+        ("a footprint smaller than the source", &rgba8, 0u32, 28u32, 16u32, 256u32, None),
+        ("a depth-stencil format for the depth plane", &d24s8, 0, 44, 256, 1024, None),
+        ("the console's 24-bit depth typeless", &d24s8, 0, 46, 256, 1024, None),
+        ("a format of another family, same texel size", &rgba8, 0, 41, 256, 1024, None),
+        ("a compressed mip with a box of its size", &bc3, 7, 77, 4, 256, Some([0u32, 0, 0, 2, 2, 1])),
+        ("depth as R24G8 with a box", &d32, 0, 44, 64, 256, Some([0, 0, 0, 64, 64, 1])),
+    ] {
+        let footprint = PlacedFootprint::sized(format, width, width, 1, pitch);
+        let res = Res::of(texture);
+        let (made_format, made_box) = read_back_repaired(res.format, res.plane(sub_index), size(texture, sub_index), &footprint, asked)
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+        let record = |format: u32, b: Option<[u32; 6]>| {
+            let b = b.map(d3d_box);
+            // SAFETY: an open list, a live texture and buffer.
+            closes(&|l| unsafe {
+                l.CopyTextureRegion(&fp(&buffer, 0, format as i32, width, width, 1, pitch), 0, 0, 0, &sub(texture, sub_index), b.as_ref().map(std::ptr::from_ref))
+            })
+        };
+        assert!(!record(format, asked), "{name}: the read back as asked passes Close");
+        assert!(record(made_format, made_box), "{name}: the repaired read back ({made_format}, {made_box:?}) fails Close");
+    }
+    // What a read back cannot be brought to is said, not recorded.
+    let rgba8_size = size(&rgba8, 0);
+    for (format, why) in [(118u32, "another size"), (0, "unknown"), (61, "does not copy"), (2, "does not copy")] {
+        let refused = read_back_repaired(28, 0, rgba8_size, &PlacedFootprint::sized(format, 256, 256, 1, 4096), None);
+        assert!(refused.is_err_and(|e| e.contains(why)), "{format}: {refused:?}");
+    }
+    // And a legal one is left as it is.
+    let whole = PlacedFootprint::sized(28, 256, 256, 1, 1024);
+    assert_eq!(read_back_repaired(28, 0, rgba8_size, &whole, None), Ok((28, None)));
+    assert_eq!(read_back_repaired(28, 0, rgba8_size, &whole, Some([8, 8, 0, 24, 24, 1])), Ok((28, Some([8, 8, 0, 24, 24, 1]))));
+}
+
 /// What decides whether a title's aliasing barrier is forwarded
 /// (`crate::list::host_barrier`) is what `Close` decides: a committed
 /// resource on either side fails it, resources in a heap pass.

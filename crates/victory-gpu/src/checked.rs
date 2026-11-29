@@ -160,10 +160,15 @@ impl Res {
         [(self.width >> mip).max(1), (u64::from(self.height) >> mip).max(1), depth]
     }
 
+    /// The plane the subresource `sub` lies in.
+    pub(crate) fn plane(&self, sub: u32) -> u32 {
+        sub / self.plane_subs()
+    }
+
     /// The format copies see of the subresource `sub`: a depth-stencil
     /// texture's planes copy as `R32` and `R8` data.
-    fn copy_format(&self, sub: u32) -> u32 {
-        plane_format(self.format, sub / self.plane_subs())
+    pub(crate) fn copy_format(&self, sub: u32) -> u32 {
+        plane_format(self.format, self.plane(sub))
     }
 }
 
@@ -447,12 +452,11 @@ fn judge_state(res: &Res, state: u32) -> Result<(), Why> {
 }
 
 /// What a copy location spans, for [`judge_copy_texture`]: the format it
-/// copies as, its size in texels with a compressed one's rounded up to whole
-/// blocks, and its block width.
+/// copies as, and its size in texels with a compressed one's rounded up to
+/// whole blocks.
 struct Side {
     format: u32,
     size: [u64; 3],
-    block: u64,
 }
 
 fn side(res: &Res, at: &Loc) -> Result<Side, Why> {
@@ -467,7 +471,7 @@ fn side(res: &Res, at: &Loc) -> Result<Side, Why> {
             let format = res.copy_format(sub);
             let block = block(format);
             let [w, h, d] = res.size(sub);
-            Ok(Side { format, size: [w.next_multiple_of(block), h.next_multiple_of(block), d], block })
+            Ok(Side { format, size: [w.next_multiple_of(block), h.next_multiple_of(block), d] })
         }
         Loc::Footprint { offset, format, width, height, depth, pitch } => {
             if !res.is_buffer() {
@@ -494,7 +498,7 @@ fn side(res: &Res, at: &Loc) -> Result<Side, Why> {
             if offset.checked_add(bytes).is_none_or(|end| end > res.width) {
                 return Err(Why::BufferEnd);
             }
-            Ok(Side { format, size: [w, h, u64::from(depth)], block })
+            Ok(Side { format, size: [w, h, u64::from(depth)] })
         }
         Loc::Unknown(_) => Err(Why::Kind),
     }
@@ -521,32 +525,17 @@ fn judge_copy_texture(
     if !copies(from.format, to.format) {
         return Err(Why::Format);
     }
-    // The region in source texels: the box, or all of the source.
-    let extent = match src_box {
-        Some(&[left, top, front, right, bottom, back]) => {
-            if u64::from(right) > from.size[0] || u64::from(bottom) > from.size[1] || u64::from(back) > from.size[2] {
-                return Err(Why::BoxOutside);
-            }
-            if [left, top, right, bottom].iter().any(|&edge| !u64::from(edge).is_multiple_of(from.block)) {
-                return Err(Why::BlockGrid);
-            }
-            [u64::from(right - left), u64::from(bottom - top), u64::from(back - front)]
-        }
-        None => from.size,
-    };
-    if !u64::from(at[0]).is_multiple_of(to.block) || !u64::from(at[1]).is_multiple_of(to.block) {
-        return Err(Why::BlockGrid);
-    }
-    // A block of one side is a texel of the other when only one is compressed.
-    let across = |texels: u64| texels / from.block * to.block;
-    let fits = |corner: u32, texels: u64, room: u64| u64::from(corner) + texels <= room;
-    if !fits(at[0], across(extent[0]), to.size[0])
-        || !fits(at[1], across(extent[1]), to.size[1])
-        || !fits(at[2], extent[2], to.size[2])
+    // The one statement of the geometry rules, shared with the copy path.
+    use crate::resource::CopyGeometry;
+    let size = |s: &Side| (s.size[0], s.size[1], s.size[2]);
+    match crate::resource::copy_geometry(from.format, to.format, size(&from), src_box.copied(), (at[0], at[1], at[2]), size(&to))
     {
-        return Err(Why::Overflow);
+        Ok(()) | Err(CopyGeometry::Empty) => Ok(()),
+        Err(CopyGeometry::BoxOutside) => Err(Why::BoxOutside),
+        Err(CopyGeometry::BlockGrid) => Err(Why::BlockGrid),
+        Err(CopyGeometry::Blocks) => Err(Why::Format),
+        Err(CopyGeometry::Overflow) => Err(Why::Overflow),
     }
-    Ok(())
 }
 
 /// Commands judged and commands refused, since the start.

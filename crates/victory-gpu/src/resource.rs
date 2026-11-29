@@ -732,6 +732,23 @@ pub(crate) fn copy_bounce_layout(
     ))
 }
 
+/// Why D3D12 refuses the geometry of a `CopyTextureRegion` ([`copy_geometry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyGeometry {
+    /// An empty or inverted box, or a side without size: nothing to copy.
+    /// (D3D12 records such a copy and does nothing; no caller needs it.)
+    Empty,
+    /// The source box reaches outside the source.
+    BoxOutside,
+    /// A box edge of a block-compressed source, or the corner in a
+    /// block-compressed destination, off the block grid.
+    BlockGrid,
+    /// Two block-compressed formats of different block sizes.
+    Blocks,
+    /// The region does not fit the destination at its corner.
+    Overflow,
+}
+
 /// Whether `src_box` (or the whole `src_size`) fits within both `src_size` and
 /// `dst_size` at `dst_pos` under D3D12 `CopyTextureRegion` rules, including
 /// block-compressed alignment and raw <-> BC block-span scaling.
@@ -743,19 +760,39 @@ pub(crate) fn copy_geometry_fits(
     dst_pos: (u32, u32, u32),
     dst_size: (u64, u64, u64),
 ) -> bool {
+    copy_geometry(src_fmt, dst_fmt, src_size, src_box, dst_pos, dst_size).is_ok()
+}
+
+/// [`copy_geometry_fits`] with the reason. The one statement of these rules:
+/// the close guard judges with it too (`crate::checked::judge`), and that
+/// module's tests hold it against the D3D12 runtime case by case.
+///
+/// Every edge of a box in a block-compressed source lies on the block grid,
+/// the far ones too: a 2x2 mip is copied with the box 0..4, and 0..2 makes
+/// `Close` fail (measured 2026-11-29 on an RTX 5070 Ti and on WARP; the
+/// first port of upstream 097b5070 let a far edge at the mip's own size
+/// pass). [`copy_box_repaired`] rounds such a box.
+pub(crate) fn copy_geometry(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> Result<(), CopyGeometry> {
     let (Some((_, src_block)), Some((_, dst_block))) = (element(src_fmt), element(dst_fmt)) else {
-        return true;
+        return Ok(());
     };
     let (src_w, src_h, src_d) = src_size;
     let (dst_w, dst_h, dst_d) = dst_size;
     if src_w == 0 || src_h == 0 || src_d == 0 || dst_w == 0 || dst_h == 0 || dst_d == 0 {
-        return false;
+        return Err(CopyGeometry::Empty);
     }
 
     let (copy_w, copy_h, copy_d) = match src_box {
         Some([left, top, front, right, bottom, back]) => {
             if right <= left || bottom <= top || back <= front {
-                return false;
+                return Err(CopyGeometry::Empty);
             }
             let (left, top, front) = (u64::from(left), u64::from(top), u64::from(front));
             let (right, bottom, back) = (u64::from(right), u64::from(bottom), u64::from(back));
@@ -763,39 +800,33 @@ pub(crate) fn copy_geometry_fits(
                 || bottom > src_h.next_multiple_of(src_block)
                 || back > src_d
             {
-                return false;
+                return Err(CopyGeometry::BoxOutside);
             }
-            if src_block > 1 {
-                let aligned_end = |end: u64, extent: u64| end.is_multiple_of(src_block) || end == extent;
-                if !left.is_multiple_of(src_block)
-                    || !top.is_multiple_of(src_block)
-                    || !aligned_end(right, src_w)
-                    || !aligned_end(bottom, src_h)
-                {
-                    return false;
-                }
+            if [left, top, right, bottom].iter().any(|edge| !edge.is_multiple_of(src_block)) {
+                return Err(CopyGeometry::BlockGrid);
             }
             (right - left, bottom - top, back - front)
         }
-        None => (src_w, src_h, src_d),
+        // All of the source, in whole blocks.
+        None => (src_w.next_multiple_of(src_block), src_h.next_multiple_of(src_block), src_d),
     };
 
     let (dst_x, dst_y, dst_z) = (u64::from(dst_pos.0), u64::from(dst_pos.1), u64::from(dst_pos.2));
-    if dst_block > 1 && (!dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block)) {
-        return false;
+    if !dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block) {
+        return Err(CopyGeometry::BlockGrid);
     }
 
     let (need_w, need_h) = if src_block == dst_block {
         (copy_w, copy_h)
-    } else if src_block == 1 && dst_block > 1 {
+    } else if src_block == 1 {
         let (Some(w), Some(h)) = (copy_w.checked_mul(dst_block), copy_h.checked_mul(dst_block)) else {
-            return false;
+            return Err(CopyGeometry::Overflow);
         };
         (w, h)
-    } else if src_block > 1 && dst_block == 1 {
+    } else if dst_block == 1 {
         (copy_w.div_ceil(src_block), copy_h.div_ceil(src_block))
     } else {
-        return false;
+        return Err(CopyGeometry::Blocks);
     };
 
     let (Some(end_x), Some(end_y), Some(end_z)) = (
@@ -803,11 +834,129 @@ pub(crate) fn copy_geometry_fits(
         dst_y.checked_add(need_h),
         dst_z.checked_add(copy_d),
     ) else {
-        return false;
+        return Err(CopyGeometry::Overflow);
     };
-    end_x <= dst_w.next_multiple_of(dst_block)
-        && end_y <= dst_h.next_multiple_of(dst_block)
-        && end_z <= dst_d
+    if end_x <= dst_w.next_multiple_of(dst_block) && end_y <= dst_h.next_multiple_of(dst_block) && end_z <= dst_d {
+        Ok(())
+    } else {
+        Err(CopyGeometry::Overflow)
+    }
+}
+
+/// What [`copy_box_repaired`] did to a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoxRepair {
+    /// The far edges of a box in a block-compressed source were rounded up
+    /// to whole blocks.
+    Rounded,
+    /// A box given in the texels of a block-compressed destination was
+    /// brought to the texels of its raw source (a block is one texel there).
+    Blocks,
+}
+
+/// The source box D3D12 takes for a copy the title asked with `src_box`, if
+/// that one is refused ([`copy_geometry`]) and one of two readings of it is
+/// not; `None` leaves the box as it is (legal, or beyond repair).
+///
+/// - A box in a block-compressed source whose far edges are off the block
+///   grid (the 2x2 mip copied with 0..2): they are rounded up to whole
+///   blocks, which is what the copy moves anyway. D3D12 wants 0..4.
+/// - A box in a raw source for a block-compressed destination (`BC3` from
+///   `R32G32B32A32`, a block a texel) that is given in the destination's
+///   texels, four times too large each way (upstream #2914's second case:
+///   "requires the destination subresource to have 1024 width ... only has
+///   128"): if a quarter of it is a legal copy, that is the copy.
+pub(crate) fn copy_box_repaired(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: [u32; 6],
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> Option<([u32; 6], BoxRepair)> {
+    let fits = |b: [u32; 6]| copy_geometry(src_fmt, dst_fmt, src_size, Some(b), dst_pos, dst_size);
+    let refused = fits(src_box).err()?;
+    let (src_block, dst_block) = (element(src_fmt)?.1 as u32, element(dst_fmt)?.1 as u32);
+    let [left, top, front, right, bottom, back] = src_box;
+    let tried = match refused {
+        CopyGeometry::BlockGrid if src_block > 1 => (
+            [left, top, front, right.checked_next_multiple_of(src_block)?, bottom.checked_next_multiple_of(src_block)?, back],
+            BoxRepair::Rounded,
+        ),
+        CopyGeometry::BoxOutside | CopyGeometry::Overflow
+            if src_block == 1 && dst_block > 1 && [left, top, right, bottom].iter().all(|e| e.is_multiple_of(dst_block)) =>
+        {
+            ([left / dst_block, top / dst_block, front, right / dst_block, bottom / dst_block, back], BoxRepair::Blocks)
+        }
+        _ => return None,
+    };
+    fits(tried.0).is_ok().then_some(tried)
+}
+
+/// The footprint format and the source box D3D12 takes for a read back of a
+/// subresource of `size` texels, plane `plane`, of a host texture in
+/// `host_fmt` into the title's `footprint` at its corner, or why there is
+/// none. D3D12 refuses (measured, `crate::checked`): a footprint in a format
+/// the texture does not copy into (the console's own numbers 116 and up
+/// among them), a depth-stencil format in a footprint (a plane reads as
+/// `R32_TYPELESS` or `R8_TYPELESS`), a source larger than the footprint, and
+/// a box off the block grid.
+///
+/// - The console's 16-bit depth with stencil is the PC's 24-bit one
+///   ([`pc_format`]), and a depth plane of either is read as `R32_TYPELESS`
+///   when the title's format has texels of that size.
+/// - A format of the same texel size that does not copy (a typed view's
+///   format, say) reads the bytes in the texture's own format: a read back
+///   converts nothing.
+/// - Without a box, a source larger than the footprint is read up to the
+///   footprint's size; a box off the block grid is rounded
+///   ([`copy_box_repaired`]).
+pub(crate) fn read_back_repaired(
+    host_fmt: u32,
+    plane: u32,
+    size: (u64, u64, u64),
+    footprint: &PlacedFootprint,
+    src_box: Option<[u32; 6]>,
+) -> Result<(u32, Option<[u32; 6]>), &'static str> {
+    let asked = pc_format(footprint.format);
+    let texel = element(asked).filter(|_| asked < 116).ok_or("an unknown footprint format")?;
+    if element(footprint.format) != Some(texel) {
+        return Err("a console format with texels of another size than the host's");
+    }
+    let planar = |f: u32| matches!(family(f), 19 | 44);
+    let format = if planar(host_fmt) {
+        let plane_fmt = if plane == 0 { 39 } else { 60 };
+        if element(plane_fmt) != Some(texel) {
+            return Err("a depth-stencil plane into a footprint with texels of another size");
+        }
+        plane_fmt
+    } else if !planar(asked) && (copy_compatible(host_fmt, asked) || (asked == 67 && family(host_fmt) == 39) || (host_fmt == 67 && family(asked) == 39)) {
+        asked
+    } else if element(host_fmt) == Some(texel) {
+        host_fmt
+    } else {
+        return Err("a footprint format the texture does not copy into");
+    };
+    let block = texel.1;
+    let room = (
+        u64::from(footprint.width).next_multiple_of(block),
+        u64::from(footprint.height).next_multiple_of(block),
+        u64::from(footprint.depth),
+    );
+    let fits = |b: Option<[u32; 6]>| copy_geometry(format, format, size, b, (0, 0, 0), room);
+    let src_box = match src_box {
+        None if fits(None).is_err() => {
+            let clip = |have: u64, room: u64| u32::try_from(have.next_multiple_of(block).min(room)).ok();
+            let clipped = [0, 0, 0, clip(size.0, room.0).ok_or("a source too large")?, clip(size.1, room.1).ok_or("a source too large")?, size.2.min(room.2) as u32];
+            Some(clipped)
+        }
+        Some(b) if fits(Some(b)).is_err() => Some(
+            copy_box_repaired(format, format, size, b, (0, 0, 0), room).ok_or("a region that does not fit the footprint")?.0,
+        ),
+        as_asked => as_asked,
+    };
+    fits(src_box).map_err(|_| "a region that does not fit the footprint")?;
+    Ok((format, src_box))
 }
 
 /// sRGB formats and their linear twins.
@@ -964,6 +1113,12 @@ impl PlacedFootprint {
             ..*self
         };
         Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// A footprint at the start of a buffer, for tests.
+    #[cfg(test)]
+    pub(crate) const fn sized(format: u32, width: u32, height: u32, depth: u32, row_pitch: u32) -> Self {
+        Self { offset: 0, format, width, height, depth, row_pitch }
     }
 
     /// A placeholder footprint carrying only a subresource index in `offset`.
@@ -5980,7 +6135,7 @@ mod tests {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::checked::copy_texture(&back.list, 
+            crate::checked::copy_texture(&back.list,
                 (&raw const out_to).cast(),
                 0,
                 0,

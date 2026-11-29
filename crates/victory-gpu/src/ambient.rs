@@ -1770,7 +1770,7 @@ mod tests {
                 };
 
                 // Upload depth, cells, and points once.
-                crate::checked::copy_texture(&harness.list, 
+                crate::checked::copy_texture(&harness.list,
                     &sub(&depth),
                     0,
                     0,
@@ -1801,7 +1801,7 @@ mod tests {
 
                 for scrub_on in [false, true] {
                     let list = &harness.list;
-                    crate::checked::copy_texture(list, 
+                    crate::checked::copy_texture(list,
                         &sub(&light),
                         0,
                         0,
@@ -1847,7 +1847,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    crate::checked::copy_texture(list, 
+                    crate::checked::copy_texture(list,
                         &placed(&readback, DXGI_FORMAT_R32_UINT),
                         0,
                         0,

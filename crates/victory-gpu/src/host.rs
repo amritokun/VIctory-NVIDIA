@@ -15223,7 +15223,7 @@ mod present_seen {
                 .and(buffer)
                 .map(|buffer| {
                     crate::barstat::rb(list, &[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    crate::checked::copy_texture(list, 
+                    crate::checked::copy_texture(list,
                         &D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&buffer),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -15334,7 +15334,7 @@ mod packed_present_tests {
                     )
                     .unwrap();
                 let texture = texture.unwrap();
-                crate::checked::copy_texture(&list.list, 
+                crate::checked::copy_texture(&list.list,
                     &D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
