@@ -341,3 +341,51 @@ Le log et le relevé de mémoire de I restent hors du dépôt, dans `%LOCALAPPDA
 `victory-nvidia-play-20261129-130029-19252.log` et `victory-mem-20261129-140029.csv`. `cargo xtask policy` refuse les `.gz` et les
 `.csv` (types hors liste, binaire, plus de 1 Mo). Les deux fichiers de H déjà dans `docs/logs/` (commit da37c74c) sont refusés de la
 même façon.
+
+## Partie J (29/11, 14:23) : H + `VICTORY_WINDOW_KB=4096 VICTORY_WINDOW_TAILS=0`
+
+Exe `D:\VIctory-NVIDIA-int5\target\release\victory.exe` (`perf/integration-5`), la commande du protocole avec les `--set` de H
+(dont `VICTORY_REFRESH_CHECK=1`) et `--set VICTORY_WINDOW_KB=4096 --set VICTORY_WINDOW_TAILS=0`, lancée directement (sans
+script) : la ligne switches du log montre bien 4096 et 0. Firefox et Discord fermés, 8,8 Go de RAM libre au départ. Jouée par
+l'utilisateur, fenêtre fermée proprement à 14:41 (`end = closed`), log de 13 min 24. Les colonnes « 12 min 17 » et « 7 min 31 »
+gardent le début des logs, pour comparer à H et à I sur la même durée. Chiffres de `scripts/bench.py`. Les copies Mo/image sont la
+moyenne monde du champ `copies … MB` de la ligne fps, et les « refreshed » viennent de la ligne « the submission's refreshes per
+frame ».
+
+| | H (12:17) | **J, 12 min 17** | H, 7 min 31 | I (7:31) | **J, 7 min 31** |
+|---|---|---|---|---|---|
+| fps p10 / médiane / p90 | 3,6 / 12,7 / 15,7 | **8,3 / 12,4 / 15,8** | 3,6 / 12,3 / 15,9 | 3,6 / 10,3 / 13,2 | **4,8 / 13,0 / 16,5** |
+| ms/image moyenne | 126 | **92** | 145 | 151 | **98** |
+| Thread d'envoi ms/image | 88,5 | **68,6** | 94,5 | 120,1 | **57,9** |
+| dont remises à jour | 44,8 | **39,0** | 50,3 | 72,8 | **33,0** |
+| Copies Mo/image (monde) | 69,7 | **49,6** | 78,0 | 57,6 | **53,1** |
+| Copies regardées / remises à jour par image | 9 358 / 1 194 | **7 532 / 1 189** | 8 817 / 1 155 | — | **7 006 / 1 145** |
+| **Copies périmées** (`REFRESH_CHECK`) | 0 | **12** | 0 | 0 | **2** |
+| Manques de VRAM | 0 | **1 (DLSS, 10:16)** | 0 | 1 | **0** |
+| Mémoire de la carte moy. / max Mo | 5 346 / 6 383 | **5 473 / 6 913** | 4 906 / 5 871 | 6 262 / 6 869 | **4 685 / 6 416** |
+| File des textures pleine | 125 / 135 | **112 / 139** | 71 / 81 | 74 / 81 | **58 / 85** |
+| Textures dues moy. / max | 11 506 / 22 260 | **10 384 / 25 412** | 11 114 / 22 260 | 3 677 / 18 301 | **8 453 / 25 412** |
+| Images de frame gen montrées /s | 19,3 | **20,5** | 16,5 | 14,3 | **18,0** |
+| Privé max (`mem-watch.ps1`) | 21,5 Go | **21,2 Go** (log entier) | — | 21,7 Go | — |
+| RAM libre min | 152 Mo | **119 Mo** (à 14:31) | — | 63 Mo | — |
+
+- **Le thread d'envoi baisse nettement** : 68,6 ms contre 88,5 pour H (−22 %), 57,9 contre 94,5 sur 7 min 31. Les copies tombent de
+  70 à 50 Mo par image, ce qui est proche des 40 Mo attendus. Les remises à jour ne baissent que de 13 % (39 ms au lieu des ~20
+  attendues) : il y en a autant par image (~1 190), et c'est le nombre de copies regardées qui baisse (−20 %).
+- **Le p10 remonte** (8,3 contre 3,6 fps), la médiane ne bouge pas (12,4 contre 12,7). Quatre relevés monde sont sous 5 fps : 3,4 à
+  4,8 fps de 14:32:28 à 14:32:39 (log 9:03), et 3,8 fps à 14:35:01 (log 11:36).
+- **Mais 12 copies périmées, contre 0 pour H et pour I.** 11 des 12 sont des copies à fenêtre (`window=true`, des copies de 6 Mo) :
+  1 à 14:35:15 et 10 à 14:36:40, sur la même copie 1876. Une autre, à 14:30:46, est une copie sur la carte. Avec des fenêtres de
+  4 Mo sans queues, une partie de la mémoire du titre change sans être recopiée : c'est un risque d'image fausse (géométrie ou
+  texture d'une image précédente). Sur 7 min 31, il n'y en a que 2.
+- **RAM** : privé engagé max 21,2 Go (21,5 pour H), RAM libre min 119 Mo. Les fenêtres plus grandes ne coûtent donc pas de RAM sur
+  cette partie, mais le paging reste la limite.
+- **VRAM** : un avertissement « out of VRAM » de Streamline pendant un upscaling DLSS (14:38:19), puis la frame gen repasse à 2x à
+  14:40:48 avec ce même avertissement. Pas de crash, pas de pipeline refusé.
+- Limites : une seule partie, sans relevé des freezes ni des textures fait par l'utilisateur. Les fps se comparent avec prudence,
+  le thread d'envoi et les copies mieux.
+
+Le log et le relevé de mémoire restent hors du dépôt, dans `%LOCALAPPDATA%\victory\logs` :
+`victory-nvidia-play-20261129-132325-5748.log` et `victory-mem-20261129-142324.csv`. Le résumé de `mem-watch.ps1` est vide sous
+Windows PowerShell 5.1 (`Measure-Object -Property { … }` n'y accepte pas de bloc) : privé max et RAM libre min ont été lus dans le
+CSV.
