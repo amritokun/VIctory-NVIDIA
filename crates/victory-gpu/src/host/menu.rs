@@ -40,6 +40,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
+mod language;
+
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
@@ -228,6 +230,7 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    Item { var: language::VAR, label: "LANGUAGE", values: &[("", "ENGLISH"), ("zh-CN", "SIMPLIFIED CHINESE")], live: true },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
@@ -299,6 +302,7 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        language::VAR => ["CHANGES THE F1 MENU LANGUAGE IMMEDIATELY.", "", ""],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -813,7 +817,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = lines.get((y / CELL.1) as usize).filter(|l| l.is_ascii()).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
         return false;
     };
     // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
@@ -821,7 +825,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
@@ -837,6 +841,9 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
         for i in 1..scale as usize {
             out.copy_within(top..top + pitch, top + i * pitch);
         }
+    }
+    if lines.iter().any(|line| !line.is_ascii()) {
+        language::paint(lines, scale, format, pitch, &mut out);
     }
     out
 }
@@ -886,7 +893,7 @@ impl Buffers {
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let picture = painted(lines, self.scale, colours, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -928,7 +935,7 @@ impl Menu {
         let values: Vec<String> = ITEMS
             .iter()
             .map(|i| {
-                let v = get(i.var);
+                let v = if i.var == language::VAR { language::initial(settings_file()) } else { get(i.var) };
                 if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
                 } else {
@@ -970,7 +977,15 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
-        self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+        let mut lines = self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some());
+        if self.value(language::VAR) == "zh-CN" {
+            for line in &mut lines {
+                if let Some(translated) = language::translate(line) {
+                    *line = translated;
+                }
+            }
+        }
+        lines
     }
 
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
@@ -997,7 +1012,13 @@ impl Menu {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                if self.value(language::VAR) == "zh-CN" {
+                    let label = language::text(item.label);
+                    let shown = language::text(&shown);
+                    format!("{cursor} {label}  < {shown} >{}", language::text(mark))
+                } else {
+                    format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                }
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
@@ -1059,7 +1080,12 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    let value = if value.is_empty() { "NONE" } else { &value };
+                    if self.value(language::VAR) == "zh-CN" {
+                        format!("{cursor} {}  {}", language::text(label), language::text(value))
+                    } else {
+                        format!("{cursor} {label:<27} {value}")
+                    }
                 }
                 None => format!("{cursor} {BINDS_BACK}"),
             };
@@ -1126,7 +1152,7 @@ impl Menu {
             next = (next + step.signum()).rem_euclid(n);
         }
         self.values[i] = item.values()[next as usize].0.to_owned();
-        if live(item) {
+        if live(item) && item.var != language::VAR {
             self.apply_live(i);
         }
         self.note.clear();
@@ -2186,6 +2212,12 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+        menu.note.clear();
+        let lines = menu.lines();
+        assert!(lines.iter().any(|line| line.contains("简体中文")));
+        assert!(lines.iter().any(|line| line == "立即切换 F1 菜单语言。"));
+        menu.change(0, 1);
+        assert!(menu.lines().iter().all(|line| line.is_ascii()));
     }
 
     #[test]
