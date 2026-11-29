@@ -508,7 +508,7 @@ impl Memory {
         // write told: the kernel is not asked about 64 MiB for each list
         // that brings the arenas up to date.
         crate::watch::own(at, ARENA as usize);
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::private_arena(at as u64, ARENA).and_then(|s| self.number(s)) else {
             failed(1);
             crate::watch::disown(at);
             // SAFETY: the reservation just made, which nothing else knows of.
@@ -517,6 +517,9 @@ impl Memory {
             };
             return false;
         };
+        if self.copies[n].sparse_arena() {
+            tracing::info!(arenas = self.arenas.len()+1, pending_peak_bytes=crate::shadow::arena_edit_peak(), "private RT arenas without permanent staging");
+        }
         self.arenas.push((n, at));
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
@@ -683,6 +686,11 @@ impl Memory {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                if shadow.sparse_arena() {
+                    let changed = shadow.edit_arena(base + piece, &title);
+                    self.stats.changed += changed as u64;
+                    continue;
+                }
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
                 let changed = merge(&title, ours, never);
@@ -798,6 +806,11 @@ impl Memory {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
+            if shadow.sparse_arena() {
+                shadow.edit_arena(base + at, &title[..n]);
+                at += n;
+                continue;
+            }
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
@@ -930,6 +943,9 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        if self.arenas.first().is_some_and(|a| self.copies[a.0].sparse_arena()) {
+            tracing::info!(omitted_bytes=self.arenas.len() as u64 * ARENA, pending_peak_bytes=crate::shadow::arena_edit_peak(), "RT arena staging capacity");
+        }
         let (on_card, spilled, most) = crate::shadow::arena_bytes();
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} MB on the card of at most {}, {} MB in shared memory), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \

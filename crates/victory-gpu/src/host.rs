@@ -2843,6 +2843,7 @@ struct CardPlan {
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
+    _arena_uploads: Vec<ID3D12Resource>,
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
@@ -5076,6 +5077,7 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
+        let mut arena_uploads = Vec::new();
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -5117,12 +5119,23 @@ impl Host {
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                        if own.is_none() && !ranges.is_empty() {
+                            if let Some((staging, ..)) = shadow.card_sides() {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
+                            } else {
+                                // No persistent arena upload. Preserve an immutable copy even
+                                // when scatter setup or the normal pooled allocation failed.
+                                let bytes = ranges.iter().map(|(a,b)| b-a).sum::<usize>();
+                                let (buffer, data) = self.shared_buffer(bytes as u64).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
+                                let mut offset = 0;
+                                for &(a,b) in ranges {
+                                    std::ptr::copy_nonoverlapping(shadow.card_data().add(a), data.add(offset), b-a);
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, &buffer, offset as u64, (b-a) as u64);
+                                    offset += b-a;
+                                }
+                                arena_uploads.push(buffer);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -5130,7 +5143,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && shadow.card_has_before() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -5197,6 +5210,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            _arena_uploads: arena_uploads,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,

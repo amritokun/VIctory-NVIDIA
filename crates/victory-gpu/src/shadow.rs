@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod arena_edits;
+pub(crate) fn arena_edit_peak() -> usize { arena_edits::peak() }
+
 struct Copied {
     /// Per page of title memory from the copy's start: the write-watch
     /// asking after which it was last copied (0: never).
@@ -52,6 +55,7 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
+    arena_edits: Option<Box<arena_edits::Edits>>,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -125,7 +129,7 @@ struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: Option<ID3D12Resource>,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too, with its cached GPU virtual address:
     /// set once when shader writes are first declared for the copy, and
@@ -3578,7 +3582,7 @@ impl Shadow {
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
-        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
+        !self.sparse_arena() && watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
     /// The copy's own number (see the field).
@@ -3636,6 +3640,7 @@ impl Shadow {
             width: Default::default(),
             buffer,
             data,
+            arena_edits: None,
             gpu,
             start,
             len,
@@ -4451,6 +4456,7 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if self.sparse_arena() { return self.publish_arena_edits(address, len); }
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -4492,6 +4498,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if let Some(edits) = &self.arena_edits { return edits.empty(); }
         if self.place.is_some() {
             return true;
         }
@@ -4877,6 +4884,7 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        if let Some(edits) = &self.arena_edits { edits.force(from, to); return; }
         self.card_changed(from, to);
     }
 
@@ -4962,7 +4970,7 @@ impl Shadow {
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.get().map(|(b, _)| b);
-        Some((&card.staging, before, card.size))
+        Some((card.staging.as_ref()?, before, card.size))
     }
 
     /// Lock-free check for whether this card copy has its hash-comparison
@@ -5217,7 +5225,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: Some(none()),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -5382,7 +5390,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: Some(buffer),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
@@ -5830,7 +5838,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging: Some(buffer),
                     before: std::sync::OnceLock::new(),
                     before_lock: Mutex::new(()),
                     dirty: Mutex::default(),
@@ -6081,6 +6089,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_inner(start, len, false)
+}
+
+/// Only the private zeroed allocation owned by Memory, never title bytes.
+pub(crate) fn private_arena(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_inner(start, len, !crate::host::upcheck::on() && std::env::var_os("VICTORY_RT_SPARSE_STAGE").is_some_and(|v| v == "1"))
+}
+
+fn by_address_inner(start: u64, len: u64, sparse: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -6088,7 +6105,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // At most `arena_card_most` on the card's own memory, and while the card has room for it
     // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
     let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
-    let (staging, data) = host.shared_buffer(len)?;
+    let (staging, data) = if sparse {
+        (None, start as *mut u8)
+    } else {
+        let (resource, data) = host.shared_buffer(len)?;
+        (Some(resource), data)
+    };
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
         if made.is_none() {
@@ -6106,12 +6128,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    if let Some(resource) = &staging { crate::host::name(resource, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side")); }
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down in [`ARENA_CARD_BYTES`] when it goes.)
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.arena_edits = sparse.then(Box::default);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
@@ -6207,7 +6230,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: Some(buffer),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),

@@ -486,3 +486,38 @@ mod tests {
         assert_eq!(tasks, vec![(0, 1)]);
     }
 }
+
+/// A partial CPU update after the card has written the neighbouring word must
+/// not restore the old CPU value; a reverted edit must not send that word either.
+#[test]
+#[ignore = "requires an isolated D3D12 host and VICTORY_RT_SPARSE_STAGE=1"]
+fn sparse_rt_arena_preserves_gpu_neighbours_and_snapshot_order() {
+    let host = host().expect("D3D12 host");
+    let n = 64 << 20;
+    let at = crate::upload::reserve(n).unwrap();
+    let s = crate::shadow::private_arena(at as u64, n as u64).unwrap();
+    assert!(s.sparse_arena() && s.card_sides().is_none());
+    let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+    let submit = || host.card_before(&[], &Default::default(), false).unwrap();
+    let finish = |plan| unsafe {
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        host.queue().Signal(&fence, 1).unwrap();
+        fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+        assert_eq!(fence.GetCompletedValue(),1);
+        host.card_done(plan);
+    };
+    s.edit_arena(0, &[1u8;4096]); s.resend(0,4096); s.update(at,n); finish(submit());
+    let mut expected = vec![1u8;4096];
+    rig.store(&s.buffer, 4, &[0x99;4]).unwrap(); expected[4..8].fill(0x99);
+    s.edit_arena(0,&[7;4]); s.edit_arena(4,&[88;4]); s.edit_arena(4,&[1;4]);
+    s.edit_arena(64,&[11;512]); s.update(at,n);
+    let first=submit();
+    // Prepare the next CPU version while the first upload can still be live.
+    s.edit_arena(0,&[0x44;4]); s.update(at,n); finish(first);
+    expected[..4].fill(7); expected[64..576].fill(11);
+    assert_eq!(rig.fetch(&s.buffer,0,4096).unwrap(),expected);
+    finish(submit()); expected[..4].fill(0x44);
+    assert_eq!(rig.fetch(&s.buffer,0,4096).unwrap(),expected);
+    s.resend(4,8); s.update(at,n); finish(submit()); expected[4..8].fill(1);
+    assert_eq!(rig.fetch(&s.buffer,0,4096).unwrap(),expected);
+}
