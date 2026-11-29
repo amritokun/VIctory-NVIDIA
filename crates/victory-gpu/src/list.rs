@@ -1412,39 +1412,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
-            if crate::resource::copy_compatible(from_desc.Format.0 as u32, to_desc.Format.0 as u32) {
-                // SAFETY: an open list and live textures with copy-compatible formats.
-                unsafe { list.list.CopyResource(to, from) };
-            } else {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-                use windows::core::Interface;
-                let subresource_count = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize).max(1)
-                    };
-                    u32::from(d.MipLevels).max(1) * layers
-                };
-                let subs = subresource_count(&to_desc);
-                if subs == subresource_count(&from_desc) {
-                    for sub in 0..subs {
-                        let to_loc = CopyLocation {
-                            resource: to.as_raw().cast_const().cast(),
-                            kind: 0,
-                            footprint: crate::resource::PlacedFootprint::subresource_index(sub),
-                        };
-                        let from_loc = CopyLocation {
-                            resource: from.as_raw().cast_const().cast(),
-                            kind: 0,
-                            footprint: crate::resource::PlacedFootprint::subresource_index(sub),
-                        };
-                        record_texture_copy(list, to, to_loc, 0, 0, 0, Some(from), from_loc, None);
-                    }
-                }
-            }
+            record_resource_copy(list, to, from);
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1467,8 +1435,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::host_written(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
-                // SAFETY: an open list; live textures laid out alike.
-                unsafe { list.list.CopyResource(other, from) };
+                record_resource_copy(list, other, from);
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -1741,6 +1708,69 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// Records a whole-texture `CopyResource`, or bounces each subresource
+/// through [`record_texture_copy`] when the source and destination formats are
+/// not D3D12-copy-compatible.
+#[cfg(windows)]
+fn record_resource_copy(
+    list: &crate::host::HostList,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
+    use windows::core::Interface;
+
+    // SAFETY: `to` and `from` are live D3D12 textures.
+    let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    let (src_fmt, dst_fmt) = (from_desc.Format.0 as u32, to_desc.Format.0 as u32);
+    if crate::resource::copy_compatible(src_fmt, dst_fmt) {
+        // SAFETY: an open list and live textures with copy-compatible formats.
+        unsafe { list.list.CopyResource(to, from) };
+        return;
+    }
+
+    let subresource_count = |d: &D3D12_RESOURCE_DESC| {
+        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(d.DepthOrArraySize).max(1)
+        };
+        u32::from(d.MipLevels).max(1) * layers
+    };
+    let to_subs = subresource_count(&to_desc);
+    let from_subs = subresource_count(&from_desc);
+    if to_subs != from_subs {
+        static MISMATCH: AtomicU64 = AtomicU64::new(0);
+        let n = MISMATCH.fetch_add(1, Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(256) {
+            tracing::warn!(
+                count = n,
+                src_fmt,
+                dst_fmt,
+                from_subs,
+                to_subs,
+                "skipping cross-format CopyResource with mismatched subresource counts"
+            );
+        }
+        return;
+    }
+
+    for sub in 0..to_subs {
+        let to_loc = CopyLocation {
+            resource: to.as_raw().cast_const().cast(),
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint::subresource_index(sub),
+        };
+        let from_loc = CopyLocation {
+            resource: from.as_raw().cast_const().cast(),
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint::subresource_index(sub),
+        };
+        record_texture_copy(list, to, to_loc, 0, 0, 0, Some(from), from_loc, None);
+    }
 }
 
 /// Records a texture-to-texture or footprint-to-texture `CopyTextureRegion`.
@@ -4730,7 +4760,7 @@ mod tests {
                 Width: 16,
                 Height: 16,
                 DepthOrArraySize: 1,
-                MipLevels: 2,
+                MipLevels: 5,
                 Format: DXGI_FORMAT(fmt as i32),
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -4773,13 +4803,14 @@ mod tests {
         let src_tex = make_tex(97, D3D12_RESOURCE_STATE_COPY_DEST); // BC7_TYPELESS
         let dst_tex = make_tex(94, D3D12_RESOURCE_STATE_COPY_DEST); // BC6H_TYPELESS
 
-        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        const MIPS: usize = 5; // 16x16, 8x8, 4x4, 2x2, 1x1
+        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MIPS];
         let mut total_bytes = 0u64;
         unsafe {
             device.GetCopyableFootprints(
                 &src_tex.GetDesc(),
                 0,
-                2,
+                MIPS as u32,
                 0,
                 Some(footprints.as_mut_ptr()),
                 None,
@@ -4825,12 +4856,12 @@ mod tests {
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
         };
 
-        let mut dst_footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let mut dst_footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MIPS];
         unsafe {
             device.GetCopyableFootprints(
                 &dst_tex.GetDesc(),
                 0,
-                2,
+                MIPS as u32,
                 0,
                 Some(dst_footprints.as_mut_ptr()),
                 None,
@@ -4859,31 +4890,21 @@ mod tests {
             );
         }
 
-        // 1) Full mip 0 copy (BC7_TYPELESS -> BC6H_TYPELESS)
-        record_texture_copy(
-            &list,
-            &dst_tex,
-            sub_loc(&dst_tex, 0),
-            0,
-            0,
-            0,
-            Some(&src_tex),
-            sub_loc(&src_tex, 0),
-            None,
-        );
-        // 2) Full mip 1 copy (BC7_TYPELESS -> BC6H_TYPELESS)
-        record_texture_copy(
-            &list,
-            &dst_tex,
-            sub_loc(&dst_tex, 1),
-            0,
-            0,
-            0,
-            Some(&src_tex),
-            sub_loc(&src_tex, 1),
-            None,
-        );
-        // 3) Partial 8x8 box from mip 0 (0..8, 0..8) -> dst mip 0 at (8, 8, 0)
+        // 1) Full mip copies across all 5 levels (16x16 down to 2x2 and 1x1)
+        for sub in 0..MIPS as u32 {
+            record_texture_copy(
+                &list,
+                &dst_tex,
+                sub_loc(&dst_tex, sub),
+                0,
+                0,
+                0,
+                Some(&src_tex),
+                sub_loc(&src_tex, sub),
+                None,
+            );
+        }
+        // 2) Partial 8x8 box from mip 0 (0..8, 0..8) -> dst mip 0 at (8, 8, 0)
         let partial_box = D3D12_BOX {
             left: 0,
             top: 0,
@@ -4950,19 +4971,22 @@ mod tests {
                     assert_eq!(row_ptr.add(x).read_unaligned(), expected, "mip 0 mismatch at block row {y}, word {x}");
                 }
             }
-            // Check mip 1: 2x2 blocks (8 words/row)
-            let fp1 = footprints[1];
-            for y in 0..2usize {
-                let row_ptr = ptr
-                    .cast::<u8>()
-                    .add(fp1.Offset as usize + y * fp1.Footprint.RowPitch as usize)
-                    .cast::<u32>();
-                for x in 0..8usize {
-                    assert_eq!(
-                        row_ptr.add(x).read_unaligned(),
-                        pattern_word(1, y, x),
-                        "mip 1 mismatch at block row {y}, word {x}"
-                    );
+            // Check mips 1..5 (8x8, 4x4, 2x2, 1x1)
+            for (sub, fp) in footprints.iter().enumerate().skip(1) {
+                let blocks_y = (fp.Footprint.Height as usize).div_ceil(4);
+                let words_per_row = (fp.Footprint.Width as usize).div_ceil(4) * 4;
+                for y in 0..blocks_y {
+                    let row_ptr = ptr
+                        .cast::<u8>()
+                        .add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize)
+                        .cast::<u32>();
+                    for x in 0..words_per_row {
+                        assert_eq!(
+                            row_ptr.add(x).read_unaligned(),
+                            pattern_word(sub, y, x),
+                            "mip {sub} mismatch at block row {y}, word {x}"
+                        );
+                    }
                 }
             }
             readback.Unmap(0, None);
