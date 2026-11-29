@@ -3683,6 +3683,39 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
+    /// The descriptor the access `inst` names (its resource operand's SGPRs)
+    /// when it was built in the code around a computed address
+    /// (`resource::MEMORY`): the host copy of that memory at the byte `off`
+    /// names, with the handle stashed for [`Self::handle`]. `None` for any
+    /// other source.
+    fn memory_descriptor(
+        &mut self,
+        inst: &Inst,
+        src: &Source,
+        code: u8,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+    ) -> Result<Option<(V, V)>, Why> {
+        if !matches!(src, Source::Built { address, .. } if address.param == MEMORY) {
+            return Ok(None);
+        }
+        let v = |l: &mut Self, k: u8| -> Result<V, Why> {
+            let v = inst.read(Reg::S(code + k)).ok_or("a descriptor not in SGPRs")?;
+            l.i32_of(v)
+        };
+        let (lo, hi) = (v(self, 0)?, v(self, 1)?);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let sum = self.s.m.bin(c, Bin::Add, lo, off);
+        let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        let (h, byte) = self.memory(sum, hi, guard, store);
+        self.root_copy = Some(h);
+        Ok(Some((h, byte)))
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -7504,6 +7537,40 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let x = self.code_dword(a)?;
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
+        if let Source::Built { address, .. } = &src
+            && address.param == MEMORY
+        {
+            // A descriptor built in the code around a computed address: the
+            // host copy of that memory, at the byte the load names.
+            let Fields::Smem {
+                base: Operand::Scalar { code: rsrc, .. },
+                ..
+            } = &inst.fields
+            else {
+                return Err("a descriptor not in SGPRs");
+            };
+            let (h, byte) = self
+                .memory_descriptor(inst, src, *rsrc, addr, None, false)?
+                .ok_or("a descriptor built around a computed address")?;
+            for k in 0..count {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, byte, off);
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let r = self.s.op(
+                    self.cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                let x = self.s.m.extract(self.cur, r, 0);
+                let x = self.as_int(x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -12888,6 +12955,7 @@ impl<'a> Lower<'a> {
         let Fields::Buffer {
             data,
             addr,
+            rsrc: rsrc_operand,
             soffset,
             offset,
             offen,
@@ -13073,9 +13141,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if self.root_address(src).is_some() {
+        let memory_descriptor =
+            matches!(src, Source::Built { address, .. } if address.param == MEMORY);
+        if self.root_address(src).is_some() || memory_descriptor {
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {
+                if memory_descriptor {
+                    // The element's place: the console's built descriptor
+                    // names no stride the translation knows, so an indexed
+                    // one stays out.
+                    return Err("an indexed access through a descriptor built in the code");
+                }
                 if used.is_none_or(|u| u.stride != 1) {
                     return Err("an indexed access through a root view by address");
                 }
@@ -13094,7 +13170,17 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let written = store || atomic.is_some();
-            if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
+            let byte = if memory_descriptor {
+                let Operand::Scalar { code: rsrc, .. } = *rsrc_operand else {
+                    return Err("a descriptor not in SGPRs");
+                };
+                self.memory_descriptor(inst, src, rsrc, off, guard, written)?
+                    .map(|(_, byte)| byte)
+            } else {
+                self.root_memory(src, off, guard, written, inside)
+                    .map(|(_, byte)| byte)
+            };
+            if let Some(byte) = byte {
                 off = byte;
             }
         }

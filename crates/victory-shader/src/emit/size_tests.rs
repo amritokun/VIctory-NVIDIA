@@ -101,6 +101,28 @@ const TABLE: &[u32] = &[
     0xFA00_0040,
 ];
 
+/// A buffer of dwords the code built a descriptor around, at an address two
+/// dwords no root parameter gives: the loads read the host copy of that
+/// memory. The DXIL asks for the memory directory and the faults slot.
+#[test]
+fn loads_through_a_descriptor_built_over_memory() {
+    let words = [
+        0x8080_0605, // s_add_u32 s0, s5, s6
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF,
+        0x1101_4FAC, // s_mov_b32 s3, 0x11014fac
+        0xF428_0200,
+        0xFA00_0000, // s_buffer_load_dwordx4 s[8:11], s[0:3], null
+        0xBF81_0000, // s_endpgm
+    ];
+    let shader = build(&words, (0, 0)).expect("translates");
+    assert!(
+        shader.root_srvs.contains(&super::SLOT_MEMORY) && shader.root_uavs.contains(&super::SLOT_FAULTS),
+        "the memory machinery is bound: {shader:?}"
+    );
+}
+
 /// Stores s4 and s5 at bytes 0 and 4 of the UAV.
 const STORE: &[u32] = &[
     0x7E08_0204, // v_mov_b32 v4, s4
