@@ -4,11 +4,11 @@ VIctory shows the PC settings the console build hides inside the game's
 own Settings: the **Graphics** tab, added after the console's tabs, and a
 **Video** section on the **Display** tab:
 
-- **Resolution** — the output sizes the host's monitors offer (1280x720
-  and up, even dimensions, up to 3840x2160), always including 2560x1440
+- **Resolution** — the output sizes the game window's display offers
+  (1280x720 and up, even dimensions, up to 3840x2160), always including 2560x1440
   and 3840x2160. With the Series X profile it changes the output when the
   settings are saved (see below).
-- **Refresh Rate** — 60 Hz plus the host monitor's higher rates, VIctory's
+- **Refresh Rate** — 60 Hz plus the higher rates of the game window's display, VIctory's
   own; Fullscreen switches the monitor to the chosen rate when the menu is
   left (see below).
 - **VSync** — Off / Every Refresh / Every Second Refresh, VIctory's own:
@@ -38,6 +38,16 @@ Their values are kept by VIctory and written to the launcher's file, never
 to the game's settings; the members are left as the game has them. The
 console build has no text for any of it: VIctory supplies the labels,
 descriptions and value names, in English (see [Text](#text)).
+
+There is no Monitor row. Under VIctory the title never acts on
+`outputIndex`: the device setup's copy of the adapter and output indexes
+into the device settings is patched to zero (`ADAPTER_COPY`), and the
+settings' apply never reads it. Which display the game is on is VIctory's
+window, which the player moves; the Resolution and Refresh Rate rows
+follow it (see [Resolution](#resolution)). A host-side Monitor row that
+moves the window would need a row with no member behind it, as
+AwkGrep256's row-append code in #1382 adds, and is left for a separate
+change.
 
 The Triple Buffering row is a bool, which the console build shows as a
 toggle; the same gate sends it to the stepper, with Off and On, and the
@@ -69,10 +79,10 @@ The console menu has no key that saves: it applies its working copy and
 saves its settings when it is left, asking SAVE SETTINGS? first after a
 change that needs the device reset (the graphics and video settings).
 YES applies and saves; NO puts the old settings back. The rows follow
-that. A Resolution pick is the game's own resolutionFullscreen setting
-where the output follows the row live (see [Resolution](#resolution)).
-Elsewhere VIctory keeps it: saved when the menu is left, dropped by that
-NO, through hooks at the menu's close (`0x23A59A0`) and revert
+that. A Resolution pick is kept by VIctory: saved when the menu is left
+and applied at the next start, dropped by that NO (see
+[Resolution](#resolution); live only with `VICTORY_LIVE_RESOLUTION=1`,
+experimental), through hooks at the menu's close (`0x23A59A0`) and revert
 (`0x23A7180`). The Refresh Rate, Window Mode, VSync and Triple Buffering
 rows, the launcher's and VIctory's rows keep their choices the same way,
 and never write the game's settings: a row that writes no title member
@@ -264,21 +274,43 @@ least 1280x720, even in both dimensions, up to 3840x2160, deduplicated
 and sorted — so the list is the same on every run. Each value is named
 `W x H` (`2560 x 1440`).
 
-With the Series X profile the output follows the row live (but see below
-for two cases where it does not). A pick goes into the menu's working
-copy as the other rows' picks do (the game's own resolutionFullscreen
-setting), so the menu counts it as a change:
-SAVE SETTINGS? YES when the menu is left applies it, and NO puts the
-size back. The game then resets its graphics device and makes its output
-at the new size: the output targets, the UI's and the scene's. VIctory's
-swap chain takes the size of what the game presents, and in Windowed and
-Borderless the window follows it. The log says `settings rows: Resolution
-WxH saved; the game resets its device to it now`, then `the swap chain's
-buffers were made again for another size or format`. The size is also
-saved as `resolution=WxH` in `pc-settings.txt`, and the next start begins
-at it.
+A pick is kept for the next start: saved as `resolution=WxH` in
+`pc-settings.txt` when the menu is left, dropped by its NO, and the next
+start begins at it. The game's own resolutionFullscreen setting is never
+written, so the game never resets its device for the row. A live change
+goes through that device reset, and in game the title's device reset hung
+(two of three observed same-size resets at a 3840x2160 output, and a
+VSync change's under frame generation); until that is found, the live
+change is only there for investigating it, with
+`VICTORY_LIVE_RESOLUTION=1`, experimental and off by default.
+
+With `VICTORY_LIVE_RESOLUTION=1` and the Series X profile the output
+follows the row live (but see below for two cases where it does not). A
+pick goes into the menu's working copy as the other rows' picks do (the
+game's own resolutionFullscreen setting), so the menu counts it as a
+change: SAVE SETTINGS? YES when the menu is left applies it, and NO puts
+the size back. The game then resets its graphics device and makes its
+output at the new size: the output targets, the UI's and the scene's.
+VIctory's swap chain takes the size of what the game presents, and in
+Windowed and Borderless the window follows it. The log says `settings
+rows: Resolution WxH saved; the game resets its device to it now`, then
+`the swap chain's buffers were made again for another size or format`.
+The size is also saved, and the next start begins at it.
 A saved size the row does not offer (a hand edit, another monitor) is
 ignored at the start with a line saying so.
+
+The sizes, and the Refresh Rate row's rates, come from exactly one
+display: the one the game's window is on (the nearest to it), which is
+also the display whose rate Fullscreen changes. Its list is read once per
+display, the first time the window is on it (`display modes and refresh
+rates offered to the game`, with the display's name).
+Before the window is there — at the start, where the saved size is
+checked and the native output's default size is taken — that is the
+primary display, whose size `native_1440p::size` also goes by. So a size
+picked while the window was on another display can be refused at the
+next start (with the line above) if the primary display does not list
+it. The mode the title is told of at the start (`dxgi::display_size`)
+is no display's: `VICTORY_DISPLAY_MODE`, else 3840x2160.
 
 With frame generation running, the reset goes through VIctory's own swap
 chain: frame generation's is put away when the game destroys its upscaler
@@ -298,7 +330,8 @@ keeps its preset's sizes: there the row keeps its pick for a Series X
 start, saved when the menu is left. The title itself is told of one
 display mode only, the size the session starts at.
 
-Two cases keep a session's output as it starts, a pick waiting for the
+Two cases keep a session's output as it starts even with
+`VICTORY_LIVE_RESOLUTION=1`, a pick waiting for the
 next start as on Series S. With `VICTORY_NATIVE_4K=1` (no DLSS) and no
 saved size, the session keeps the stock path, whose full-size scene that
 switch asks for. And DLAA's scene is the output's full size, which the
@@ -345,8 +378,9 @@ the match does not mind. A change while it runs is taken as it is.
 
 ## Refresh Rate
 
-The row is VIctory's own. It offers 60 Hz plus the host monitor's higher
-rates (`refresh_rates()`), plus `VICTORY_DISPLAY_REFRESH=<hz>` (61–240)
+The row is VIctory's own. It offers 60 Hz plus the higher rates of the
+display the game's window is on (`refresh_rates()`; see
+[Resolution](#resolution) for which display), plus `VICTORY_DISPLAY_REFRESH=<hz>` (61–240)
 when set, each named `N Hz`. A pick is kept until the menu is left, then
 saved as `refresh=<hz>` in `pc-settings.txt` and taken by the layer within
 a quarter of a second; NO drops it. The game's refresh-rate setting is
@@ -528,7 +562,10 @@ it is written to `victory-settings.txt`; most of it applies at the next
 start — the rows' descriptions say so, and why: the title reads the
 console type once, at its start, to choose its renderer, memory heaps and
 pools, and the renderer and NVIDIA's Streamline are set up before the
-title starts. Three things a session takes at once:
+title starts. With `VICTORY_LIVE_RESOLUTION=1` (experimental, see
+[Resolution](#resolution)), three things a session takes at once; without
+it, Series X Picture, DLSS Quality and Series S Render Resolution apply at
+the next start too, at every output size:
 
 - **Series X Picture**, 2560x1440 or 3840x2160, where the output follows
   the Resolution row live (see [Resolution](#resolution)): the size goes
@@ -628,3 +665,4 @@ would be larger than 2560x1440 (render-target heap)`.
 | `VICTORY_DISPLAY_MODE=WxH` | the display mode reported to the title at start |
 | `VICTORY_DISPLAY_REFRESH=<hz>` | an extra refresh rate in the reported mode list and in the Refresh Rate row |
 | `VICTORY_STOCK_GRAPHICS_4K=1` | the stock Graphics rows apply at a 3840x2160 output too (the same-size reset's live gate) |
+| `VICTORY_LIVE_RESOLUTION=1` | experimental, off by default: the Resolution row changes the output live and the scene rows (DLSS Quality, Series S Render Resolution, Series X Picture's 1080p to 1440p) change the scene live, through the game's device reset, which hung in game; without it they apply at the next start |

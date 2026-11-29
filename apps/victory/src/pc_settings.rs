@@ -1777,7 +1777,16 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         check_stock(bytes_at, [&SETTINGS_STORE])
             .map_err(|why| anyhow::anyhow!("the {w}x{h} output's settings-store stub: {why}"))?;
     }
+    // The live output and the live scene go through the game's device
+    // reset, which hung in game: only with `VICTORY_LIVE_RESOLUTION=1`
+    // (experimental). Without it the Resolution and scene rows save their
+    // choice for the next start.
+    let live_resolution = pc_rows::live_resolution();
     let live = match (parts.native_output, &rows) {
+        (Some(_), Some(rows)) if rows.struct_rows && !live_resolution => {
+            println!("display        the Resolution row applies at the next start (VICTORY_LIVE_RESOLUTION=1: live, experimental)");
+            None
+        }
         (Some((_, scene)), Some(rows)) if rows.struct_rows && scene.full_size() => {
             println!("display        the output stays the one the session starts at: DLAA's scene is the output's full size");
             None
@@ -1803,6 +1812,7 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         // The title's own temporal pass (`mode` None) writes the page's
         // SCALE word, which only the temporal cave feeds — the Resolution
         // row's live change's (`live`); without it there is no live scene.
+        (true, Some(_)) if !live_resolution => None,
         (true, Some(l)) if l.mode.is_none() && live.is_none() => None,
         (true, Some(live)) if !live.scene.full_size() => Some(live),
         (true, Some(_)) => {

@@ -13,15 +13,16 @@
 //! by address, on the title's UI thread.
 //!
 //! A row is named by its member's name hash (joaat_cs of the member's
-//! name). The Resolution row edits its member in the menu's working copy of
-//! the settings — the `field` the stubs pass (`[widget+0x50]`) is
-//! resolutionFullscreen's `{w, h}` — where the session's output follows it
-//! live (the native output path with the rows, Series X:
+//! name). The Resolution row keeps its choice for the next start and never
+//! writes the settings: the game's device reset, which a live change needs,
+//! hung in game. Only with `VICTORY_LIVE_RESOLUTION=1` (experimental, for
+//! investigating that hang; [`live_resolution`]) does it edit its member in
+//! the menu's working copy — the `field` the stubs pass (`[widget+0x50]`)
+//! is resolutionFullscreen's `{w, h}` — where the session's output can
+//! follow it live (the native output path with the rows, Series X:
 //! [`follow_output_live`]): the menu's apply then makes the size the
 //! output, and the game resets its device to it ([`output_applied`], which
-//! also saves it for the next start). Elsewhere the output is fixed when
-//! the image is prepared: the row keeps its choice for the next start and
-//! never writes the settings.
+//! also saves it for the next start).
 //!
 //! The Refresh Rate, Window Mode, VSync and Triple Buffering rows never
 //! write their members (`field`: refreshRate's `{num, den}`, adapterIndex's
@@ -455,7 +456,7 @@ impl Row {
                 // SAFETY: the caller's promise.
                 let member = || unsafe { read_pair(field) };
                 let size = if LIVE.load(Ordering::Relaxed) { member() } else { shown_resolution().unwrap_or_else(member) };
-                resolution_index(display_settings::modes(), size)
+                resolution_index(&display_settings::modes(), size)
             }
             Row::RefreshRate => {
                 // SAFETY: the caller's promise; read only.
@@ -781,7 +782,7 @@ fn vsync_now(chosen: Option<u32>, followed: Option<u32>) -> u32 {
 fn refresh_now(chosen: Option<u32>, held: Option<u32>, member: (u32, u32)) -> usize {
     chosen
         .or(held)
-        .map_or_else(|| refresh_index(display_settings::refresh_rates(), member.0, member.1), rate_index)
+        .map_or_else(|| refresh_index(&display_settings::refresh_rates(), member.0, member.1), rate_index)
 }
 
 /// The Window Mode row's: `chosen`, else `held`, the mode the layer applies
@@ -1308,6 +1309,18 @@ fn through_4k() -> bool {
     static THROUGH_4K: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_STOCK_GRAPHICS_4K").is_ok_and(|v| v.trim() == "1"));
     *THROUGH_4K
+}
+
+/// `VICTORY_LIVE_RESOLUTION=1`: the Resolution row changes the output live
+/// and the scene rows (DLSS Quality, Series S Render Resolution, Series X
+/// Picture's 1080p to 1440p) change the scene live, both through the game's
+/// device reset. Experimental and off by default: that reset hung in game.
+/// Without it, every one of them is saved when Settings is left and applies
+/// at the next start.
+pub fn live_resolution() -> bool {
+    static LIVE_RESOLUTION: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_LIVE_RESOLUTION").is_ok_and(|v| v.trim() == "1"));
+    *LIVE_RESOLUTION
 }
 
 /// The launcher keys whose pending choice the last live scene pick ran

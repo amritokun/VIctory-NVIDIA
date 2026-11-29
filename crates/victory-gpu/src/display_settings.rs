@@ -58,7 +58,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Offset of the holder pointer from the image base (`qword_14AAD3CE0`).
 const HOLDER_RVA: usize = 0xAAD3CE0;
@@ -488,122 +488,133 @@ fn display_mode_env() -> Option<(u32, u32)> {
 }
 
 /// The output sizes the game's Resolution row offers, and the sizes the
-/// native output path can start at: every size the host's monitors
-/// enumerate that is at least 1280x720, even in both dimensions and no
-/// larger than 3840x2160 (the UI's pool math is sized for up to 4K), plus
-/// 2560x1440, 3840x2160 and the size `VICTORY_DISPLAY_MODE` names when it
-/// fits the same bounds — deduplicated, sorted by width then height, and
-/// stable across runs. (Not the mode list the title is told of: that stays
-/// the session's one size, `dxgi::display_size`.)
-pub fn modes() -> &'static [(u32, u32)] {
-    static MODES: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
-    MODES
-        .get_or_init(|| {
-            fn fits(&(w, h): &(u32, u32)) -> bool {
-                w >= 1280 && h >= 720 && w <= 3840 && h <= 2160 && w % 2 == 0 && h % 2 == 0
-            }
-            let mut modes: Vec<(u32, u32)> = monitor_modes()
-                .into_iter()
-                .filter(fits)
-                .collect();
-            modes.extend([(2560, 1440), (3840, 2160)]);
-            if let Some(env) = display_mode_env()
-                && fits(&env)
-            {
-                modes.push(env);
-            }
-            modes.extend(native_size().into_iter().filter(fits));
-            modes.sort_unstable();
-            modes.dedup();
-            tracing::info!(count = modes.len(), "display modes offered to the game");
-            modes
-        })
-        .as_slice()
+/// native output path can start at: [`Offer::modes`] of the display the
+/// game's window is on ([`offer`]).
+pub fn modes() -> Arc<[(u32, u32)]> {
+    offer().modes
 }
 
-/// The refresh rates the game's Refresh Rate row offers: 60 and the host's
-/// higher rates, plus `VICTORY_DISPLAY_REFRESH=<hz>` when set. (Not the
-/// rates the title is told of: those stay `dxgi::refresh_rates`'.)
-pub fn refresh_rates() -> &'static [u32] {
-    static RATES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    RATES
-        .get_or_init(|| {
-            let mut rates: Vec<u32> = monitor_rates();
-            rates.retain(|&hz| hz > 60);
-            rates.push(60);
-            if let Some(hz) = std::env::var("VICTORY_DISPLAY_REFRESH")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                && (61..=240).contains(&hz)
-            {
-                rates.push(hz);
-            }
-            rates.sort_unstable();
-            rates.dedup();
-            tracing::info!(?rates, "refresh rates offered to the game");
-            rates
-        })
-        .as_slice()
+/// The refresh rates the game's Refresh Rate row offers: [`Offer::rates`]
+/// of the display the game's window is on ([`offer`]).
+pub fn refresh_rates() -> Arc<[u32]> {
+    offer().rates
 }
 
-/// Every (width, height) the primary display's mode list names.
-fn monitor_modes() -> Vec<(u32, u32)> {
-    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, EnumDisplaySettingsW};
-    let mut modes = Vec::new();
-    let mut dm = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    let mut i = 0u32;
-    // SAFETY: `dm` is a valid DEVMODEW of the size given; a null device name
-    // is the primary display.
-    while unsafe { EnumDisplaySettingsW(std::ptr::null::<u16>().cast(), i, &raw mut dm) } != 0 {
-        if dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
-            modes.push((dm.dmPelsWidth, dm.dmPelsHeight));
+/// What the Resolution and Refresh Rate rows offer on one display. (Not
+/// the mode list the title is told of: that stays the session's one size
+/// and its rates, `dxgi::display_size` and `dxgi::refresh_rates`, whatever
+/// the display.)
+#[derive(Clone, Debug, PartialEq)]
+struct Offer {
+    /// Every size the display lists that is at least 1280x720, even in
+    /// both dimensions and no larger than 3840x2160 (the UI's pool math is
+    /// sized for up to 4K), plus 2560x1440, 3840x2160, the display's
+    /// current size and the size `VICTORY_DISPLAY_MODE` names when they fit
+    /// the same bounds — deduplicated, sorted by width then height.
+    modes: Arc<[(u32, u32)]>,
+    /// 60 and the display's higher rates, plus `VICTORY_DISPLAY_REFRESH`
+    /// (61..=240) when set; sorted, deduplicated.
+    rates: Arc<[u32]>,
+}
+
+/// What one display lists: each of its modes as `(width, height, Hz)`, and
+/// the size it is at now.
+struct Listed {
+    modes: Vec<(u32, u32, u32)>,
+    current: Option<(u32, u32)>,
+}
+
+impl Offer {
+    /// The offer of a display that lists `listed`, with the switches'
+    /// `env_mode` and `env_hz`.
+    fn of(listed: &Listed, env_mode: Option<(u32, u32)>, env_hz: Option<u32>) -> Offer {
+        fn fits(&(w, h): &(u32, u32)) -> bool {
+            w >= 1280 && h >= 720 && w <= 3840 && h <= 2160 && w % 2 == 0 && h % 2 == 0
         }
-        i += 1;
-        dm = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
+        let mut modes: Vec<(u32, u32)> = listed.modes.iter().map(|&(w, h, _)| (w, h)).collect();
+        modes.extend([(2560, 1440), (3840, 2160)]);
+        modes.extend(env_mode);
+        modes.extend(listed.current);
+        modes.retain(fits);
+        modes.sort_unstable();
+        modes.dedup();
+        let mut rates: Vec<u32> = listed.modes.iter().map(|&(_, _, hz)| hz).filter(|&hz| hz > 60).collect();
+        rates.push(60);
+        rates.extend(env_hz.filter(|hz| (61..=240).contains(hz)));
+        rates.sort_unstable();
+        rates.dedup();
+        Offer { modes: modes.into(), rates: rates.into() }
     }
-    modes
 }
 
-/// Every refresh rate (Hz) the primary display's mode list names.
-fn monitor_rates() -> Vec<u32> {
-    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, EnumDisplaySettingsW};
-    let mut rates = Vec::new();
-    let mut dm = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    let mut i = 0u32;
-    // SAFETY: as `monitor_modes`.
-    while unsafe { EnumDisplaySettingsW(std::ptr::null::<u16>().cast(), i, &raw mut dm) } != 0 {
-        if dm.dmDisplayFrequency > 0 {
-            rates.push(dm.dmDisplayFrequency);
-        }
-        i += 1;
-        dm = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-    }
-    rates
+/// A display by its device name (`\\.\DISPLAY1`, NUL-terminated); None:
+/// the primary, before the game's window is there.
+type Display = Option<[u16; 32]>;
+
+/// The offer of each display the game's window has been on, made once per
+/// display, so a row's stubs index the same list from one call to the
+/// next while the window stays on its display.
+static OFFERS: Mutex<Vec<(Display, Offer)>> = Mutex::new(Vec::new());
+
+/// The offer of the one display the game's window is on — the display
+/// whose refresh rate Fullscreen changes (`window_mode`) — or of the
+/// primary display before the window is there (the start: the saved
+/// resolution's check and the native output's default size, which is the
+/// primary's too, `native_1440p::size`). Never more than one display's.
+fn offer() -> Offer {
+    let display = crate::window_mode::display();
+    offer_in(&OFFERS, display, || {
+        Offer::of(&listed(display.as_ref()), display_mode_env(), refresh_env())
+    })
 }
 
-/// The primary display's current mode, when it can be asked for.
-fn native_size() -> Option<(u32, u32)> {
+/// `display`'s offer in `offers`, made by `make` the first time.
+fn offer_in(offers: &Mutex<Vec<(Display, Offer)>>, display: Display, make: impl FnOnce() -> Offer) -> Offer {
+    let mut offers = offers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, offer)) = offers.iter().find(|(d, _)| *d == display) {
+        return offer.clone();
+    }
+    let offer = make();
+    let name = display.map_or_else(|| "the primary display".to_owned(), |d| display_name(&d));
+    tracing::info!(display = %name, sizes = offer.modes.len(), rates = ?offer.rates, "display modes and refresh rates offered to the game");
+    offers.push((display, offer.clone()));
+    offer
+}
+
+/// A device name as text.
+fn display_name(device: &[u16; 32]) -> String {
+    let len = device.iter().position(|&c| c == 0).unwrap_or(device.len());
+    String::from_utf16_lossy(&device[..len])
+}
+
+/// `VICTORY_DISPLAY_REFRESH=<hz>` when it parses.
+fn refresh_env() -> Option<u32> {
+    std::env::var("VICTORY_DISPLAY_REFRESH").ok()?.trim().parse().ok()
+}
+
+/// What `device` lists (None: the primary display): its modes and its
+/// current size.
+fn listed(device: Option<&[u16; 32]>) -> Listed {
     use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    let mut dm = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
+    let name = device.map_or(std::ptr::null(), |d| d.as_ptr());
+    let mode = |index: u32| {
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `dm` is a valid DEVMODEW of the size given; `name` is a
+        // NUL-terminated device name, or null for the primary display.
+        (unsafe { EnumDisplaySettingsW(name, index, &raw mut dm) } != 0).then_some(dm)
     };
-    // SAFETY: `dm` is a valid DEVMODEW of the size given.
-    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null::<u16>().cast(), ENUM_CURRENT_SETTINGS, &raw mut dm) };
-    (ok != 0 && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0)
-        .then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+    let modes = (0..)
+        .map_while(mode)
+        .filter(|dm| dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0)
+        .map(|dm| (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+        .collect();
+    let current = mode(ENUM_CURRENT_SETTINGS)
+        .filter(|dm| dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0)
+        .map(|dm| (dm.dmPelsWidth, dm.dmPelsHeight));
+    Listed { modes, current }
 }
 
 #[cfg(test)]
@@ -755,5 +766,43 @@ mod tests {
         assert_eq!(parse_size("1920 x 1080"), Some((1920, 1080)));
         assert_eq!(parse_size("2560"), None);
         assert_eq!(parse_size("x1440"), None);
+    }
+
+    /// Two displays that list different modes: each offer is made of its
+    /// own display's modes and rates only (and the fixed sizes), never of
+    /// the other's, and is made once per display.
+    #[test]
+    fn each_display_offers_only_its_own_modes() {
+        let a = Listed { modes: vec![(1920, 1080, 60), (1920, 1080, 144), (2560, 1600, 60), (1024, 768, 60)], current: Some((2560, 1600)) };
+        let b = Listed { modes: vec![(3440, 1440, 60), (3440, 1440, 100), (1920, 1200, 60)], current: Some((3440, 1440)) };
+        let offers = Mutex::new(Vec::new());
+        let display = |name: &str| {
+            let mut device = [0u16; 32];
+            for (at, unit) in device.iter_mut().zip(name.encode_utf16()) {
+                *at = unit;
+            }
+            Some(device)
+        };
+        let mut made = 0;
+        let on_a = offer_in(&offers, display(r"\\.\DISPLAY1"), || {
+            made += 1;
+            Offer::of(&a, None, None)
+        });
+        assert_eq!(*on_a.modes, [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)]);
+        assert_eq!(*on_a.rates, [60, 144]);
+        let on_b = offer_in(&offers, display(r"\\.\DISPLAY2"), || {
+            made += 1;
+            Offer::of(&b, None, None)
+        });
+        assert_eq!(*on_b.modes, [(1920, 1200), (2560, 1440), (3440, 1440), (3840, 2160)]);
+        assert_eq!(*on_b.rates, [60, 100]);
+        // Back on the first display: its offer as it was, not made again.
+        let again = offer_in(&offers, display(r"\\.\DISPLAY1"), || panic!("made again"));
+        assert!(Arc::ptr_eq(&again.modes, &on_a.modes));
+        assert_eq!(made, 2);
+        // The switches add to the display's own, within the bounds.
+        let with_env = Offer::of(&a, Some((1600, 900)), Some(120));
+        assert!(with_env.modes.contains(&(1600, 900)) && *with_env.rates == [60, 120, 144]);
+        assert_eq!(Offer::of(&a, Some((7680, 4320)), Some(500)), Offer::of(&a, None, None));
     }
 }

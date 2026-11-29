@@ -121,6 +121,46 @@ pub fn set_target(hwnd: usize) {
     }
 }
 
+/// The display the game's window is on (the nearest to it), by device
+/// name: the one whose refresh rate Fullscreen changes ([`refresh_rate`])
+/// and whose modes and rates the Resolution and Refresh Rate rows offer
+/// (`display_settings::modes`). None before the window is there.
+pub fn display() -> Option<[u16; 32]> {
+    let hwnd = TARGET.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return None;
+    }
+    // SAFETY: a window handle (a stale one makes MonitorFromWindow fall
+    // back to the nearest monitor, or fail with null).
+    let monitor = unsafe { gdi::MonitorFromWindow(hwnd as HWND, gdi::MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut last = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, device)) = *last
+        && at == monitor as usize
+    {
+        return Some(device);
+    }
+    let mut info = gdi::MONITORINFOEXW {
+        monitorInfo: gdi::MONITORINFO {
+            cbSize: size_of::<gdi::MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: a monitor handle and a MONITORINFOEXW of the size given.
+    if unsafe { gdi::GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 {
+        return None;
+    }
+    *last = Some((monitor as usize, info.szDevice));
+    Some(info.szDevice)
+}
+
+/// The monitor [`display`] last found the window on, and its device name:
+/// the name is asked again only when the window is on another monitor.
+static DISPLAY: Mutex<Option<(usize, [u16; 32])>> = Mutex::new(None);
+
 /// What the rows ask of the window ([`crate::display_settings::window`]),
 /// from the present thread's poll: a change of mode, or of the refresh rate
 /// while Fullscreen, is posted to the window's thread.
@@ -288,7 +328,7 @@ fn apply(hwnd: usize, mode: u32) {
 fn refresh_rate(mode: u32, device: Option<&[u16; 32]>) {
     let hz = if mode == FULLSCREEN {
         let refresh = REFRESH.load(Ordering::Relaxed);
-        fullscreen_rate(crate::display_settings::refresh_rates(), (refresh as u32, (refresh >> 32) as u32))
+        fullscreen_rate(&crate::display_settings::refresh_rates(), (refresh as u32, (refresh >> 32) as u32))
     } else {
         None
     };

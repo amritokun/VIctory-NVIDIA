@@ -160,7 +160,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_resolution"), c"Resolution"),
     (
         joaat("vid_resolution_desc"),
-        c"Choose the resolution the game outputs. A new resolution takes effect when the settings are saved, with the Series X profile.",
+        c"Choose the resolution the game outputs. A new resolution is saved when Settings is left and applies the next time the game starts.",
     ),
     (joaat("vid_refresh"), c"Refresh Rate"),
     (
@@ -197,12 +197,12 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_series_x_picture"), c"Series X Picture"),
     (
         joaat("vid_series_x_picture_desc"),
-        c"The Series X picture: 2560x1440, 3840x2160, or 1080p to 1440p, a 1920x1080 scene the game upscales to 1440p. 1440 and 4k take effect when Settings is left, as the Resolution row's size does, where the output can change while you play; 1080p to 1440p changes the scene live, through the same device reset, where the title's own temporal pass runs and the output is below 3840x2160, and is saved for the next start otherwise.",
+        c"The Series X picture: 2560x1440, 3840x2160, or 1080p to 1440p, a 1920x1080 scene the game upscales to 1440p. A change is saved when Settings is left and applies the next time the game starts.",
     ),
     (joaat("vid_series_s_resolution"), c"Series S Render Resolution"),
     (
         joaat("vid_series_s_resolution_desc"),
-        c"The size of the scene the Series S profile draws, upscaled to its 1920x1080 picture: the game's own 1280x720, or smaller, faster and softer. Each size is a DLSS mode, which changes with it. The scene changes live, through the settings' device reset, where the title's upscaler runs; otherwise it is saved when Settings is left and applies at the next start.",
+        c"The size of the scene the Series S profile draws, upscaled to its 1920x1080 picture: the game's own 1280x720, or smaller, faster and softer. Each size is a DLSS mode, which changes with it. A change is saved when Settings is left and applies the next time the game starts.",
     ),
     (joaat("vid_upscaler"), c"Upscaler"),
     (
@@ -212,7 +212,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_dlss_quality"), c"DLSS Quality"),
     (
         joaat("vid_dlss_quality_desc"),
-        c"The DLSS mode: how large a scene DLSS builds the picture from. Quality looks best and Ultra Performance is fastest; DLAA draws the scene at the picture's full size. Where the title's upscaler runs the scene changes live, through the settings' device reset, below a 3840x2160 output and, for DLAA, up to 2560x1440's pixels; DLAA is not applied while FSR 3 frame generation runs. Elsewhere, and at 3840x2160, it is saved when Settings is left and applies at the next start. On Series S it is the render resolution's mode, and changes with that row.",
+        c"The DLSS mode: how large a scene DLSS builds the picture from. Quality looks best and Ultra Performance is fastest; DLAA draws the scene at the picture's full size. A change is saved when Settings is left and applies the next time the game starts. On Series S it is the render resolution's mode, and changes with that row.",
     ),
     // The header of the section the two bools make on the Display tab.
     (UPSCALING_HEADER, c"Upscaling"),
