@@ -141,7 +141,16 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
+/// Frame generation picked on with DLSS off: no restart turns it on (AMD's FSR 3 runs on DLSS's
+/// upscaling too; without it the title stops, #331). Said in place of [`ABOUT_FRAMEGEN_RESTART`],
+/// whose SAVE AND RESTART then came back with it off every time (#1810, a GTX 1660 SUPER).
+const ABOUT_FRAMEGEN_NO_DLSS: [&str; 3] = [
+    "FRAME GENERATION NEEDS DLSS ON, AMD FSR 3 TOO. WITH DLSS",
+    "OFF IT STAYS OFF AND A RESTART DOES NOT START IT. YOUR",
+    "CHOICE IS KEPT. DLSS NEEDS AN RTX CARD.",
+];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
@@ -314,10 +323,10 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
             "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
         ],
-        "VICTORY_MENU_FG_TYPE" => [
+        FG_TYPE => [
             "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
-            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
-            "YOUR CARD RUNS.",
+            "AMD FSR 3 ON OLDER RTX CARDS (2X ONLY, NEEDS DLSS ON).",
+            "AUTO PICKS THE ONE YOUR CARD RUNS.",
         ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
@@ -1040,6 +1049,12 @@ impl Menu {
             && !streamline_configured
         {
             ABOUT_NO_DLSS
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
+            && !matches!(self.values[self.at].as_str(), "" | "0")
+            && self.value(DLSS) == "off"
+            && self.value(FG_TYPE) != "fsr4"
+        {
+            ABOUT_FRAMEGEN_NO_DLSS
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
@@ -2110,6 +2125,21 @@ mod tests {
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
         assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        // With DLSS off no restart turns it on, FSR 3 picked or not, and the menu does not
+        // promise one (#1810); the experimental FSR 4 runs without DLSS.
+        for line in ABOUT_FRAMEGEN_NO_DLSS {
+            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
+        let fg_type = ITEMS.iter().position(|i| i.var == FG_TYPE).expect("in the menu");
+        for kind in ["auto", "dlss", "fsr"] {
+            menu.values[fg_type] = kind.to_owned();
+            let lines = menu.lines();
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_NO_DLSS, "{kind}");
+        }
+        menu.values[fg_type] = "fsr4".to_owned();
+        let lines = menu.lines();
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
+        (menu.values[fg_type], menu.values[dlss]) = ("fsr".to_owned(), "quality".to_owned());
         let lines = menu.lines();
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
         menu.change(fg, -1);

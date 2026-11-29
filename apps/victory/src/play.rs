@@ -173,6 +173,14 @@ fn stale_switch(name: &str) -> bool {
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
+/// The same on the picture (the start's notice, 52 columns, the first 30 s), for frame
+/// generation chosen and left off: the launcher's window is behind the game by then, and
+/// F1 showed FRAME GENERATION at OFF again after every SAVE AND RESTART with no word of why
+/// (#1810: FSR 3 picked at 3X on a GTX 1660 SUPER, which has no DLSS).
+const NO_DLSS_NOTICE: [&str; 2] = [
+    "FRAME GEN OFF: IT NEEDS DLSS, AND DLSS IS OFF",
+    "YOUR CHOICE IS KEPT. DLSS NEEDS AN RTX CARD (F1)",
+];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -524,7 +532,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
     // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
-    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    // Without DLSS frame generation does not run, and the menu still shows what was chosen, as
+    // it does the DLSS mode: shown as OFF, the choice looked lost at every restart (#1810).
+    let menu_framegen = if (pc_fsr || !dlss_on) && framegen { times } else { framegen_x.unwrap_or(0) };
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
@@ -1164,6 +1174,12 @@ fn set_restart(
     settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
+/// Frame generation is chosen (F1 or `--framegen`, not merely made ready) and this start
+/// leaves it off for want of DLSS (`note`: what [`settings`] says under [`NO_DLSS_NOTE`]).
+fn framegen_left_off(s: &BTreeMap<String, String>, note: &str) -> bool {
+    note.contains("FRAME GEN OFF") && s.get("VICTORY_MENU_FRAMEGEN").is_some_and(|x| x != "0")
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -1213,6 +1229,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    if framegen_left_off(&s, &no_dlss_note) {
+        victory_hle::start_notice::add(&NO_DLSS_NOTICE);
+    }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -1655,6 +1674,45 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    /// #1810: FSR 3 at 3X saved in F1 on a card without DLSS (a GTX 1660 SUPER). It cannot run
+    /// there, and the menu was handed FRAME GENERATION at OFF, so the choice looked lost at
+    /// every SAVE AND RESTART. It stays shown, nothing is switched on, and the picture says why.
+    #[test]
+    fn a_frame_generation_choice_without_dlss_is_kept_and_explained() {
+        let saved = "VICTORY_MENU_FG_TYPE=fsr\r\nVICTORY_MENU_FRAMEGEN=3\r\n";
+        // no NVIDIA files, and DLSS turned off in F1 with them there
+        for (menu, dir) in [(saved.to_owned(), None), (format!("{saved}VICTORY_MENU_DLSS=off\r\n"), Some(Path::new("x")))] {
+            let (mut s, _) = settings(&options(), &parse_menu(&menu), dir);
+            let note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+            let get = |k: &str| s.get(k).map(String::as_str);
+            assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
+            assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
+            // still not made ready without DLSS: the title stops (#331, #459)
+            for k in ["VICTORY_DLSS", "VICTORY_FSR_FRAMEGEN", "VICTORY_FRAMEGEN", "VICTORY_FRAMEGEN_X", "VICTORY_TEXTURE_ROOM_PERCENT"] {
+                assert!(!s.contains_key(k), "{k}");
+            }
+            assert!(framegen_left_off(&s, &note), "{note}");
+        }
+        // off, or only made ready: nothing chosen, nothing to explain on the picture
+        let mut o = options();
+        o.framegen_ready = true;
+        for menu in ["", "VICTORY_MENU_FRAMEGEN=0\r\nVICTORY_MENU_FG_TYPE=fsr\r\n"] {
+            let (mut s, _) = settings(&o, &parse_menu(menu), None);
+            let note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+            assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "0");
+            assert!(!framegen_left_off(&s, &note));
+        }
+        // with DLSS on the choice runs, as before
+        let (mut s, _) = settings(&options(), &parse_menu(saved), Some(Path::new("x")));
+        let note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+        assert_eq!((s["VICTORY_FSR_FRAMEGEN"].as_str(), s["VICTORY_MENU_FRAMEGEN"].as_str()), ("1", "3"));
+        assert!(!framegen_left_off(&s, &note));
+        // the picture's notice: 52 columns (`NOTICE_COLUMNS`), letters its font draws
+        for line in NO_DLSS_NOTICE {
+            assert!(line.len() <= 52 && line.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b" .,:()".contains(&c)), "{line}");
+        }
     }
 
     #[test]
