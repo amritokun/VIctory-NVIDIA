@@ -514,7 +514,7 @@ pub(crate) fn line(frames: f64) {
          refreshed ({:.0} of them in the card's memory), {:.1} MB, {:.1} ms from a submission's start to its end ({:.1} walking \
          its steps; on all threads {:.1} looking whether anything is new, {:.1} refreshing, the longest refresh {:.1} ms); {:.0} \
          found with nothing new; left to the submission: {:.0} written by shaders, {:.0} in the card's memory, {:.0} guarded \
-         views, {:.0} not write-watched, {:.0} windows outside buffers (VICTORY_REFRESH_WINDOWS=1 takes them), {:.0} busy or          found so under their lock",
+         views, {:.0} not write-watched, {:.0} windows outside buffers (VICTORY_REFRESH_WINDOWS=1 takes them), {:.0} busy or found so under their lock",
         mode(),
         threads(),
         s[POSTS],

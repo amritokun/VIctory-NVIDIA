@@ -711,7 +711,7 @@ fn waited_line(frames: f64) {
     }
     if !parts.is_empty() {
         tracing::info!(
-            "new memory waited for per frame, by the threads that waited (VICTORY_WAIT_RESIDENT_UPLOADS=0 makes upload memory              resident at once): {}",
+            "new memory waited for per frame, by the threads that waited (VICTORY_WAIT_RESIDENT_UPLOADS=0 makes upload memory resident at once): {}",
             parts.join("; ")
         );
     }
