@@ -512,10 +512,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+        let (k, v) = (k.trim(), v.trim());
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
         }
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+        if v.is_empty() {
+            s.remove(k);
+        } else {
+            s.insert(k.to_owned(), v.to_owned());
+        }
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1316,7 +1321,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+    let unset = explicitly_unset(&menu, &o.more);
+    let leftover = env_removals(
+        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
+        &unset,
+    );
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -1395,12 +1404,39 @@ fn restart_args(o: &Play) -> String {
     args.join(" ")
 }
 
+/// Non-`VICTORY_MENU_` variables explicitly cleared (`NAME=`) in `menu` or `--set`,
+/// taking the last assignment for each name. These are removed from the process
+/// environment even when listed in [`KEPT`] (for instance `VICTORY_ADAPTER=` when GPU
+/// is changed back to AUTO, or `VICTORY_VEHICLE_AUTO_CENTER=` when turned back off in
+/// the F1 menu).
+fn explicitly_unset(menu: &[(String, String)], more: &[String]) -> Vec<String> {
+    let mut cleared: BTreeMap<String, bool> = BTreeMap::new();
+    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+        cleared.insert(k.to_ascii_uppercase(), v.is_empty());
+    }
+    for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
+        cleared.insert(k.trim().to_ascii_uppercase(), v.trim().is_empty());
+    }
+    cleared.into_iter().filter_map(|(k, empty)| empty.then_some(k)).collect()
+}
+
 /// The `VICTORY_...` variables to clear: every one but the kept paths.
 /// Names compare without case, as Windows reads them: a differently cased
 /// leftover would survive the clearing and still answer the settings'
 /// lookups.
+#[cfg(test)]
 fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
     names.filter(|k| stale_switch(k)).collect()
+}
+
+/// The environment variables to remove before applying the start's settings:
+/// every stale `VICTORY_...` switch plus any variable explicitly cleared with
+/// `NAME=` in `victory-settings.txt` or `--set` (even if listed in [`KEPT`]),
+/// compared without case as Windows reads names.
+fn env_removals(names: impl Iterator<Item = String>, unset: &[String]) -> Vec<String> {
+    names
+        .filter(|k| stale_switch(k) || unset.iter().any(|u| k.eq_ignore_ascii_case(u)))
+        .collect()
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1887,6 +1923,50 @@ VICTORY_MENU_S_RES=360
     fn controller_menu_mode_survives_startup_cleanup() {
         assert!(KEPT.contains(&"VICTORY_MENU_PAD"));
         assert!(!KEPT.contains(&"VICTORY_MENU_ARGS"));
+    }
+
+    #[test]
+    fn explicitly_unset_f1_settings_override_kept_environment_vars() {
+        let menu = parse_menu(
+            "VICTORY_ADAPTER=RTX 4070\r\n\
+             VICTORY_ADAPTER=\r\n\
+             VICTORY_VEHICLE_AUTO_CENTER=\r\n\
+             VICTORY_MENU_DLSS=\r\n",
+        );
+        let unset = explicitly_unset(&menu, &[]);
+        assert_eq!(unset, ["VICTORY_ADAPTER", "VICTORY_VEHICLE_AUTO_CENTER"]);
+
+        let inherited = [
+            "VICTORY_HOME",
+            "VICTORY_GAME_DIR",
+            "VICTORY_CACHE_DIR",
+            "VICTORY_DATA_DIR",
+            "VICTORY_STREAMLINE_DIR",
+            "VICTORY_ADAPTER",
+            "victory_vehicle_auto_center",
+            "VICTORY_AMBIENT",
+            "UNRELATED",
+        ];
+        let removed = env_removals(inherited.into_iter().map(String::from), &unset);
+        assert_eq!(
+            removed,
+            ["VICTORY_ADAPTER", "victory_vehicle_auto_center", "VICTORY_AMBIENT"]
+        );
+
+        // Without an explicit `NAME=` in the menu file, KEPT values still survive.
+        let kept_only = env_removals(inherited.into_iter().map(String::from), &[]);
+        assert_eq!(kept_only, ["VICTORY_AMBIENT"]);
+
+        // Re-setting a variable on a later line or via --set cancels the unset.
+        let unset_reapplied = explicitly_unset(&menu, &["victory_adapter=RTX 4090".to_owned()]);
+        assert_eq!(unset_reapplied, ["VICTORY_VEHICLE_AUTO_CENTER"]);
+
+        // `--set NAME=` also clears a KEPT variable and removes it from `settings`.
+        let mut o = options();
+        o.more = vec!["VICTORY_ADAPTER=".to_owned()];
+        let (s, _) = settings(&o, &parse_menu("VICTORY_ADAPTER=RTX 4070\r\n"), None);
+        assert!(!s.contains_key("VICTORY_ADAPTER"));
+        assert_eq!(explicitly_unset(&parse_menu("VICTORY_ADAPTER=RTX 4070\r\n"), &o.more), ["VICTORY_ADAPTER"]);
     }
 
     #[test]

@@ -1404,11 +1404,25 @@ impl Menu {
         }
     }
 
-    /// Removes the settings file: the launcher's own settings at the next start.
+    /// Removes the settings file and restores the menu's values to the play defaults.
     fn reset(&mut self) {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
+        for (i, item) in ITEMS.iter().enumerate() {
+            let default = item.values[0].0;
+            if self.values[i] != default {
+                default.clone_into(&mut self.values[i]);
+                if live(item) {
+                    self.apply_live(i);
+                } else if item.var == ADAPTER {
+                    // Clear an inherited GPU override so an immediate restart also returns to AUTO.
+                    // SAFETY: same process-env contract as `apply_live`.
+                    unsafe { std::env::remove_var(ADAPTER) };
+                }
+            }
+        }
+        self.started = self.values.clone();
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
 
@@ -1416,8 +1430,13 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
+        let note = std::mem::take(&mut self.note);
+        if self.save() {
+            if !note.is_empty() {
+                self.note = note;
+            } else if live(&ITEMS[i]) {
+                self.note = "SAVED. ON NOW".to_owned();
+            }
         }
     }
 
@@ -2281,5 +2300,111 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_subsequent_edits_save_cleanly() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    // SAFETY: serial unit test restoring environment variables it set.
+                    unsafe {
+                        match value {
+                            Some(v) => std::env::set_var(key, v),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let keys = ["VICTORY_MENU_FILE", "VICTORY_ADAPTER", "VICTORY_VEHICLE_AUTO_CENTER", "VICTORY_SHADOW_LIFT"];
+        let _restore = Restore(keys.map(|k| (k, std::env::var_os(k))).into());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        std::fs::write(&file, "VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_ADAPTER=Synthetic GPU\r\n").unwrap();
+        // SAFETY: serial unit test.
+        unsafe {
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+            std::env::set_var("VICTORY_ADAPTER", "Synthetic GPU");
+            std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1");
+            std::env::set_var("VICTORY_SHADOW_LIFT", "0.15");
+        }
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        let (dlss, fps, adapter, auto_center, lift) = (
+            at(DLSS),
+            at("VICTORY_MENU_FPS"),
+            at(ADAPTER),
+            at("VICTORY_VEHICLE_AUTO_CENTER"),
+            at("VICTORY_SHADOW_LIFT"),
+        );
+        let mut values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        values[dlss] = "performance".to_owned();
+        values[fps] = "60".to_owned();
+        values[adapter] = "Synthetic GPU".to_owned();
+        values[auto_center] = "1".to_owned();
+        values[lift] = "0.15".to_owned();
+        let mut menu = Menu { started: values.clone(), values, at: ITEMS.len() + RESET, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+
+        menu.reset();
+        assert!(!file.exists(), "settings file must be removed");
+        assert_eq!(menu.values[dlss], "quality");
+        assert_eq!(menu.values[fps], "1000");
+        assert_eq!(menu.values[adapter], "");
+        assert_eq!(menu.values[auto_center], "");
+        assert_eq!(menu.values[lift], "0");
+        assert_eq!(menu.started, menu.values);
+        assert!(std::env::var_os("VICTORY_ADAPTER").is_none());
+        assert!(std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER").is_none());
+        assert_eq!(std::env::var("VICTORY_SHADOW_LIFT").as_deref(), Ok("0"));
+        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+
+        // Changing a single setting after reset writes only that setting, even if it matches
+        // a value that had been active before reset.
+        menu.change_and_save(fps, 1); // 1000 -> 120
+        menu.change_and_save(fps, 1); // 120 -> 60 (previously active before reset!)
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let entries: Vec<&str> = saved.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+        assert_eq!(entries, ["VICTORY_MENU_FPS=60"]);
+    }
+
+    #[test]
+    fn change_and_save_preserves_restart_required_note() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serial unit test restoring VICTORY_MENU_FILE.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("VICTORY_MENU_FILE", v),
+                        None => std::env::remove_var("VICTORY_MENU_FILE"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("VICTORY_MENU_FILE"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: serial unit test.
+        unsafe { std::env::set_var("VICTORY_MENU_FILE", &file) };
+
+        let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
+        assert!(!live(&ITEMS[fg]), "test assumes framegen is not live without Streamline");
+        let mut values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        values[fg] = "0".to_owned();
+        let mut menu = Menu { started: values.clone(), values, at: fg, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+
+        menu.change_and_save(fg, 1);
+        assert_eq!(menu.values[fg], "2");
+        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_MENU_FRAMEGEN=2"), "{saved}");
+
+        // Turning it back off clears the restart-required note and shows the normal saved note.
+        menu.change_and_save(fg, -1);
+        assert_eq!(menu.values[fg], "0");
+        assert_eq!(menu.note, "SAVED. APPLIES AT THE NEXT START");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_MENU_FRAMEGEN=0"), "{saved}");
     }
 }
