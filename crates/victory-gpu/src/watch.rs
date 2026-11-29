@@ -252,6 +252,7 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// Sorts and merges overlapping or adjacent `[first, last)` intervals so
 /// [`ahead_contains`] can binary-search them.
 fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
     if ranges.len() <= 1 {
         return ranges;
     }
@@ -442,21 +443,6 @@ fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
     // The first that ends after `a`: it overlaps if it begins before `b`.
     let i = ranges.partition_point(|&(_, end)| end <= a);
     ranges.get(i).is_some_and(|&(start, _)| start < b)
-}
-
-/// `ranges` in order, those that overlap or touch made one, empty ones
-/// left out.
-fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    ranges.retain(|r| r.0 < r.1);
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
-        }
-    }
-    out
 }
 
 thread_local! {
@@ -1110,7 +1096,7 @@ impl JournalRead {
         let j = &self.0;
         let in_ahead = ahead_contains(&j.ahead, first, last);
         if !in_ahead {
-            let known = published(start, end);
+            let known = published(start, end) || owned(first, last);
             #[cfg(feature = "diagnostics")]
             if known {
                 crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
@@ -1131,16 +1117,12 @@ impl JournalRead {
             j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
         }
     }
-    let known = known || owned(first, last);
-    let j = journal();
-    if !known && !ahead_contains(&j.ahead, first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+/// Convenience wrapper for tests/single-shot checks.
+#[cfg(test)]
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    journal_read().nothing_new(start, end, base, copied, ranged)
 }
 
 impl Tracked {

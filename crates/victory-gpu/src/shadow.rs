@@ -4454,7 +4454,6 @@ impl Shadow {
             if total_bytes > 0 {
                 MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
             }
-            drop(done);
             if over.into_inner() {
                 note_stale(2);
                 return true;

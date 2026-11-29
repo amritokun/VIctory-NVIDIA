@@ -1169,7 +1169,11 @@ impl Host {
             }),
         );
         for s in &shown {
-            crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
+            crate::descriptor::constant_slots_batch(
+                &s.shadow.buffer,
+                s.shadow.buffer_gpu(),
+                std::iter::once((s.heap, s.index, s.gpu, s.len)),
+            );
         }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
