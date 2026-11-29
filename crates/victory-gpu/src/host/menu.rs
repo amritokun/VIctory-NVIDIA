@@ -317,6 +317,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
+    Item { var: "VICTORY_GPU_DIRTY", label: "GPU CHANGE DETECTION (RESTART)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
     // THIN records the title's list calls on our threads: switches for it and for what goes with it.
     // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
@@ -542,6 +543,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
             "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
             "CPU TIME, MORE CARD MEMORY.",
+        ],
+        "VICTORY_GPU_DIRTY" => [
+            "ON: THE CARD FINDS WHAT ITS SHADERS CHANGED IN BUFFERS",
+            "KEPT IN PC MEMORY. THE CPU COMPARES ONLY THOSE PARTS.",
+            "A TEST. TAKES EFFECT AFTER A RESTART.",
         ],
         "VICTORY_PORT_CONSTANTS" => [
             "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",

@@ -174,7 +174,14 @@ frame" (`watch.rs:1740`).
 *Noticing shader writes.* For a copy with a card side: the hash pass above,
 one group of 64 threads a piece. For a copy in system memory only: a
 snapshot of the whole copy before the submission and a compare after it
-(`shadow.rs:3659`, `find_all`, `shadow.rs:1989`).
+(`shadow.rs:3659`, `find_all`, `shadow.rs:1989`). With `VICTORY_GPU_DIRTY=1` (off by
+default, `host/gpu_dirty.rs`) such a copy also gets the hash pass, in front
+of the submission's lists and behind them, with a bit per piece that
+changed; the CPU then compares only the flagged pieces with the snapshot,
+which stays as the merge's reference. Title writes are not touched by it:
+the card cannot read title memory, so the refreshes, the write watch and the
+merge under flights' writes stay on the CPU (the module's notes say why,
+with the 2026-11-29 RTX 5090 frame split). Not measured in play yet.
 
 *Moving.* Up: changed runs are copied from title memory to the copy's CPU
 side, then again into memory of the submission's own (`host/send.rs:16-20`),
