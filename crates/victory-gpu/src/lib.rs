@@ -41,6 +41,8 @@ mod memprobe;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+/// X3D OPTION: the threads a frame waits for on the CCD with 3D V-Cache (`VICTORY_X3D`).
+pub mod cpu_affinity;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

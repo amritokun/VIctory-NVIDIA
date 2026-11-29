@@ -5,7 +5,7 @@
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
-fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+pub(crate) fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -49,7 +49,7 @@ fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
 
 /// Group 0's last-level caches: the logical processors under each (a mask)
 /// and its bytes.
-fn last_level_caches() -> Vec<(usize, u32)> {
+pub(crate) fn last_level_caches() -> Vec<(usize, u32)> {
     use windows_sys::Win32::System::SystemInformation::{
         CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
@@ -519,8 +519,18 @@ fn select_fast_cores(what: &str, from: u32) {
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
         (fast_of(&classes), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
+    // All alike (or nothing known): the CCD with 3D V-Cache where X3D OPTION asks for it
+    // (`crate::cpu_affinity`), else nothing to ask for.
     if fast.is_empty() {
+        if let Some(vcache) = crate::cpu_affinity::vcache_sets() {
+            // SAFETY: our own thread and a list of the system's own set ids.
+            let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), vcache.as_ptr(), vcache.len() as u32) };
+            if ok == 0 {
+                tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the V-Cache CCD");
+            } else {
+                tracing::info!(what, sets = vcache.len(), of, "the thread is kept on the CCD with 3D V-Cache (X3D OPTION)");
+            }
+        }
         return;
     }
     // SAFETY: our own thread and a list of the system's own set ids.
