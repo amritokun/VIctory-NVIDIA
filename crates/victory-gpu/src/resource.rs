@@ -1479,7 +1479,9 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    // A host copy without its largest levels keeps them left out
+    // (`crate::resource::drop_levels`): no view of it brings one back.
+    if this.is_null() || !held_only() || dropped(this) > 0 {
         return;
     }
     let r = resource(this);
@@ -1729,10 +1731,159 @@ fn lazy() -> bool {
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
 /// memory; any other texture's contents exist on the host alone.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn fills(desc: &ResourceDesc) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// How many of its largest levels the host copy of a texture described by
+/// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the
+/// default, leaves out none). Each level left out divides the texture's
+/// bytes by about four: on an 8 GB card the textures picked by index stop
+/// at the memory budget with about 15,000 more due, and the GPU time per
+/// frame triples (RTX 4060 Ti, first room). Only 2D textures the title
+/// fills ([`fills`]), arrays and cubes included, at least 512 texels on
+/// their shorter side, whose sides the levels left out halve exactly into
+/// whole 4-texel blocks: host level `m` is then title level `m + N`
+/// texel for texel. Shaders see the texture at half the size per level
+/// left out: views shift their levels ([`shift_levels`]), and copies
+/// between such a texture and another go level by level or are skipped
+/// (`list.rs` `unlike`). Ported from soldsawn/victory-nvidia-8gb,
+/// originally fxceless/victory-fork#610.
+#[cfg(windows)]
+pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(4)
+    });
+    dropped_at(desc, n)
+}
+
+/// [`drop_levels`] of a texture described by `desc` at `n`: the
+/// eligibility rules apart from the environment, so they can be tested
+/// without a device. `n` at most 4, and at most the texture's levels less
+/// one, so the host copy always keeps a level.
+#[cfg(any(windows, test))]
+fn dropped_at(desc: &ResourceDesc, n: u32) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    let n = n.min(4);
+    if n == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.sample_count > 1
+        || desc.mip_levels < 5
+    {
+        return 0;
+    }
+    let n = n.min(u32::from(desc.mip_levels).saturating_sub(1));
+    let (w, h) = (desc.width, u64::from(desc.height));
+    let whole = |side: u64| side % (4 << n) == 0;
+    if n == 0 || w.min(h) < 512 || !whole(w) || !whole(h) {
+        return 0;
+    }
+    n
+}
+
+/// [`drop_levels`] of title resource `this`; 0 for buffers and null.
+#[cfg(windows)]
+pub(crate) fn dropped(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    drop_levels(&resource(this).desc)
+}
+
+/// The host copy's subresource for subresource `index` of a title texture
+/// of `mips` levels whose host copy leaves out `drop` levels: `None` for
+/// a level it leaves out. (The pure form of [`host_subresource`], as
+/// [`dropped_at`] is of [`drop_levels`]; the slice comes from the index
+/// and the level count.)
+#[cfg(any(windows, test))]
+fn host_subresource_at(drop: u32, mips: u32, index: u32) -> Option<u32> {
+    let mips = mips.max(1);
+    let (mip, slice) = (index % mips, index / mips);
+    (mip >= drop).then(|| mip - drop + slice * (mips - drop))
+}
+
+/// The host copy's subresource for subresource `index` of title texture
+/// `this`, whose host copy leaves out [`dropped`] levels: `None` for a
+/// level it leaves out.
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, index: u32) -> Option<u32> {
+    host_subresource_at(
+        dropped(this),
+        u32::from(resource(this).desc.mip_levels),
+        index,
+    )
+}
+
+/// Subresources in the first plane of title texture `this`, as the title
+/// numbers them (levels times slices).
+#[cfg(windows)]
+pub(crate) fn title_subresources(this: This) -> u32 {
+    let desc = &resource(this).desc;
+    u32::from(desc.mip_levels).max(1) * u32::from(desc.depth_or_array_size).max(1)
+}
+
+/// A readback's subresource, for subresource `index` of a title texture of
+/// `mips` levels and `array` slices whose host copy leaves out `drop`
+/// levels: the level it has, `Err` for one it leaves out or for an index
+/// outside the first plane. (The pure form of [`readback_subresource`], as
+/// [`dropped_at`] is of [`drop_levels`].)
+#[cfg(any(windows, test))]
+fn readback_subresource_at(
+    drop: u32,
+    mips: u32,
+    array: u32,
+    index: u32,
+) -> Result<u32, &'static str> {
+    if drop == 0 {
+        return Ok(index);
+    }
+    if index >= mips * array {
+        return Err("a read back outside the first plane of the host texture");
+    }
+    host_subresource_at(drop, mips, index).ok_or("a mip level omitted from the host texture")
+}
+
+/// Maps a readback before creating a host texture. Ordinary textures keep
+/// their native subresource numbering. Shrunken textures support plane zero.
+#[cfg(windows)]
+pub(crate) fn readback_subresource(this: This, index: u32) -> Result<u32, &'static str> {
+    let drop = dropped(this);
+    if drop == 0 {
+        return Ok(index);
+    }
+    let desc = &resource(this).desc;
+    readback_subresource_at(
+        drop,
+        u32::from(desc.mip_levels),
+        u32::from(desc.depth_or_array_size),
+        index,
+    )
+}
+
+/// A shader view's first level, level count and smallest-level clamp
+/// (`first`, `levels`, `clamp`) on a host texture that leaves out `drop`
+/// title levels: the same texels where they are there, else the host's
+/// largest level. A level count of `u32::MAX` (all of them) stays.
+#[cfg(any(windows, test))]
+pub(crate) fn shift_levels(drop: u32, first: &mut u32, levels: &mut u32, clamp: &mut f32) {
+    if drop == 0 {
+        return;
+    }
+    if *levels != u32::MAX {
+        // Levels the view names that the host texture has: at least one.
+        let end = first.saturating_add(*levels);
+        *levels = end.saturating_sub(drop.max(*first)).max(1);
+    }
+    *first = first.saturating_sub(drop);
+    *clamp = (*clamp - drop as f32).max(0.0);
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
@@ -1849,13 +2000,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // view of it starts below level 0. Every other texture, and this
         // one if the card will not have it so, is made as before.
         const TEXTURE_2D: u32 = 3;
+        let drop = drop_levels(&r.desc);
         let mut tiled = None;
         let mut texture = None;
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
-            && r.desc.sample_count <= 1;
+            && r.desc.sample_count <= 1
+            // The tile path numbers levels as the title does; a texture
+            // whose host copy leaves out levels stays on the plain path
+            // (`drop_levels`).
+            && drop == 0;
         if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
@@ -1882,7 +2038,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if drop > 0 {
+            // `VICTORY_TEXTURE_DROP_MIPS`: the host copy begins at the
+            // title's level `drop` and keeps them left out ([`drop_levels`]).
+            // The levels a host copy can begin at otherwise ([`held_only`])
+            // do not apply to it, and no view of it brings a larger level
+            // back ([`want_level`]).
+            base = drop;
+        } else if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -4623,6 +4786,186 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    /// Views of a host copy without its largest level keep their texels:
+    /// a view of title level 0 alone shows host level 0 (title level 1),
+    /// one of levels 3 and 4 shows host levels 2 and 3, all levels stay all.
+    /// (Ported from soldsawn/victory-nvidia-8gb, originally
+    /// fxceless/victory-fork#610.)
+    #[test]
+    fn views_shift_down_by_the_levels_left_out() {
+        let shifted = |drop, first, levels, clamp| {
+            let (mut f, mut l, mut c) = (first, levels, clamp);
+            shift_levels(drop, &mut f, &mut l, &mut c);
+            (f, l, c)
+        };
+        assert_eq!(shifted(1, 0, u32::MAX, 0.0), (0, u32::MAX, 0.0));
+        assert_eq!(shifted(1, 0, 1, 0.0), (0, 1, 0.0));
+        assert_eq!(shifted(1, 0, 10, 0.0), (0, 9, 0.0));
+        assert_eq!(shifted(1, 3, 2, 2.5), (2, 2, 1.5));
+        assert_eq!(shifted(2, 1, 1, 0.0), (0, 1, 0.0));
+        assert_eq!(shifted(0, 3, 2, 1.0), (3, 2, 1.0));
+    }
+
+    /// The view shift is the arithmetic `from_base` (descriptor/host.rs)
+    /// had before it went through `shift_levels`, at every base a host
+    /// copy can begin at, for every view a title gives: what a view of
+    /// level `mdm` of `levels` levels with the clamp `clamp` shows of a
+    /// copy that begins `base` levels in.
+    #[test]
+    fn the_view_shift_matches_the_old_from_base_at_every_base() {
+        let old = |base: u32, mdm: u32, levels: u32, clamp: f32| {
+            let lost = base.saturating_sub(mdm);
+            let first = mdm.saturating_sub(base);
+            let mut count = levels;
+            if count != u32::MAX {
+                count = count.saturating_sub(lost).max(1);
+            }
+            (first, count, (clamp - base as f32).max(0.0))
+        };
+        for base in 1..=6u32 {
+            for mdm in 0..=7u32 {
+                for levels in [1, 2, 3, 5, 12, u32::MAX] {
+                    for clamp in [0.0, 0.25, 2.5, 9.0] {
+                        let (mut f, mut l, mut c) = (mdm, levels, clamp);
+                        shift_levels(base, &mut f, &mut l, &mut c);
+                        assert_eq!((f, l, c), old(base, mdm, levels, clamp));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every rule of `VICTORY_TEXTURE_DROP_MIPS` ([`dropped_at`], ported
+    /// from soldsawn/victory-nvidia-8gb, originally fxceless/victory-fork#610):
+    /// 2D textures the title fills, arrays and cubes included, without
+    /// multisampling, of at least five levels, at least 512 texels on the
+    /// shorter side, whose sides halve into whole 4-texel blocks; at most
+    /// 4 and at most the levels less one; 0 at 0.
+    #[test]
+    fn textures_leave_out_levels_by_every_rule_of_drop_mips() {
+        // Eligible, each count up to the clamp of 4.
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 8), 1), 1);
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 8), 2), 2);
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 8), 4), 4);
+        // At most 4, however many more are asked for.
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 12), 5), 4);
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 12), 40), 4);
+        // At most the levels less one: five levels keep four.
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 5), 4), 4);
+        // 0, the default, leaves out none.
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 8), 0), 0);
+        // Not a texture the title fills: a target, depth or unordered
+        // access one, alone or combined.
+        for flag in 1..=7 {
+            let written = ResourceDesc {
+                flags: flag,
+                ..texture(1024, 1024, 28, 8)
+            };
+            assert_eq!(dropped_at(&written, 1), 0);
+        }
+        // Buffers, 1D textures and volumes.
+        assert_eq!(dropped_at(&buffer(4096), 1), 0);
+        let flat = ResourceDesc {
+            dimension: 2,
+            ..texture(1024, 1024, 28, 8)
+        };
+        assert_eq!(dropped_at(&flat, 1), 0);
+        let volume = ResourceDesc {
+            dimension: 4,
+            ..texture(1024, 1024, 28, 8)
+        };
+        assert_eq!(dropped_at(&volume, 1), 0);
+        // Arrays and cubes are 2D textures too.
+        let cube = ResourceDesc {
+            depth_or_array_size: 6,
+            ..texture(1024, 1024, 28, 8)
+        };
+        assert_eq!(dropped_at(&cube, 1), 1);
+        // Multisampled.
+        let msaa = ResourceDesc {
+            sample_count: 2,
+            ..texture(1024, 1024, 28, 8)
+        };
+        assert_eq!(dropped_at(&msaa, 1), 0);
+        // Fewer than five levels.
+        assert_eq!(dropped_at(&texture(1024, 1024, 28, 4), 1), 0);
+        // Shorter side under 512 texels; 512 itself is enough.
+        assert_eq!(dropped_at(&texture(1024, 511, 28, 8), 1), 0);
+        assert_eq!(dropped_at(&texture(512, 1024, 28, 8), 1), 1);
+        // Sides the levels left out must halve exactly into whole 4-texel
+        // blocks: 514 is not a multiple of 8, 520 of 8 but not of 16.
+        assert_eq!(dropped_at(&texture(514, 1024, 28, 8), 1), 0);
+        assert_eq!(dropped_at(&texture(1024, 520, 28, 8), 1), 1);
+        assert_eq!(dropped_at(&texture(1024, 520, 28, 8), 2), 0);
+    }
+
+    /// The subresources of a title texture map into the ones its host copy
+    /// has ([`host_subresource_at`]): a title level the copy keeps, at its
+    /// own index in its slice; a left-out one, nothing. Slices keep their
+    /// mips: slice `s`'s title level `m` of `mips` levels is host index
+    /// `(m - drop) + s * (mips - drop)`.
+    #[test]
+    fn subresources_map_title_levels_into_the_levels_the_host_copy_has() {
+        // Without a drop, the numbering is the title's own.
+        assert_eq!(host_subresource_at(0, 8, 3), Some(3));
+        // One slice: the kept levels move down, the left-out ones are
+        // nothing.
+        assert_eq!(host_subresource_at(1, 8, 0), None);
+        assert_eq!(host_subresource_at(1, 8, 1), Some(0));
+        assert_eq!(host_subresource_at(1, 8, 7), Some(6));
+        assert_eq!(host_subresource_at(4, 8, 3), None);
+        assert_eq!(host_subresource_at(4, 8, 4), Some(0));
+        // A cube's second slice: its levels follow the first slice's.
+        assert_eq!(host_subresource_at(2, 3, 5), Some(1));
+        assert_eq!(host_subresource_at(2, 3, 8), Some(2));
+        // Over every shape a host copy can have: each title level it has
+        // at its own index, in order; the left-out ones nothing; as many
+        // subresources as it has (a drop of every level leaves none, which
+        // `drop_levels` never asks for).
+        for drop in 0..4u32 {
+            for mips in 1..=6u32 {
+                for slices in 1..=3u32 {
+                    let all = (0..mips * slices)
+                        .map(|i| host_subresource_at(drop, mips, i))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        all.iter().filter(|s| s.is_none()).count(),
+                        (drop.min(mips) * slices) as usize
+                    );
+                    let kept = all.into_iter().flatten().collect::<Vec<_>>();
+                    assert_eq!(
+                        kept,
+                        (0..mips.saturating_sub(drop) * slices).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A readback is mapped to the level the host copy has
+    /// ([`readback_subresource_at`]): the title's own numbering without a
+    /// drop; a kept level at its own index; a left-out level, and another
+    /// plane's subresource, refused.
+    #[test]
+    fn readback_maps_only_kept_levels_of_the_first_plane() {
+        assert_eq!(readback_subresource_at(0, 8, 2, 11), Ok(11));
+        assert_eq!(readback_subresource_at(1, 8, 2, 1), Ok(0));
+        // The second slice's kept level.
+        assert_eq!(readback_subresource_at(1, 8, 2, 9), Ok(7));
+        assert_eq!(
+            readback_subresource_at(1, 8, 2, 0),
+            Err("a mip level omitted from the host texture")
+        );
+        assert_eq!(
+            readback_subresource_at(1, 8, 2, 8),
+            Err("a mip level omitted from the host texture")
+        );
+        assert_eq!(
+            readback_subresource_at(1, 8, 2, 16),
+            Err("a read back outside the first plane of the host texture")
+        );
     }
 
     type Release = extern "system" fn(This) -> u32;
