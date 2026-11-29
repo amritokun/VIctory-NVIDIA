@@ -2652,6 +2652,15 @@ pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
     Beside(Some(queued(copy_jobs(copies, false), 0)))
 }
 
+/// [`wide_run`] without the wait: `jobs` begun on the kept threads, done
+/// when the result is dropped (`crate::host`'s `VICTORY_REFRESH_BESIDE`).
+pub(crate) fn run_beside(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Beside {
+    if jobs.is_empty() {
+        return Beside(None);
+    }
+    Beside(Some(queued(jobs, 0)))
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
