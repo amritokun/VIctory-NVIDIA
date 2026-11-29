@@ -24,20 +24,26 @@
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
 | GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
+| Other cards (no DLSS) | **AMD FSR 4 frame generation (experimental)**, F1, FRAME GEN TYPE, FSR 4 | **2x at most**, SDR only. AMD's PC upscaler takes DLSS's place (FSR 4 on an RX 9000, else FSR 3.1). The start says if the card has no FSR 4 frame generation |
 
 - **At every start the game tells you** which one your card runs, and why
   not if it can't, at the top of the picture for the first 30 seconds (and
   in the console window).
 - **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  switches it off or on.
+  DLSS, FSR 3 (also on an RTX 40/50, if you prefer it), or FSR 4
+  (experimental, for cards without DLSS). FRAME GENERATION switches it off or
+  on.
+- FSR 4 (`VICTORY_PC_FSR=1`) upscales with AMD's PC upscaler instead of DLSS,
+  on both consoles, at the quality scale. With frame generation on it adds
+  FSR 4 frame generation (`VICTORY_FSR_FRAMEGEN=4`). The log line
+  `PC FidelityFX upscaler created` names the `provider` AMD picked.
 - FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
   other than 1280x720; with DLSS off the start says what was turned off).
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
+  `amd_fidelityfx_framegeneration_dx12.dll`); FSR 4 also needs
+  `amd_fidelityfx_upscaler_dx12.dll` (all three about 85 MB). They are AMD's and
   not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `victory.exe` asks once whether to
+  FSR 3 or FSR 4 chosen in F1) the first start of `victory.exe` asks once whether to
   download them from AMD's own GitHub (the FidelityFX SDK);
   `victory.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
   script launcher. Each file is checked against the copy this fork was tested
