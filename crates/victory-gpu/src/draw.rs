@@ -5602,13 +5602,14 @@ impl State {
         let (buffer, gpu, to, at) = list.scratch_card(need as u64)?;
         // SAFETY: `need` bytes of this list's scratch, written by no one else.
         unsafe { std::ptr::write_bytes(to.add(size), 0, need - size) };
-        // `VICTORY_CBV_CARD=1`: a fill the card can do at its place in the
-        // chunk (`VICTORY_CARD_STEPS`), so constants shaders of a flight write
-        // no longer hold the submitting thread until the flight lands (10-26
-        // ms a frame with CBV_ROOT). (Not `defer_fill_buffer`: it fills from
-        // the buffer's start, over others' bytes; the device hung, 29.11.)
+        // A fill the card can do at its place in the chunk
+        // (`VICTORY_CARD_STEPS`), so constants shaders of a flight write no
+        // longer hold the submitting thread until the flight lands: 41 -> 3
+        // ms of waits, frame -20 ms (A/B 29.11). `VICTORY_CBV_CARD=0`: on the
+        // CPU. (Not `defer_fill_buffer`: it fills from the buffer's start,
+        // over others' bytes; the device hung, 29.11.)
         match at {
-            Some(at) if crate::asked_for!("VICTORY_CBV_CARD") => list.defer_fill_at(&buffer, at, to, address as *const u8, size),
+            Some(at) if crate::toggled!("VICTORY_CBV_CARD") => list.defer_fill_at(&buffer, at, to, address as *const u8, size),
             _ => list.defer_fill(to, address as *const u8, size),
         }
         Some(gpu)
