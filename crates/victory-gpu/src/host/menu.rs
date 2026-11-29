@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+use crate::menu_restart::{self, NextStart as Then};
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
@@ -569,18 +570,6 @@ const ABOUT_BINDS: [&str; 3] = [
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
 
-/// What the start a restart asks for does before the game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Then {
-    /// Nothing: the game at once.
-    Play,
-    /// Makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
-    Preload,
-    /// Deletes the shaders and pipelines made so far first (`VICTORY_CLEAR_SHADERS=1`, for that
-    /// start alone).
-    ClearShaders,
-}
-
 impl Then {
     /// The PowerShell that sets the start's variable, before the launcher's command.
     fn switch(self) -> &'static str {
@@ -619,6 +608,9 @@ fn settings_file() -> Option<std::path::PathBuf> {
 const SCENE_DRAWS: u64 = 100;
 
 pub(crate) fn warmup_seconds() -> Option<u64> {
+    if menu_restart::already_restarted() {
+        return None;
+    }
     get("VICTORY_WARMUP_RESTART").parse().ok().filter(|s| *s > 0)
 }
 
@@ -684,6 +676,16 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+/// Unloading Streamline through DLL teardown can leave a windowless process behind.
+fn end_for_restart(code: i32) -> ! {
+    // SAFETY: only this process, after its settings or staged save have been written.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), code as u32);
+    }
+    std::process::exit(code);
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -1258,6 +1260,10 @@ impl Menu {
     /// hand), with the command this process was started with (a save import, which must not
     /// leave the game running; the settings' restarts keep asking for the launcher).
     fn restart_as(&mut self, then: Then, own_command: bool) {
+        if menu_restart::has_launcher() {
+            tracing::info!(?then, "settings menu: returning to the play launcher for restart");
+            end_for_restart(then as i32);
+        }
         let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
         let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
             // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
@@ -1288,14 +1294,7 @@ impl Menu {
         match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
                 tracing::info!(command, ?then, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+                end_for_restart(0);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
@@ -1893,6 +1892,33 @@ mod tests {
         std::fs::write(&blocked, b"not a folder").unwrap();
         assert!(mark_written(&dir.path().join("warmed").join("mark")));
         assert!(!mark_written(&blocked.join("mark")));
+    }
+
+    #[test]
+    fn a_supervised_menu_returns_its_action_without_powershell() {
+        const ACTION: &str = "VICTORY_TEST_PARENT_RESTART";
+        if let Ok(code) = std::env::var(ACTION) {
+            let action = Then::from_exit_code(code.parse().unwrap()).unwrap();
+            let restarted = action != Then::Play;
+            menu_restart::attach_to_launcher(restarted);
+            assert_eq!(warmup_seconds(), (!restarted).then_some(10));
+            let mut menu = Menu::new();
+            menu.restart(action);
+            panic!("restart returned: {}", menu.note);
+        }
+        let program = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for action in [Then::Play, Then::Preload, Then::ClearShaders] {
+            let status = std::process::Command::new(&program)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(tmp.path())
+                .env("PATH", tmp.path())
+                .env("VICTORY_MENU_PLAY", &program)
+                .env("VICTORY_WARMUP_RESTART", "10")
+                .env(ACTION, (action as i32).to_string())
+                .status().unwrap();
+            assert_eq!(status.code(), Some(action as i32), "{action:?}");
+        }
     }
 
     #[test]

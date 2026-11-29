@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod proton;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -593,6 +595,8 @@ enum Console {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
+    let restarted = proton::enter()?;
+    #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
     check_d3d12_beside();
@@ -617,7 +621,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let preload = (!restarted && options.preload) || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
             // Not clearing is said and the start goes on: the game makes what it finds missing.
