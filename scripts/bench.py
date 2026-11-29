@@ -13,6 +13,7 @@ Only the standard library is used.
 """
 
 import argparse
+import gzip
 import os
 import re
 import statistics
@@ -23,7 +24,7 @@ WORLD = 2000
 TIME = re.compile(r"^(\d{4}-\d\d-\d\dT(\d\d):(\d\d):(\d\d(?:\.\d+)?))Z")
 FPS = re.compile(
     r"INFO victory_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing: copies ([\d.]+) ms"
-    r".*?; ([\d.]+) on the GPU.*? (\d+) draws/frame, dropped (\d+) without a host pipeline"
+    r".*?; ([\d.]+) on the GPU.*? (\d+) draws/frame, dropped (\d+) (?:without a host pipeline|draws or dispatches)"
 )
 SUBMIT = re.compile(
     r"preparing per frame, the submitting thread: ([\d.]+) ms in its submissions"
@@ -31,11 +32,12 @@ SUBMIT = re.compile(
 )
 ROOM = re.compile(
     r"the texture queue's room: (\d+) MB in use - (\d+) MB free in texture blocks.*?"
-    r"(\d+) MB kept for render targets = \d+ MB against a line of (\d+) MB \([\d.]+ % of a budget of (\d+) MB\): (.*)$"
+    r"(\d+) MB kept for render targets = \d+ MB against a line of (\d+) MB \([\d.]+ % of a budget of (\d+) MB[^)]*\): (.*)$"
 )
 QUEUE = re.compile(r"textures picked by index, the queue: \d+ slots, (\d+) of them due")
 FRAMEGEN = re.compile(r"DLSS Frame Generation: (\d+) presents with it on, \d+ off, (\d+) frames shown")
 DLSS = re.compile(r"[\d.]+ upscalings by DLSS, ([\d.]+) failed")
+COMMITTED = re.compile(r"memory now: committed (\d+) MB")
 CONSOLE = re.compile(r"console=(\S+)")
 SWITCH = re.compile(r"\b(VICTORY_[A-Z0-9_]+)=('[^']*'|\S+)")
 
@@ -49,7 +51,7 @@ def read(lines):
     """What one log says, as plain numbers (see `rows` for their names)."""
     r = {"fps": [], "frame": [], "copies": [], "gpu": [], "dropped": [], "submit": [], "steps": [],
          "refresh": [], "use": [], "holes": [], "targets": [], "line": [], "budget": [], "full": 0,
-         "rooms": 0, "due": [], "fg_on": [], "fg_shown": [], "dlss_fail": 0, "dlss": 0,
+         "rooms": 0, "committed": [], "due": [], "fg_on": [], "fg_shown": [], "dlss_fail": 0, "dlss": 0,
          "errors": 0, "stale": 0, "vram_out": 0, "first_vram_out": None, "end": "cut off", "start": None,
          "last": None, "console": "?", "switches": {}}
     for line in lines:
@@ -90,6 +92,8 @@ def read(lines):
             r["budget"].append(int(m[5]))
             r["rooms"] += 1
             r["full"] += m[6].startswith("no room")
+        elif m := COMMITTED.search(line):
+            r["committed"].append(int(m[1]))
         elif m := QUEUE.search(line):
             r["due"].append(int(m[1]))
         elif m := FRAMEGEN.search(line):
@@ -151,6 +155,7 @@ def rows(r):
         ("  budget MB mean / queue line MB mean", f"{num(mean(r['budget']), 0)} / {num(mean(r['line']), 0)}"),
         ("  free in texture blocks MB mean", num(mean(r["holes"]), 0)),
         ("  kept for render targets MB mean", num(mean(r["targets"]), 0)),
+        ("committed MB max ('memory now' lines)", num(max(r["committed"], default=None))),
         ("texture queue full (no room)", f"{r['full']} / {r['rooms']}"),
         ("textures due mean / max", f"{num(mean(r['due']), 0)} / {num(max(r['due'], default=None))}"),
         ("frame gen: presents on / frames shown per s", f"{num(mean(r['fg_on']))} / {num(mean(r['fg_shown']))}"),
@@ -197,6 +202,19 @@ def self_test():
     assert r["end"] == "CRASH" and r["errors"] == 1 and r["stale"] == 1
     assert clock(r["last"] - r["start"]) == "2:10"
     assert "| end | CRASH |" in table(["a"], [r])
+    # v2026.11.29.01: "dropped N draws or dispatches", and the room's budget gains "; ... after face headroom".
+    new = read([
+        "2026-11-29T12:07:20.8Z  INFO victory_gpu::host: 8.0 fps, 125.2 ms/frame (96.9 preparing: copies 66.4 ms 74.0 MB, "
+        "textures 7.9 ms 188.7 MB; 3.7 on the GPU; 13.4 copying back 0.8 MB), 2787 draws/frame, dropped 507 draws or "
+        "dispatches (0 being made) and 651 indirect",
+        "2026-11-29T12:11:42.7Z  INFO victory_gpu::host: the texture queue's room: 5364 MB in use - 0 MB free in texture "
+        "blocks + 121 MB kept for card copies of title buffers + 462 MB kept for render targets = 5947 MB against a line of "
+        "5706 MB (88.1 % of a budget of 6474 MB; 5450 MB after face headroom, 2002 MB in texture copies): no room, new textures wait",
+        "2026-11-29T12:11:43.3Z  INFO victory_gpu::host: memory now: committed 5932 MB, the card's own 606 MB in use of a budget of 7127 MB",
+    ])
+    assert new["fps"] == [8.0] and new["copies"] == [66.4] and new["dropped"] == [507], new["fps"]
+    assert new["use"] == [5364] and new["line"] == [5706] and new["budget"] == [6474] and new["full"] == 1
+    assert new["committed"] == [5932]
     late = read(["2026-11-28T23:59:00.0Z  INFO a", "2026-11-29T00:01:30.0Z  INFO b"])
     assert clock(late["last"] - late["start"]) == "2:30", "past midnight"
     print("self-test passed")
@@ -219,9 +237,9 @@ def main():
         ap.error("no log given")
     runs = []
     for path in logs:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", errors="replace") as f:
             runs.append(read(f))
-    names = [os.path.basename(p).removeprefix("victory-nvidia-play-").removesuffix(".log") for p in logs]
+    names = [os.path.basename(p).removeprefix("victory-nvidia-play-").removesuffix(".gz").removesuffix(".log") for p in logs]
     print(table(names, runs))
 
 
