@@ -4791,18 +4791,13 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
+    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before; [`miss_layer_left_out`]).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && miss_layer_left_out(self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6552,7 +6547,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7878,9 +7873,41 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Whether the reflections' miss program (`CS_RayMiss`) is left out for the surfaces of
+/// `layer`, its first root constant: for opaque ones only.
+///
+/// Without the ray-tracing structures nearly every ray the screen-space march does not resolve
+/// reaches it, and it gives each the sky's light: on floors seen at a grazing angle, a white
+/// grain the title's denoiser cannot smooth (play session 2026-11-27, the house's parquet).
+/// Left out there, those rays keep what the screen-space passes found.
+///
+/// Not for transparent surfaces (the alpha layer: glass, lenses, shop windows). Left out with
+/// the opaque ones from e2d7854 on, their reflections were filled with bright speckled colour
+/// (magenta, pink, yellow, green, white) on every windscreen, car window, light lens and shop
+/// window, opaque surfaces clean (RTX 5070, Series S and X, 2026-11-29). Glass mostly mirrors
+/// the sky, which the screen-space march does not resolve, so most of its texels in the
+/// reflected light (R11G11B10, [`crate::ambient::MISS_LIGHT`]) were written by nothing: they
+/// held what other passes of the frame put in the same physical pages, as the title lays its
+/// targets out (`crate::alias_rt`), read as floats. That `VICTORY_NAN_SCRUB` does not clean.
+/// Water's are not left out either, for the same reason: without them its reflections hold
+/// earlier frames' bytes.
+fn miss_layer_left_out(layer: u32) -> bool {
+    layer == crate::ambient::MISS_OPAQUE
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SharedTables, staging_budget_per_frame};
+    use super::{SharedTables, miss_layer_left_out, staging_budget_per_frame};
+
+    #[test]
+    fn only_opaque_surfaces_lose_the_reflections_miss_program() {
+        assert!(miss_layer_left_out(crate::ambient::MISS_OPAQUE));
+        // Glass, lenses and shop windows: their unresolved texels have no other writer.
+        assert!(!miss_layer_left_out(crate::ambient::MISS_ALPHA));
+        // Water's (2), and a layer not known (no root constant read).
+        assert!(!miss_layer_left_out(2));
+        assert!(!miss_layer_left_out(u32::MAX));
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {
