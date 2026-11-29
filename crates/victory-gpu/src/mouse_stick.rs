@@ -41,7 +41,7 @@ pub(crate) fn set(value: &str) {
 
 #[cfg(any(windows, test))]
 pub(crate) fn step(value: f32, direction: isize) -> String {
-    let stepped = (value / STEP + direction as f32).round() * STEP;
+    let stepped = value + direction as f32 * STEP;
     format!("{:.3}", stepped.clamp(MIN, MAX))
 }
 
@@ -53,6 +53,8 @@ mod tests {
     fn menu_steps_are_bounded_without_wrapping() {
         assert_eq!(step(0.06, 1), "0.065");
         assert_eq!(step(0.075, -1), "0.070");
+        assert_eq!(step(0.062, 1), "0.067");
+        assert_eq!(step(0.062, -1), "0.057");
         assert_eq!(step(MIN, -1), "0.010");
         assert_eq!(step(MAX, 1), "0.200");
         assert_eq!(selected(""), None);
