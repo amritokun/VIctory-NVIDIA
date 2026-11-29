@@ -236,8 +236,8 @@ compte donc beaucoup.
 ## Partie H (29/11, 12:58) : v2026.11.29.01 + cette PR
 
 Exe de la branche `pr/rtx5060-8gb-perf`, 12 min 17, fermée proprement. Les réglages sont ceux de G, avec
-`VICTORY_TEXTURE_ROOM_MARGIN_MB=768` et sans `PIPELINE_ASKED` ni `CARD_ROOM_FOR_TARGETS_MB`. Le log (gzip) et le relevé de
-mémoire sont dans `docs/logs/`.
+`VICTORY_TEXTURE_ROOM_MARGIN_MB=768` et sans `PIPELINE_ASKED` ni `CARD_ROOM_FOR_TARGETS_MB`. Le journal brut et le relevé mémoire
+restent hors du dépôt. Les [outils de benchmark](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/2571) sont disponibles dans une PR dédiée.
 
 | | G (.03 + nos branches) | **H (v2026.11.29.01 + cette PR)** |
 |---|---|---|
@@ -253,8 +253,8 @@ mémoire sont dans `docs/logs/`.
 - **Ce n'est pas un gain sur cette base, c'est même un recul.** Le thread d'envoi et les remises à jour coûtent deux à trois fois plus
   que sur la .03. Il faut le comparer à la release v2026.11.29.01 seule, avec les mêmes options, avant de conclure ce qui en est la
   cause : nos réglages sur ce nouveau chemin (#614 absent), ou la release elle-même.
-- **`scripts/bench.py` ne lit plus les lignes fps ni les lignes room de v2026.11.29.01** : le format a changé. Le tableau ne donne
-  donc ni les fps, ni la mémoire de la carte, ni la file des textures. Il faut l'adapter.
+- Au moment de cette première analyse de H, le parseur ne lisait pas encore les lignes fps et room de v2026.11.29.01.
+  Le tableau de la partie I reprend H avec le parseur adapté.
 - Le privé monte jusqu'à 21,5 Go malgré `VICTORY_WINDOW_KB=1024`, et la RAM libre tombe à 152 Mo. Le paging reste la limite sur un PC
   de 16 Go.
 
@@ -275,19 +275,18 @@ Repris de G et H. **Une seule chose change d'une partie à l'autre** : l'exe ou 
    que `VICTORY_MENU_FRAMEGEN=2`, déjà demandé) :
 
    ```powershell
-   & <exe> play D:\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe --series-s --res 1440 --dlss quality --framegen 2 --fg-type auto --fps 1000 --set VICTORY_LAZY_COMPARE_MB=64 --set VICTORY_LAZY_NARROW=1 --set VICTORY_SUBMIT_PRIORITY=2 --set VICTORY_REFRESH_AT_SUBMIT=2 --set VICTORY_REFRESH_THREADS=4 --set VICTORY_REFRESH_WHOLE=1 --set VICTORY_REFRESH_GUARDED=1 --set VICTORY_REFRESH_CHECK=1 --set VICTORY_BURY_ASIDE=1 --set VICTORY_WAIT_RESIDENT_UPLOADS=0 --set VICTORY_TEXTURE_ROOM_MARGIN_MB=768
+   & $victory play $jeu --series-s --res 1440 --dlss quality --framegen 2 --fg-type auto --fps 1000 --set VICTORY_LAZY_COMPARE_MB=64 --set VICTORY_LAZY_NARROW=1 --set VICTORY_SUBMIT_PRIORITY=2 --set VICTORY_REFRESH_AT_SUBMIT=2 --set VICTORY_REFRESH_THREADS=4 --set VICTORY_REFRESH_WHOLE=1 --set VICTORY_REFRESH_GUARDED=1 --set VICTORY_REFRESH_CHECK=1 --set VICTORY_BURY_ASIDE=1 --set VICTORY_WAIT_RESIDENT_UPLOADS=0 --set VICTORY_TEXTURE_ROOM_MARGIN_MB=768
    ```
 
-   Le seul réglage changé s'ajoute en un `--set` de plus (ou en retire un). Pour la release seule, mêmes options.
+   Renseigner `$victory` et `$jeu` avec les chemins des deux exécutables. Le seul réglage changé s'ajoute en un `--set` de plus (ou en retire un). Pour la release seule, mêmes options.
    Le premier lancement d'un exe peut redémarrer une fois (préchauffage) : c'est normal.
 4. **Parcours** : la même sauvegarde, le même trajet que G et H, à pied puis en voiture dans la ville, sans menus ni pause.
    **Durée : 10 min dans le monde**, comptées depuis l'arrivée dans le monde (G : 7:31, H : 12:17). Noter l'heure des freezes,
    des textures floues ou manquantes et des objets absents.
 5. **Fin** : fermer la fenêtre du jeu (croix ou Alt+F4), pas le Gestionnaire des tâches, pour que le log se termine par `end =
    closed` et garde ses lignes de fin. Attendre que `mem-watch.ps1` affiche son résumé (privé max, RAM libre min).
-6. **Fichiers** : le dernier `victory-nvidia-play-*.log` et le dernier `victory-mem-*.csv` de `%LOCALAPPDATA%\victory\logs`,
-   copiés dans `docs/logs/` (le log en `.gz`, sous 640 Kio), et `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` si la partie a
-   planté. Comparer avec G et H :
+6. **Fichiers** : prendre le dernier `victory-nvidia-play-*.log` et le dernier `victory-mem-*.csv` dans `%LOCALAPPDATA%\victory\logs`,
+   et `crashes.log` dans le répertoire de données local de VIctory si la partie a planté. Conserver les captures hors du dépôt et comparer avec G et H :
 
    ```powershell
    python -I scripts\bench.py <log G> <log H> <log de la partie>
@@ -338,9 +337,7 @@ Ce que la release règle autrement que la PR (lu dans les switches de l'en-tête
   retrouver G, il faut chercher ce qui a changé entre la .03 et la .01 dans les remises à jour (`refreshes`).
 
 Le log et le relevé de mémoire de I restent hors du dépôt, dans `%LOCALAPPDATA%\victory\logs` :
-`victory-nvidia-play-20261129-130029-19252.log` et `victory-mem-20261129-140029.csv`. `cargo xtask policy` refuse les `.gz` et les
-`.csv` (types hors liste, binaire, plus de 1 Mo). Les deux fichiers de H déjà dans `docs/logs/` (commit da37c74c) sont refusés de la
-même façon.
+`victory-nvidia-play-20261129-130029-19252.log` et `victory-mem-20261129-140029.csv`. Les captures de H restent également hors du dépôt.
 
 ## Partie J (29/11, 14:23) : H + `VICTORY_WINDOW_KB=4096 VICTORY_WINDOW_TAILS=0`
 

@@ -1,6 +1,6 @@
 # Textures lentes, grises ou fausses dans la partie H (29/11/2026)
 
-Lu dans le log de H (`docs/logs/victory-nvidia-play-20261129-115844-29880.log.gz`, v2026.11.29.01 + PR, RTX 5060 8 Go,
+Lu dans le log local de H (`victory-nvidia-play-20261129-115844-29880.log`, v2026.11.29.01 + PR, RTX 5060 8 Go,
 `--series-s --dlss quality --framegen 2`). Pas de manque de VRAM, pas de mauvais format ni swizzle relevé.
 
 ## Ce qui se passe

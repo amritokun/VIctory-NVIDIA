@@ -1,6 +1,6 @@
 # Pourquoi les remises à jour coûtent 3 fois plus en H qu'en G
 
-Partie G : log `20261129-113247-26028` (.03 + nos branches). Partie H : `docs/logs/victory-nvidia-play-20261129-115844-29880.log.gz`
+Partie G : log `20261129-113247-26028` (.03 + nos branches). Partie H : capture locale `victory-nvidia-play-20261129-115844-29880.log`
 (v2026.11.29.01 + la PR). Moyennes sur les lignes du jeu (thread d'envoi au-dessus de 5 ms par image).
 
 | Par image | G | H |
