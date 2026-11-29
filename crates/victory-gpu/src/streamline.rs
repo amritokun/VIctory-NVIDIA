@@ -230,6 +230,7 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub(crate) mod rr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -724,6 +725,11 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
     }
+    // DLSS Ray Reconstruction (`VICTORY_RR=1`, [`rr`]): a mode of DLSS, loaded beside it.
+    let rr_loaded = rr::loads(asked.dlss, &asked.dir);
+    if rr_loaded {
+        features.push(abi::FEATURE_DLSS_RR);
+    }
     if framegen_asked {
         features.push(abi::FEATURE_DLSS_G);
     }
@@ -781,6 +787,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         Some(Err(code)) => Some(NoDlss::from_code(code)),
         _ => None,
     };
+    if rr_loaded && dlss {
+        rr::check(sl, supported(abi::FEATURE_DLSS_RR));
+    }
     // Each asked of the driver on its own: PCL Stats runs on any GPU (`ProgrammingGuidePCL.md`),
     // Reflex low latency needs an NVIDIA one; either missing leaves the other.
     let reflex_res = latency_asked.then(|| report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl));
@@ -895,7 +904,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
-            if text.contains("NGX evaluate feature failed") {
+            // Ray Reconstruction's refusals are its own: it is given up, DLSS SR goes on ([`rr::refused_by_ngx`]).
+            if rr::refusal_is_ours(text) {
+                rr::refused_by_ngx(text);
+            } else if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
         }
@@ -1287,6 +1299,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
+        if ready {
+            rr::fetch(sl, &function);
+        }
     }
     // Reflex (its options and its sleep) and PC Latency Stats (the markers): with frame
     // generation, or on their own (`VICTORY_REFLEX`, [`reflex`]).
@@ -1986,7 +2001,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // Ray Reconstruction's G-buffer guides, prepared on the same list; none: SR, said why ([`rr`]).
+    let guides = rr::gather(host, &camera);
+    let recorded = match record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_ref()) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -2103,6 +2120,20 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
+    record_guided(list, textures, camera, pre_exposure, id, selected, None)
+}
+
+/// [`record_mode`], by DLSS Ray Reconstruction when `guides` are given and it takes them
+/// (else, and when Streamline refuses it, by DLSS SR as always).
+fn record_guided(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    selected: Option<u32>,
+    guides: Option<&rr::Guides>,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -2229,10 +2260,24 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
-    // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    let Some(over_budget) = evaluated(code) else {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    // Ray Reconstruction overrides SR completely (NVIDIA's guide): one or the other per frame.
+    let by_rr = guides.and_then(|g| match rr::evaluate(sl, token, &viewport, list, mode, camera, options.pre_exposure, &inputs, g) {
+        Ok(over_budget) => Some(over_budget),
+        Err(why) => {
+            rr::failed(&why);
+            None
+        }
+    });
+    let over_budget = match by_rr {
+        Some(over_budget) => over_budget,
+        None => {
+            // SAFETY: an open command list; inputs that live through the call.
+            let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+            let Some(over_budget) = evaluated(code) else {
+                return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+            };
+            over_budget
+        }
     };
     if let Some(began) = began {
         spent(T_UPSCALE, began);
@@ -2257,6 +2302,7 @@ pub fn upscaler_destroyed(context: usize) {
     let mut calls = calls();
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    rr::free(sl, &viewport);
     calls.last = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }

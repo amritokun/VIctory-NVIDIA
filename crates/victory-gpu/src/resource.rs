@@ -1593,6 +1593,19 @@ impl Drop for Held {
     }
 }
 
+/// The title texture at `address`, held, if one is alive there: for an address kept from an
+/// earlier call (the G-buffer pass Ray Reconstruction reads, `crate::streamline::rr`), which
+/// the title may have released since. [`is_resource`] cannot tell: the memory of a released
+/// texture is freed, and what is read there may still look like one. Pinned under the table's
+/// lock, as in [`alias_of`]: a texture leaves the table before it is freed, and one already
+/// being released is not returned. A texture made since at the same address is another
+/// texture: the caller checks what it gets.
+#[cfg(windows)]
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    let textures = textures();
+    (textures.contains(&address) && crate::object::add_ref_alive(address as This)).then(|| Held(address as This))
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -7077,6 +7090,35 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!is_aliased(view.0));
         assert!(alias_of(view.0).is_none());
         assert_eq!(view.release_now(), 0);
+    }
+
+    /// An address kept from an earlier call (Ray Reconstruction's G-buffer targets,
+    /// `crate::streamline::rr`) is pinned only while a texture lives there: not while it is
+    /// being released, and never for a buffer or for nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_address_is_held_only_while_its_texture_lives() {
+        let null = std::ptr::null();
+        let mut raw = null;
+        let desc = ResourceDesc { flags: 4, ..texture(4, 4, 42, 1) };
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut raw), S_OK);
+        let address = raw as usize;
+        // Between `release_boxed` taking the count to 0 and `Resource::drop` taking the
+        // texture out of the table: not pinned.
+        assert_eq!(crate::object::release(raw), 0);
+        assert!(held_texture(address).is_none(), "a texture being released is not pinned");
+        crate::object::add_ref(raw);
+        let held = held_texture(address).expect("a live texture is pinned");
+        assert_eq!(held.get(), raw);
+        // The title lets go: the pin keeps the texture, and what reads it, alive.
+        assert_eq!(resource_release(raw), 1);
+        assert!(textures().contains(&address), "the held texture is not freed");
+        assert_eq!(resource(held.get()).desc.format, 42);
+        drop(held);
+        assert!(held_texture(0).is_none());
+        let buffer = test_buffer(64);
+        assert!(held_texture(buffer as usize).is_none(), "a buffer is no texture");
+        assert_eq!(resource_release(buffer), 0);
     }
 
     #[cfg(windows)]
