@@ -1145,14 +1145,18 @@ pub(crate) fn save(now: bool) {
 }
 
 /// The pipelines this run loaded from the library or stored in it, by
-/// name ([`compact`] keeps those).
-static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+/// name ([`compact`] keeps those), deduplicated by name on insert.
+static LIVE: Mutex<(Vec<(HSTRING, Later)>, Option<HashSet<String>>)> = Mutex::new((Vec::new(), None));
 /// The library was rebuilt at the end of the run ([`compact`]).
 static COMPACTED: AtomicBool = AtomicBool::new(false);
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
     if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = live.1.get_or_insert_with(HashSet::new);
+        if seen.insert(name.to_string()) {
+            live.0.push((name.clone(), Later(pso.clone())));
+        }
     }
 }
 
@@ -1225,7 +1229,7 @@ fn compact() {
         return;
     };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let (live, _) = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
     let _all = one_call();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
