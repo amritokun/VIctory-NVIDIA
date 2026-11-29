@@ -145,7 +145,7 @@ impl Page {
 
     pub(super) fn of(file: Option<PathBuf>, pc: Pc, started: String) -> Page {
         let lines = file.as_deref().map(store::read).unwrap_or_default();
-        let chosen = store::value(&lines, X3D).unwrap_or_default();
+        let (chosen, started) = (canon(&store::value(&lines, X3D).unwrap_or_default()), canon(&started));
         let cpus = store::value(&lines, CPUS).unwrap_or_default();
         let at = match chosen.as_str() {
             "auto" => AUTO,
@@ -215,6 +215,7 @@ impl Page {
                         typed.push(c);
                         Done::quiet()
                     }
+                    Some(c) if ca::cpu_char(c) => Done::say("TOO LONG"),
                     Some(_) => Done::say(ca::CpuReject::BadChar.say(self.pc.logical)),
                     None => Done::quiet(),
                 },
@@ -314,6 +315,14 @@ impl Page {
         let area = pages::area(head, super::help::text(lang, [&de, &en]));
         pages::layout(lang, TITLE, KEYS, &rows, self.at, area, note, &tr(lang, IDLE))
     }
+}
+
+/// A value of `VICTORY_X3D` as the run takes it (`cpu_affinity::mode_of`): trimmed, in small
+/// letters, `0` and `off` as unset. A line typed by hand (`7950X3D`, `AUTO`) moved threads in the
+/// run while this page, which compared it as written, marked OFF as chosen.
+fn canon(value: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "0" | "off") { String::new() } else { value }
 }
 
 /// A value of `VICTORY_X3D` as the page says it in `lang` (a model by its name, the same in both).
@@ -426,6 +435,40 @@ mod tests {
         let q = Page::of(Some(file.clone()), pc_7950(), "auto".to_owned());
         assert_eq!((q.at, q.chosen.as_str()), (AUTO, "auto"));
         assert!(p.key(VK_ESCAPE).back);
+    }
+
+    /// A line typed by hand is read as the run reads it: any case, and `0` and `off` are off.
+    #[test]
+    fn a_value_typed_by_hand_is_shown_as_the_run_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        let model = FIRST_MODEL + MODELS.iter().position(|m| m.id == "7950x3d").unwrap();
+        for (typed, row, now, started) in [
+            ("7950X3D", model, "RYZEN 9 7950X3D", "RYZEN 9 7950X3D"),
+            (" AUTO ", AUTO, "AUTOMATIC", "AUTOMATIC"),
+            ("Manual", MANUAL, "MANUAL", "MANUAL"),
+            ("off", OFF, "OFF", "NOT SET"),
+            ("0", OFF, "OFF", "NOT SET"),
+        ] {
+            std::fs::write(&file, format!("VICTORY_X3D={typed}\r\n")).unwrap();
+            assert_eq!(ca::mode_of(typed, "0-7").is_ok_and(|m| m != ca::Mode::Off), row != OFF, "{typed}");
+            let p = Page::of(Some(file.clone()), pc_7950(), typed.to_owned());
+            assert_eq!((p.chosen_row(), p.at), (row, if row == OFF { model } else { row }), "{typed}");
+            let lines = p.lines(Lang::En, "");
+            assert!(lines.contains(&format!("DEFAULT: OFF  NOW: {now}")), "{typed}: {lines:#?}");
+            assert!(lines.contains(&format!("THIS START: {started}")), "{typed}: {lines:#?}");
+        }
+    }
+
+    /// Past the input's forty characters a digit is refused for the length, not as a wrong character.
+    #[test]
+    fn a_list_longer_than_the_input_is_said_to_be_too_long() {
+        let mut p = Page::of(None, pc_7950(), String::new());
+        p.at = MANUAL;
+        p.key(VK_RETURN);
+        assert_eq!(typing(&mut p, &"0,".repeat(21)), Some("TOO LONG".to_owned()));
+        assert_eq!(p.input.as_deref().map(str::len), Some(40));
+        assert_eq!(tr(Lang::De, "TOO LONG"), "ZU LANG");
     }
 
     #[test]
