@@ -64,7 +64,7 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 //!
-//! For opaque and transparent surfaces that program is left out instead, so
+//! For opaque and transparent surfaces the program is left out instead, so
 //! that its sky light does not grain floors seen at a grazing angle
 //! (`draw.rs`, `sky_miss_left_out`); left out, its image keeps earlier
 //! frames' bytes, which on glass and windows are coloured blocks that flicker
@@ -920,10 +920,11 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// screen-space march does not resolve. Left out, those texels keep what
 /// earlier frames left there — on glass and windows, coloured blocks that
 /// flicker as the view moves (issue #2440). Run, the program fills them with
-/// the sky's light, ten to a thousand times the room's indoors, which is the
-/// white grain on floors the leaving-out is for. Zero is neither: the resolve
-/// still writes what its march found over it, and what it does not is unlit —
-/// the same every frame, so nothing flickers.
+/// the sky's light, which indoors is a hundred times the room's or more
+/// (capture haze2: 10 to 30 against 0.01 to 0.1), and that is the white grain
+/// on floors the leaving-out is for. Zero is neither: the resolve still writes
+/// what its march found over it, and what it does not is unlit — the same
+/// every frame, so nothing flickers.
 pub(crate) fn zero_asked() -> bool {
     crate::asked_for!("VICTORY_RAYMISS_ZERO")
 }
@@ -967,8 +968,9 @@ fn make_zero(device: &ID3D12Device) -> windows::core::Result<ZeroPass> {
 ///
 /// Recorded where the title's miss program would have run, so the image is in
 /// the state that program's unordered access view needs (the title's own
-/// barrier before it is still recorded) and its view heap is the one set.
-/// Replaces the list's compute root signature and pipeline, as [`after`] does.
+/// barrier before it is still recorded); the caller binds the heap that view
+/// is in. Replaces the list's compute root signature and pipeline, as [`after`]
+/// does.
 pub(crate) fn zero(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
     static PASS: OnceLock<Option<ZeroPass>> = OnceLock::new();
     let Some(pass) = PASS.get_or_init(|| {
@@ -990,6 +992,10 @@ pub(crate) fn zero(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u
         l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(size = ?size, "the reflections' image is cleared where the miss program is left out (VICTORY_RAYMISS_ZERO)")
+    });
     true
 }
 
@@ -1307,15 +1313,10 @@ mod tests {
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
-    }
-
-    /// The pass that clears the reflections' image before the resolve
-    /// (`VICTORY_RAYMISS_ZERO`) compiles too: without it nothing is cleared
-    /// and the image keeps earlier frames' bytes.
-    #[test]
-    fn the_clear_compiles() {
-        let code = crate::host::compile(ZERO_SOURCE, s!("zero"), s!("cs_5_1"));
-        assert!(code.is_ok(), "{:?}", code.err());
+        // And the clear of `VICTORY_RAYMISS_ZERO`, which is no part of them: without it
+        // nothing is cleared and the reflections' image keeps earlier frames' bytes.
+        let clear = crate::host::compile(ZERO_SOURCE, s!("zero"), s!("cs_5_1"));
+        assert!(clear.is_ok(), "ZERO: {:?}", clear.err());
     }
 
     #[test]

@@ -2617,6 +2617,58 @@ impl State {
         true
     }
 
+    /// Puts the host's heaps for the title's on the list when they changed: a
+    /// root signature with directly indexed heaps must be set after them,
+    /// with both a view heap and a sampler heap bound. A heap the title set
+    /// whose draw has not bound it yet is bound here too, so a table set
+    /// outside a bind (`VICTORY_RAYMISS_ZERO`'s clear) addresses the heap the
+    /// host has.
+    fn host_heaps(&mut self, list: &HostList) {
+        if self.host_heaps_set && self.host_heaps == self.heaps {
+            return;
+        }
+        let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let title_heap = crate::descriptor::heap(h as This);
+            if let Some(host_heap) = title_heap.host() {
+                if title_heap.samplers() {
+                    sampler_heap = Some(host_heap.heap.clone());
+                } else {
+                    view_heap = Some(host_heap.heap.clone());
+                }
+            }
+        }
+        if view_heap.is_none() {
+            view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+        }
+        if sampler_heap.is_none() {
+            sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+        }
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n_heaps = 0;
+        if let Some(h) = view_heap {
+            list.keep(&h);
+            heaps[n_heaps] = Some(h);
+            n_heaps += 1;
+        }
+        if let Some(h) = sampler_heap {
+            list.keep(&h);
+            heaps[n_heaps] = Some(h);
+            n_heaps += 1;
+        }
+        if n_heaps > 0 {
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n_heaps]) };
+        }
+        self.host_heaps = self.heaps;
+        self.host_heaps_set = true;
+        self.host_roots = [0; 2];
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -2648,48 +2700,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.host_heaps_set || self.host_heaps != self.heaps {
-            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if let Some(host_heap) = title_heap.host() {
-                    if title_heap.samplers() {
-                        sampler_heap = Some(host_heap.heap.clone());
-                    } else {
-                        view_heap = Some(host_heap.heap.clone());
-                    }
-                }
-            }
-            if view_heap.is_none() {
-                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
-            }
-            if sampler_heap.is_none() {
-                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
-            }
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n_heaps = 0;
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if n_heaps > 0 {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
-            }
-            self.host_heaps = self.heaps;
-            self.host_heaps_set = true;
-            self.host_roots = [0; 2];
-        }
+        self.host_heaps(list);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -4728,6 +4739,9 @@ impl State {
             if crate::ambient::zero_asked() {
                 match self.miss_image(p) {
                     Some((image, size)) => {
+                        // The image's descriptor is in the heap the title set: bound here if
+                        // the last bind was another's (a comparison when it was not).
+                        self.host_heaps(list);
                         if crate::ambient::zero(list, image, size) {
                             // The list's compute root signature and pipeline are the clear's now:
                             // the next draw sets the title's again.
