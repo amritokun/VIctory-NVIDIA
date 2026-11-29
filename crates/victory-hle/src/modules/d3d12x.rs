@@ -184,6 +184,14 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Successful reads from the host shader cache so far.
+pub fn shader_cache_hits() -> u64 {
+    #[cfg(windows)]
+    return victory_gpu::shader_cache_hits();
+    #[cfg(not(windows))]
+    0
+}
+
 pub(crate) fn module() -> HleModule {
     let function = |name, address: *const ()| HleExport {
         name,

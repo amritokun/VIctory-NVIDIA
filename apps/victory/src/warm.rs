@@ -83,6 +83,25 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
+fn done_keys<'a>(text: &'a str, fingerprint: &str, library_there: bool) -> (HashSet<&'a str>, bool) {
+    let mut done = HashSet::new();
+    let mut other_fingerprints = false;
+    for line in text.lines() {
+        let Some((of, key)) = line.split_once(' ') else { continue };
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if of == fingerprint {
+            if library_there {
+                done.insert(key);
+            }
+        } else if of.len() == 16 && of.bytes().all(|b| b.is_ascii_hexdigit()) {
+            other_fingerprints = true;
+        }
+    }
+    (done, other_fingerprints)
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -111,21 +130,41 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
-    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let listed = match std::fs::read_to_string(&done_file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => {
+            println!("Pipeline history: could not read warm-done.txt ({e}).");
+            None
+        }
+    };
     // A shared mark means "stored in the library": without the library's file it is not trusted.
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
     let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
     if !library_there {
         println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
     }
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-            && library_there
-        {
-            done.insert(key);
-        }
+    let (done, other_fingerprints) = done_keys(
+        listed.as_deref().unwrap_or_default(),
+        &fingerprint,
+        library_there,
+    );
+    let done_known = keys.iter().filter(|key| done.contains(key.as_str())).count();
+    if library_there && listed.is_some() {
+        let note = if !done.is_empty() && done_known == 0 {
+            "records match this fingerprint, but none refer to a currently known pipeline."
+        } else {
+            match (done.is_empty(), other_fingerprints) {
+                (true, false) => "no completed pipeline records found.",
+                (true, true) => "recorded completions have a different fingerprint and cannot be reused for this run.",
+                (false, true) => "matching completions found. Records for other fingerprints were ignored.",
+                (false, false) => "matching completions found.",
+            }
+        };
+        println!("Pipeline history: {note}");
+    }
+    if again && done_known > 0 {
+        println!("Pipeline history: --again requests rebuilding even when a completion matches.");
     }
     // `--again` and `VICTORY_WARM_BAD=0`: those that ended a process are tried again too.
     let listed_bad = if again || std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
@@ -150,7 +189,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     println!(
         "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
         keys.len(),
-        done.len(),
+        done_known,
         bad.len(),
         all.len()
     );
@@ -476,6 +515,21 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_done_distinguishes_other_fingerprints_from_missing_history() {
+        let current = "1234567890abcdef";
+        let other = "fedcba0987654321";
+        let key = "1234567890abcdef1234567890abcdef";
+        let malformed = format!("{other} incomplete\n{current} incomplete\n");
+        assert_eq!(done_keys("", current, true), (HashSet::new(), false));
+        assert_eq!(done_keys(&malformed, current, true), (HashSet::new(), false));
+        let older = format!("{other} {key}\n");
+        assert_eq!(done_keys(&older, current, true), (HashSet::new(), true));
+        let mixed = format!("{older}{current} {key}\n{current} {key}\n");
+        assert_eq!(done_keys(&mixed, current, true), (HashSet::from([key]), true));
+        assert_eq!(done_keys(&mixed, current, false), (HashSet::new(), true));
+    }
 
     /// A pipeline that ended a process stays out under the fingerprint it did
     /// so under, and is tried again under another; lines without one stay out
