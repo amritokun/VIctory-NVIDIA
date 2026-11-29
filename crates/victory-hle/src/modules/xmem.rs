@@ -165,6 +165,52 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// Room held in [4 GiB, 2^37) from the start (#2081). DLSS's NGX start has
+/// the CUDA driver reserve 36 + 28 GiB at fixed addresses in that window
+/// (0xf00000000 and 0x1800000000 on an RTX 4090 and an RTX 3090 Ti), before
+/// the title asks for its 6.1 GiB TileHeap; no hole that size was left and the
+/// title stopped at its start. Held here first, it is in CUDA's way: CUDA
+/// places that reservation above 2^37 instead, and the TileHeap fits below.
+static HEADROOM: AtomicUsize = AtomicUsize::new(0);
+/// The TileHeap (6,236 MB) and some to spare.
+const HEADROOM_BYTES: usize = 7 << 30;
+
+/// Reserves [`HEADROOM`] (address space only), top down below the upload
+/// pool. Called first thing in `main`, before Streamline loads.
+pub fn reserve_headroom() {
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    // SAFETY: a fresh reservation; `parameter` points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            HEADROOM_BYTES,
+            MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    HEADROOM.store(at as usize, Ordering::Relaxed);
+}
+
+/// Gives [`HEADROOM`] back, once: its address, or 0 if there was none.
+fn release_headroom() -> usize {
+    let at = HEADROOM.swap(0, Ordering::Relaxed);
+    // SAFETY: our own reservation, released whole.
+    if at != 0 && unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } != 0 { at } else { 0 }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -250,6 +296,20 @@ pub extern "system" fn XMemVirtualAlloc(
         )
     };
     let mut at = allocate(kind);
+    // Still no room below 2^37 (the window filled up another way): the
+    // room held from the start is given to this request.
+    if at.is_null() && constrained {
+        let held = release_headroom();
+        if held != 0 {
+            at = allocate(kind);
+            tracing::info!(
+                size,
+                held = format_args!("{held:#x}"),
+                at = format_args!("{at:p}"),
+                "XMemVirtualAlloc: no room below 2^37, the room held from the start given back for it"
+            );
+        }
+    }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
@@ -3786,6 +3846,22 @@ mod tests {
         }
         // 32-bit requests keep the low 4 GiB.
         assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    #[test]
+    fn headroom_is_held_below_the_directory_and_given_back_once() {
+        reserve_headroom();
+        let at = HEADROOM.load(Ordering::Relaxed);
+        assert!(at >= 1 << 32 && at + HEADROOM_BYTES <= 1 << TITLE_TOP_BITS, "held at {at:#x}");
+        assert_eq!(release_headroom(), at);
+        assert_eq!(release_headroom(), 0, "given back once");
+        // Given back whole: the same room can be taken again.
+        let (lowest, _) = address_range(0);
+        assert!(lowest <= at);
+        // SAFETY: a plain reservation at the address just released, freed again.
+        let again = unsafe { VirtualAlloc(at as *const c_void, HEADROOM_BYTES, MEM_RESERVE, PAGE_NOACCESS) };
+        assert_eq!(again as usize, at);
+        assert_ne!(unsafe { VirtualFree(again, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
