@@ -2386,6 +2386,30 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && let Some(p) = t.host.promoted_cbvs.iter().find(|p| p.root_slot == slot)
+                    {
+                        // A table's constant buffer read through a root SRV
+                        // (`VICTORY_CBV_ROOT`): its bytes as they are now.
+                        let gpu = self.promoted_constants(list, p, compute);
+                        #[cfg(feature = "diagnostics")]
+                        table_stats(if gpu.is_some() { 8 } else { 9 }, 1, 0);
+                        let Some(gpu) = gpu else {
+                            once!("a promoted constant buffer whose table names none: the draw is dropped");
+                            return false;
+                        };
+                        {
+                            // SAFETY: an open list; the list holds the buffer.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
@@ -5015,6 +5039,26 @@ impl State {
         }
     }
 
+    /// The GPU address of a snapshot of the constant buffer the table entry
+    /// `p` names, taken when the list is submitted (as a table's constant
+    /// buffer is, [`State::tables`]): for its root SRV.
+    fn promoted_constants(&self, list: &HostList, p: &victory_shader::emit::PromotedCbv, compute: bool) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(p.table_slot)) else {
+            return None;
+        };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(p.table_offset_dwords) * 4) else {
+            return None;
+        };
+        let (address, size) = (address as usize, size as usize);
+        if let Some((buffer, gpu)) = list.place_constant(address, size) {
+            list.keep(&buffer);
+            return Some(gpu);
+        }
+        let (buffer, gpu, to) = list.scratch_held(size as u64)?;
+        list.defer_fill_buffer(&buffer, to, address as *const u8, size);
+        Some(gpu)
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         #[cfg(feature = "diagnostics")]
         table_stats(2, 1, 0);
@@ -6330,7 +6374,7 @@ impl RecordHash {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn table_stats(what: usize, count: u64, slots: u64) {
     use std::sync::atomic::AtomicU64;
-    static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     STATS[what].fetch_add(count, Ordering::Relaxed);
     if what < 2 {
@@ -6341,8 +6385,8 @@ pub(crate) fn table_stats(what: usize, count: u64, slots: u64) {
     if now >= last + 1000 && LOGGED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && last != 0 {
         let s = STATS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
         tracing::info!(
-            "descriptor tables per second: fresh found {} ({} slots), fresh made {} ({} slots), direct entries {}; listed views: same recording {}, kept from an earlier one {}, made {}",
-            s[0], s[3], s[1], s[4], s[2], s[5], s[6], s[7]
+            "descriptor tables per second: fresh found {} ({} slots), fresh made {} ({} slots), direct entries {}; listed views: same recording {}, kept from an earlier one {}, made {}; promoted constant buffers bound {}, without a constant buffer {} (VICTORY_CBV_ROOT)",
+            s[0], s[3], s[1], s[4], s[2], s[5], s[6], s[7], s[8], s[9]
         );
     }
 }
