@@ -253,6 +253,14 @@ pub(super) struct Detected {
     pub(super) amd: bool,
 }
 
+/// A card's size in GB from the bytes of its own memory DXGI reports (`DedicatedVideoMemory`),
+/// rounded up: a card reports a little less than it is sold with, and the more it has the more is
+/// missing. An RTX 5090 (32 GB) reports 32,187 MB, 581 short (dxdiag, 2026-11-29); to the nearest
+/// GB that is 31, which showed as `31 GB` and set the 24 GB preset.
+fn card_gb(bytes: u64) -> u8 {
+    bytes.div_ceil(1 << 30).min(255) as u8
+}
+
 fn detect() -> Option<Detected> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
     let mut best: Option<(u64, Detected)> = None;
@@ -268,8 +276,7 @@ fn detect() -> Option<Detected> {
             }
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_ascii_uppercase();
-            let gb = ((bytes + (512 << 20)) >> 30).min(255) as u8;
-            best = Some((bytes, Detected { name: pages::drawable(&name), gb, nvidia: desc.VendorId == 0x10DE, amd: desc.VendorId == 0x1002 }));
+            best = Some((bytes, Detected { name: pages::drawable(&name), gb: card_gb(bytes), nvidia: desc.VendorId == 0x10DE, amd: desc.VendorId == 0x1002 }));
         }
     }
     best.map(|(_, d)| d)
@@ -961,6 +968,18 @@ mod tests {
                 assert!(tr(lang, s.label).chars().count() <= 31, "{}", s.label);
             }
         }
+    }
+
+    /// A card reports less than it is sold with: its size is the next whole GB, not the nearest.
+    #[test]
+    fn a_card_that_reports_less_than_its_size_gets_its_own_preset() {
+        const MB: u64 = 1 << 20;
+        // An RTX 5090 as DXGI reports it (32,187 MB of 32,768).
+        assert_eq!(card_gb(32_187 * MB), 32);
+        assert_eq!(preset(card_gb(32_187 * MB)).gb, 32);
+        // Whole sizes stay, and a little under one is that one.
+        assert_eq!([8 * 1024, 8 * 1024 - 161, 24 * 1024 - 434, 11 * 1024 - 137].map(|mb| card_gb(mb * MB)), [8, 8, 24, 11]);
+        assert_eq!(card_gb(u64::MAX), 255);
     }
 
     /// The card detected here, if any (a GPU-less runner has none).
