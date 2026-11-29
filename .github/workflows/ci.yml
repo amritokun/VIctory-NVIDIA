@@ -31,3 +31,8 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      # The launcher (launcher/) is not a workspace member: its own lockfile and target folder.
+      - name: Launcher clippy
+        run: cargo clippy --manifest-path launcher/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Launcher tests
+        run: cargo test --manifest-path launcher/Cargo.toml --locked
