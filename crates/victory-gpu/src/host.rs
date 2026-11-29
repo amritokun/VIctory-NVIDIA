@@ -1826,6 +1826,7 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1843,7 +1844,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
     /// Physical-page ownership tracker for aliased transient RTs (`crate::alias_rt`),
     /// so aliasing barriers are emitted only on cross-resource write handoffs.
     alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
@@ -2085,6 +2086,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -3863,7 +3865,7 @@ struct Deferred {
     /// slot shows it ([`HostList::constants_held`]).
     constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -6740,6 +6742,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -6772,6 +6775,7 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                list6,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -10182,37 +10186,47 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        self.transition_copy(&copy, wanted)
+    }
+
+    /// As [`HostList::transition`], taking an already resolved `copy` and
+    /// skipping `Arc::clone` on repeated uses in the same list.
+    /// Ported from `readmet3xt-lab/foxhound` commit `6c67166d` (PR #36, by Dilim0n, GPL-3.0-or-later).
+    pub(crate) fn transition_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
+        let aliased = copy.aliased_rt.is_some();
         let wanted = legal_for(copy.flags(), wanted);
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
-                self.changed_something();
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let out = {
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, current, _)) = states.get_mut(&key) {
+                let before = std::mem::replace(current, wanted);
                 if before != wanted {
                     self.changed_something();
                 }
                 (before != wanted).then_some((texture, before))
+            } else {
+                states.insert(key, (wanted, wanted, copy.clone()));
+                self.changed_something();
+                None
             }
         };
-        drop(states);
         // Track physical-page ownership for aliased transient RTs so an
         // intra-list aliasing barrier is emitted only when a write takes over
         // pages previously touched by a different aliased resource in this list.
-        if let Some(copy) = aliased
+        if aliased
             && let Some(ref fp) = copy.aliased_rt
             && self
                 .alias_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_touch(copy.serial, &copy, fp, wanted)
+                .record_touch(copy.serial, copy, fp, wanted)
         {
             let barrier = crate::alias_rt::aliasing_barrier(texture);
             // SAFETY: open command list and live aliased reserved texture.
