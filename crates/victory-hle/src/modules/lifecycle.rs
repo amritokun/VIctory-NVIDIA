@@ -440,7 +440,11 @@ extern "system" fn window_proc(
         return 0;
     }
     // F11: toggle between fullscreen (no border) and windowed.
-    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && wparam == usize::from(VK_F11) {
+    // lparam bit 30 is set on auto-repeat keydowns; skip those.
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && wparam == usize::from(VK_F11)
+        && lparam & (1 << 30) == 0
+    {
         toggle_on_f11(hwnd);
         return 0;
     }
