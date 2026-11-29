@@ -45,6 +45,19 @@ static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// The refill worker has switched from its startup target to the kept target.
+#[cfg(test)]
+static INITIAL_FILL_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A memory benchmark must not count the initial speculative fill as steady-state growth.
+/// If card copies never requested the worker, or it is disabled, there is nothing to wait for.
+#[cfg(test)]
+pub(crate) fn initial_fill_pending() -> bool {
+    CARD_WANTED.load(Ordering::Relaxed)
+        && first() != 0
+        && !INITIAL_FILL_DONE.load(Ordering::Acquire)
+}
+
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -259,6 +272,8 @@ fn fill() {
                     first().min(KEPT)
                 );
                 want = first().min(KEPT);
+                #[cfg(test)]
+                INITIAL_FILL_DONE.store(true, Ordering::Release);
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;

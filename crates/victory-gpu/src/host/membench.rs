@@ -705,6 +705,25 @@ fn memory_bench_steady_state() {
     let pace = std::time::Duration::from_millis(8);
     let started = std::time::Instant::now();
     frames(&mut rig, WARM, WINDOWS, pace);
+    // The initial speculative buffer fill runs on a background thread. On a
+    // fast rig it can still be allocating after the nominal warm-up. Keep
+    // running frames until it switches to its steady-state refill target.
+    let mut warm_frames = WARM;
+    let waiting = std::time::Instant::now();
+    while crate::ahead::initial_fill_pending() {
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(30),
+            "speculative buffer startup did not settle during warm-up"
+        );
+        frames(&mut rig, 1, WINDOWS, pace);
+        warm_frames += 1;
+    }
+    if warm_frames > WARM {
+        // Give the driver and the rest of the rig a full warm-up after the
+        // initial fill; keep the original measured interval and checks.
+        frames(&mut rig, WARM, WINDOWS, pace);
+        warm_frames += WARM;
+    }
     quiesce();
     let warm = census();
     let measured = std::time::Instant::now();
@@ -712,7 +731,7 @@ fn memory_bench_steady_state() {
     quiesce();
     let end = census();
     println!(
-        "memory bench, steady state: {WARM} frames of warm-up, {MEASURED} measured in {:.1} s ({:.1} s in all)",
+        "memory bench, steady state: {warm_frames} frames of warm-up, {MEASURED} measured in {:.1} s ({:.1} s in all)",
         measured.elapsed().as_secs_f64(),
         started.elapsed().as_secs_f64()
     );
