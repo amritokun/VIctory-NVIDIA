@@ -321,12 +321,12 @@ ENABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_ENABLE=VK_LAYER_FROG_gamescope_wsi_x86_6
 
 ### Restart after warm-up
 
-After the first start of a new build the layer restarts the game once. The
-restart is a PowerShell command (`Start-Sleep 3; & victory.exe play ...`); here
-it never started the game again (Wine's `powershell.exe` is likely the reason,
-not checked), so to the player the game just ended. `--set
-VICTORY_WARMUP_RESTART=0` starts it without the restart; the frame rate after
-that was the same as after one.
+Under Wine, `victory play` keeps the original launcher open. When F1 or the
+warm-up requests a restart, it waits for the game process to exit and starts
+the same executable with its original arguments and working directory.
+Preloading and clearing shaders apply to the requested start only. Earlier
+builds used PowerShell for this step and could close the game under Proton
+([#1954](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/1954)).
 
 ### Frame rate
 

@@ -56,6 +56,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+#[cfg(windows)]
+pub use victory_gpu::menu_restart;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use victory_gpu::start_notice;

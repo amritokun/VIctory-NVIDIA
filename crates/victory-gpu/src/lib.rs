@@ -124,6 +124,8 @@ mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+#[cfg(windows)]
+pub mod menu_restart;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
