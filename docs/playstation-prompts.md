@@ -12,7 +12,7 @@ instead, drawn in the colours of the title's own pictures.
 | left and right stick clicks | L3, R3 in a plain disc |
 | View | the touchpad, a silhouette with no disc |
 | Menu | the Options button: a small pill under three short lines, no disc |
-| D-pad | four separate arrows, the pressed ones bright, the others dim |
+| D-pad | four separate arrows, the pressed ones white, the others grey |
 | sticks' directions | unchanged |
 
 ## Turning it on
@@ -57,15 +57,17 @@ a shape, give it a colour and empty it, but not add one.
   | cross | 63% | 12% (the bars, with flat ends) |
 
   The triangle is raised 11% of its height so that it looks centred.
-- A shoulder's or trigger's back shape becomes a near-square tag in the
-  frame's colour, 1.2 times as wide as it is tall, kept inside the frame.
-  L1, R1, L2 and R2 are set on it in Segoe UI Bold (the host's font, as
-  the key caps are), in the colour of the title's letters, as tall as the
-  title's own lettering. A trigger's two letters are two shapes, so each
-  gets one character; the shapes between them and the frame (a hold ring)
-  stay.
-- A stick click's frame becomes a plain disc in the frame's colour, as
-  large as the disc of the sticks' own icons (the L and R), with L3 or R3
+- A trigger's back shape becomes a near-square tag in the frame's
+  colour, 1.2 times as wide as it is tall, kept inside the frame. L2 and
+  R2 are set on it in Segoe UI Bold (the host's font, as the key caps
+  are), in the colour of the title's letters, as tall as the title's own
+  lettering. Its two letters are two shapes, so each gets one character;
+  the shapes between them and the frame (a hold ring) stay. A bumper's tag
+  reading L1 or R1 is half as large again, as tall as a capital letter of
+  the title's text beside it.
+- A stick click's frame becomes a plain disc in the frame's colour,
+  around the middle of the icon's cell and as large as the disc of the
+  sticks' own icons (the L and R), with L3 or R3
   on it in the same font, 71% of the disc wide and 46% tall, in the
   letters' colour. The shapes between (the click's arrow tabs) go; a
   hold ring the title draws around some of these prompts is not part of
@@ -74,11 +76,12 @@ a shape, give it a colour and empty it, but not add one.
   the frame's colour: 1.2 frames wide at the top, one at the bottom, half
   a frame tall, the bottom edge bowing down a little.
 - Menu's disc and lines go, and its back shape becomes the Options button
-  in the frame's colour: three lines 30% of the frame wide over a pill 20%
-  wide and 34% tall.
-- The D-pad's shapes become four arrows pointing at the middle, each 26%
-  of the frame wide and reaching 44% from the middle. The pressed ones are
-  in the frame's colour, the others at a third of its opacity.
+  in the frame's colour, about a capital letter of the title's text tall:
+  three lines 48% of the frame wide over a pill 32% wide and 54% tall.
+- The D-pad's shapes become four arrows pointing at the middle of the
+  icon's cell, each 28% of the cell wide and 40% long, together filling
+  the old D-pad's room. The pressed ones are solid white, the others solid
+  mid-grey.
 - An icon that does not look as expected (a letter that is not one solid
   colour, a shape drawn elsewhere too) keeps its Xbox picture.
 

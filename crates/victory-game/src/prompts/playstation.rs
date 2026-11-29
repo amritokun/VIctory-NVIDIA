@@ -18,10 +18,13 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use victory_core::pad::PadControl;
 use victory_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 
-use super::{EmPoint, Glyph, Icons, Refusal, controls, read_icons};
+use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 
 /// A point in twips, y down, before it is rounded.
 type Twips = [f64; 2];
+
+/// The middle of an icon's cell, where the key caps are drawn too.
+const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
 
 /// The share of its disc a letter of the title's button pictures takes
 /// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
@@ -51,10 +54,11 @@ const TOUCHPAD_HEIGHT: f64 = 0.5;
 const TOUCHPAD_BOW: f64 = 0.06;
 /// The Options button, as shares of the frame: a pill (its width and
 /// height) under three short lines (their width, thickness and the gap
-/// between them, and the gap above the pill).
-const OPTIONS_PILL: [f64; 2] = [0.20, 0.34];
-const OPTIONS_LINES: [f64; 3] = [0.30, 0.06, 0.05];
-const OPTIONS_GAP: f64 = 0.07;
+/// between them, and the gap above the pill), all about a capital letter
+/// of the title's text tall.
+const OPTIONS_PILL: [f64; 2] = [0.32, 0.544];
+const OPTIONS_LINES: [f64; 3] = [0.48, 0.096, 0.08];
+const OPTIONS_GAP: f64 = 0.112;
 /// A shoulder's tag: its height as a multiple of the title's lettering's
 /// (the lettering is 56% of the tag), its width as a share of its height,
 /// its corners' radius as a share of its height, and the room of its
@@ -63,13 +67,18 @@ const TAG_HEIGHT: f64 = 1.0 / 0.56;
 const TAG_WIDTH: f64 = 1.2;
 const TAG_CORNER: f64 = 0.2;
 const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
-/// The direction pad's arrows, as shares of the frame: how far each
-/// reaches from the middle, its width, and the gap from the middle to its
-/// point. The arrows not pressed keep this share of the frame's opacity.
-const DPAD_REACH: f64 = 0.44;
-const DPAD_WIDTH: f64 = 0.26;
+/// How much larger a bumper's tag is than a trigger's: as tall as a
+/// capital letter of the title's text beside it.
+const BUMPER_TAG: f64 = 1.5;
+/// The direction pad's arrows, as shares of the icon's cell: how far each
+/// reaches from the middle (each 40% of the cell long), its width, and the
+/// gap from the middle to its point; the pressed arrows' colour and the
+/// others'.
+const DPAD_REACH: f64 = 0.45;
+const DPAD_WIDTH: f64 = 0.28;
 const DPAD_GAP: f64 = 0.05;
-const DPAD_DIM: u32 = 3;
+const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
+const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,11 +465,13 @@ fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
         .collect()
 }
 
-/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall,
-/// kept inside the frame; and the room of the lettering on it.
-fn tag(frame: Room, letters: f64) -> (Contour<Twips>, Room) {
+/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall
+/// and no larger than the frame, then `scale` times that; and the room of
+/// the lettering on it.
+fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room) {
     let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
     let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
+    let [width, height] = [width * scale, height * scale];
     let [x, y] = middle(frame);
     let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], height * TAG_CORNER);
     let [w, h] = [
@@ -504,8 +515,7 @@ fn redrawn(
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
         Redraw::Stick(text) => {
-            // Around the title's own letter, which sits in the stick's knob.
-            let [x, y] = middle(room);
+            let [x, y] = CELL_MIDDLE;
             let disc = stick_disc.unwrap_or(across);
             let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
             let room = [x - width, y - height, x + width, y + height];
@@ -545,18 +555,16 @@ fn redrawn(
                 directions
                     .into_iter()
                     .filter(|direction| pressed.contains(direction) == on)
-                    .map(|direction| arrow(middle(frame), across, direction))
+                    .map(|direction| arrow(CELL_MIDDLE, f64::from(CELL_TWIPS), direction))
                     .collect()
             };
-            let [r, g, b, a] = frame_rgba;
-            let dim = [r, g, b, u8::try_from(u32::from(a) / DPAD_DIM).ok()?];
-            let mut bodies = vec![gfx::shape(back, dim, &rounded(&arrows(false)))?];
+            let mut bodies = vec![gfx::shape(back, DPAD_IDLE, &rounded(&arrows(false)))?];
             bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies.push(gfx::shape(front, frame_rgba, &rounded(&arrows(true)))?);
+            bodies.push(gfx::shape(front, DPAD_PRESSED, &rounded(&arrows(true)))?);
             bodies
         }
         Redraw::Bumper(text) => {
-            let (tag, room) = tag(frame, room[3] - room[1]);
+            let (tag, room) = tag(frame, room[3] - room[1], BUMPER_TAG);
             let mut bodies = vec![
                 gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
                 drawn(&lettering(text, glyphs, room)?.concat())?,
@@ -573,7 +581,7 @@ fn redrawn(
             let mut pair = [(next, other, other_rgba), (front, room, rgba)];
             pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
             let letters = other[3].max(room[3]) - other[1].min(room[1]);
-            let (tag, room) = tag(frame, letters);
+            let (tag, room) = tag(frame, letters, 1.0);
             let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
             let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
             vec![
@@ -871,11 +879,12 @@ mod tests {
         let tag = look(&redrawn, bumper - 2).unwrap();
         let label = look(&redrawn, bumper).unwrap();
 
-        // The letter was 640 twips tall, so the tag would be 1143 tall and
-        // 1371 wide: it is kept inside the 1280-twip frame, in the frame's
-        // colour, with the lettering inside it in the letters' colour.
-        assert_eq!((tag.low.x, tag.high.x), (0, 1280));
-        assert_eq!((tag.low.y, tag.high.y), (69, 1211));
+        // The letter was 640 twips tall, so a trigger's tag would be 1143
+        // tall and 1280 wide (the frame's width). A bumper's is half as large
+        // again, in the frame's colour, with the lettering inside it in the
+        // letters' colour.
+        assert_eq!((tag.low.x, tag.high.x), (-320, 1600));
+        assert_eq!((tag.low.y, tag.high.y), (-217, 1497));
         assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
         assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
         assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
@@ -912,11 +921,11 @@ mod tests {
 
         let button = look(&redrawn, menu - 2).unwrap();
 
-        // Three lines 30% of the frame wide over a pill 20% wide, all 69%
+        // Three lines 48% of the frame wide over a pill 32% wide, all 110%
         // of the frame tall around its middle, in the frame's colour.
         assert_eq!(button.rgba, Some(WHITE));
-        assert_eq!((button.low.x, button.high.x), (448, 832));
-        assert_eq!((button.low.y, button.high.y), (198, 1082));
+        assert_eq!((button.low.x, button.high.x), (333, 947));
+        assert_eq!((button.low.y, button.high.y), (-67, 1347));
         for gone in [menu - 1, menu] {
             let gone = look(&redrawn, gone).unwrap();
             assert_eq!(
@@ -936,10 +945,10 @@ mod tests {
         let dim = look(&redrawn, up - 2).unwrap();
         let bright = look(&redrawn, up).unwrap();
 
-        // Up alone is bright, above the middle; the three others are dim,
-        // at a third of the frame's opacity.
+        // Up alone is solid white, above the cell's middle; the three others
+        // solid mid-grey.
         assert_eq!(bright.rgba, Some(WHITE));
-        assert_eq!(dim.rgba, Some([0xFF, 0xFF, 0xFF, 0x55]));
+        assert_eq!(dim.rgba, Some([0x8A, 0x8A, 0x8A, 0xFF]));
         assert!(bright.high.y < 640);
         assert!(dim.high.y > 640 && dim.low.x < 640 && dim.high.x > 640);
         // Each arrow is a five-sided arm pointing at the middle, apart from
@@ -1081,13 +1090,23 @@ mod tests {
             }
         }
         // And every shape of a redrawn movie, curves' controls included,
-        // but the touchpad, which is wider than its frame.
+        // but those drawn larger than their frame: the touchpad, Options and
+        // a bumper's tag and lettering.
         let original = title_like();
         let redrawn = playstation(&original, &square).unwrap();
-        let touchpad = front(PadControl::View) - 2;
+        let larger = [
+            PadControl::View,
+            PadControl::Menu,
+            PadControl::LeftShoulder,
+            PadControl::RightShoulder,
+        ]
+        .map(|control| front(control) - 2);
         for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
             let after = after.unwrap();
-            if Some(after) != before && id != touchpad {
+            // A bumper's lettering grows with its tag.
+            let label = |shoulder| front(shoulder) == id;
+            let bumper = label(PadControl::LeftShoulder) || label(PadControl::RightShoulder);
+            if Some(after) != before && !larger.contains(&id) && !bumper {
                 assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
                 assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
             }
