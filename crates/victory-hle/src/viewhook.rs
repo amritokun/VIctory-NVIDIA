@@ -1,7 +1,8 @@
 //! The view settings of GAME SETTINGS (F1, `victory_gpu::view_fx`) in the title's code, for
-//! the game, build 1.0.2.1 (RVAs from the preferred base `0x140000000`). Both are put in at the
-//! start, before any title thread runs, whatever the settings are, so the menu can change them
-//! live; at their defaults they change nothing. Every place is checked against the bytes it was
+//! the game, build 1.0.2.1 (RVAs from the preferred base `0x140000000`). The hooks are put in at
+//! the start, before any title thread runs, whatever the settings are, so the menu can change them
+//! live; at their defaults they change nothing (the depth of field, decided by the title once, is
+//! changed then only when asked off: see below). Every place is checked against the bytes it was
 //! found with first, and none is read outside the image (a smaller one is not this build):
 //! another build is left alone, logged, and the menu says so.
 //!
@@ -41,7 +42,44 @@
 //! own there). The modifier's name: its hash is the one VI-Patch (PS5, the same build) uses for
 //! "No lens flare"; the title's data could not be read here, so whether this build's table holds
 //! it shows only at run time (logged once; the menu says MISSING then).
+//!
+//! VIGNETTE (read in the image and its decompile, 2026-11-29; not tried in a run): no timecycle
+//! modifier sets only the vignette, so no modifier is applied. The title's vignettes are values
+//! of 0x40 bytes (`0x145079db0` makes the empty one: centre 0.5, radii 0 and 1, axes 1, strength 0
+//! at `+0x30`, black at `+0x34`). Two objects of the title (`0x147659a80`, `0x147659b90`) take
+//! requests into slots, the strongest one kept (`0x14049b3f0`): the timecycle's own vignette
+//! (`postfx_vignette_*`, written from the update keyframe at `0x14162f0ed..0x14162f21d`) and
+//! those of the title's screen effects (`0x14049b2f0`, the effect layers' kind 5); once a frame a
+//! slot is taken out and emptied again (`0x1401bbf70`). However one came, it reaches the graphics
+//! card through one packer, `0x14067e270` (`rcx` the constants, `rdx` the vignette; its two
+//! callers `0x14067e13d`, `0x14290dad4`): the tint goes into a vector's first three lanes, the
+//! strength (`+0x30`) into its fourth. With the vignette off, the packer gets a copy whose
+//! strength is 0, the strength of the empty vignette, the title's own "no vignette": the
+//! picture's vignette, the timecycle's and every effect's, is gone, and the title's own values
+//! are not touched (that its shader then darkens nothing at all is read from the packer, not
+//! seen in a run; an empty slot, strength 0, is packed so by the title itself). On: nothing
+//! changed. The three sliders the title keeps at `0x14a9450e0`,
+//! `+4`, `+8` (default 5; read as `value / 5`, `0x140496160`) scale its screen effects by their
+//! kind, and so the vignettes of effects, not the timecycle's; with the vignette off they no
+//! longer matter for it. Not part of it: the darkening of the screen's top and bottom (the
+//! gradient filter, `postfx_grad_*`) and the vignette's bloom (`postfx_vignette_bloom_intensity`,
+//! a bloom value).
+//!
+//! DEPTH OF FIELD (read so too): the title's depth of field is one object (`*0x149e24e70`) whose
+//! kind (`+0x1b8`) is decided once, when it is made (`0x145745070`: the kind asked, `+0xa4`, set to
+//! 2 by `0x14123aeb0`, or 0 when its setup fails), and read every frame: 0 skips the depth of
+//! field's work on both threads (`0x140983660`, `0x1428fe780`) and gives the picture its fallback
+//! (`0x141fb3c60`); of the code around it, only the title's own end (`0x1428e8390`) sets it again,
+//! to 0. The timecycle's `postfx_dof_*` only override the camera's values (`*_blend`), so zeroing
+//! them would not do. With the depth of field off at the start, the kind asked is made 0 (the low
+//! byte of the immediate in `0x14123aeb0`), so the title sets it up as it does after a failed
+//! setup: no depth of field through that object, whoever asks for it (cutscenes, scopes and the
+//! like, as far as they use it: not tried). Not live: changing the kind while the title runs
+//! would leave its targets unresized on a change of resolution (`0x1428e8050` resizes them only
+//! for a kind other than 0), so the menu says a change applies at the next start. VI-Patch's PS5
+//! "No depth of field" writes one byte 0 too (not compared: another build's address).
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use victory_gpu::view_fx::{self, State};
@@ -99,6 +137,34 @@ const APPLY_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x38];
 const TABLE: usize = 0x0ab4_68c0;
 const TABLE_LEA: usize = 0x0049_4fa9;
 const TABLE_READ: usize = 0x98;
+
+/// The packer of a vignette's values (`rcx` out, `rdx` the vignette): `push rsi; push rdi;
+/// push rbx; sub rsp, 0x60`.
+const VIGNETTE_PACK: usize = 0x0067_e270;
+const VIGNETTE_PACK_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60];
+/// What says it is that function: `mov rdi, rdx` (the vignette kept) at `+0x31`, the tint read
+/// (`vpmovzxbd xmm0, [rdi+0x34]`) at `+0x119`, the strength put into the fourth lane
+/// (`vinsertps xmm0, xmm0, [rdi+0x30], 0x30`) at `+0x127`.
+const VIGNETTE_KEPT: (usize, [u8; 3]) = (0x31, [0x48, 0x89, 0xD7]);
+const VIGNETTE_TINT: (usize, [u8; 6]) = (0x119, [0xC4, 0xE2, 0x79, 0x31, 0x47, 0x34]);
+const VIGNETTE_STRENGTH_READ: (usize, [u8; 7]) = (0x127, [0xC4, 0xE3, 0x79, 0x21, 0x47, 0x30, 0x30]);
+/// Its callers: the vignettes of the frame (`0x14067e110`), and one more (`0x14290d940`).
+const VIGNETTE_CALLS: [usize; 2] = [0x0067_e13d, 0x0290_dad4];
+/// A vignette's size, and where its strength is.
+const VIGNETTE_LEN: usize = 0x40;
+const VIGNETTE_STRENGTH: usize = 0x30;
+
+/// The depth of field's kind asked (`0x14123aeb0`): `mov rax, 0x200000002` (the kind 2 and a
+/// second 2), `mov [rcx+0xb8], dl`, `mov [rcx+0xa4], rax`. The kind is the immediate's low byte.
+const DOF_KIND: usize = 0x0123_aeb0;
+const DOF_KIND_CODE: [u8; 23] = [
+    0x48, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x88, 0x91, 0xB8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x81, 0xA4, 0x00, 0x00, 0x00,
+];
+const DOF_KIND_BYTE: usize = 2;
+/// Its one caller, the depth of field's setup (`0x145745070`), and there the kind asked made the
+/// kind (`mov eax, [rsi+0xa4]; mov [rsi+0x1b8], eax`).
+const DOF_SETUP_CALL: usize = 0x0574_5083;
+const DOF_KIND_TAKEN: (usize, [u8; 12]) = (0x0574_512b, [0x8B, 0x86, 0xA4, 0x00, 0x00, 0x00, 0x89, 0x86, 0xB8, 0x01, 0x00, 0x00]);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The output's width to its height (f32 bits).
@@ -252,6 +318,112 @@ unsafe extern "C" fn modifiers_updating(_regs: *mut Regs) {
     }
 }
 
+/// A vignette's values, as the packer reads them (16-byte aligned, as the title's are).
+#[repr(C, align(16))]
+struct Vignette([u8; VIGNETTE_LEN]);
+
+thread_local! {
+    /// The copy the packer reads with the vignette off: one per thread, read before the packer
+    /// returns. No destructor, so nothing is registered on the title's threads.
+    static UNSEEN: UnsafeCell<Vignette> = const { UnsafeCell::new(Vignette([0; VIGNETTE_LEN])) };
+}
+
+/// Before the vignette packer: with the vignette off, `rdx` (the vignette) becomes a copy of it
+/// whose strength is 0.
+unsafe extern "C" fn vignette_packing(regs: *mut Regs) {
+    if !view_fx::vignette_off() {
+        return;
+    }
+    // SAFETY: the thunk's saved registers, restored from there after this returns.
+    let regs = unsafe { &mut *regs };
+    let from = regs.rdx as *const u8;
+    if from.is_null() {
+        return;
+    }
+    let Ok(to) = UNSEEN.try_with(|v| v.get().cast::<u8>()) else { return };
+    // SAFETY: `rdx` is the vignette the title passes, `VIGNETTE_LEN` bytes (`0x14049b3f0` copies
+    // them whole); `to` is this thread's copy, read by the packer only, before it returns.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, VIGNETTE_LEN);
+        to.add(VIGNETTE_STRENGTH).cast::<f32>().write(0.0);
+    }
+    regs.rdx = to as u64;
+}
+
+/// Whether the image is this build's where the vignette packer and its callers are.
+///
+/// # Safety
+/// As [`holds`].
+unsafe fn vignette_shaped(base: usize, size: usize) -> bool {
+    // SAFETY: the caller's image; each place is inside it before it is read.
+    unsafe {
+        holds(base, size, VIGNETTE_PACK, &VIGNETTE_PACK_PROLOGUE)
+            && holds(base, size, VIGNETTE_PACK + VIGNETTE_KEPT.0, &VIGNETTE_KEPT.1)
+            && holds(base, size, VIGNETTE_PACK + VIGNETTE_TINT.0, &VIGNETTE_TINT.1)
+            && holds(base, size, VIGNETTE_PACK + VIGNETTE_STRENGTH_READ.0, &VIGNETTE_STRENGTH_READ.1)
+            && VIGNETTE_CALLS.iter().all(|&call| calls(base, size, call, VIGNETTE_PACK))
+    }
+}
+
+/// Whether the image is this build's where the depth of field's kind is asked and taken.
+///
+/// # Safety
+/// As [`holds`].
+unsafe fn dof_shaped(base: usize, size: usize) -> bool {
+    // SAFETY: the caller's image; each place is inside it before it is read.
+    unsafe { holds(base, size, DOF_KIND, &DOF_KIND_CODE) && calls(base, size, DOF_SETUP_CALL, DOF_KIND) && holds(base, size, DOF_KIND_TAKEN.0, &DOF_KIND_TAKEN.1) }
+}
+
+/// The vignette's hook, and the depth of field off when asked at the start.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_vignette_and_dof(base: usize, size: usize) {
+    // SAFETY: the caller's image; each place is inside it before it is read.
+    let shaped = unsafe { vignette_shaped(base, size) };
+    // SAFETY: the caller's promise; the prologue is checked before anything is written.
+    match shaped.then(|| unsafe { callhook::hook_entry(base + VIGNETTE_PACK, &VIGNETTE_PACK_PROLOGUE, vignette_packing) }) {
+        Some(Ok(())) => {
+            view_fx::set_vignette_state(State::Active);
+            tracing::info!(off = view_fx::vignette_off(), "vignette hook installed (the vignette packer)");
+        }
+        Some(Err(e)) => {
+            view_fx::set_vignette_state(State::Refused);
+            tracing::warn!(error = %e, "vignette hook skipped: the packer at {:#x} differs (another build?)", PREFERRED + VIGNETTE_PACK);
+        }
+        None => {
+            view_fx::set_vignette_state(State::Refused);
+            tracing::warn!("vignette hook skipped: the code at {:#x}, or a caller, is not the vignette packer of this build", PREFERRED + VIGNETTE_PACK);
+        }
+    }
+
+    view_fx::set_dof_off_now(false);
+    // SAFETY: the caller's image; each place is inside it before it is read.
+    if !unsafe { dof_shaped(base, size) } {
+        view_fx::set_dof_state(State::Refused);
+        tracing::warn!("depth of field: the code at {:#x}, or its setup, is not this build's; left as it is", PREFERRED + DOF_KIND);
+        return;
+    }
+    if !view_fx::dof_off() {
+        view_fx::set_dof_state(State::Active);
+        tracing::info!("depth of field: the game's own (the place for OFF is there)");
+        return;
+    }
+    let at = base + DOF_KIND + DOF_KIND_BYTE;
+    // SAFETY: the caller's promise; `patch_bytes` checks the byte first (`dof_shaped` the rest).
+    match unsafe { callhook::patch_bytes(at, &[0x02], &[0x00]) } {
+        Ok(()) => {
+            view_fx::set_dof_off_now(true);
+            view_fx::set_dof_state(State::Active);
+            tracing::info!("depth of field off: the title sets it up as none (kind 0)");
+        }
+        Err(e) => {
+            view_fx::set_dof_state(State::Refused);
+            tracing::warn!(error = %e, "depth of field: not switched off");
+        }
+    }
+}
+
 /// Whether `rva .. rva + len` lies inside an image of `size` bytes.
 fn inside(size: usize, rva: usize, len: usize) -> bool {
     rva.checked_add(len).is_some_and(|end| end <= size)
@@ -290,9 +462,9 @@ unsafe fn names_table(base: usize, size: usize) -> bool {
     lea[..3] == [0x48, 0x8D, 0x0D] && (TABLE_LEA + 7).wrapping_add_signed(i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]) as isize) == TABLE
 }
 
-/// Puts both hooks in. `size`: the image's size in memory. `output_aspect`: the output's width
-/// to its height (`VICTORY_NATIVE_SIZE` and the like), the shape whose perspectives the factor
-/// widens.
+/// Puts the hooks in (FOV, lens flares, vignette), and the depth of field off if asked. `size`:
+/// the image's size in memory. `output_aspect`: the output's width to its height
+/// (`VICTORY_NATIVE_SIZE` and the like), the shape whose perspectives the factor widens.
 ///
 /// # Safety
 /// The title image is mapped at `base`, `size` bytes of it, and bound, and no title thread runs
@@ -300,6 +472,8 @@ unsafe fn names_table(base: usize, size: usize) -> bool {
 pub unsafe fn install(base: usize, size: usize, output_aspect: f32) {
     BASE.store(base, Ordering::Release);
     OUTPUT_ASPECT.store(output_aspect.to_bits(), Ordering::Relaxed);
+    // SAFETY: the caller's promise.
+    unsafe { install_vignette_and_dof(base, size) };
     let fov_at = PREFERRED + PERSPECTIVE;
     // The function, and every caller the routine tells apart, as they were found.
     // SAFETY: the caller's image; each place is inside it before it is read.
@@ -564,8 +738,158 @@ mod tests {
         unsafe { install(image.as_ptr() as usize, image.len(), WIDE) };
         assert_eq!(view_fx::fov_state(), State::Refused);
         assert_eq!(view_fx::lens_flare_state(), State::Refused);
+        assert_eq!(view_fx::vignette_state(), State::Refused);
+        assert_eq!(view_fx::dof_state(), State::Refused);
+        assert!(!view_fx::dof_off_now());
         view_fx::set_fov_state(State::NotInstalled);
         view_fx::set_lens_flare_state(State::NotInstalled);
+        view_fx::set_vignette_state(State::NotInstalled);
+        view_fx::set_dof_state(State::NotInstalled);
         BASE.store(0, Ordering::Release);
+    }
+
+    /// A vignette of a test's: every byte its own, the strength 1.5.
+    fn a_vignette() -> Vignette {
+        let mut v = Vignette([0; VIGNETTE_LEN]);
+        for (i, b) in v.0.iter_mut().enumerate() {
+            *b = i as u8 ^ 0x5a;
+        }
+        v.0[VIGNETTE_STRENGTH..VIGNETTE_STRENGTH + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        v
+    }
+
+    /// Through the real thunk, on a packer of a test's with the title's prologue that hands back
+    /// the vignette it was given and its strength: off, it reads a copy of it, strength 0 and every
+    /// other byte the same, and the title's own is untouched; on, the title's own as it is.
+    #[test]
+    fn with_the_vignette_off_the_packer_reads_a_copy_of_strength_0() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+        let _alone = alone();
+        // SAFETY: a fresh page of ours.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        // The prologue | mov [rcx], rdx | movss xmm0, [rdx+0x30] | add rsp,0x60; pop rbx; pop rdi; pop rsi; ret
+        let mut code = VIGNETTE_PACK_PROLOGUE.to_vec();
+        code.extend([0x48, 0x89, 0x11, 0xF3, 0x0F, 0x10, 0x42, 0x30, 0x48, 0x83, 0xC4, 0x60, 0x5B, 0x5F, 0x5E, 0xC3]);
+        // SAFETY: inside our writable page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+        // SAFETY: our page, not running.
+        unsafe { callhook::hook_entry(page, &VIGNETTE_PACK_PROLOGUE, vignette_packing) }.unwrap();
+        // SAFETY: our code, which keeps the C convention: where to say the vignette read, the
+        // vignette; its strength back.
+        let pack = unsafe { std::mem::transmute::<usize, extern "C" fn(*mut *const u8, *const u8) -> f32>(page) };
+        let title = a_vignette();
+        let mut read: *const u8 = std::ptr::null();
+
+        view_fx::set_vignette_off(false);
+        assert_eq!(pack(&mut read, title.0.as_ptr()), 1.5);
+        assert_eq!(read, title.0.as_ptr(), "on: the title's own");
+
+        view_fx::set_vignette_off(true);
+        assert_eq!(pack(&mut read, title.0.as_ptr()), 0.0);
+        assert_ne!(read, title.0.as_ptr());
+        assert_eq!(read as usize % 16, 0);
+        // SAFETY: this thread's copy, `VIGNETTE_LEN` bytes.
+        let copy = unsafe { std::slice::from_raw_parts(read, VIGNETTE_LEN) };
+        let want = a_vignette();
+        assert_eq!(&copy[..VIGNETTE_STRENGTH], &want.0[..VIGNETTE_STRENGTH]);
+        assert_eq!(&copy[VIGNETTE_STRENGTH..VIGNETTE_STRENGTH + 4], &0f32.to_le_bytes());
+        assert_eq!(&copy[VIGNETTE_STRENGTH + 4..], &want.0[VIGNETTE_STRENGTH + 4..]);
+        assert_eq!(title.0, want.0, "the title's own is untouched");
+
+        view_fx::set_vignette_off(false);
+        assert_eq!(pack(&mut read, title.0.as_ptr()), 1.5);
+    }
+
+    /// An image of a test's laid out as this build's where the vignette packer and the depth of
+    /// field's kind are (the rest reserved, not mapped): the hook goes in, and with the depth of
+    /// field asked off its kind's byte becomes 0; asked on, nothing is written; a byte not this
+    /// build's: both left alone and NOT ACTIVE.
+    #[test]
+    fn the_vignette_hook_and_the_depth_of_field_go_by_the_builds_bytes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+
+        let _alone = alone();
+        let size = DOF_KIND_TAKEN.0 + 0x1000;
+        let image = || {
+            // SAFETY: address space of ours, nothing mapped yet.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            assert_ne!(base, 0);
+            let put = |rva: usize, bytes: &[u8]| {
+                // SAFETY: inside our reservation; the pages are committed for the bytes.
+                unsafe {
+                    assert!(!VirtualAlloc((base + rva) as _, bytes.len(), MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + rva) as *mut u8, bytes.len());
+                }
+            };
+            let call = |site: usize, to: usize| {
+                let mut c = vec![0xE8];
+                c.extend(((to as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+                put(site, &c);
+            };
+            put(VIGNETTE_PACK, &VIGNETTE_PACK_PROLOGUE);
+            put(VIGNETTE_PACK + VIGNETTE_KEPT.0, &VIGNETTE_KEPT.1);
+            put(VIGNETTE_PACK + VIGNETTE_TINT.0, &VIGNETTE_TINT.1);
+            put(VIGNETTE_PACK + VIGNETTE_STRENGTH_READ.0, &VIGNETTE_STRENGTH_READ.1);
+            for site in VIGNETTE_CALLS {
+                call(site, VIGNETTE_PACK);
+            }
+            put(DOF_KIND, &DOF_KIND_CODE);
+            call(DOF_SETUP_CALL, DOF_KIND);
+            put(DOF_KIND_TAKEN.0, &DOF_KIND_TAKEN.1);
+            base
+        };
+        let kind = |base: usize| {
+            // SAFETY: committed above.
+            unsafe { *((base + DOF_KIND + DOF_KIND_BYTE) as *const u8) }
+        };
+        let free = |base: usize| {
+            // SAFETY: our reservation; nothing runs in it. The vignette's thunk stays (unused).
+            unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        };
+
+        // Asked off: the kind's byte 0, the vignette's hook in.
+        view_fx::set_dof_off(true);
+        let base = image();
+        // SAFETY: the image of the test's, `size` bytes; nothing runs in it.
+        unsafe { install_vignette_and_dof(base, size) };
+        assert_eq!((view_fx::vignette_state(), view_fx::dof_state()), (State::Active, State::Active));
+        assert!(view_fx::dof_off_now() && !view_fx::dof_pending());
+        assert_eq!(kind(base), 0);
+        // SAFETY: committed above.
+        assert_eq!(unsafe { *(base as *const u8).add(VIGNETTE_PACK) }, 0xE9, "the packer now jumps to the thunk");
+        free(base);
+
+        // Asked on: nothing written; OFF in the menu now would be for the next start.
+        view_fx::set_dof_off(false);
+        let base = image();
+        // SAFETY: as above.
+        unsafe { install_vignette_and_dof(base, size) };
+        assert_eq!(view_fx::dof_state(), State::Active);
+        assert!(!view_fx::dof_off_now() && !view_fx::dof_pending());
+        assert_eq!(kind(base), 2);
+        view_fx::set_dof_off(true);
+        assert!(view_fx::dof_pending());
+        free(base);
+
+        // Another build's byte where the setup takes the kind: neither, and nothing written.
+        let base = image();
+        // SAFETY: committed above, nothing runs.
+        unsafe { *((base + DOF_KIND_TAKEN.0 + 2) as *mut u8) = 0xA8 };
+        // SAFETY: as above.
+        unsafe { *((base + VIGNETTE_PACK + VIGNETTE_STRENGTH_READ.0 + 5) as *mut u8) = 0x2C };
+        // SAFETY: as above.
+        unsafe { install_vignette_and_dof(base, size) };
+        assert_eq!((view_fx::vignette_state(), view_fx::dof_state()), (State::Refused, State::Refused));
+        assert_eq!(kind(base), 2);
+        // SAFETY: committed above.
+        assert_eq!(unsafe { *(base as *const u8).add(VIGNETTE_PACK) }, VIGNETTE_PACK_PROLOGUE[0]);
+        free(base);
+
+        view_fx::set_dof_off(false);
+        view_fx::set_dof_off_now(false);
+        view_fx::set_vignette_state(State::NotInstalled);
+        view_fx::set_dof_state(State::NotInstalled);
     }
 }

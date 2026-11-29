@@ -2833,8 +2833,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), None).unwrap();
-        // Our two VIEW lines first, then the file's options, ADVANCED and its settings, the actions.
-        let own = 2;
+        // Our VIEW lines first, then the file's options, ADVANCED and its settings, the actions.
+        let own = game::OWN;
         for lang in [Lang::En, Lang::De] {
             for at in 0..own + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
                 page.at = at;
@@ -2878,7 +2878,7 @@ mod tests {
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
             game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
-            game::ABOUT_NOT_ACTIVE,
+            game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_NOT_ACTIVE,
         ]);
         all
     }
@@ -3045,15 +3045,24 @@ mod tests {
         for state in [State::NotInstalled, State::Active, State::Missing, State::Refused] {
             crate::view_fx::set_fov_state(state);
             crate::view_fx::set_lens_flare_state(state);
-            for at in 0..2 + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
-                page.at = at;
-                for help in [false, true] {
-                    seen.extend(page.lines(Lang::De, help, "", ROWS));
+            crate::view_fx::set_vignette_state(state);
+            crate::view_fx::set_dof_state(state);
+            // The depth of field as this run has it, and waiting for the next start.
+            for pending in [false, true] {
+                crate::view_fx::set_dof_off_now(pending != crate::view_fx::dof_off());
+                for at in 0..game::OWN + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
+                    page.at = at;
+                    for help in [false, true] {
+                        seen.extend(page.lines(Lang::De, help, "", ROWS));
+                    }
                 }
             }
         }
+        crate::view_fx::set_dof_off_now(crate::view_fx::dof_off());
         crate::view_fx::set_fov_state(State::NotInstalled);
         crate::view_fx::set_lens_flare_state(State::NotInstalled);
+        crate::view_fx::set_vignette_state(State::NotInstalled);
+        crate::view_fx::set_dof_state(State::NotInstalled);
         page.at = 0;
         use crate::game_settings::{Kind, Reject};
         let mut refusals: Vec<String> = Vec::new();
@@ -3068,6 +3077,7 @@ mod tests {
             "PERSISTENT ON: SAVED VALUES COME BACK AT EVERY START", "PERSISTENT OFF: SAVE WRITES ONCE",
             "COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT", "NOT SAVED: BACK AGAIN DROPS THE CHANGES",
             "SAVED, APPLIES AT ONCE", "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE",
+            "SAVED, APPLIES AT THE NEXT START", "COULD NOT SAVE: NOT FOR THE NEXT START",
             "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "ONLY 0.7 TO 1.5",
         ];
         for note in refusals.iter().map(String::as_str).chain(game_notes) {

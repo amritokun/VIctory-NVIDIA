@@ -1,8 +1,8 @@
-//! The view settings at the top of GAME SETTINGS (F1): the camera's field of view and the
-//! title's lens flares. What they are set to lives here, read by the hooks in the title's code
-//! (`victory_hle::viewhook`) and changed by the menu while the game runs; both start from their
-//! switches (`VICTORY_FOV`, `VICTORY_LENS_FLARE`), which the menu saves into the settings file
-//! as any setting.
+//! The view settings at the top of GAME SETTINGS (F1): the camera's field of view, the title's
+//! lens flares, its vignette and its depth of field. What they are set to lives here, read by the
+//! hooks in the title's code (`victory_hle::viewhook`) and changed by the menu while the game
+//! runs; all start from their switches (`VICTORY_FOV`, `VICTORY_LENS_FLARE`, `VICTORY_VIGNETTE`,
+//! `VICTORY_DOF`), which the menu saves into the settings file as any setting.
 //!
 //! - FOV (`VICTORY_FOV`, a factor, `1` or unset: the game's own view): tan(fov/2) of every
 //!   perspective the title sets up with the output's shape is multiplied by it, in
@@ -11,9 +11,13 @@
 //! - LENS FLARE (`VICTORY_LENS_FLARE=0`: off; else the game's): with it off, the title's own
 //!   timecycle modifier `PhotoMode_LensFlaresMin` (its photo mode's "lens flares at the least")
 //!   is applied at full strength every frame, beside the modifiers the title applies there.
-//!
-//! VIGNETTE and DEPTH OF FIELD are not offered: no place in the title's code was found that
-//! switches them for certain (the change that brought these says what was looked at).
+//! - VIGNETTE (`VICTORY_VIGNETTE=0`: off; else the game's): with it off, every vignette the
+//!   title draws gets the strength 0, the one it has when nothing asks for a vignette: where it
+//!   packs a vignette's values for the graphics card, whatever asked for it. Live.
+//! - DEPTH OF FIELD (`VICTORY_DOF=0`: off; else the game's): with it off at the start, the
+//!   title's depth of field is set up as "none", the way it is when its setup fails: no blur by
+//!   distance anywhere, cutscenes and scopes too. Not live: a change applies at the next start
+//!   (the title decides it once, and its resources follow that; see `viewhook`).
 //!
 //! Whether each hook is in (`State`) is said by the menu, so a line that cannot work says so
 //! instead of seeming to.
@@ -26,6 +30,9 @@ use crate::game_settings::{self as gs, Kind};
 /// The factor's switch, and the lens flares'.
 pub const FOV_VAR: &str = "VICTORY_FOV";
 pub const LENS_FLARE_VAR: &str = "VICTORY_LENS_FLARE";
+/// The vignette's switch, and the depth of field's (`0`: off; else the game's).
+pub const VIGNETTE_VAR: &str = "VICTORY_VIGNETTE";
+pub const DOF_VAR: &str = "VICTORY_DOF";
 /// The factor's range, the slider's step, and the game's own (no change).
 pub const FOV_MIN: f64 = 0.70;
 pub const FOV_MAX: f64 = 1.50;
@@ -62,8 +69,15 @@ impl State {
 struct Live {
     fov_bits: AtomicU32,
     lens_flare_off: AtomicBool,
+    vignette_off: AtomicBool,
+    /// The depth of field asked off (for the next start, once the menu changed it), and whether
+    /// this run's title has it off (set at the start, `viewhook`).
+    dof_off: AtomicBool,
+    dof_off_now: AtomicBool,
     fov_state: AtomicU8,
     lens_state: AtomicU8,
+    vignette_state: AtomicU8,
+    dof_state: AtomicU8,
 }
 
 fn live() -> &'static Live {
@@ -78,11 +92,21 @@ fn live() -> &'static Live {
         });
         Live {
             fov_bits: AtomicU32::new((fov as f32).to_bits()),
-            lens_flare_off: AtomicBool::new(std::env::var(LENS_FLARE_VAR).as_deref() == Ok("0")),
+            lens_flare_off: AtomicBool::new(off(LENS_FLARE_VAR)),
+            vignette_off: AtomicBool::new(off(VIGNETTE_VAR)),
+            dof_off: AtomicBool::new(off(DOF_VAR)),
+            dof_off_now: AtomicBool::new(false),
             fov_state: AtomicU8::new(State::NotInstalled as u8),
             lens_state: AtomicU8::new(State::NotInstalled as u8),
+            vignette_state: AtomicU8::new(State::NotInstalled as u8),
+            dof_state: AtomicU8::new(State::NotInstalled as u8),
         }
     })
+}
+
+/// Whether a switch of ours that is on unless `0` is `0` (off).
+fn off(var: &str) -> bool {
+    std::env::var(var).as_deref() == Ok("0")
 }
 
 /// A factor typed or saved (empty: the game's own), checked as the GAME SETTINGS input checks a
@@ -134,6 +158,55 @@ pub fn lens_flare_state() -> State {
 
 pub fn set_lens_flare_state(s: State) {
     live().lens_state.store(s as u8, Ordering::Relaxed);
+}
+
+/// Whether the vignette is asked off (live).
+pub fn vignette_off() -> bool {
+    live().vignette_off.load(Ordering::Relaxed)
+}
+
+pub fn set_vignette_off(off: bool) {
+    live().vignette_off.store(off, Ordering::Relaxed);
+}
+
+pub fn vignette_state() -> State {
+    State::of(live().vignette_state.load(Ordering::Relaxed))
+}
+
+pub fn set_vignette_state(s: State) {
+    live().vignette_state.store(s as u8, Ordering::Relaxed);
+}
+
+/// Whether the depth of field is asked off: at the start, as the switch had it; after the menu
+/// changed it, for the next start.
+pub fn dof_off() -> bool {
+    live().dof_off.load(Ordering::Relaxed)
+}
+
+pub fn set_dof_off(off: bool) {
+    live().dof_off.store(off, Ordering::Relaxed);
+}
+
+/// Whether this run's title has its depth of field off (`viewhook` set it up so at the start).
+pub fn dof_off_now() -> bool {
+    live().dof_off_now.load(Ordering::Relaxed)
+}
+
+pub fn set_dof_off_now(off: bool) {
+    live().dof_off_now.store(off, Ordering::Relaxed);
+}
+
+/// Whether what is asked differs from what this run has: it applies at the next start.
+pub fn dof_pending() -> bool {
+    dof_off() != dof_off_now()
+}
+
+pub fn dof_state() -> State {
+    State::of(live().dof_state.load(Ordering::Relaxed))
+}
+
+pub fn set_dof_state(s: State) {
+    live().dof_state.store(s as u8, Ordering::Relaxed);
 }
 
 /// How far an aspect may be from the output's and still be the picture's own view (Kemerd's
