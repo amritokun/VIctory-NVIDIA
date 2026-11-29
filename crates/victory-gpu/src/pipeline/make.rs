@@ -1038,7 +1038,14 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // Until it is made, or the memory guard put its compile off: nothing makes
+    // it then until its pause is over ([`Pending::defer`], which wakes this
+    // wait as a build that ended does). Waited out instead, a PC at its commit
+    // limit (75.1 of 75.9 GB, RTX 4070 Ti SUPER, 2026-11-29) held one frame in
+    // every second for the whole 500 ms: the pause ran out, the next draw
+    // queued the pipeline again, a worker was refused within the millisecond,
+    // and the draw stood here for the rest of its budget.
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1827,13 +1834,20 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
-        let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        // A key of this test's own: the used list is the process's, and the
+        // tests that ask for a pipeline of no shaders ([`ready`]) note that
+        // one's key as used, on other threads, before or after the lines here.
+        let pending = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = "a_pipeline_made_ready_is_the_one_the_title_gets".to_owned();
+            p
+        };
+        let first = adopt(pending());
+        let again = adopt(pending());
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(pending());
+        let title = adopt(pending());
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 
@@ -1925,6 +1939,32 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// A draw that waits for a pipeline is let go when the memory guard puts
+    /// the compile off under it, not held for the rest of its budget.
+    #[test]
+    fn a_wait_ends_when_the_compile_is_put_off_for_memory() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let worker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                p.make_with(|| {
+                    crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+                    None
+                });
+            })
+        };
+        let began = Instant::now();
+        // A frame of this test's own: the budget is per frame.
+        wait(&p, u64::MAX - 0x77a1);
+        let waited = began.elapsed();
+        worker.join().unwrap();
+        assert!(p.made.get().is_none(), "put off, not made");
+        assert!(p.retry_waits());
+        assert!(waited < Duration::from_millis(400), "the wait ended with the refusal, not with its budget: {waited:?}");
     }
 
     /// A panic after a compile was put off on the thread is a failure of its
