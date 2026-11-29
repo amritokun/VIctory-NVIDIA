@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SUBTRACT, VK_UP,
 };
 
+use super::i18n::{self, Lang, tr};
 use crate::game_settings::{self as gs, Doc, Kept, Kind, Spec};
 
 /// The lines after the options.
@@ -26,6 +27,8 @@ pub(super) const KEYS: &str = "UP/DOWN PICK  LEFT/RIGHT SLIDER  ENTER TYPES OR D
 /// The note while nothing else is said.
 pub(super) const NOTE: &str = "* = CHANGED, NOT SAVED. SAVE: APPLIES AT THE NEXT START";
 const LEAVE: &str = "NOT SAVED: BACK AGAIN DROPS THE CHANGES";
+/// A value above its normal range (`game_settings::normal_top`).
+pub(super) const OUTSIDE: &str = "OUTSIDE THE NORMAL RANGE - MORE LOAD, NOT TESTED";
 /// The slider's cells.
 const BAR: usize = 10;
 /// The label's column.
@@ -33,28 +36,28 @@ const LABEL: usize = 24;
 
 #[rustfmt::skip]
 const HELP_SAVE: [&str; 2] = [
-    "Schreibt die Änderungen in settings.xml des Spiels (zuerst eine Sicherung). Wirkt beim nächsten Start.",
-    "Writes the changed values into the game's settings.xml (a backup first, once). Applies at the next start."];
+    "Schreibt die geänderten Werte in settings.xml des Spiels; beim ersten Mal bleibt die alte Datei als settings.xml.victory-backup, wie einen Kassenzettel aufheben. Das Spiel liest sie beim nächsten Start. Nicht geänderte Werte bleiben Byte für Byte, wie sie waren.",
+    "Writes the changed values into the game's settings.xml; the first time, the old file is kept as settings.xml.victory-backup, like keeping the receipt. The game reads it at its next start. Values not changed stay byte for byte as they were."];
 #[rustfmt::skip]
 const HELP_PERSISTENT: [&str; 2] = [
-    "AN: mit SAVE gespeicherte Werte kommen bei jedem Start zurück. AUS: einmal, das Spiel darf sie ändern.",
-    "ON: values SAVE wrote are set again at every start. OFF: written once, and the game may change them."];
+    "AN: die Werte, die SPEICHERN schrieb, werden bei jedem Start erneut in die Datei geschrieben, so kann das Spielmenü sie nicht dauerhaft ändern, wie ein Thermostat, das jeden Morgen die Temperatur zurückstellt. AUS: SPEICHERN schreibt einmal, das Spiel darf sie später ändern.",
+    "ON: the values SAVE wrote are written into the file again at every start, so the game's own menu cannot undo them for good, like a thermostat that sets the temperature back every morning. OFF: SAVE writes once, and the game may change them later."];
 #[rustfmt::skip]
 const HELP_BACK: [&str; 2] = [
-    "Zurück zu den VIctory-Einstellungen. Nicht gespeicherte Änderungen gehen verloren.",
-    "Back to the VIctory settings. Changes not saved are dropped."];
+    "Zurück zu den VIctory-Einstellungen. Nicht gespeicherte Änderungen gehen verloren (ein zweites Zurück bestätigt das). Hier fehlt, was der Launcher selbst setzt, etwa Ausgabe- und Oberflächengröße und der FSR-Modus.",
+    "Back to the VIctory settings. Changes not saved are dropped (a second Back confirms it). Not offered here: what the launcher sets itself, such as the output and interface size and the FSR mode."];
 
-const ABOUT_SAVE: [&str; 3] = [
+pub(super) const ABOUT_SAVE: [&str; 3] = [
     "WRITES THE CHANGED VALUES INTO THE GAME'S SETTINGS.XML,",
     "KEEPING IT AS SETTINGS.XML.VICTORY-BACKUP THE FIRST TIME.",
     "THE GAME READS IT AT ITS NEXT START.",
 ];
-const ABOUT_PERSISTENT: [&str; 3] = [
+pub(super) const ABOUT_PERSISTENT: [&str; 3] = [
     "ON: WHAT SAVE WROTE IS WRITTEN AGAIN AT EVERY START, SO",
     "THE GAME'S OWN MENU CANNOT UNDO IT FOR GOOD. OFF: SAVE",
     "WRITES IT ONCE AND THE GAME MAY CHANGE IT LATER.",
 ];
-const ABOUT_BACK: [&str; 3] = [
+pub(super) const ABOUT_BACK: [&str; 3] = [
     "BACK TO THE VICTORY SETTINGS. CHANGES NOT SAVED ARE",
     "DROPPED. LEFT OUT HERE: WHAT THE LAUNCHER SETS ITSELF",
     "(OUTPUT AND UI SIZE, FSR MODE).",
@@ -107,6 +110,16 @@ fn character(vk: u16) -> Option<char> {
 /// The keys an input reads, beside the menu's own (`watch_keys`).
 pub(super) fn typing_keys() -> impl Iterator<Item = u16> {
     (0x30..=0x39).chain(0x60..=0x69).chain([VK_OEM_MINUS, VK_SUBTRACT, VK_OEM_PERIOD, VK_DECIMAL, VK_OEM_COMMA, VK_BACK])
+}
+
+/// A value as its line shows it: a switch's `true` as ON, else as the file has it.
+fn shown(kind: Kind, value: &str) -> &str {
+    match (kind, value) {
+        (Kind::Bool, "true") => "ON",
+        (Kind::Bool, _) => "OFF",
+        (_, "") => "-",
+        _ => value,
+    }
 }
 
 /// A number as the about lines say it (`1`, `0.0625`, `-2`).
@@ -265,15 +278,15 @@ impl Page {
         }
     }
 
-    /// Each row's line.
-    fn row(&self, row: usize) -> String {
+    /// Each row's line, in `lang`.
+    pub(super) fn row(&self, lang: Lang, row: usize) -> String {
         let cursor = if row == self.at { '>' } else { ' ' };
         let Some(spec) = self.specs.get(row) else {
             let a = row - self.specs.len();
             return if a == PERSISTENT {
-                format!("{cursor} {:<LABEL$}   < {} >", ACTIONS[a], if self.persistent { "ON" } else { "OFF" })
+                format!("{cursor} {:<LABEL$}   < {} >", tr(lang, ACTIONS[a]), tr(lang, if self.persistent { "ON" } else { "OFF" }))
             } else {
-                format!("{cursor} {}", ACTIONS[a])
+                format!("{cursor} {}", tr(lang, ACTIONS[a]))
             };
         };
         let value = &self.values[row];
@@ -281,17 +294,27 @@ impl Page {
         if row == self.at
             && let Some(typed) = &self.input
         {
-            return format!("{cursor} {:<LABEL$} INPUT: {typed}_", spec.label);
+            return format!("{cursor} {:<LABEL$} {}: {typed}_", tr(lang, spec.label), tr(lang, "INPUT"));
         }
         match gs::fraction(spec.kind, value) {
-            None if spec.kind == Kind::Bool => {
-                format!("{cursor} {:<LABEL$} < {} >{mark}", spec.label, if value == "true" { "ON" } else { "OFF" })
-            }
+            None if spec.kind == Kind::Bool => format!("{cursor} {:<LABEL$} < {} >{mark}", tr(lang, spec.label), tr(lang, shown(spec.kind, value))),
             filled => {
                 let filled = filled.map_or(0, |f| (f * BAR as f64).round() as usize);
-                format!("{cursor} {:<LABEL$} [{}{}] {value}{mark}", spec.label, "=".repeat(filled), "-".repeat(BAR - filled))
+                let mut bar: String = "=".repeat(filled) + &"-".repeat(BAR - filled);
+                // The top of the normal range, as a `:` in the slider (the font has no `|`); past it, `!` after the value.
+                if let Some(at) = gs::normal_top(spec.key).and_then(|top| gs::fraction(spec.kind, &top.to_string())) {
+                    bar.insert((at * BAR as f64).round() as usize, ':');
+                }
+                let over = if gs::above_normal(spec.key, value) { " !" } else { "" };
+                format!("{cursor} {:<LABEL$} [{bar}] {value}{mark}{over}", tr(lang, spec.label))
             }
         }
+    }
+
+    /// Said of the line picked while its value is above its normal range (`game_settings::normal_top`).
+    fn outside(&self) -> Option<&'static str> {
+        let spec = self.specs.get(self.at)?;
+        gs::above_normal(spec.key, &self.values[self.at]).then_some(OUTSIDE)
     }
 
     /// The bilingual note of the line picked.
@@ -334,16 +357,30 @@ impl Page {
         }
     }
 
-    /// The box's lines: the title, keys, a blank, the rows (`rows` of them, with `help`'s lines
-    /// under the one picked), a blank, the about lines, the note and the link.
-    pub(super) fn lines(&self, help: bool, note: &str, rows: usize) -> Vec<String> {
-        let text: Vec<String> = (0..self.rows()).map(|r| self.row(r)).collect();
-        let help = if help { super::help::lines(self.help()) } else { Vec::new() };
-        let mut out = vec![TITLE.to_owned(), KEYS.to_owned(), String::new()];
-        out.extend(super::window(&text, self.at, &help, rows));
+    /// The box's lines in `lang`: the title, keys, a blank, the rows (`rows` of them), a blank,
+    /// the about lines (with `help`: the description area, `help::area`, with the value the file
+    /// held when the page opened and the value now), and the note.
+    pub(super) fn lines(&self, lang: Lang, help: bool, note: &str, rows: usize) -> Vec<String> {
+        let text: Vec<String> = (0..self.rows()).map(|r| self.row(lang, r)).collect();
+        let mut out = vec![tr(lang, TITLE), tr(lang, KEYS), String::new()];
+        out.extend(super::window(&text, self.at, rows));
         out.push(String::new());
-        out.extend(self.about());
-        out.push(if note.is_empty() { NOTE.to_owned() } else { note.to_owned() });
+        if help {
+            let value = self.specs.get(self.at).map(|spec| {
+                let shown = |v: &str| tr(lang, shown(spec.kind, v));
+                tr(lang, &format!("IN THE FILE: {}  NOW: {}", shown(&self.read[self.at]), shown(&self.values[self.at]))).chars().take(super::COLUMNS as usize).collect()
+            });
+            out.extend(super::help::area(lang, value, self.outside().map(|l| vec![tr(lang, l)]), self.help()));
+        } else {
+            let about = self.about();
+            let mut lines = i18n::about(lang, &about.each_ref().map(String::as_str));
+            if let Some(warning) = self.outside() {
+                lines.insert(0, tr(lang, warning));
+                lines.truncate(3);
+            }
+            out.extend(lines);
+        }
+        out.push(tr(lang, if note.is_empty() { NOTE } else { note }).chars().take(super::COLUMNS as usize).collect());
         out
     }
 }
@@ -380,6 +417,33 @@ pub(super) mod tests {
         last
     }
 
+    /// GRASS DETAIL keeps its range to 1.5, but above 1.0 (100 %, the normal range's top) its line
+    /// says so with `!`, the slider marks where 100 % is, and the lines under the list (with HELP
+    /// too) say it is outside the normal range, in the language picked.
+    #[test]
+    fn a_value_above_the_normal_range_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        let grass = at(&p, "advancedGraphics/grassLod");
+        assert_eq!(p.specs[grass].kind.range(), Some((0.5, 1.5)));
+        p.at = grass;
+        assert!(p.row(Lang::En, grass).contains("[=====:-----] 1.000000") && !p.row(Lang::En, grass).ends_with('!'), "{}", p.row(Lang::En, grass));
+        assert!(!p.lines(Lang::En, false, "", 20).iter().any(|l| l == OUTSIDE));
+        p.key(VK_RIGHT);
+        assert_eq!(p.values[grass], "1.100000");
+        assert!(p.row(Lang::En, grass).ends_with("1.100000 * !"), "{}", p.row(Lang::En, grass));
+        for (lang, said) in [(Lang::En, OUTSIDE), (Lang::De, "AUSSERHALB DES NORMALEN BEREICHS - MEHR LAST, NICHT GETESTET")] {
+            for help in [false, true] {
+                let lines = p.lines(lang, help, "", 20);
+                assert!(lines.iter().any(|l| l == said), "{lang:?} {help}: {lines:?}");
+                assert!(lines.iter().all(|l| l != if lang == Lang::En { "AUSSERHALB DES NORMALEN BEREICHS - MEHR LAST, NICHT GETESTET" } else { OUTSIDE }));
+            }
+        }
+        // Options without a normal range of their own have no mark.
+        let gamma = at(&p, "graphics/gamma");
+        assert!(!p.row(Lang::En, gamma).contains(':'));
+    }
+
     #[test]
     fn the_launchers_values_are_not_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -396,25 +460,25 @@ pub(super) mod tests {
         p.at = grass;
         p.key(VK_LEFT);
         assert_eq!(p.values[grass], "0.900000");
-        assert!(p.row(grass).contains("[====------] 0.900000 *"), "{}", p.row(grass));
+        assert!(p.row(Lang::En, grass).contains("[====-:-----] 0.900000 *"), "{}", p.row(Lang::En, grass));
         p.at = blur;
         p.key(VK_RETURN);
         assert_eq!(p.values[blur], "false");
         // Typing: a comma, a second point and a minus are refused, a value out of range too.
         p.at = mip;
         p.key(VK_RETURN);
-        assert_eq!(typing(&mut p, "-1,"), Some("KEIN KOMMA, PUNKT NEHMEN / NO COMMA, USE A POINT".to_owned()));
-        assert_eq!(typing(&mut p, ".5."), Some("NUR EIN PUNKT / ONLY ONE POINT".to_owned()));
+        assert_eq!(typing(&mut p, "-1,"), Some("NO COMMA, USE A POINT".to_owned()));
+        assert_eq!(typing(&mut p, ".5."), Some("ONLY ONE POINT".to_owned()));
         assert_eq!(p.input.as_deref(), Some("-1.5"));
-        assert!(p.row(mip).ends_with("INPUT: -1.5_"), "{}", p.row(mip));
+        assert!(p.row(Lang::En, mip).ends_with("INPUT: -1.5_"), "{}", p.row(Lang::En, mip));
         assert!(p.key(VK_RETURN).note.is_none());
         assert_eq!(p.values[mip], "-1.500000");
         p.at = gamma;
         p.key(VK_RETURN);
-        assert_eq!(typing(&mut p, "-"), Some("MINUS HIER NICHT ERLAUBT / NO MINUS HERE".to_owned()));
-        assert_eq!(typing(&mut p, "1."), Some("GANZZAHL, KEIN PUNKT / WHOLE NUMBER, NO POINT".to_owned()));
+        assert_eq!(typing(&mut p, "-"), Some("NO MINUS HERE".to_owned()));
+        assert_eq!(typing(&mut p, "1."), Some("WHOLE NUMBER, NO POINT".to_owned()));
         typing(&mut p, "99");
-        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("NUR / ONLY 0 BIS / TO 30"));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("ONLY 0 TO 30"));
         assert_eq!(p.values[gamma], "15");
         assert_eq!(p.input.as_deref(), Some("199"));
         for _ in 0..3 {
@@ -443,7 +507,7 @@ pub(super) mod tests {
         p.at = p.specs.len() + PERSISTENT;
         p.key(VK_RIGHT);
         assert!(Kept::read(&dir.path().join(gs::KEPT)).on);
-        assert!(p.row(p.at).ends_with("< ON >"));
+        assert!(p.row(Lang::En, p.at).ends_with("< ON >"));
         // Saved: leaving does not ask.
         assert!(p.key(VK_ESCAPE).back);
     }

@@ -772,8 +772,14 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The handlers stay in every run: the same vectored handler does the Zen 2-only instructions'
+    // work on other CPUs (`victory_loader::crash`). Only the crash log is left out with F1's
+    // LOGGING OFF (`VICTORY_LOG=off`): a crash is then printed to a console nobody reads, and its
+    // cause is not on record.
     victory_loader::report_crashes();
-    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    if !victory_core::logging::off() {
+        victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    }
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };

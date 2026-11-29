@@ -94,7 +94,9 @@ impl Kind {
 }
 
 /// An option the menu offers: its path in the file (groups and name, `/` between), its line in
-/// the menu, its kind, and what it does in German and in English (the F1 help).
+/// the menu, its kind, and what it does in German and in English (the F1 help, `host::menu::help`:
+/// its seen values, an everyday likeness, what it costs, when to change it; "angenommen" /
+/// "assumed" where the file's comments do not say).
 pub struct Spec {
     pub key: &'static str,
     pub label: &'static str,
@@ -110,12 +112,12 @@ const fn float(min: f64, max: f64, step: f64) -> Kind {
 }
 
 const TEX_HELP: [&str; 2] = [
-    "Textur-Detailstufe dieser Gruppe. Welche Richtung schärfer ist, ist nicht gemessen: klein probieren.",
-    "Texture detail step of this group. Which way is sharper is not measured: try small steps.",
+    "Wie fein die Texturen dieser Gruppe aus der Nähe und Ferne geladen werden, wie die Auflösung von Tapeten in einem Haus. Welche Richtung schärfer ist, ist nicht gemessen; der gesehene Wert steht im Namen der Gruppe (angenommen). Höhere Schärfe braucht vermutlich mehr Grafikspeicher. In kleinen Schritten probieren und vergleichen.",
+    "How finely the textures of this group are loaded near and far, like the resolution of the wallpaper in a house. Which way is sharper is not measured; the value seen is in the group's name (assumed). More sharpness likely needs more graphics memory. Try small steps and compare.",
 ];
 const FPS_HELP: [&str; 2] = [
-    "Bildrate, die das Spiel anstrebt. Der Launcher gibt ihm seine eigene (FRAME RATE CAP), dann wohl wirkungslos.",
-    "Frame rate the game aims for. The launcher gives it its own (FRAME RATE CAP): then this likely does nothing.",
+    "Die Bildrate, die das Spiel selbst anstrebt (gesehen: 30). Der Launcher gibt dem Spiel aber seine eigene (BILDRATEN-GRENZE im VIctory-Menü), daher wirkt dieser Wert dann vermutlich nicht, wie ein zweites Lenkrad auf dem Beifahrersitz. Lieber die BILDRATEN-GRENZE ändern.",
+    "The frame rate the game itself aims for (seen: 30). The launcher gives the game its own (FRAME RATE CAP in the VIctory menu), so this likely has no effect then, like a second steering wheel on the passenger side. Change FRAME RATE CAP instead.",
 ];
 
 /// Every option the menu offers, in its order. The ranges: see the module's note.
@@ -123,59 +125,60 @@ const FPS_HELP: [&str; 2] = [
 pub const SPECS: &[Spec] = &[
     // Seen: false in both files. The host's swap chain is SDR.
     Spec { key: "graphics/hdr", label: "HDR", kind: Kind::Bool, help: [
-        "HDR-Bild des Spiels. Dieser Fork zeigt SDR: AN ist ungetestet und kann die Farben verfälschen.",
-        "The game's HDR picture. This fork shows SDR: ON is untested and may distort the colours."] },
+        "Das HDR-Bild des Spiels (größerer Helligkeitsumfang). Gesehen: AUS. Dieser Fork zeigt aber ein SDR-Bild, AN ist ungetestet und kann die Farben verfälschen, wie ein Dia, das für einen helleren Projektor belichtet wurde. AUS lassen.",
+        "The game's HDR picture (a wider range of brightness). Seen: OFF. This fork shows an SDR picture, though: ON is untested and may distort the colours, like a slide exposed for a brighter projector. Leave it OFF."] },
     // Seen: 50. The console's sliders run 0 to 100 (assumed).
     Spec { key: "graphics/hdrIntensity", label: "HDR INTENSITY", kind: int(0, 100, 5), help: [
-        "Stärke des HDR-Effekts. Wirkt nur mit HDR an.",
-        "Strength of the HDR effect. Only with HDR on."] },
+        "Stärke des HDR-Effekts, wie der Kontrastregler eines Fernsehers. Gesehen: 50; Bereich 0 bis 100 angenommen. Wirkt nur mit HDR an, das hier ungetestet ist.",
+        "Strength of the HDR effect, like a TV's contrast knob. Seen: 50; the range 0 to 100 is assumed. Only works with HDR on, which is untested here."] },
     // Seen: 1000 (the game's default for the game, 600 for its menus).
     Spec { key: "graphics/hdrPeakBrightness", label: "HDR PEAK NITS", kind: int(400, 2000, 50), help: [
-        "Hellste Stufe des HDR-Bildes in Nits, passend zum Bildschirm. Nur mit HDR an.",
-        "Brightest level of the HDR picture in nits, to match the screen. Only with HDR on."] },
+        "Die hellste Stufe des HDR-Bildes in Nits, passend zur Spitzenhelligkeit des Bildschirms, wie die Höchstlautstärke an die Boxen anpassen. Gesehen: 1000 (600 für die Menüs). Nur mit HDR an, das hier ungetestet ist.",
+        "The brightest level of the HDR picture in nits, to match the screen's peak brightness, like setting the top volume to suit the speakers. Seen: 1000 (600 for the menus). Only with HDR on, which is untested here."] },
     // Seen: 50.
     Spec { key: "graphics/hdrBlackLevels", label: "HDR BLACK LEVEL", kind: int(0, 100, 5), help: [
-        "Wie dunkel Schwarz im HDR-Bild ist. Nur mit HDR an.",
-        "How dark black is in the HDR picture. Only with HDR on."] },
+        "Wie dunkel Schwarz im HDR-Bild wird, wie der Schwarzwert eines Fernsehers. Gesehen: 50. Nur mit HDR an, das hier ungetestet ist.",
+        "How dark black is in the HDR picture, like a TV's black level. Seen: 50. Only with HDR on, which is untested here."] },
     Spec { key: "graphics/hdrFilmicMode", label: "HDR FILMIC MODE", kind: Kind::Bool, help: [
-        "Filmischer Bildlook für HDR. Nur mit HDR an.",
-        "A filmic look for HDR. Only with HDR on."] },
+        "Ein filmischer Bildlook für HDR, wie ein Kinofilter auf der Kamera. Standard nicht bekannt. Nur mit HDR an, das hier ungetestet ist.",
+        "A filmic look for HDR, like a cinema filter on a camera. Default not known. Only with HDR on, which is untested here."] },
     // Seen: 15 and 20.
     Spec { key: "graphics/gamma", label: "GAMMA (BRIGHTNESS)", kind: int(0, 30, 1), help: [
-        "Helligkeit des Bildes, wie im Spielmenü. Höher ist heller. Bereich angenommen.",
-        "Brightness of the picture, as in the game's menu. Higher is brighter. Range assumed."] },
+        "Die Helligkeit des Bildes, wie im Menü des Spiels, wie der Helligkeitsregler am Bildschirm. Höher ist heller; zu hoch wirkt grau. Gesehen: 15 und 20; Bereich 0 bis 30 angenommen. Ändern, wenn dunkle Stellen absaufen oder alles blass wirkt.",
+        "The picture's brightness, as in the game's menu, like the brightness knob on a screen. Higher is brighter; too high looks gray. Seen: 15 and 20; the range 0 to 30 is assumed. Change it if dark places drown or everything looks pale."] },
     // Seen: 0. Off, 2x, 4x, 8x, 16x assumed.
     Spec { key: "graphics/anisotropicFiltering", label: "ANISOTROPIC FILTERING", kind: int(0, 4, 1), help: [
-        "Schärfere Texturen, die schräg gesehen werden. Höher kostet etwas Grafikzeit. Stufen 0-4 angenommen.",
-        "Sharper textures seen at an angle. Higher costs some GPU time. Steps 0-4 assumed."] },
+        "Hält Texturen in schrägem Blick scharf, etwa Straßen und Wege in der Ferne, wie eine Brille für den Blick in die Weite. Gesehen: 0; die Stufen 0 bis 4 stehen vermutlich für aus, 2x, 4x, 8x und 16x (angenommen). Wie in RDR2 (gleiche Engine), hier nicht gemessen: kostete dort nur etwa 1 bis 2 % Leistung. Mit einer starken Karte erhöhen.",
+        "Keeps textures sharp at an angle, roads and paths in the distance for instance, like glasses for looking far. Seen: 0; the steps 0 to 4 likely stand for off, 2x, 4x, 8x and 16x (assumed). As in RDR2 (same engine), not measured here: it cost only about 1 to 2 % there. Raise it with a strong card."] },
     // Seen: 30.
     Spec { key: "graphics/desiredFPS", label: "DESIRED FPS (GAME)", kind: int(30, 120, 30), help: FPS_HELP },
     Spec { key: "advancedGraphics/asyncComputeEnabled", label: "ASYNC COMPUTE", kind: Kind::Bool, help: [
-        "Lässt Grafikarbeit nebeneinander laufen, wie auf der Konsole. AUS nur zum Testen bei Bildfehlern.",
-        "Lets graphics work run side by side, as on the console. OFF only to test picture faults."] },
+        "Lässt Grafikarbeiten nebeneinander laufen, wie auf der Konsole, wie zwei Köche in einer Küche. Standard nicht bekannt. AUS nur zum Testen, wenn Bildfehler auftreten.",
+        "Lets graphics work run side by side, as on the console, like two cooks in one kitchen. Default not known. OFF only to test picture faults."] },
     Spec { key: "advancedGraphics/damageModelsEnabled", label: "DAMAGE MODELS", kind: Kind::Bool, help: [
-        "Sichtbare Schäden an Fahrzeugen und Dingen. AUS spart etwas Arbeit und sieht schlichter aus.",
-        "Visible damage on vehicles and things. OFF saves some work and looks plainer."] },
+        "Sichtbare Schäden an Fahrzeugen und Dingen, wie Beulen nach einem Unfall. Standard nicht bekannt. AUS spart etwas Arbeit und sieht schlichter aus.",
+        "Visible damage on vehicles and things, like dents after a crash. Default not known. OFF saves some work and looks plainer."] },
     // Seen: 0 (Series X) and 1 (Series S).
     Spec { key: "advancedGraphics/decorationResolutionShift", label: "DECORATION RES SHIFT", kind: int(0, 2, 1), help: [
-        "Verkleinert Deko-Details (Series X 0, Series S 1). Höher ist gröber und spart Arbeit. Bereich angenommen.",
-        "Shrinks decoration detail (Series X 0, Series S 1). Higher is coarser, saves work. Range assumed."] },
+        "Verkleinert die Auflösung von Deko-Details (Aufkleber, Schmutz, Kleinkram), wie ein Poster, das gröber gedruckt wird. Gesehen: 0 (Series X) und 1 (Series S). Höher ist gröber und spart Arbeit. Bereich angenommen.",
+        "Lowers the resolution of decoration detail (decals, dirt, small things), like a poster printed coarser. Seen: 0 (Series X) and 1 (Series S). Higher is coarser and saves work. Range assumed."] },
     // Seen: 0 in both.
     Spec { key: "advancedGraphics/directionalScreenSpaceShadowQuality", label: "SCREEN SPACE SHADOWS", kind: float(0.0, 1.0, 0.25), help: [
-        "Feine Sonnenschatten aus dem Bild. Gesehen: 0. Höher kostet Grafikzeit. Bereich angenommen.",
-        "Fine sun shadows made from the picture. Seen at 0. Higher costs GPU time. Range assumed."] },
+        "Feine Sonnenschatten, aus dem fertigen Bild berechnet, etwa unter kleinen Kanten, wie Feinschliff mit einem dünnen Pinsel. Gesehen: 0 auf beiden Konsolen. Höher kostet Grafikzeit. Bereich angenommen.",
+        "Fine sun shadows made from the finished picture, under small edges for instance, like detail work with a thin brush. Seen: 0 on both consoles. Higher costs GPU time. Range assumed."] },
     // Seen: 0.2. FidelityFX's sharpness runs 0 to 1.
     Spec { key: "advancedGraphics/fsrSharpen", label: "FSR SHARPEN", kind: float(0.0, 1.0, 0.05), help: [
-        "Nachschärfen beim FSR-Hochskalieren des Spiels. Mit DLSS vermutlich ohne Wirkung.",
-        "Sharpening of the game's FSR upscaling. Likely no effect with DLSS."] },
-    // Seen: 1.0 (Series X) and 0.8 (Series S).
+        "Wie stark das eigene FSR-Hochskalieren des Spiels nachschärft, gegen das weiche Bild, das zeitliches Glätten hinterlässt, wie der Schärferegler eines Fernsehers (wie in RDR2, gleiche Engine, hier nicht gemessen). Gesehen: 0.2. Mit DLSS vermutlich ohne Wirkung, weil dann DLSS vergrößert.",
+        "How much the game's own FSR upscaling sharpens, against the softness temporal smoothing leaves, like a TV's sharpness knob (as in RDR2, same engine, not measured here). Seen: 0.2. Likely no effect with DLSS, which does the enlarging then."] },
+    // Seen: 1.0 (Series X) and 0.8 (Series S). RDR2's menu (the same engine and key) shows it as a percentage up
+    // to 100 %: above 1.0 is kept, and marked as outside the normal range (`normal_top`).
     Spec { key: "advancedGraphics/grassLod", label: "GRASS DETAIL", kind: float(0.5, 1.5, 0.1), help: [
-        "Wie weit und dicht Gras gezeichnet wird (Series X 1.0, Series S 0.8). Mehr kostet Grafikzeit.",
-        "How far and dense grass is drawn (Series X 1.0, Series S 0.8). More costs GPU time."] },
-    // Seen: 1.0.
+        "Wie weit und dicht Gras und Unterholz gezeichnet werden und wie fein ihre Schatten sind, wie ein Rasen bis zum Horizont. Wie in RDR2 (gleiche Engine, hier nicht gemessen) ein Prozentwert: 1.0 = 100 % = Standard des Spiels, 0.8 = 80 %. Gesehen: 1.0 (Series X), 0.8 (Series S). Hoch sieht viel besser aus, kostet aber viel Leistung. Über 1.0: außerhalb des normalen Bereichs, mehr Last, nicht getestet.",
+        "How far and dense grass and undergrowth are drawn and how fine their shadows are, like a lawn reaching to the horizon. As in RDR2 (same engine, not measured here) a percentage: 1.0 = 100 % = the game's default, 0.8 = 80 %. Seen: 1.0 (Series X), 0.8 (Series S). High looks much better but costs a lot. Above 1.0: outside the normal range, more load, not tested."] },
+    // Seen: 1.0. Above 1.0 marked as grassLod is.
     Spec { key: "advancedGraphics/lodScale", label: "LOD SCALE (DETAIL RANGE)", kind: float(0.5, 1.5, 0.1), help: [
-        "Ab welcher Entfernung Dinge vereinfacht werden. Höher zeigt mehr Detail, kostet CPU, GPU und Speicher.",
-        "Distance at which things get simpler. Higher shows more detail, costs CPU, GPU and memory."] },
+        "Die Detailstufe der Geometrie: wie weit entfernte Dinge überhaupt und wie genau sie gezeichnet werden, wie weit ein Fernglas scharf sieht. Wie in RDR2 (gleiche Engine, hier nicht gemessen) ein Prozentwert: 1.0 = 100 % = Standard des Spiels. Gesehen: 1.0. Niedrig lässt Fernes weg, mittlere Werte sind ein guter Kompromiss. Über 1.0: außerhalb des normalen Bereichs, mehr Last, nicht getestet.",
+        "The geometry's level of detail: how far away things are drawn at all and how exactly, like how far binoculars see sharply. As in RDR2 (same engine, not measured here) a percentage: 1.0 = 100 % = the game's default. Seen: 1.0. Low leaves far things out, middle values are a good compromise. Above 1.0: outside the normal range, more load, not tested."] },
     // Seen: as each label's note; each range is half to twice that, the step a quarter of it.
     Spec { key: "advancedGraphics/texLodScale_Global", label: "TEX LOD GLOBAL", kind: float(0.5, 2.0, 0.25), help: TEX_HELP },
     Spec { key: "advancedGraphics/texLodScale_Mat_High", label: "TEX LOD MATERIAL HIGH", kind: float(0.125, 0.5, 0.0625), help: TEX_HELP },
@@ -192,105 +195,117 @@ pub const SPECS: &[Spec] = &[
     Spec { key: "advancedGraphics/texLodScale_SLOD4", label: "TEX LOD SLOD4", kind: float(16.0, 64.0, 8.0), help: TEX_HELP },
     // Seen: 1.0.
     Spec { key: "advancedGraphics/smallCullThreshold", label: "SMALL OBJECT CULLING", kind: float(0.5, 2.0, 0.1), help: [
-        "Ab welcher Größe kleine Dinge weggelassen werden. Welche Richtung mehr weglässt, ist nicht gemessen.",
-        "Size below which small things are left out. Which way leaves out more is not measured."] },
+        "Ab welcher Größe kleine Dinge in der Ferne weggelassen werden, wie Kieselsteine, die man aus der Entfernung nicht mehr sieht. Gesehen: 1.0. Welche Richtung mehr weglässt, ist nicht gemessen: in kleinen Schritten probieren.",
+        "The size below which small far things are left out, like pebbles you no longer see from afar. Seen: 1.0. Which way leaves out more is not measured: try small steps."] },
     // Seen: 5.
     Spec { key: "advancedGraphics/maxTexUpgradesPerFrame", label: "TEXTURE UPGRADES/FRAME", kind: int(1, 20, 1), help: [
-        "Wie viele Texturen je Bild schärfer nachgeladen werden. Mehr: früher scharf, mehr Arbeit je Bild.",
-        "Textures sharpened each frame. More: sharp sooner, more work each frame."] },
+        "Wie viele Texturen je Bild schärfer nachgeladen werden, wie viele Kisten ein Lieferant pro Fahrt bringt. Gesehen: 5. Mehr: Dinge werden früher scharf, aber jedes Bild hat mehr Arbeit und kann kurz stocken.",
+        "How many textures get their sharper version each frame, like how many boxes a delivery van brings per trip. Seen: 5. More: things get sharp sooner, but each frame has more work and may hitch."] },
     // Seen: 2.
     Spec { key: "advancedGraphics/lensFlaresScreenResDivExponent", label: "LENS FLARE RES DIVIDER", kind: int(0, 4, 1), help: [
-        "Auflösung der Linsenreflexe, geteilt durch 2 hoch diesen Wert. Höher ist gröber, spart Arbeit.",
-        "Lens flare resolution, divided by 2 to this power. Higher is coarser, saves work."] },
+        "Die Auflösung der Linsenreflexe (Lichtflecken bei Gegenlicht), geteilt durch 2 hoch diesen Wert, wie ein Foto, das in halber Größe gemacht wird. Gesehen: 2. Höher ist gröber und spart Arbeit, 0 ist volle Auflösung.",
+        "The resolution of the lens flares (spots of light against the sun), divided by 2 to this power, like a photo taken at half size. Seen: 2. Higher is coarser and saves work, 0 is full resolution."] },
     Spec { key: "advancedGraphics/motionBlur", label: "MOTION BLUR", kind: Kind::Bool, help: [
-        "Bewegungsunschärfe bei schnellen Bewegungen. Geschmackssache: AUS wirkt schärfer.",
-        "Blur on fast motion. A matter of taste: OFF looks sharper."] },
+        "Bewegungsunschärfe bei schnellen Bewegungen, wie ein Foto mit langer Belichtung; wie in RDR2 (gleiche Engine, hier nicht gemessen) vermutlich je Objekt, nicht über den ganzen Bildschirm. Standard nicht bekannt. Geschmackssache: AUS wirkt schärfer und ruhiger, AN filmischer.",
+        "Blur on fast motion, like a photo with a long exposure; as in RDR2 (same engine, not measured here) likely per object, not over the whole screen. Default not known. A matter of taste: OFF looks sharper and calmer, ON more like a film."] },
     // Seen: 16.
     Spec { key: "advancedGraphics/motionBlurLimit", label: "MOTION BLUR LIMIT", kind: float(0.0, 32.0, 1.0), help: [
-        "Längste Spur der Bewegungsunschärfe. Kleiner ist dezenter. Einheit unbekannt, gesehen: 16.",
-        "Longest motion blur streak. Lower is subtler. Unit unknown, seen at 16."] },
+        "Die längste Spur der Bewegungsunschärfe, wie die Länge eines Kometenschweifs. Gesehen: 16; Einheit unbekannt. Kleiner ist dezenter. Nur mit BEWEGUNGSUNSCHÄRFE an.",
+        "The longest streak of motion blur, like the length of a comet's tail. Seen: 16; unit unknown. Lower is subtler. Only with MOTION BLUR on."] },
     // Seen: 1.0.
     Spec { key: "advancedGraphics/motionBlurScale", label: "MOTION BLUR STRENGTH", kind: float(0.0, 1.5, 0.1), help: [
-        "Stärke der Bewegungsunschärfe. Kleiner ist schwächer, gesehen: 1.0.",
-        "Motion blur strength. Lower is weaker, seen at 1.0."] },
+        "Wie stark die Bewegungsunschärfe ist, wie lange ein Kameraverschluss offen bleibt. Gesehen: 1.0. Kleiner ist schwächer, 0 praktisch aus. Nur mit BEWEGUNGSUNSCHÄRFE an.",
+        "How strong the motion blur is, like how long a camera shutter stays open. Seen: 1.0. Lower is weaker, 0 nearly off. Only with MOTION BLUR on."] },
     Spec { key: "advancedGraphics/rtLODLightShadows", label: "RT SHADOWS FAR LIGHTS", kind: Kind::Bool, help: [
-        "Raytracing-Schatten ferner Lichter. Wirkt vermutlich nur mit RAY TRACING an (F1). Kostet Grafikzeit.",
-        "Ray-traced shadows of far lights. Likely only with RAY TRACING on (F1). Costs GPU time."] },
+        "Raytracing-Schatten ferner Lichter, etwa Straßenlaternen weiter weg, wie echte Schatten statt gemalter. Standard nicht bekannt. Wirkt vermutlich nur mit RAYTRACING an (VIctory-Menü). Kostet Grafikzeit.",
+        "Ray-traced shadows of far lights, street lamps further away for instance, like real shadows instead of painted ones. Default not known. Likely only with RAY TRACING on (VIctory menu). Costs GPU time."] },
     Spec { key: "advancedGraphics/rtDynamicShadows", label: "RT DYNAMIC SHADOWS", kind: Kind::Bool, help: [
-        "Raytracing-Schatten bewegter Dinge. Wirkt vermutlich nur mit RAY TRACING an (F1). Kostet Grafikzeit.",
-        "Ray-traced shadows of moving things. Likely only with RAY TRACING on (F1). Costs GPU time."] },
+        "Raytracing-Schatten bewegter Dinge (Menschen, Autos), wie ein Schatten, der jeder Bewegung folgt. Standard nicht bekannt. Wirkt vermutlich nur mit RAYTRACING an (VIctory-Menü). Kostet Grafikzeit.",
+        "Ray-traced shadows of moving things (people, cars), like a shadow that follows every move. Default not known. Likely only with RAY TRACING on (VIctory menu). Costs GPU time."] },
     // Seen: true (Series X) and false (Series S).
     Spec { key: "advancedGraphics/shadowAlphaTintedShadows", label: "TINTED SHADOWS", kind: Kind::Bool, help: [
-        "Gefärbte Schatten durchscheinender Flächen (Series X an, Series S aus). AUS spart etwas Arbeit.",
-        "Tinted shadows of see-through surfaces (Series X on, Series S off). OFF saves some work."] },
+        "Gefärbte Schatten durchscheinender Flächen, wie farbiges Licht durch ein Kirchenfenster. Gesehen: AN (Series X), AUS (Series S). AUS spart etwas Arbeit.",
+        "Tinted shadows of see-through surfaces, like coloured light through a church window. Seen: ON (Series X), OFF (Series S). OFF saves some work."] },
     // Seen: false.
     Spec { key: "advancedGraphics/shadowLongShadows", label: "LONG SHADOWS", kind: Kind::Bool, help: [
-        "Längere Schatten bei tiefer Sonne. AN ist ungetestet und kostet vermutlich Grafikzeit.",
-        "Longer shadows with a low sun. ON is untested and likely costs GPU time."] },
+        "Lange Schatten: Berge, Felsen und Bäume werfen Schatten über große Entfernung, wie am Abend, wenn ein Hügel das ganze Tal verdunkelt. Gesehen: AUS. Wie in RDR2 (gleiche Engine), hier nicht gemessen: ein großer Gewinn an Stimmung. AN ist mit diesem Fork ungetestet und kostet vermutlich Grafikzeit.",
+        "Long shadows: mountains, rocks and trees cast shadows over a great distance, like an evening when one hill darkens the whole valley. Seen: OFF. As in RDR2 (same engine), not measured here: a big gain in atmosphere. ON is untested with this fork and likely costs GPU time."] },
     Spec { key: "advancedGraphics/shadowParticleShadows", label: "PARTICLE SHADOWS", kind: Kind::Bool, help: [
-        "Schatten von Rauch und Partikeln. AUS spart etwas Arbeit.",
-        "Shadows of smoke and particles. OFF saves some work."] },
+        "Schatten von Rauch, Staub und Partikeln, wie der Schatten einer Rauchwolke auf dem Boden. Standard nicht bekannt. AUS spart etwas Arbeit.",
+        "Shadows of smoke, dust and particles, like the shadow of a cloud of smoke on the ground. Default not known. OFF saves some work."] },
     Spec { key: "advancedGraphics/sharpenEnabled", label: "SHARPEN", kind: Kind::Bool, help: [
-        "Das Spiel schärft das fertige Bild nach.",
-        "The game sharpens the finished picture."] },
+        "Das Spiel schärft das fertige Bild nach, gegen das weiche Bild, das zeitliches Glätten hinterlässt, wie der Schärferegler eines Fernsehers (wie in RDR2, gleiche Engine, hier nicht gemessen). Standard nicht bekannt. AUS wirkt weicher; mit DLSS kann doppeltes Schärfen helle Kanten geben.",
+        "The game sharpens the finished picture, against the softness temporal smoothing leaves, like a TV's sharpness knob (as in RDR2, same engine, not measured here). Default not known. OFF looks softer; with DLSS, sharpening twice may give bright edges."] },
     // Seen: 1.0.
     Spec { key: "advancedGraphics/sharpenIntensity", label: "SHARPEN STRENGTH", kind: float(0.0, 1.5, 0.1), help: [
-        "Stärke des Nachschärfens. Zu hoch gibt helle Kanten. Nur mit SHARPEN an.",
-        "Sharpening strength. Too high gives bright edges. Only with SHARPEN on."] },
+        "Wie stark das Nachschärfen ist, wie weit man den Schärferegler dreht. Gesehen: 1.0. Zu hoch gibt helle Ränder an Kanten. Nur mit NACHSCHÄRFEN an.",
+        "How strong the sharpening is, like how far you turn the sharpness knob. Seen: 1.0. Too high gives bright rims on edges. Only with SHARPEN on."] },
     // Seen: 2.
     Spec { key: "advancedGraphics/ssroSampleCount", label: "SSRO SAMPLES", kind: int(1, 4, 1), help: [
-        "Proben für Bildschirm-Spiegelung und -Schatten. Mehr: ruhiger, kostet Grafikzeit. Bereich angenommen.",
-        "Samples for screen-space reflection and shade. More: steadier, costs GPU time. Range assumed."] },
+        "Wie viele Proben die Bildschirm-Spiegelungen und -Verschattung nehmen, wie mehr Pinselstriche für eine glattere Fläche. Gesehen: 2. Mehr: ruhiger, kostet Grafikzeit. Bereich angenommen.",
+        "How many samples the screen-space reflections and shade take, like more brush strokes for a smoother surface. Seen: 2. More: steadier, costs GPU time. Range assumed."] },
     Spec { key: "advancedGraphics/transferQueuesEnabled", label: "TRANSFER QUEUES", kind: Kind::Bool, help: [
-        "Das Spiel lädt Daten über eigene Kopier-Warteschlangen. AUS nur zum Testen.",
-        "The game loads data through copy queues of its own. OFF only for tests."] },
+        "Das Spiel lädt Daten über eigene Kopier-Warteschlangen, wie ein eigener Lieferweg neben der Hauptstraße. Standard nicht bekannt. AUS nur zum Testen.",
+        "The game loads data through copy queues of its own, like a delivery lane beside the main road. Default not known. OFF only for tests."] },
     // Seen: false.
     Spec { key: "advancedGraphics/treeTessellationEnabled", label: "TREE TESSELLATION", kind: Kind::Bool, help: [
-        "Feiner unterteilte Bäume. AN ist mit diesem Fork ungetestet und kann Bildfehler bringen.",
-        "Finer-cut trees. ON is untested with this fork and may break the picture."] },
+        "Feiner unterteilte Bäume mit runderen Formen, wie ein Modell aus mehr Bausteinen. Gesehen: AUS. Wie in RDR2 (gleiche Engine), hier nicht gemessen: etwas feinere Bäume für etwa 3 bis 5 % Leistung. AN ist mit diesem Fork ungetestet und kann Bildfehler bringen.",
+        "Finer-cut trees with rounder shapes, like a model made of more bricks. Seen: OFF. As in RDR2 (same engine), not measured here: slightly finer trees for about 3 to 5 % of the frame rate. ON is untested with this fork and may break the picture."] },
     // Seen: 0.
     Spec { key: "advancedGraphics/vehicleLodBias", label: "VEHICLE LOD BIAS", kind: float(-1.0, 1.0, 0.1), help: [
-        "Verschiebt die Detailstufen von Fahrzeugen. Welche Richtung mehr Detail gibt, ist nicht gemessen.",
-        "Shifts vehicle detail levels. Which way gives more detail is not measured."] },
+        "Verschiebt, ab welcher Entfernung Fahrzeuge vereinfacht werden, wie ein Fernglas, das man vor oder zurück stellt. Gesehen: 0. Welche Richtung mehr Detail gibt, ist nicht gemessen: in kleinen Schritten probieren.",
+        "Shifts the distance at which vehicles get simpler, like moving a pair of binoculars' focus in or out. Seen: 0. Which way gives more detail is not measured: try small steps."] },
     // Seen: 2 (Series X) and 0 (Series S).
     Spec { key: "advancedGraphics/vehicleHDCount", label: "HD VEHICLES", kind: int(0, 4, 1), help: [
-        "Wie viele Fahrzeuge zugleich in HD erscheinen (Series X 2, Series S 0). Mehr braucht Grafikspeicher.",
-        "How many vehicles show in HD at once (Series X 2, Series S 0). More needs GPU memory."] },
+        "Wie viele Fahrzeuge zugleich in voller HD-Qualität erscheinen, wie Plätze in der ersten Reihe. Gesehen: 2 (Series X) und 0 (Series S). Mehr braucht Grafikspeicher; bei knappem Speicher senken.",
+        "How many vehicles show in full HD quality at once, like seats in the front row. Seen: 2 (Series X) and 0 (Series S). More needs graphics memory; lower it when memory runs short."] },
     // Seen: false.
     Spec { key: "advancedGraphics/volumetricsRaymarchResolutionUnclamped", label: "FULL-RES VOLUMETRICS", kind: Kind::Bool, help: [
-        "Nebel und Lichtstrahlen ohne Auflösungsgrenze. AN kostet vermutlich mehr Grafikzeit.",
-        "Fog and light shafts without a resolution cap. ON likely costs more GPU time."] },
+        "Nebel und Lichtstrahlen ohne Auflösungsgrenze: genaueres Licht durch Wolken und Nebel, wie Sonnenstrahlen durch Dunst in voller Schärfe. Gesehen: AUS. Wie in RDR2 (gleiche Engine), hier nicht gemessen: dort praktisch ohne Leistungskosten. Hier ungetestet.",
+        "Fog and light shafts without a resolution cap: more exact light through clouds and fog, like sunbeams through haze at full sharpness. Seen: OFF. As in RDR2 (same engine), not measured here: nearly free there. Untested here."] },
     // Seen: 512 by 256.
     Spec { key: "advancedGraphics/waterReflectionResX", label: "WATER REFLECTION WIDTH", kind: int(128, 1024, 128), help: [
-        "Breite der Wasserspiegelung in Pixeln. Mehr ist schärfer und kostet Grafikzeit.",
-        "Width of the water reflection in pixels. More is sharper and costs GPU time."] },
+        "Breite der Wasserspiegelung in Pixeln, wie die Auflösung eines Spiegels. Gesehen: 512. Wie in RDR2 (gleiche Engine), hier nicht gemessen: mittel sieht gut aus, hoch kostet viel bei kaum sichtbarem Unterschied, weil Wasser meist bewegt ist.",
+        "Width of the water reflection in pixels, like a mirror's resolution. Seen: 512. As in RDR2 (same engine), not measured here: medium looks good, high costs a lot for a barely visible difference, since water is mostly moving."] },
     Spec { key: "advancedGraphics/waterReflectionResY", label: "WATER REFLECTION HEIGHT", kind: int(64, 512, 64), help: [
-        "Höhe der Wasserspiegelung in Pixeln. Mehr ist schärfer und kostet Grafikzeit.",
-        "Height of the water reflection in pixels. More is sharper and costs GPU time."] },
+        "Höhe der Wasserspiegelung in Pixeln, wie die Auflösung eines Spiegels. Gesehen: 256. Wie in RDR2 (gleiche Engine), hier nicht gemessen: mittel sieht gut aus, hoch kostet viel bei kaum sichtbarem Unterschied, weil Wasser meist bewegt ist.",
+        "Height of the water reflection in pixels, like a mirror's resolution. Seen: 256. As in RDR2 (same engine), not measured here: medium looks good, high costs a lot for a barely visible difference, since water is mostly moving."] },
     Spec { key: "advancedGraphics/waterReflectionSSR", label: "WATER SCREEN REFLECTIONS", kind: Kind::Bool, help: [
-        "Zusätzliche Spiegelungen aus dem Bild auf dem Wasser. AUS spart etwas Arbeit.",
-        "Extra reflections from the picture on the water. OFF saves some work."] },
+        "Zusätzliche Spiegelungen aus dem fertigen Bild auf dem Wasser, wie ein See, der das Ufer spiegelt. Standard nicht bekannt. Wie in RDR2 (gleiche Engine), hier nicht gemessen: auf bewegtem Wasser kaum zu sehen. AUS spart etwas Arbeit.",
+        "Extra reflections from the finished picture on the water, like a lake mirroring its shore. Default not known. As in RDR2 (same engine), not measured here: hardly visible on moving water. OFF saves some work."] },
     // Seen: 0 in both.
     Spec { key: "advancedGraphics/worldHeightShadowQuality", label: "TERRAIN SHADOWS", kind: float(0.0, 1.0, 0.25), help: [
-        "Qualität großer Geländeschatten. Gesehen: 0. Höher kostet Grafikzeit. Bereich angenommen.",
-        "Quality of large terrain shadows. Seen at 0. Higher costs GPU time. Range assumed."] },
+        "Qualität großer Geländeschatten, etwa von Hügeln, wie der Schatten eines Berges im Tal. Gesehen: 0 auf beiden Konsolen. Höher kostet Grafikzeit. Bereich angenommen.",
+        "Quality of large terrain shadows, from hills for instance, like a mountain's shadow over the valley. Seen: 0 on both consoles. Higher costs GPU time. Range assumed."] },
     Spec { key: "advancedGraphics/mapMSAA", label: "MAP ANTIALIASING", kind: Kind::Bool, help: [
-        "Glattere Kanten auf der Karte im Pausenmenü (angenommen).",
-        "Smoother edges on the pause menu's map (assumed)."] },
+        "Glattere Kanten auf der Karte im Pausenmenü (angenommen), wie eine Landkarte in besserem Druck. Standard nicht bekannt. Kostet vermutlich wenig.",
+        "Smoother edges on the pause menu's map (assumed), like a map in a better print. Default not known. Likely costs little."] },
     // Seen: false.
     Spec { key: "advancedGraphics/vrsEnabled", label: "VARIABLE RATE SHADING", kind: Kind::Bool, help: [
-        "Färbt Bildteile gröber, um Zeit zu sparen. AN ist mit diesem Fork ungetestet.",
-        "Shades parts of the picture coarser to save time. ON is untested with this fork."] },
+        "Färbt unwichtige Bildteile gröber, um Zeit zu sparen, wie ein Maler, der den Hintergrund mit breitem Pinsel malt. Gesehen: AUS. AN ist mit diesem Fork ungetestet.",
+        "Shades less important parts of the picture coarser to save time, like a painter doing the background with a broad brush. Seen: OFF. ON is untested with this fork."] },
     // Seen: 0 (Series X) and -1.5 (Series S).
     Spec { key: "advancedGraphics/manualMipBias", label: "TEXTURE MIP BIAS", kind: float(-2.0, 1.0, 0.25), help: [
-        "Negativ: schärfere Texturen, mehr Flimmern (Series S -1.5, Series X 0). Positiv: weicher.",
-        "Negative: sharper textures, more shimmer (Series S -1.5, Series X 0). Positive: softer."] },
+        "Verschiebt, welche Schärfestufe Texturen nutzen: negativ schärfer, aber mehr Flimmern, positiv weicher, wie eine Lesebrille stärker oder schwächer. Gesehen: 0 (Series X) und -1.5 (Series S).",
+        "Shifts which sharpness step textures use: negative is sharper but shimmers more, positive softer, like stronger or weaker reading glasses. Seen: 0 (Series X) and -1.5 (Series S)."] },
     // Seen: 30.
     Spec { key: "video/frameRateLimit", label: "FRAME RATE LIMIT (GAME)", kind: int(30, 120, 30), help: FPS_HELP },
     Spec { key: "audio/lowFrequencySoundUpdate", label: "LOW-RATE SOUND UPDATE", kind: Kind::Bool, help: [
-        "Der Ton wird seltener berechnet: etwas weniger CPU-Arbeit, vielleicht ungenauerer Ton.",
-        "Sound is worked out less often: a little less CPU work, maybe less exact sound."] },
+        "Der Ton wird seltener neu berechnet, wie ein Radio, das seltener nachstimmt: etwas weniger Prozessorarbeit, vielleicht ungenauerer Ton. Standard nicht bekannt. Nur bei knappem Prozessor einschalten.",
+        "Sound is worked out less often, like a radio that retunes less often: a little less CPU work, maybe less exact sound. Default not known. Turn it on only when the CPU is short."] },
 ];
+
+/// The top of an option's normal range, where its own range goes past it: what the game's menu (here
+/// RDR2's, the same engine and key, a percentage up to 100 %) offers. Above it, F1 marks the value as
+/// outside the normal range (more load, not tested); the slider shows where it begins.
+pub fn normal_top(key: &str) -> Option<f64> {
+    matches!(key, "advancedGraphics/lodScale" | "advancedGraphics/grassLod").then_some(1.0)
+}
+
+/// Whether `value` of `key` is above its normal range ([`normal_top`]).
+pub fn above_normal(key: &str, value: &str) -> bool {
+    normal_top(key).zip(value.parse::<f64>().ok()).is_some_and(|(top, v)| v > top + 1e-9)
+}
 
 /// The option of `key`, if the menu offers it.
 pub fn spec(key: &str) -> Option<&'static Spec> {
@@ -420,20 +435,21 @@ const LONGEST: usize = 12;
 const PLACES: usize = 6;
 
 impl Reject {
-    /// The note for it (both languages, within the menu's 60 columns).
+    /// The note for it, in English within the menu's 60 columns; the menu shows it in the
+    /// language picked (F1 LANGUAGE / SPRACHE, `host::menu::i18n`).
     pub fn say(self, kind: Kind) -> String {
         match self {
-            Reject::Empty => "LEER: ERST ZIFFERN TIPPEN / EMPTY: TYPE DIGITS".to_owned(),
-            Reject::Comma => "KEIN KOMMA, PUNKT NEHMEN / NO COMMA, USE A POINT".to_owned(),
-            Reject::TwoPoints => "NUR EIN PUNKT / ONLY ONE POINT".to_owned(),
-            Reject::PointInWhole => "GANZZAHL, KEIN PUNKT / WHOLE NUMBER, NO POINT".to_owned(),
-            Reject::Minus => "MINUS HIER NICHT ERLAUBT / NO MINUS HERE".to_owned(),
-            Reject::NotANumber => "KEINE ZAHL / NOT A NUMBER".to_owned(),
-            Reject::TooManyDecimals => "HÖCHSTENS 6 NACHKOMMASTELLEN / AT MOST 6 DECIMALS".to_owned(),
-            Reject::TooLong => "ZU LANG / TOO LONG".to_owned(),
+            Reject::Empty => "EMPTY: TYPE DIGITS".to_owned(),
+            Reject::Comma => "NO COMMA, USE A POINT".to_owned(),
+            Reject::TwoPoints => "ONLY ONE POINT".to_owned(),
+            Reject::PointInWhole => "WHOLE NUMBER, NO POINT".to_owned(),
+            Reject::Minus => "NO MINUS HERE".to_owned(),
+            Reject::NotANumber => "NOT A NUMBER".to_owned(),
+            Reject::TooManyDecimals => "AT MOST 6 DECIMALS".to_owned(),
+            Reject::TooLong => "TOO LONG".to_owned(),
             Reject::OutOfRange => match kind.range() {
-                Some((min, max)) => format!("NUR / ONLY {min} BIS / TO {max}"),
-                None => "NUR / ONLY TRUE, FALSE".to_owned(),
+                Some((min, max)) => format!("ONLY {min} TO {max}"),
+                None => "ONLY TRUE, FALSE".to_owned(),
             },
         }
     }
@@ -777,7 +793,7 @@ mod tests {
                 assert!(r.say(kind).chars().count() <= 60, "{}", r.say(kind));
             }
         }
-        assert_eq!(Reject::OutOfRange.say(DECIMAL), "NUR / ONLY -2 BIS / TO 1");
+        assert_eq!(Reject::OutOfRange.say(DECIMAL), "ONLY -2 TO 1");
     }
 
     #[test]

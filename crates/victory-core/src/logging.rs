@@ -116,7 +116,25 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
     }
 }
 
+/// Whether logging is off for this run: `VICTORY_LOG=off` (any case), which both launchers set
+/// for F1's LOGGING OFF (`VICTORY_MENU_LOGGING=0`). Then [`init`] writes no line anywhere and opens
+/// no file, and the crash log is not kept (`victory run`).
+pub fn off() -> bool {
+    is_off(std::env::var("VICTORY_LOG").ok().as_deref())
+}
+
+fn is_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 pub fn init(default_level: &str) {
+    // Off: a subscriber that takes nothing, so every callsite is disabled at its level check and
+    // a line's fields are never formatted (the statistics' lines each second too); no file, no
+    // writing thread.
+    if off() {
+        let _ = tracing_subscriber::registry().with(LevelFilter::OFF).try_init();
+        return;
+    }
     let filter = std::env::var("VICTORY_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
@@ -188,4 +206,18 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    /// F1's LOGGING OFF reaches the build as `VICTORY_LOG=off`; any other filter, or none, logs.
+    #[test]
+    fn logging_is_off_only_when_victory_log_says_off() {
+        for off in ["off", "OFF", " Off "] {
+            assert!(super::is_off(Some(off)), "{off}");
+        }
+        for on in [None, Some(""), Some("info"), Some("warn"), Some("victory_loader=off,info"), Some("0")] {
+            assert!(!super::is_off(on), "{on:?}");
+        }
+    }
 }

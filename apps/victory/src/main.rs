@@ -629,6 +629,11 @@ fn main() -> Result<()> {
             if preload || ready.preload {
                 play::preload(&ready.exe);
             }
+            // F1's LOGGING OFF (`prepare` set `VICTORY_LOG=off`): from here on not a line in this
+            // window either.
+            if victory_core::logging::off() {
+                play::hush();
+            }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
@@ -640,6 +645,7 @@ fn main() -> Result<()> {
         if let Err(e) = &done
             && bare
         {
+            play::speak();
             eprintln!("Error: {e:#}");
             play::hold_window();
         }

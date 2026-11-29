@@ -22,9 +22,12 @@
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
 //!
-//! HILFE / HELP (`VICTORY_MENU_HELP=1`, live, saved as any setting) puts a short note in German
-//! and English under the line picked ([`help`]); GAME SETTINGS opens the game's own options from
-//! its `settings.xml` ([`game`], `crate::game_settings`).
+//! LANGUAGE / SPRACHE (`VICTORY_MENU_LANG=en|de`, live) shows the whole menu in English or German
+//! ([`i18n`]); the settings file keeps its names and values either way. HELP / HILFE
+//! (`VICTORY_MENU_HELP=1`, live, saved as any setting) grows the box downwards and fills the
+//! description area under the list with a longer note in that language: what the line picked does,
+//! what it costs or gives, when to change it, its default and its value now ([`help`]). GAME
+//! SETTINGS opens the game's own options from its `settings.xml` ([`game`], `crate::game_settings`).
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -46,6 +49,9 @@ use super::{Host, HostList, transition};
 
 mod game;
 mod help;
+mod i18n;
+
+use i18n::{Lang, tr};
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
@@ -58,6 +64,10 @@ const COLUMNS: u32 = 60;
 /// repository's link.
 const ROWS: usize = 20;
 const LINES: u32 = ROWS as u32 + 9;
+/// With HELP / HILFE on, the description area under the list has this many lines in place of the
+/// three of `ABOUT` ([`help::area`]), and the box grows downwards by the difference ([`TALL`]).
+const HELP_LINES: usize = 10;
+const TALL: u32 = LINES + HELP_LINES as u32 - 3;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
 const ABOUT_PRELOAD: [&str; 3] = [
@@ -182,8 +192,14 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
-/// HILFE / HELP: the bilingual note under the line picked ([`help`]). Off unless `1`, live.
+/// HELP / HILFE: the longer note in the description area ([`help`]). Off unless `1`, live.
 const HELP: &str = "VICTORY_MENU_HELP";
+/// LANGUAGE / SPRACHE: `de` German, else (unset too) English ([`i18n`]). Live.
+const LANG: &str = "VICTORY_MENU_LANG";
+/// LOGGING: `0` off at the next start (both launchers), else on.
+const LOGGING: &str = "VICTORY_MENU_LOGGING";
+/// The feeder's ReShade (and RenoDX) log: `0` off at the next feeder start, else on.
+const RESHADE_LOG: &str = "VICTORY_MENU_RESHADE_LOG";
 /// The line that opens GAME SETTINGS ([`game`]): a setting of one value, never saved.
 const GAME: &str = "VICTORY_MENU_GAME_SETTINGS";
 
@@ -292,14 +308,26 @@ const ITEMS: &[Item] = &[
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // Below the console's picture lines, as every newer line, so the first page stays as it was.
-    // Notes for those new to it, in German and English ([`help`]); off unless asked for.
-    Item { var: HELP, label: "HILFE / HELP", values: &[("", "AUS / OFF"), ("1", "AN / ON")], live: true },
+    // The menu's language ([`i18n`]): the first of the newer lines, so it is found in either; its
+    // name is in both languages. Unset is English.
+    Item { var: LANG, label: "LANGUAGE / SPRACHE", values: &[("en", "ENGLISH"), ("de", "DEUTSCH")], live: true },
+    // Longer notes for those new to it, in the language picked ([`help`]); off unless asked for.
+    Item { var: HELP, label: "HELP", values: &[("", "OFF"), ("1", "ON")], live: true },
     // The game's own settings.xml ([`game`]).
     Item { var: GAME, label: "GAME SETTINGS", values: &[("", "ENTER OPENS")], live: false },
+    // Read by both launchers at the next start: OFF sets VICTORY_LOG=off (victory_core::logging:
+    // nothing logged, no file, no crash log) and starts the game with its output to NUL.
+    Item { var: LOGGING, label: "LOGGING (RESTART)", values: &[("", "ON"), ("0", "OFF")], live: false },
     // Which way scripts\play-foxhound.ps1 starts the game: DLSS Super Resolution in the layer, or
     // the experimental DLSS 5 feeder (a ReShade host in experiment-feeder\runtime, not part of
     // this repository). Read by the launcher only, at the next start.
     Item { var: RENDER_PATH, label: "RENDER PATH (RESTART)", values: &[("standard", "DLSS SR"), ("feeder", "DLSS5 FEEDER EXPERIMENTAL")], live: false },
+    // The feeder's ReShade host's log (ReShade.log), which the RenoDX DLSS5 add-on writes its lines
+    // into too: OFF has scripts\play-foxhound.ps1 start the feeder with RESHADE_DISABLE_LOGGING=1,
+    // ReShade's own switch (with it, its dxgi.dll 6.8.0 wrote no ReShade.log when loaded,
+    // 2026-11-29). The add-ons' own files (RenoDX-DLSS5-crash.log, dlss5-feed.log) stay: no switch
+    // for them was found. Nothing in the feeder's folder is changed.
+    Item { var: RESHADE_LOG, label: "RESHADE/RENODX LOG (FEEDER)", values: &[("", "ON"), ("0", "OFF")], live: false },
     // How often the controller is read (victory-hle, gameinput.rs `poll_interval`): 2 ms with
     // it, 8 ms without. Read when the game starts; scripts\play-foxhound.ps1 starts with it on.
     Item { var: "VICTORY_FAST_INPUT", label: "FAST INPUT (RESTART)", values: &[("1", "ON (2 MS)"), ("0", "OFF (8 MS)")], live: false },
@@ -586,9 +614,24 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         HELP => [
-            "ON: A SHORT NOTE IN GERMAN AND ENGLISH UNDER THE LINE",
-            "PICKED: WHAT IT DOES, AND WHAT IT COSTS OR GIVES.",
-            "APPLIES AT ONCE.",
+            "ON: A LONGER NOTE ON THE LINE PICKED, IN THE LANGUAGE",
+            "PICKED: WHAT IT DOES, WHAT IT COSTS OR GIVES, ITS",
+            "DEFAULT. THE BOX GROWS DOWNWARDS FOR IT. AT ONCE.",
+        ],
+        LOGGING => [
+            "OFF: NO LOG FILE, NO LINES IN THE WINDOW, NO CRASH LOG,",
+            "SO NOTHING IS WRITTEN. THEN NOBODY CAN FIND THE CAUSE OF",
+            "A PROBLEM. APPLIES AT THE NEXT START.",
+        ],
+        RESHADE_LOG => [
+            "DLSS5 FEEDER ONLY. OFF: RESHADE WRITES NO RESHADE.LOG,",
+            "WHICH HOLDS THE RENODX LINES TOO. THE ADD-ONS KEEP THEIR",
+            "OWN CRASH AND FEED LOGS. AT THE NEXT START.",
+        ],
+        LANG => [
+            "THE LANGUAGE OF THIS MENU AND ITS HELP: ENGLISH OR",
+            "DEUTSCH. APPLIES AT ONCE. THE SETTINGS FILE KEEPS ITS",
+            "NAMES AND VALUES IN ENGLISH EITHER WAY.",
         ],
         GAME => [
             "ENTER OPENS THE GAME'S OWN PICTURE AND SOUND OPTIONS",
@@ -798,10 +841,25 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+    if matches!(item.var, "VICTORY_SHADOW_LIFT" | LANG) && value.is_empty() {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
+}
+
+/// The value `item` has in a start of `scripts\play-foxhound.ps1` with nothing saved (HELP's
+/// "DEFAULT"): the first of its values, as `ITEMS` says, but where the launcher sets another or
+/// leaves it unset and the build reads unset otherwise (`defaults_are_what_the_launcher_starts_with`).
+/// None: a line that opens a page.
+fn default_value(item: &Item) -> Option<&'static str> {
+    Some(match item.var {
+        _ if opens(item.var) => return None,
+        // The launcher's 1.5 (`victory play` starts with 1).
+        "VICTORY_AMBIENT_AIR" => "1.5",
+        // Not set by the launcher: unset is off (ambient.rs, `parse_neutral`).
+        "VICTORY_PROBE_NEUTRAL" => "0",
+        _ => item.values[0].0,
+    })
 }
 
 /// What the menu shows for `value`: its label, an unknown value as itself,
@@ -891,25 +949,27 @@ fn watch_keys() {
     });
 }
 
-/// `rows` lines of a list: the lines of `text` around the one at `at`, and under that one the
-/// lines of `notes` (HILFE / HELP), which take the room of lines of the list; blanks after.
-fn window(text: &[String], at: usize, notes: &[String], rows: usize) -> Vec<String> {
-    let room = rows.saturating_sub(notes.len()).max(1);
-    let first = at.saturating_sub(room / 2).min(text.len().saturating_sub(room));
-    let mut out: Vec<String> = Vec::with_capacity(rows);
-    for (i, line) in text.iter().enumerate().skip(first).take(room) {
-        out.push(line.chars().take(COLUMNS as usize).collect());
-        if i == at {
-            out.extend(notes.iter().cloned());
-        }
-    }
+/// `rows` lines of a list: the lines of `text` around the one at `at`; blanks after.
+fn window(text: &[String], at: usize, rows: usize) -> Vec<String> {
+    let first = at.saturating_sub(rows / 2).min(text.len().saturating_sub(rows));
+    let mut out: Vec<String> = text.iter().skip(first).take(rows).map(|line| line.chars().take(COLUMNS as usize).collect()).collect();
     out.resize(rows, String::new());
     out
 }
 
-/// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+/// The size in pixels of a box of `lines` lines.
+const fn size(scale: u32, lines: u32) -> (u32, u32) {
+    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (lines * CELL.1 + 2 * RIM) * scale)
+}
+
+/// Where a box of `lines` lines goes on a picture of `width` by `height` (`x`, `y`, and its size,
+/// cut to the picture): in the middle as at [`LINES`], a taller one (HELP, [`TALL`]) grown
+/// downwards from the same top, lifted only as far as the picture's bottom asks.
+fn placed((width, height): (u32, u32), scale: u32, lines: u32) -> (u32, u32, u32, u32) {
+    let (w, h) = size(scale, lines);
+    let (w, h) = (w.min(width), h.min(height));
+    let top = (height - size(scale, LINES).1.min(height)) / 2;
+    ((width - w) / 2, top.min(height - h), w, h)
 }
 
 /// Whether the dot at `x`, `y` of the box is lit: `lines` by character (German letters too,
@@ -929,8 +989,9 @@ fn lit(lines: &[Vec<char>], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
+/// The whole buffer's picture: room for [`TALL`] lines, those after `lines` black.
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+    let (width, height) = size(scale, TALL);
     let lines: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
     let lines = &lines[..];
     let bytes = colours[0].len();
@@ -962,6 +1023,9 @@ struct Buffers {
     /// The card's buffer was copied into before (it is in the copy-source state;
     /// at first it is in the common state, promoted by the first copy).
     used: bool,
+    /// The lines the picture written last has (the box drawn is that tall; the buffer has room
+    /// for [`TALL`]).
+    lines: u32,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
@@ -969,7 +1033,7 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+        let (width, height) = size(scale, TALL);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -991,11 +1055,12 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false, lines: LINES })
     }
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
+        self.lines = (lines.len() as u32).min(TALL);
         let picture = painted(lines, self.scale, colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
@@ -1086,14 +1151,15 @@ impl Menu {
     }
 
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
+        let lang = self.lang();
         if self.picking {
-            return self.pick_lines();
+            return self.pick_lines(lang);
         }
         if let Some(b) = &self.binds {
-            return self.bind_lines(b);
+            return self.bind_lines(b, lang);
         }
         if let Some(page) = &self.game {
-            let mut out = page.lines(self.help_on(), &self.note, ROWS);
+            let mut out = page.lines(lang, self.help_on(), &self.note, ROWS);
             out.push(REPO.to_owned());
             return out;
         }
@@ -1105,85 +1171,111 @@ impl Menu {
             crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
             crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
-        let mut text = Vec::with_capacity(rows.len());
-        for &row in &rows {
-            let cursor = if row == self.at { '>' } else { ' ' };
-            let line = if let Some(item) = ITEMS.get(row) {
-                let value = &self.values[row];
-                let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
-            } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
-            };
-            text.push(line);
-        }
-        let notes = if self.help_on() { self.help().map(help::lines).unwrap_or_default() } else { Vec::new() };
-        out.extend(window(&text, at, &notes, ROWS));
+        let mut out = vec![tr(lang, title), tr(lang, help), String::new()];
+        let text: Vec<String> = rows.iter().map(|&row| self.row(lang, row)).collect();
+        out.extend(window(&text, at, ROWS));
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
-            ABOUT_PRELOAD
-        } else if self.at == ITEMS.len() + CLEAR {
-            ABOUT_CLEAR
-        } else if self.at == ITEMS.len() + EXPORT {
-            ABOUT_EXPORT
-        } else if self.at == ITEMS.len() + IMPORT {
-            ABOUT_IMPORT
-        } else if self.at == ITEMS.len() + SAVE_PROFILE {
-            ABOUT_SAVE_PROFILE
-        } else if self.at == ITEMS.len() + LOAD_PROFILE {
-            ABOUT_LOAD_PROFILE
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
-            ABOUT_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
-            ABOUT_S_RES
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FORCE_MFG) {
-            ABOUT_FORCE_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
-            ABOUT_SHADOW_LIFT
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
+        // The more particular notes, said whether HELP is on or not.
+        let particular = if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && !streamline_configured
         {
-            ABOUT_NO_DLSS
+            Some(ABOUT_NO_DLSS)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
-            ABOUT_FRAMEGEN_RESTART
-        } else if self.at == ITEMS.len() {
-            ABOUT_SAVE_RESTART
-        } else if self.at == ITEMS.len() + 1 {
-            ABOUT_SAVE_NEXT
-        } else if self.at == ITEMS.len() + RESET {
-            ABOUT_RESET
-        } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
-            ABOUT_CLOSE
+            Some(ABOUT_FRAMEGEN_RESTART)
         } else {
-            ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
+            None
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        if self.help_on() {
+            let value = ITEMS.get(self.at).and_then(|item| {
+                let default = default_value(item)?;
+                let shown = |v: &str| tr(lang, &shown_value(item, v));
+                let line = tr(lang, &format!("DEFAULT: {}  NOW: {}", shown(default), shown(&self.values[self.at])));
+                Some(line.chars().take(COLUMNS as usize).collect())
+            });
+            let particular = particular.map(|p| i18n::about(lang, &p));
+            out.extend(help::area(lang, value, particular, self.help()));
+        } else {
+            let about = if self.at == ITEMS.len() + PRELOAD {
+                ABOUT_PRELOAD
+            } else if self.at == ITEMS.len() + CLEAR {
+                ABOUT_CLEAR
+            } else if self.at == ITEMS.len() + EXPORT {
+                ABOUT_EXPORT
+            } else if self.at == ITEMS.len() + IMPORT {
+                ABOUT_IMPORT
+            } else if self.at == ITEMS.len() + SAVE_PROFILE {
+                ABOUT_SAVE_PROFILE
+            } else if self.at == ITEMS.len() + LOAD_PROFILE {
+                ABOUT_LOAD_PROFILE
+            } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
+                ABOUT_MFG
+            } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
+                ABOUT_S_RES
+            } else if ITEMS.get(self.at).is_some_and(|i| i.var == FORCE_MFG) {
+                ABOUT_FORCE_MFG
+            } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
+                ABOUT_SHADOW_LIFT
+            } else if let Some(particular) = particular {
+                particular
+            } else if self.at == ITEMS.len() {
+                ABOUT_SAVE_RESTART
+            } else if self.at == ITEMS.len() + 1 {
+                ABOUT_SAVE_NEXT
+            } else if self.at == ITEMS.len() + RESET {
+                ABOUT_RESET
+            } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
+                ABOUT_CLOSE
+            } else {
+                ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
+            };
+            out.extend(i18n::about(lang, &about));
+        }
+        out.push(self.note_line(lang, "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
 
-    /// Whether HILFE / HELP is on.
+    /// Row `row` of the main page (a setting or an action) in `lang`.
+    fn row(&self, lang: Lang, row: usize) -> String {
+        let cursor = if row == self.at { '>' } else { ' ' };
+        let Some(item) = ITEMS.get(row) else {
+            return format!("{cursor} {}", tr(lang, ACTIONS[row - ITEMS.len()]));
+        };
+        let value = &self.values[row];
+        let shown = tr(lang, &shown_value(item, value));
+        let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+        format!("{cursor} {:<27} < {shown} >{mark}", tr(lang, item.label))
+    }
+
+    /// The note line: the note said last in `lang`, else `idle`; cut to the box.
+    fn note_line(&self, lang: Lang, idle: &str) -> String {
+        tr(lang, if self.note.is_empty() { idle } else { &self.note }).chars().take(COLUMNS as usize).collect()
+    }
+
+    /// Whether HELP / HILFE is on.
     fn help_on(&self) -> bool {
         self.value(HELP) == "1"
     }
 
-    /// The bilingual note of the main page's line picked ([`help`]).
-    fn help(&self) -> Option<[&'static str; 2]> {
+    /// The language the menu is shown in (LANGUAGE / SPRACHE).
+    fn lang(&self) -> Lang {
+        Lang::of(self.value(LANG))
+    }
+
+    /// The note of the main page's line picked, in German and English ([`help`]).
+    fn help(&self) -> [&'static str; 2] {
         match ITEMS.get(self.at) {
             Some(item) => help::item(item.var),
-            None => Some(help::action(self.at - ITEMS.len())),
+            None => help::action(self.at - ITEMS.len()),
         }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
-    fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+    fn bind_lines(&self, b: &binds::Binds, lang: Lang) -> Vec<String> {
+        let mut out = vec![tr(lang, BINDS_TITLE), tr(lang, BINDS_HELP), String::new()];
         let total = binds::ROWS.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
@@ -1191,9 +1283,9 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    format!("{cursor} {:<27} {}", tr(lang, label), if value.is_empty() { tr(lang, "NONE") } else { value })
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", tr(lang, BINDS_BACK)),
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -1201,8 +1293,8 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(i18n::about(lang, &ABOUT_BINDS));
+        out.push(self.note_line(lang, "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
@@ -1219,30 +1311,30 @@ impl Menu {
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
-    fn pick_lines(&self) -> Vec<String> {
+    fn pick_lines(&self, lang: Lang) -> Vec<String> {
         let (title, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
             ("IMPORT SAVE                 ESC OR B/CIRCLE GOES BACK", "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT")
         } else {
             (PICK_TITLE, PICK_HELP)
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![tr(lang, title), tr(lang, help), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(tr(lang, PICK_NONE));
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
+            let name = self.imports.get(row).map_or_else(|| tr(lang, PICK_BACK), |n| shown_name(n));
             out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(i18n::about(lang, &ABOUT_PICK));
+        out.push(self.note_line(lang, &format!("{} IN SAVES", self.imports.len())));
         out.push(REPO.to_owned());
         out
     }
@@ -1805,13 +1897,11 @@ impl Menu {
             self.changed = false;
             buffers.write(&lines);
         }
-        // The whole box in the middle, or of it the first line's part in the corner.
-        let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+        // The whole box in the middle ([`placed`]), or of it the first line's part in the corner.
+        let (x, y, w, h) = match &line {
+            Some(l) => (0, 0, ((l.len() as u32 * CELL.0 + 2 * RIM) * scale).min(width), ((CELL.1 + 2 * RIM) * scale).min(height)),
+            None => placed((width, height), scale, buffers.lines),
         };
-        let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -1828,7 +1918,7 @@ impl Menu {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale, TALL).0, Height: size(scale, TALL).1, Depth: 1, RowPitch: buffers.pitch },
                     },
                 },
             };
@@ -2599,41 +2689,82 @@ mod tests {
         assert!(!lit(&lines, x(2, 2), RIM));
     }
 
-    /// With HILFE / HELP on, every line of the main page and of GAME SETTINGS has its note in
-    /// German and in English (each at most two lines) under it, and the box keeps its size.
+    /// With HELP on, every line of the main page and of GAME SETTINGS has its note in each
+    /// language, and it fits the description area under the list with the default and the value
+    /// now (and, for DLSS and FRAME GENERATION, the particular note of the moment): nothing cut.
     #[test]
-    fn every_line_has_help_in_german_and_english() {
+    fn every_line_has_help_that_fits() {
         let mut menu = blank();
         let help = ITEMS.iter().position(|i| i.var == HELP).unwrap();
-        assert_eq!(shown_value(&ITEMS[help], ""), "AUS / OFF");
+        assert_eq!(shown_value(&ITEMS[help], ""), "OFF");
         assert!(live(&ITEMS[help]));
         menu.values[help] = "1".to_owned();
-        for at in 0..ITEMS.len() + ACTIONS.len() {
-            menu.at = at;
-            let note = menu.help().unwrap_or_else(|| panic!("no help for {}", ITEMS[at].var));
-            for text in note {
-                assert!(!text.is_empty());
-                assert!(help::wrap(text, help::WIDTH).len() <= help::MOST, "too long: {text}");
+        let fits = |lang: Lang, value: bool, particular: usize, note: [&str; 2]| {
+            let text = help::text(lang, note);
+            assert!(!text.trim().is_empty(), "no help");
+            let n = usize::from(value) + particular + help::wrap(text, COLUMNS as usize).len();
+            assert!(n <= HELP_LINES, "{lang:?}: {n} lines: {text}");
+        };
+        for lang in [Lang::En, Lang::De] {
+            menu.values[ITEMS.iter().position(|i| i.var == LANG).unwrap()] = if lang == Lang::De { "de" } else { "en" }.to_owned();
+            for at in 0..ITEMS.len() + ACTIONS.len() {
+                menu.at = at;
+                let note = menu.help();
+                let value = ITEMS.get(at).is_some_and(|i| default_value(i).is_some());
+                // DLSS without NVIDIA's files and FRAME GENERATION that needs a restart add theirs.
+                let particular = ITEMS.get(at).is_some_and(|i| matches!(i.var, DLSS | FRAMEGEN));
+                fits(lang, value, if particular { i18n::about(lang, &ABOUT_NO_DLSS).iter().filter(|l| !l.is_empty()).count().max(3) } else { 0 }, note);
+                if menu.hidden(at) {
+                    continue;
+                }
+                let lines = menu.lines();
+                assert_eq!(lines.len(), TALL as usize, "{at}");
+                assert_eq!(lines[lines.len() - 1], REPO);
+                let area = &lines[lines.len() - 2 - HELP_LINES..lines.len() - 2];
+                if value {
+                    let item = &ITEMS[at];
+                    let default = tr(lang, &shown_value(item, default_value(item).unwrap()));
+                    assert!(area[0].contains(&default), "{at}: {}", area[0]);
+                    assert!(area[0].starts_with(if lang == Lang::De { "STANDARD: " } else { "DEFAULT: " }), "{}", area[0]);
+                }
+                let first_words: String = help::text(lang, note).split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                assert!(area.iter().any(|l| l.starts_with(&first_words)), "{at}: {area:?}");
+                lines.iter().for_each(|l| drawn(l));
             }
-            if menu.hidden(at) {
-                continue;
-            }
-            let lines = menu.lines();
-            assert_eq!(lines.len(), LINES as usize);
-            let picked = lines.iter().position(|l| l.starts_with('>')).expect("picked");
-            let notes = help::lines(note);
-            assert_eq!(lines[picked + 1..picked + 1 + notes.len()], notes[..], "{at}");
-            assert!(lines[picked + 1].starts_with("  DE "));
-            assert!(notes.iter().any(|l| l.starts_with("  EN ")));
-            lines.iter().for_each(|l| drawn(l));
+            // DLSS on without NVIDIA's files: its note too, in the area.
+            let dlss = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
+            menu.at = dlss;
+            menu.values[dlss] = "quality".to_owned();
+            let lines = menu.lines_with_streamline(false);
+            assert_eq!(lines.len(), TALL as usize);
+            assert_eq!(lines[lines.len() - 1 - HELP_LINES], i18n::about(lang, &ABOUT_NO_DLSS)[0]);
+            menu.values[dlss].clear();
         }
-        // Off: none, and the list as before.
+        // Off: the box and its three lines as before.
         menu.values[help].clear();
         menu.at = 0;
-        assert!(menu.lines().iter().all(|l| !l.starts_with("  DE ")));
+        assert_eq!(menu.lines().len(), LINES as usize);
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.xml");
+        let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), None).unwrap();
+        for lang in [Lang::En, Lang::De] {
+            for at in 0..crate::game_settings::SPECS.len() + 3 {
+                page.at = at;
+                fits(lang, at < crate::game_settings::SPECS.len(), 0, page.help());
+                for note in ["", "AT MOST 6 DECIMALS"] {
+                    let lines = page.lines(lang, true, note, ROWS);
+                    assert_eq!(lines.len() + 1, TALL as usize);
+                    lines.iter().for_each(|l| drawn(l));
+                }
+            }
+        }
+        drawn(game::TITLE);
+        drawn(game::KEYS);
+        drawn(game::NOTE);
+    }
+
+    /// A settings.xml with every option GAME SETTINGS offers.
+    fn every_game_option() -> String {
         let mut full = String::from("<rage__fwSystemSettingsCollection>\r\n");
         for spec in crate::game_settings::SPECS {
             let (group, name) = spec.key.split_once('/').unwrap();
@@ -2644,29 +2775,329 @@ mod tests {
             full.push_str(&format!("  <{group}>\r\n    <{name} value=\"{value}\" />\r\n  </{group}>\r\n"));
         }
         full.push_str("</rage__fwSystemSettingsCollection>\r\n");
-        let page = game::Page::of(path, full, None).unwrap();
-        menu.values[help] = "1".to_owned();
-        menu.game = Some(page);
-        let rows = crate::game_settings::SPECS.len() + 3;
-        for at in 0..rows {
-            menu.game.as_mut().unwrap().at = at;
-            let note = menu.game.as_ref().unwrap().help();
-            for text in note {
-                assert!(help::wrap(text, help::WIDTH).len() <= help::MOST, "too long: {text}");
-            }
-            for note in ["", "HÖCHSTENS 6 NACHKOMMASTELLEN / AT MOST 6 DECIMALS"] {
-                menu.note = note.to_owned();
-                let lines = menu.lines();
-                assert_eq!(lines.len(), LINES as usize);
-                assert_eq!(lines[lines.len() - 1], REPO);
-                let picked = lines.iter().position(|l| l.starts_with('>')).expect("picked");
-                assert!(lines[picked + 1].starts_with("  DE "), "{at}");
-                lines.iter().for_each(|l| drawn(l));
+        full
+    }
+
+    /// Every block of three lines under a list, as the menu has them.
+    fn about_blocks() -> Vec<[&'static str; 3]> {
+        let mut all: Vec<[&str; 3]> = ITEMS.iter().map(|i| about_item(i.var)).collect();
+        all.extend([
+            ABOUT_PRELOAD, ABOUT_CLEAR, ABOUT_SAVE_PROFILE, ABOUT_LOAD_PROFILE, ABOUT_EXPORT, ABOUT_IMPORT, ABOUT_PICK,
+            ABOUT_FORCE_MFG, ABOUT_MFG, ABOUT_NO_DLSS, ABOUT_FRAMEGEN_RESTART, ABOUT_S_RES, ABOUT_SHADOW_LIFT,
+            ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
+            game::ABOUT_PERSISTENT, game::ABOUT_BACK,
+        ]);
+        all
+    }
+
+    /// The text literals of `source` before its tests, as written (escapes kept as they are).
+    fn literals(source: &str) -> Vec<String> {
+        let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let code = code.split("\n#[cfg(test)]\npub(super) mod tests").next().unwrap();
+        let bytes = code.as_bytes();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => i += code[i..].find('\n').unwrap_or(code.len() - i),
+                b'\'' => {
+                    // A character ('x', '\'', '\\') or a lifetime ('static).
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2 + code[i + 2..].find('\'').unwrap() + 1;
+                    } else if code[i + 1..].chars().nth(1) == Some('\'') {
+                        i += 1 + code[i + 1..].chars().next().unwrap().len_utf8() + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    let mut j = i + 1;
+                    while bytes[j] != b'"' {
+                        j += if bytes[j] == b'\\' { 2 } else { 1 };
+                    }
+                    out.push(code[i + 1..j].to_owned());
+                    i = j + 1;
+                }
+                _ => i += 1,
             }
         }
-        drawn(game::TITLE);
-        drawn(game::KEYS);
-        drawn(game::NOTE);
+        out
+    }
+
+    /// Everything the menu can show is in both languages: every text literal that can reach the
+    /// box (capitals, as the menu writes them) is in `i18n`'s table, a line of a note it has, or
+    /// the same in German; every line of every page, at every row and every value, rendered in
+    /// German, asks the table for nothing it lacks; and every one of them fits the box and has
+    /// its letters. No entry of the table is left over.
+    #[test]
+    fn every_shown_text_has_both_languages() {
+        let blocks = about_blocks();
+        for block in &blocks {
+            assert!(block[0].is_empty() || i18n::has_about(block[0]), "no German for: {}", block[0]);
+        }
+        let firsts: std::collections::HashSet<&str> = blocks.iter().map(|b| b[0]).collect();
+        for (en, de) in i18n::abouts() {
+            assert!(firsts.contains(en), "left over: {en}");
+            assert!(help::wrap(de, COLUMNS as usize).len() <= 3, "longer than three lines: {de}");
+        }
+        let lines_of_blocks: std::collections::HashSet<&str> = blocks.iter().flatten().copied().collect();
+        let words: std::collections::HashSet<&str> = i18n::words().iter().map(|(en, _)| *en).collect();
+        // Not the menu's: the start's notice (`warmup_notice`, the stats panel's), a file's key
+        // and an environment variable's name.
+        let skip = [
+            REPO, "PERSISTENT", "LOCALAPPDATA", "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP",
+            "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)", "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:",
+            "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS",
+        ];
+        let mut shown = std::collections::HashSet::new();
+        let mut lacking = Vec::new();
+        for source in [include_str!("menu.rs"), include_str!("menu/game.rs"), include_str!("../game_settings.rs")] {
+            for lit in literals(source) {
+                if lit.bytes().any(|b| b.is_ascii_lowercase()) || !lit.bytes().any(|b| b.is_ascii_uppercase()) || lit.starts_with("VICTORY_") || skip.contains(&lit.as_str()) {
+                    continue;
+                }
+                let core = lit.trim();
+                if !(words.contains(core) || lines_of_blocks.contains(lit.as_str()) || i18n::same(core)) {
+                    lacking.push(lit.clone());
+                }
+                shown.insert(core.to_owned());
+            }
+        }
+        assert!(lacking.is_empty(), "not in both languages: {lacking:#?}");
+        for (en, de) in i18n::words() {
+            assert!(shown.contains(*en) || en.contains("{}") || binds::ROWS.iter().any(|(_, l)| l == en), "left over: {en}");
+            drawn(&de.replace("{}", ""));
+        }
+
+        // Every page in German, every row, every value and every note.
+        let _ = i18n::missed();
+        let mut menu = blank();
+        let lang = ITEMS.iter().position(|i| i.var == LANG).unwrap();
+        menu.values[lang] = "de".to_owned();
+        assert_eq!(menu.lang(), Lang::De);
+        let mut seen = Vec::new();
+        for help in ["", "1"] {
+            menu.values[ITEMS.iter().position(|i| i.var == HELP).unwrap()] = help.to_owned();
+            for at in 0..ITEMS.len() + ACTIONS.len() {
+                menu.at = at;
+                let values: Vec<&str> = ITEMS.get(at).map_or(vec![""], |i| i.values.iter().map(|(v, _)| *v).collect());
+                for value in values {
+                    if at < ITEMS.len() && ITEMS[at].var != LANG {
+                        menu.values[at] = value.to_owned();
+                    }
+                    for configured in [false, true] {
+                        seen.extend(menu.lines_with_streamline(configured));
+                    }
+                }
+                if at < ITEMS.len() && ITEMS[at].var != LANG {
+                    menu.values[at].clear();
+                }
+                // Each label with the longest mark, whole (the list cuts it at the box's edge): in
+                // its column and the box, or no wider than the English is already.
+                if let Some(item) = ITEMS.get(at) {
+                    let mark = if live(item) { " *LIVE" } else { " *" };
+                    for (_, shown) in item.values {
+                        let line = |lang: Lang| format!("> {:<27} < {} >{mark}", tr(lang, item.label), tr(lang, shown)).chars().count();
+                        assert!(tr(Lang::De, item.label).chars().count() <= item.label.len().max(27), "{}", item.label);
+                        assert!(line(Lang::De) <= line(Lang::En).max(COLUMNS as usize), "too long: {} {shown}", item.label);
+                    }
+                }
+            }
+        }
+        let notes = [
+            CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, "RESTART REQUIRED TO ENABLE FRAME GENERATION", "SAVED. ON NOW",
+            "SAVED. APPLIES AT THE NEXT START", "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME", "NO FOLDER FOR THE SETTINGS FILE",
+            "COULD NOT SAVE THE SETTINGS FILE", "SAVED. START THE LAUNCHER AGAIN YOURSELF", "SAVED, BUT THE RESTART FAILED",
+            "WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON", "SAVE FOLDERS NOT KNOWN IN THIS START",
+            "EXPORTED TO SAVES: SAVE 2026-11-29 16-00-00.ZIP", "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET",
+            "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN", "NO SAVE TO IMPORT: PUT ONE IN SAVES FIRST", "IMPORT FAILED: NO SAVE IN THAT ZIP",
+            "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE", "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW",
+            "RESET. PLAY DEFAULTS AT THE NEXT START", "PROFILE 1 SAVED", "COULD NOT SAVE PROFILE 1", "PROFILE 1 NOT FOUND OR UNREADABLE",
+            "PROFILE 1 LOADED. RESTART TO APPLY ALL", BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150",
+            "DATA FOLDER NOT KNOWN IN THIS START", "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "SETTINGS.XML COULD NOT BE READ",
+        ];
+        menu.at = 0;
+        for note in notes {
+            menu.note = note.to_owned();
+            seen.extend(menu.lines());
+        }
+        menu.note.clear();
+        // The lists of saves and of key bindings.
+        menu.picking = true;
+        for imports in [vec![], vec!["save 1.zip".to_owned()]] {
+            menu.imports = imports;
+            for at in 0..=menu.imports.len() {
+                menu.import_at = at;
+                seen.extend(menu.lines());
+            }
+        }
+        menu.picking = false;
+        menu.binds = Some(binds::Binds::of("RT = Mouse1\r\n"));
+        for at in 0..=binds::ROWS.len() {
+            menu.binds.as_mut().unwrap().at = at;
+            seen.extend(menu.lines());
+            if let Some((_, label)) = binds::ROWS.get(at) {
+                for note in [format!("PRESS A KEY OR MOUSE BUTTON: {label}"), format!("{label}: W")] {
+                    menu.note = note;
+                    seen.extend(menu.lines());
+                }
+            }
+            menu.note.clear();
+        }
+        menu.binds = None;
+        // GAME SETTINGS: every option, typing and every refusal.
+        let dir = tempfile::tempdir().unwrap();
+        let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), Some(dir.path().join("kept.txt"))).unwrap();
+        for at in 0..crate::game_settings::SPECS.len() + 3 {
+            page.at = at;
+            for help in [false, true] {
+                seen.extend(page.lines(Lang::De, help, "", ROWS));
+            }
+        }
+        page.at = 0;
+        use crate::game_settings::{Kind, Reject};
+        let mut refusals: Vec<String> = Vec::new();
+        for r in [Reject::Empty, Reject::Comma, Reject::TwoPoints, Reject::PointInWhole, Reject::Minus, Reject::NotANumber, Reject::TooManyDecimals, Reject::TooLong, Reject::OutOfRange] {
+            for kind in [Kind::Bool, Kind::Int { min: 0, max: 30, step: 1 }, Kind::Float { min: -2.0, max: 1.0, step: 0.25 }] {
+                refusals.push(r.say(kind));
+            }
+        }
+        let game_notes = [
+            "INPUT CANCELLED", "TYPE A VALUE, ENTER SETS IT, ESC CANCELS", "NOTHING CHANGED", "COULD NOT WRITE SETTINGS.XML",
+            "SAVED, BUT THE KEPT VALUES COULD NOT BE WRITTEN", "4 SAVED. APPLIES AT THE NEXT START OF THE GAME",
+            "PERSISTENT ON: SAVED VALUES COME BACK AT EVERY START", "PERSISTENT OFF: SAVE WRITES ONCE",
+            "COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT", "NOT SAVED: BACK AGAIN DROPS THE CHANGES",
+        ];
+        for note in refusals.iter().map(String::as_str).chain(game_notes) {
+            seen.extend(page.lines(Lang::De, false, note, ROWS));
+        }
+        let missed = i18n::missed();
+        assert!(missed.is_empty(), "not in German: {missed:?}");
+        for line in &seen {
+            drawn(line);
+        }
+        // And English is as it always was.
+        menu.values[lang] = "en".to_owned();
+        let _ = menu.lines();
+        assert!(i18n::missed().is_empty());
+    }
+
+    /// LANGUAGE / SPRACHE: English unless `de`, live, saved, and only the display changes: the
+    /// settings file keeps the same names and values in either language.
+    #[test]
+    fn the_language_is_live_saved_and_leaves_the_settings_file_as_it_was() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    // SAFETY: the two variables this test set, put back (tests run one at a time here).
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore([super::LANG, "VICTORY_MENU_FILE"].map(|key| (key, std::env::var_os(key))).into());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_MENU_FILE", &file) };
+        let mut menu = blank();
+        let lang = ITEMS.iter().position(|i| i.var == LANG).unwrap();
+        // After the console's picture lines, as every newer line, and first of them.
+        assert_eq!(lang, ITEMS.iter().position(|i| i.var == S_RES).unwrap() + 1);
+        assert_eq!(ITEMS[lang].label, "LANGUAGE / SPRACHE");
+        assert!(live(&ITEMS[lang]));
+        assert_eq!(shown_value(&ITEMS[lang], ""), "ENGLISH");
+        assert_eq!(menu.lang(), Lang::En);
+        let fps = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_FPS").unwrap();
+        menu.change_and_save(fps, 1);
+        let english = std::fs::read_to_string(&file).unwrap();
+        menu.change_and_save(lang, 1);
+        assert_eq!(menu.values[lang], "de");
+        assert_eq!(std::env::var(super::LANG).as_deref(), Ok("de"));
+        assert_eq!(menu.lang(), Lang::De);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("VICTORY_MENU_LANG=de\r\n"), "{saved}");
+        assert_eq!(saved.replace("VICTORY_MENU_LANG=de\r\n", ""), english);
+        assert_eq!(menu.note, "SAVED. ON NOW");
+        menu.at = lang;
+        let lines = menu.lines();
+        assert_eq!(lines[0], "EINSTELLUNGEN                F1 ODER ESC SCHLIESST");
+        assert_eq!(lines[lines.len() - 2], "GESPEICHERT. JETZT AKTIV");
+        assert!(lines.iter().any(|l| l.starts_with("> LANGUAGE / SPRACHE") && l.contains("< DEUTSCH > LIVE")), "{lines:?}");
+        menu.at = fps;
+        let lines = menu.lines();
+        assert!(lines.iter().any(|l| l.starts_with("> BILDRATEN-GRENZE") && l.contains("< KEINE >")), "{lines:?}");
+        // German saved changes nothing else: the same file after a change in German.
+        menu.change_and_save(fps, 1);
+        let german = std::fs::read_to_string(&file).unwrap();
+        assert!(german.contains("VICTORY_MENU_FPS=120\r\n") && !german.contains("KEINE"), "{german}");
+        menu.change_and_save(lang, 1);
+        assert_eq!(menu.lang(), Lang::En);
+        assert_eq!(menu.lines()[0], "SETTINGS                       F1 OR ESC CLOSES");
+    }
+
+    /// HELP's DEFAULT is the value a start of scripts\play-foxhound.ps1 has with nothing saved:
+    /// where it sets the switch, the value it sets.
+    #[test]
+    fn defaults_are_what_the_launcher_starts_with() {
+        let script = include_str!("../../../../scripts/play-foxhound.ps1");
+        let settings = script.split("$settings = @{").nth(1).and_then(|s| s.split("\n}").next()).expect("the launcher's settings");
+        let mut set = std::collections::HashMap::new();
+        for part in settings.lines().filter(|l| !l.trim_start().starts_with('#')).flat_map(|l| l.split(';')) {
+            if let Some((k, v)) = part.split_once('=') {
+                let v = v.trim();
+                if let Some(v) = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+                    set.insert(k.trim().to_owned(), v.to_owned());
+                }
+            }
+        }
+        assert!(set.len() > 20, "{set:?}");
+        let mut checked = 0;
+        for item in ITEMS {
+            let Some(default) = default_value(item) else { continue };
+            assert!(item.values.iter().any(|(v, _)| *v == default), "{}: {default}", item.var);
+            if let Some(v) = set.get(item.var) {
+                assert_eq!(default, v, "{}", item.var);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "{checked}");
+        // The launcher's own choices.
+        let first = |var: &str| default_value(ITEMS.iter().find(|i| i.var == var).unwrap()).unwrap();
+        assert!(script.contains("[string]$Dlss = 'quality'") && first(DLSS) == "quality");
+        assert!(script.contains("[int]$Fps = 1000") && first("VICTORY_MENU_FPS") == "1000");
+        assert!(script.contains("[string]$FgType = 'auto'") && first("VICTORY_MENU_FG_TYPE") == "auto");
+        assert!(script.contains("[string]$Res = '1440'") && first(X_RES) == "1440");
+        assert_eq!(first(CONSOLE), "series-x");
+        assert_eq!(first(super::RENDER_PATH), "standard");
+        assert_eq!(first(LANG), "en");
+        assert_eq!(first(HELP), "");
+        assert!(default_value(ITEMS.iter().find(|i| i.var == GAME).unwrap()).is_none());
+    }
+
+    /// The box with HELP on is taller and grows downwards from where it stood; at every output
+    /// the launchers make (and the Series S picture sizes) it stays within the picture.
+    #[test]
+    fn the_box_grows_downwards_and_fits_the_picture() {
+        for (width, height) in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (1113, 626), (960, 540), (640, 360)] {
+            let scale = (height / 540).max(1);
+            let (x, y, w, h) = placed((width, height), scale, LINES);
+            let (tx, ty, tw, th) = placed((width, height), scale, TALL);
+            assert!(x + w <= width && y + h <= height && tx + tw <= width && ty + th <= height, "{width}x{height}");
+            assert_eq!((tx, tw), (x, w));
+            if height >= 540 {
+                // Whole, from the same top, only longer.
+                assert_eq!((w, h), size(scale, LINES), "{width}x{height}");
+                assert_eq!((tw, th), size(scale, TALL), "{width}x{height}");
+                assert_eq!(ty, y, "{width}x{height}");
+                assert!(th > h);
+            }
+        }
+        assert_eq!(TALL as usize, LINES as usize - 3 + HELP_LINES);
     }
 
     /// GAME SETTINGS opens from its line and goes back with Esc; it is no setting of its own.

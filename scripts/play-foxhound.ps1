@@ -115,13 +115,64 @@ if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
 $renderPath = if ($menu['VICTORY_MENU_RENDER_PATH'] -ceq 'feeder') { 'feeder' } else { 'standard' }
 $feederDir = if ($FeederDir) { $FeederDir } elseif ($env:VICTORY_FEEDER_DIR) { $env:VICTORY_FEEDER_DIR } else { Join-Path $repo 'experiment-feeder\runtime' }
 $feederDir = [IO.Path]::GetFullPath($feederDir)
+# F1's LOGGING (VICTORY_MENU_LOGGING=0: off): no log file, the game's output to NUL instead of through this
+# window, VICTORY_LOG=off for the layer (nothing logged, no crash log), and only the lines here that say why a
+# start stops. F1's RESHADE/RENODX LOG (VICTORY_MENU_RESHADE_LOG=0: off): the feeder's ReShade writes no
+# ReShade.log (RESHADE_DISABLE_LOGGING, ReShade's own switch; the RenoDX add-on logs into that file too). Its
+# add-ons' own files stay: no switch for them was found. Nothing in the feeder's folder is changed for either.
+$logging = -not ($menu['VICTORY_MENU_LOGGING'] -ceq '0')
+$reshadeLog = -not ($menu['VICTORY_MENU_RESHADE_LOG'] -ceq '0')
+# A line that only informs: left out with logging off (errors are always said).
+function Say([string]$Text) { if ($logging) { Write-Host $Text } }
+# The feeder's copy of the build (victory-menu.exe in its folder). Its SHA-256 is read here with the file shared
+# for reading, writing and deleting: Get-FileHash opens it shared for reading only, and on a file it cannot open
+# it writes an error, goes on and gives nothing, so two failed reads compared as equal ($null -ne $null is
+# False) and the start went on with the old copy without a word (2026-11-29: a copy of 15:29 started at 16:04,
+# after a build of 15:59). A hash that cannot be read is $null here, and never counts as the same.
+function Get-Sha256([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        try { return ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-', '') }
+        finally { $stream.Dispose() }
+    } catch { return $null }
+}
+# The build, the copy, their hashes and times, and the processes running that very copy (by their image's full
+# path, not by name: `Get-Process -Name 'victory*'` also took the test programs cargo builds, victory_gpu-<hash>.exe
+# and the like, and another checkout's victory.exe, as the feeder's copy, and missed whatever else held it).
+function Get-FeederCopy([string]$Built, [string]$Copy) {
+    $full = [IO.Path]::GetFullPath($Copy)
+    $running = @(Get-CimInstance Win32_Process -Filter "Name = '$([IO.Path]::GetFileName($full))'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and [string]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $full, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { [int]$_.ProcessId })
+    $builtHash = Get-Sha256 $Built; $copyHash = Get-Sha256 $full
+    $time = { param($p) if (Test-Path -LiteralPath $p -PathType Leaf) { (Get-Item -LiteralPath $p).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { 'missing' } }
+    [pscustomobject]@{
+        Built = $Built; BuiltHash = $builtHash; BuiltTime = & $time $Built
+        Copy = $full; CopyHash = $copyHash; CopyTime = & $time $full
+        UpToDate = [bool]($builtHash -and $copyHash -and $builtHash -eq $copyHash); RunningIds = $running
+    }
+}
+function Write-FeederCopy($State) {
+    Write-Host ("  build: {0}  {1}  {2}" -f $State.BuiltTime, $(if ($State.BuiltHash) { $State.BuiltHash } else { '(hash not readable)' }), $State.Built)
+    Write-Host ("  copy:  {0}  {1}  {2}" -f $State.CopyTime, $(if ($State.CopyHash) { $State.CopyHash } else { '(missing or hash not readable)' }), $State.Copy)
+}
 if ($InspectRoute) {
     $routeConsole = if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $menu['VICTORY_MENU_CONSOLE'] } elseif ($SeriesS) { 'series-s' } else { 'series-x' }
     if ($routeConsole -ne 'series-s') { $routeConsole = 'series-x' }
-    [pscustomobject]@{
+    $route = [ordered]@{
         RenderPath = $renderPath; SettingsFile = $menuFile
         RunDirectory = $(if ($renderPath -eq 'feeder') { $feederDir } else { $repo }); Console = $routeConsole
+        Logging = $logging; ReShadeLog = $(if ($renderPath -eq 'feeder') { $reshadeLog } else { $null })
     }
+    # The feeder's copy as this start would find it: replaced (stale), refused (running), or as it is.
+    if ($renderPath -eq 'feeder') {
+        $copy = Get-FeederCopy (Join-Path $repo "target\$Build\victory.exe") (Join-Path $feederDir 'victory-menu.exe')
+        $route.FeederCopy = $copy.Copy; $route.FeederCopyTime = $copy.CopyTime; $route.FeederCopyHash = $copy.CopyHash
+        $route.BuildTime = $copy.BuiltTime; $route.BuildHash = $copy.BuiltHash; $route.FeederCopyUpToDate = $copy.UpToDate
+        $route.FeederCopyRunningIds = $copy.RunningIds -join ','
+    }
+    [pscustomobject]$route
     return
 }
 $fpsWanted = $Fps
@@ -284,6 +335,12 @@ foreach ($k in $menu.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
+# The menu's own lines, which no switch of the layer stands for, shown as saved (left out above, a saved
+# language or HELP came back unset at every start).
+foreach ($k in 'VICTORY_MENU_LANG', 'VICTORY_MENU_HELP', 'VICTORY_MENU_LOGGING', 'VICTORY_MENU_RESHADE_LOG') {
+    if ($menu[$k]) { $settings[$k] = $menu[$k] }
+}
+if (-not $logging) { $settings.VICTORY_LOG = 'off' }
 # NVIDIA Reflex loads Streamline also with DLSS off: NVIDIA's folder then, looked for as for DLSS above (without it
 # the layer says so and runs without Reflex).
 if ($settings.VICTORY_REFLEX -and $settings.VICTORY_REFLEX -ne 'off' -and -not $settings.VICTORY_STREAMLINE_DIR) {
@@ -335,7 +392,7 @@ if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
     }
     if (Test-Path -LiteralPath $bindings) {
         $settings.VICTORY_MNK_BINDINGS = $bindings
-        Write-Host "mouse/keyboard on: keys and sensitivity in $bindings"
+        Say "mouse/keyboard on: keys and sensitivity in $bindings"
     }
 }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
@@ -430,16 +487,46 @@ if ($renderPath -eq 'feeder') {
     if ($env:GTA6_ADA_MFG -eq '1') { Write-Host 'GTA6_ADA_MFG is left out: the feeder has its own ReShade host.' }
     $built = Join-Path $repo "target\$Build\victory.exe"
     $feederExe = Join-Path $feederDir 'victory-menu.exe'
-    if (-not (Test-Path -LiteralPath $feederExe -PathType Leaf) -or (Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $feederExe).Hash) {
-        if (Get-Process -Name 'victory*' -ErrorAction SilentlyContinue) { Write-Host 'VIctory is running: the feeder copy of victory.exe is not replaced. Close it first.'; exit 1 }
-        Copy-Item -LiteralPath $built -Destination $feederExe -Force -ErrorAction Stop
+    # Never the old copy in silence: replaced when it differs from the build, else this start stops and says why,
+    # with both files' times and hashes.
+    $copy = Get-FeederCopy $built $feederExe
+    if (-not $copy.BuiltHash) {
+        Write-Host "The build's hash could not be read: the DLSS5 feeder start stops here."
+        Write-FeederCopy $copy
+        exit 1
     }
-    $victory = $feederExe
+    if (-not $copy.UpToDate) {
+        if ($copy.RunningIds.Count) {
+            Write-Host "The feeder's copy of victory.exe is out of date and is running now (process $($copy.RunningIds -join ', ')):"
+            Write-FeederCopy $copy
+            Write-Host 'It cannot be replaced while it runs. Close the game (or end that process), then start this again.'
+            exit 1
+        }
+        try { Copy-Item -LiteralPath $built -Destination $copy.Copy -Force -ErrorAction Stop }
+        catch {
+            Write-Host "The feeder's copy of victory.exe is out of date and could not be replaced: $($_.Exception.Message)"
+            Write-FeederCopy $copy
+            Write-Host 'Another program holds it (a game still closing, a virus scan): start this again once it is free.'
+            exit 1
+        }
+        $copied = Get-FeederCopy $built $feederExe
+        if (-not $copied.UpToDate) {
+            Write-Host "The feeder's copy of victory.exe still differs from the build after the copy:"
+            Write-FeederCopy $copied
+            exit 1
+        }
+        Say "The feeder's copy of victory.exe was replaced by the build of $($copied.BuiltTime)."
+    }
+    $victory = $copy.Copy
     $runDir = $feederDir
     # victory.toml is read from the folder the game starts in: the repository's is named, unless one already is.
     $toml = Join-Path $repo 'victory.toml'
     if (-not $env:VICTORY_CONFIG -and (Test-Path -LiteralPath $toml -PathType Leaf)) { $env:VICTORY_CONFIG = $toml }
-    Write-Host 'Experimental DLSS5 feeder requested; its neural processing is not verified.'
+    # F1's RESHADE/RENODX LOG: ReShade's own switch, for this start only (a value left in this window from
+    # an earlier start is taken away first).
+    Remove-Item Env:RESHADE_DISABLE_LOGGING -ErrorAction SilentlyContinue
+    if (-not $reshadeLog) { $env:RESHADE_DISABLE_LOGGING = '1' }
+    Say 'Experimental DLSS5 feeder requested; its neural processing is not verified.'
 }
 if ($DataDir) { $env:VICTORY_DATA_DIR = [IO.Path]::GetFullPath($DataDir) }
 if ($CacheDir) { $env:VICTORY_CACHE_DIR = [IO.Path]::GetFullPath($CacheDir) }
@@ -450,11 +537,16 @@ $paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
-$logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build render-path=$renderPath preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
-Write-Host "Log: $log"
+if ($logging) {
+    $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
+    $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+    $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
+    $writer.WriteLine("# console=$console build=$Build render-path=$renderPath preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+    Write-Host "Log: $log"
+} else {
+    # No file: what the lines below write goes nowhere.
+    $writer = [IO.TextWriter]::Null
+}
 Push-Location $repo   # victory.toml is read from here
 try {
     if ($clearShaders) {
@@ -490,11 +582,19 @@ try {
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
     $env:VFG_BIN = $victory; $env:VFG_EXE = $Exe
-    $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
-    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
-    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $runDir
-    $p = [Diagnostics.Process]::Start($psi)
-    while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $writer.WriteLine($line); $line }
+    if ($logging) {
+        $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $runDir
+        $p = [Diagnostics.Process]::Start($psi)
+        while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $writer.WriteLine($line); $line }
+    } else {
+        # F1's LOGGING OFF: the game's output (all but nothing, with VICTORY_LOG=off) straight to NUL, not
+        # through a pipe and this loop; still without a window of its own and without console output, as above.
+        $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute >nul 2>&1"' -f $console))
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.WorkingDirectory = $runDir
+        $p = [Diagnostics.Process]::Start($psi)
+    }
     $p.WaitForExit()
     $global:LASTEXITCODE = $p.ExitCode
 }
