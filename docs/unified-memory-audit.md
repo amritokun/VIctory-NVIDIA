@@ -515,7 +515,8 @@ window should be argued closed in a comment.
 console's page aliasing one to one. The runtime refuses tile mappings into
 heaps opened from title memory and removes the device (`inplace.rs:32`); a
 tiled buffer cannot be mapped; and this tree's own tiled path for textures
-has not yet run by default (5.1).
+has not yet run by default (5.1). (Section 11.3, a day later, takes the
+middle one back: the tiles' heap can be mapped through a second buffer.)
 
 ## 4. The submitting thread
 
@@ -1153,7 +1154,212 @@ puts right the four that `32ecacf` had, and the three of `host.rs` that
 were the lock above. The others are left to whoever merged them: dead
 code and long argument lists ask for a decision, not a rewrite.
 
-## 11. Sources
+## 11. How other layers hold one memory, and what it asks of this one (2026-11-29)
+
+Added a day after the rest, on `cec481f4`. Sections 3.4 and 3.6 compared
+routes from this project's own experiments. This one reads how seven other
+layers solved the same problem, from their source, and then asks the card
+here one question that section 3.6 answered too soon.
+
+### 11.1 What they do
+
+Read in each project's source on its main branch on 2026-11-29; the files
+are named in 11.8.
+
+| Layer (console) | The card's copy | Title writes are noticed by | What shaders wrote comes back |
+|---|---|---|---|
+| Xenia (Xbox 360) | One sparse buffer of 512 MiB by physical address, memory given in 4 MiB heaps | Read-only pages and a fault, once a page; two bitmaps (valid, written by the card) | Never, unless asked for by a switch that is off; on, it makes "the host GPU run in lock-step with the CPU" |
+| shadPS4 (PS4, native x86-64 as here) | One sparse buffer for each 4 GiB of title addresses; before, a buffer for each range, joined when ranges met | Read-only pages and a fault; bitmaps by 4 KiB page, a word of summary read with no lock | Never by default. Asked for: no-access pages, 512 KiB brought back round a fault |
+| RPCS3 (PS3) | A section for each range; or the title's memory itself, imported, where the driver takes it | Read-only pages; ranges under 4 KiB hashed instead | Never by default. Asked for: on a fault, and ahead of it for ranges a table says were read before |
+| Ryujinx (Switch) | A buffer for each merged range; each moves between the PC's memory and the card's by counts of its use | Read-only pages; a bitmap; a page found written five checks running is no longer watched, and goes up every time | On a fault, a page at a time, after the one fence it needs; pages read once are copied down ahead of each fence |
+| yuzu (Switch) | A buffer for each merged range | Read-only pages; five bitmaps, a word for 64 pages | At every fence all that was written is copied down on a thread of its own; a read before that waits |
+| Vita3K (Vita) | The title's memory imported, or a second buffer; the second is the default, as the one that depends least on the driver | Pages trapped; buffers under 12 KiB copied at every use | After the fence, by a copy |
+| Dolphin (GameCube, Wii) | Textures | (not read) | Never by default |
+
+None asks the kernel what was written (`GetWriteWatch` is in none of the
+three searched for it: Xenia, its Canary fork, RPCS3).
+
+### 11.2 What they have in common, and this tree has not
+
+**Mostly, nothing comes back unless something asks.** Four of the seven
+leave shader writes on the card by default. Of the three that bring them
+back, Ryujinx does it at a fault, a page at a time, and keeps a table of
+what was read before so that the next fault finds the bytes waiting (RPCS3
+has the same table for when it is asked to bring them back). yuzu and
+Vita3K copy down all that was written after each fence, which is what this
+tree does, with one step more: this tree is not told what shaders wrote,
+so it hashes every declared piece on the card to find it (section 3.1:
+98 MB fetched to put 16). `VICTORY_WC_NO_BACK` is its one rule of the
+other kind, for one class of memory above one size.
+
+**One buffer by address.** The two layers nearest to this one in kind hold
+the card's copy as one sparse buffer indexed by the console's address.
+shadPS4 came to it from a buffer for each range, which is what this tree
+has, and says why: a range that met a big buffer in part made the layer
+allocate their union and copy both in, and binding took two passes
+(shadPS4 pull request 5047). Here the same memory can have several host
+copies (a title buffer, the 4 MiB windows over it, a texture's staging),
+each with its own books, and what is landed through one is news to the
+others. In `frame_of_refreshes`, which models a recorded frame, that is
+most of a small submission's refreshes: of some 250 us, 195 us is the
+174 MiB copy taking 3.5 MB again that a landing wrote through the other
+copy of the same bytes (timers added for the run and taken out, counted
+from the third frame on; 30 such refreshes a frame, 5.9 ms of the bench's
+14.5). Whether the title's frame has as much of it as the bench's is not
+known here.
+
+**Books by page, in the process.** Whether a page is stale is a bit in a
+bitmap of the layer's own, shared by everything that binds that page, and
+a summary word says "nothing here" for 64 pages at once. Here it is a
+stamp for each 64 KiB of each copy, plus one asking of the kernel for each
+submission (117 us in the same bench, 4.7 ms a frame in `findings.md`).
+
+**What is small is copied every time.** shadPS4 does not track read-only
+buffers of 16 KiB or less at all: they are copied into a ring at each
+bind, and taking that path out cost one title more than ten frames a
+second, by its pull request, and it was put back. Vita3K does the same under 12 KiB. This tree does it for constants
+(`fill_scratch`) and nothing else.
+
+### 11.3 The question put to the card
+
+Section 3.6 turned the sparse buffer down in a sentence: "a tiled buffer
+cannot be mapped", so everything the title writes would go there by a copy
+on the card, and 10.2 measured what that costs against a mapping (and the
+placement bench since: 2,754 `CopyBufferRegion` records for 14 MiB, 0.7 to
+1.0 ms). That was too quick. A sparse buffer cannot be mapped, but a heap
+can hold two buffers, and one of them can be: so the sparse buffer's tiles
+can lie in a heap of card memory the CPU maps, written through a buffer
+placed in the same heap.
+
+`host::bus::one_buffer_by_address` asks this card whether it will. On the
+RTX 5080 (driver 621.24), a sparse buffer of 4 GiB that shaders may write,
+256 MiB of it shown at 1 GiB:
+
+| | Tiles in the card's memory | Tiles in card memory the CPU maps |
+|---|---|---|
+| The sparse buffer made | 0.06 ms | |
+| A heap of 256 MiB made | 3.3 ms | 3.4 ms |
+| Its 4,096 tiles shown | 0.9 ms | 0.6 ms |
+| Shaders read through the sparse buffer | 939 GB/s | 939 GB/s |
+| Shaders store through it | 300 GB/s | 300 GB/s |
+| The CPU copies in through the placed buffer | | 31.8 GB/s |
+| What the CPU wrote, read by shaders through the sparse buffer | | 16,384 of 16,384 threads |
+| What shaders stored, read by the CPU through the placed buffer | | 16,384 of 16,384 |
+| 4 MiB hidden, and shown again | 0.15 ms, 0.12 ms | 0.11 ms, 0.10 ms |
+| 256 MiB hidden, and shown again | 0.6 ms, 0.3 ms | 0.6 ms, 0.3 ms |
+
+So on this card: addressing through a sparse buffer costs shaders nothing
+(10.2 has 932 and 300 GB/s for a buffer of its own); the CPU writes such a
+buffer's memory at the speed it writes its own; and memory is given to an
+address or taken from it in a tenth of a millisecond for 4 MiB, each call
+waited for.
+
+What this does not settle. Direct3D's documents do not say that tiles may
+lie in such a heap, nor that they may not (`UpdateTileMappings` names no
+kind of heap). They do say that two resources over one
+memory want an aliasing barrier between their uses on the card; here the
+placed buffer is never used on the card, only mapped, which they do not
+speak of. It is what one driver did on one day, without the debug layer
+(not installed here). A design that leans on it needs this probe at start
+and a second way, as `crate::inplace` has. Radeon is unasked.
+
+### 11.4 What follows for this tree
+
+In the order the evidence supports, each off until a run with the title:
+
+1. **An arena for the copies that are already one-sided and mapped.**
+   `VICTORY_WC_BAR` gives a write-combined buffer one copy in card memory
+   the CPU maps, a committed buffer each. The same copies as ranges of one
+   sparse buffer per 4 GiB of title addresses share bytes where title
+   ranges overlap, and can be given and taken a tile at a time, which a
+   copy placed for good at its first use cannot ("a refusal is for good",
+   3.2). A copy that is a range of a larger buffer already exists in the
+   code: an in-place copy has a bias (`Shadow::offset`, `Shadow::gpu`).
+   What stands in the way is that a copy's CPU side is one pointer and
+   `len` bytes after it, and a mapping is of one heap: either a copy lies
+   in one heap, or what writes a copy learns to cross heaps.
+2. **Books by arena page.** One bitmap of stale pages and one of pages the
+   card wrote, by arena, in place of stamps by copy. This is where the
+   submitting thread's time is (section 4), and it is the larger change:
+   refreshes, landings and the flights' rules all go through a copy today.
+3. **Landing by history.** Pieces that the title, or the layer's own
+   readers, read after a landing are landed as now; the others are left on
+   the card with their bit set. It needs the read watch of 3.6 (U0) first,
+   and a title to count in.
+
+The placement bench gives the size of step 1 for one buffer: with 16 MiB
+written before each submission, preparing and sending take 0.89 ms for a
+mapped copy against 2.42 with two sides, and the card's run 0.18 ms
+against 1.17.
+
+### 11.5 What was not found
+
+No layer has a cheaper way to notice writes than this tree's on Windows;
+they fault where this tree asks. No figure exists for a discrete card
+reading imported memory in any of them. And none runs a title with ten
+thousand draws a frame: what holds at their scale is not shown to hold at
+this one.
+
+### 11.6 A PC of 16 GB with a card of 8 GB
+
+The figures of this audit are of a card of 16 GB beside 32 GB. The PC to
+work towards has half of each, and there what is held twice decides before
+the submitting thread does. A title buffer of `L` bytes costs, beside the
+title's own `L`:
+
+| Its host copy | The PC's memory | The card's memory |
+|---|---|---|
+| Two sides | `L` | `L`, and `L` again once shaders write it (`card_limits`) |
+| One side, in the PC's memory | `L` | none |
+| One side, in card memory the CPU maps | none | `L` |
+| In place | none | none |
+| A range of a sparse buffer (11.4, step 1) | none | the tiles that were asked for |
+
+On a card of 8 GB the copies' share is 18 % of the budget, some 1.3 GiB
+(`default_card_limits_mb`), so most copies are of the second row: every
+byte twice in the PC's memory, read across the bus all the same. Sizes
+other runs recorded: 5.7 GB of copies in the PC's memory beside 592 MB on
+a 12 GB card (`shadow.rs:288`); 3.3 GB of windows of which 1.6 GB was ever
+asked for (`shadow.rs:7977`).
+
+So for that PC the order is the footprint's, and it is the same three
+steps: what stays in the PC's memory is opened in place and not copied
+(3.6, U5: no second `L`, and the same bus); what goes to the card has no
+CPU side (the third row); and the card is given tiles, not whole copies,
+so that 4 MiB windows cost what is read of them. None of it is measured:
+there is no title here, and a card capped by `VICTORY_CARD_BUFFERS_MB` on
+this PC still has this PC's memory behind it.
+
+### 11.7 Tried on the way, and not kept
+
+With `frame_of_refreshes` and timers counted from the third frame: where
+view memory was written, each copy's refresh makes its blocks read-only
+again, one change of protection a copy. Alone on the submitting thread a
+refresh's asking with such a change takes 4 us; on the helpers, queued
+behind the guards' lock, 68 us each of their time, 13 ms a frame in all.
+Making those changes first on the submitting thread and leaving the
+helpers the copies took the frame's largest flush from 3.7 to 3.5 ms:
+the helpers' time is waiting, not work, and the flush is not waiting for
+it. Not kept.
+
+### 11.8 Their files
+
+Xenia: `src/xenia/gpu/shared_memory.cc`, `d3d12/d3d12_shared_memory.cc`,
+`d3d12/d3d12_command_processor.cc`; the lock-step sentence is from
+xenia.jp, 2021-04-27. shadPS4: `src/video_core/buffer_cache/`
+(`buffer_cache.cpp`, `memory_tracker.h`, `region_manager.h`),
+`page_manager.cpp`; pull requests 5047 (arenas), 3679 (the small path put
+back), 4839 (the 512 KiB window), 3404 (ahead of the fault: shelved, it
+froze titles). RPCS3: `rpcs3/Emu/RSX/Common/texture_cache.h`,
+`texture_cache_predictor.h`, `VK/VKDMA.cpp`. Ryujinx:
+`src/Ryujinx.Graphics.Gpu/Memory/` (`BufferCache.cs`,
+`BufferBackingState.cs`, `BufferPreFlush.cs`),
+`src/Ryujinx.Memory/Tracking/`. yuzu: `src/video_core/buffer_cache/`
+(`buffer_cache.h`, `word_manager.h`), `fence_manager.h`. Vita3K:
+`vita3k/renderer/src/vulkan/renderer.cpp`. Dolphin:
+`Source/Core/DolphinQt/Config/Graphics/HacksWidget.cpp`.
+
+## 12. Sources
 
 In this repository: `README.md`, `docs/findings.md`,
 `docs/windows-memory.md`, `docs/README-foxhound.md`,

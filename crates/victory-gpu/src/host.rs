@@ -6302,6 +6302,8 @@ mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
+#[cfg(test)]
+mod placement;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -17178,6 +17180,104 @@ mod refresh_tests {
         }
         // SAFETY: as above.
         assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
+    }
+
+    /// A refresh of pages written here and there, long enough to go to
+    /// several threads (`Shadow::take_all`): the copy holds title memory, and
+    /// the card's side is told of every page taken, and of nothing outside
+    /// the blocks that were written. The parts told it each for itself, under
+    /// the lock of the copy's list; a thread now tells it once for all it
+    /// took (`Shadow::telling_once`), and the pages a landing wrote are bits
+    /// looked at with no lock.
+    #[test]
+    fn a_refresh_on_several_threads_tells_the_cards_side_of_all_it_took() {
+        const LEN: usize = 16 << 20;
+        const SMALL: usize = 4096;
+        let mut random = Random(0x0bad_5eed_1234_4321);
+        let joined = |mut runs: Vec<(usize, usize)>| {
+            runs.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (a, b) in runs {
+                match out.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            out
+        };
+        // Write-watched memory and a view; and write-watched memory that
+        // landings write too. (Landed in a view, a block counts as taken by
+        // the copy it was landed through, `crate::land` `taken`, and no
+        // refresh comes to it; in write-watched memory the landing's own
+        // writes are writes to the watch, and the noted pages are what keeps
+        // them from going up again.)
+        for (view, lands) in [(false, false), (true, false), (false, true)] {
+            let at = title(LEN, view);
+            let data = memory(LEN);
+            // SAFETY (all blocks): title memory and a copy of the test's
+            // own, written by this thread and, in `submission`, by the
+            // threads that refresh, which are done when it returns.
+            let same = || unsafe { std::slice::from_raw_parts(at as *const u8, LEN) == std::slice::from_raw_parts(data.cast_const(), LEN) };
+            unsafe { std::ptr::write_bytes(at as *mut u8, 7, LEN) };
+            let shadow = Shadow::unbacked(at as u64, data, LEN as u64, true);
+            submission(&[(shadow.clone(), at, LEN)], 1);
+            assert!(same(), "the first refresh takes all of it");
+            assert_eq!(joined(shadow.take_dirty()), [(0, LEN)], "and all of it goes up");
+            for round in 1..=4usize {
+                let mut blocks = std::collections::BTreeSet::new();
+                let mut only_landed = std::collections::BTreeSet::new();
+                if lands {
+                    // What shaders wrote, landed: title memory and the CPU's
+                    // side take it, and its pages are noted.
+                    let now = vec![0x40 | round as u8; PAGE];
+                    let mut landed = std::collections::BTreeSet::new();
+                    while landed.len() < 24 {
+                        landed.insert(random.below(LEN / PAGE));
+                    }
+                    let pieces: Vec<(usize, usize, usize)> =
+                        landed.iter().map(|block| (block * PAGE + 8, (block + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
+                    let mut notes = crate::land::Notes::default();
+                    // SAFETY: the bytes of `now`; nothing else lands or
+                    // refreshes meanwhile.
+                    unsafe { shadow.land_card(&pieces, 0, &mut notes) };
+                    notes.flush();
+                    assert!(same(), "round {round}: a landing puts the same into title memory and the CPU's side");
+                    blocks.extend(landed.iter().copied());
+                    only_landed = landed;
+                }
+                // The title's writes: 600 pages, more than a megabyte, each
+                // to a value it did not hold.
+                let mut written = std::collections::BTreeSet::new();
+                for _ in 0..600 {
+                    let page = random.below(LEN / SMALL);
+                    let value = 0x80 | (page + round * 7) as u8 & 0x3f;
+                    unsafe { std::ptr::write_bytes((at + page * SMALL) as *mut u8, value, SMALL) };
+                    written.insert(page);
+                    blocks.insert(page * SMALL / PAGE);
+                    only_landed.remove(&(page * SMALL / PAGE));
+                }
+                submission(&[(shadow.clone(), at, LEN)], 1);
+                assert!(same(), "round {round}, a view {view}, landings {lands}: the copy holds title memory");
+                let told = joined(shadow.take_dirty());
+                for &page in &written {
+                    assert!(
+                        told.iter().any(|&(a, b)| a <= page * SMALL && (page + 1) * SMALL <= b),
+                        "round {round}, a view {view}, landings {lands}: page {page} was taken and the card's side not told of it"
+                    );
+                }
+                for &(a, b) in &told {
+                    for block in a / PAGE..b.div_ceil(PAGE) {
+                        assert!(blocks.contains(&block), "round {round}: the card's side was told of block {block}, which nothing wrote");
+                        // What only the landing wrote is in both already:
+                        // its pages are noted, found alike and not sent.
+                        assert!(
+                            !only_landed.contains(&block),
+                            "round {round}: block {block}, which only a landing wrote, goes up again"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The refreshes of a frame as run record-1 had them: 30 submissions, the
