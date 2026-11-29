@@ -293,6 +293,21 @@ fn once() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// `VICTORY_AMBIENT_FLOOR=<level>` (with `VICTORY_AMBIENT` a number): holds
+/// the diffuse indirect-light estimate at least at a warm fill shaded in
+/// creases, fixing pitch-black interiors lit only by bounced light (unset or
+/// 0: no floor). Ported from `DoubleGhosty/cool_fox@98c3333`.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -331,7 +346,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -343,6 +358,8 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    // The floor of the resolve's estimate, VICTORY_AMBIENT_FLOOR (0 for none)
+    float fill;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -617,6 +634,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    // At least the warm floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases.
+    found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -662,10 +681,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
-/// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+/// places in them of the band's top and floor (`most`, `least`) and of the
+/// estimate's floor (`fill`, [`floor`]).
+const WORDS: usize = 15;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+const FILL: usize = 14;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
@@ -1148,6 +1169,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    // A level of its own (cool_fox's `fill`), not a multiple of the estimate
+    // as `least` is: the port that put it in `least` read a `fill` the
+    // shader did not have, and the passes did not compile.
+    words[FILL] = if role == Role::Resolve { floor() } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1423,7 +1448,7 @@ mod tests {
         let names: Vec<&str> =
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
-        assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!((names[MOST], names[LEAST], names[FILL]), ("most", "least", "fill"), "{names:?}");
     }
 
     #[test]
