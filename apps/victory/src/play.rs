@@ -34,6 +34,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use victory_core::settings::Choice;
+use victory_gpu::graphics_choices::{self as choices, GraphicsUpscaler};
 
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
@@ -413,8 +415,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    let saved_dlss = saved(choices::DLSS).filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
+    // The Upscaler row (the game's Settings > Display > Upscaling, and the launcher's own menu;
+    // `VICTORY_MENU_UPSCALER`): Auto is the DLSS line's mode, as before; DLSS runs DLSS, and where the
+    // DLSS line leaves it off, quality; Title leaves the game's own upscaler in control: no DLSS, no
+    // Streamline, and frame generation is not prepared (it has no upscaler to run against). Anything
+    // else the file holds is Auto.
+    let upscaler = GraphicsUpscaler::from_stored(saved(choices::UPSCALER).unwrap_or_default())
+        .unwrap_or_default();
+    if upscaler == GraphicsUpscaler::Dlss && dlss == "off" {
+        dlss = "quality";
+    }
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
     let s_res = saved("VICTORY_MENU_S_RES")
@@ -457,7 +469,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_PC_FSR", "1");
         set("VICTORY_DLSS_MODE", "quality");
     }
-    if !pc_fsr && dlss != "off"
+    if !pc_fsr && choices::dlss_selected(upscaler.stored().unwrap_or_default(), dlss)
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -525,13 +537,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
-    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode; with the
+    // Upscaler row's DLSS the mode it runs is shown (quality where the DLSS line is off).
+    let shown_dlss = if dlss_on || upscaler == GraphicsUpscaler::Dlss { dlss } else { saved_dlss.unwrap_or("off") };
+    set(choices::DLSS, shown_dlss);
+    set(choices::UPSCALER, upscaler.stored().unwrap_or_default());
+    // What was asked where nothing could be prepared for it (no NVIDIA's files, the title's upscaler):
+    // the menu keeps the request, so a start with DLSS later has it again.
+    let menu_framegen = if framegen { times } else { framegen_x.unwrap_or(0) };
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
-    if !dlss_on {
+    if !dlss_on && !pc_fsr {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
@@ -614,15 +631,30 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether the menu's own choices run DLSS at this start ([`choices::dlss_selected`] of what it
+/// saved): the F1 menu's DLSS mode, or the game's Settings' Upscaler row — DLSS there runs quality
+/// where the DLSS line is off ([`settings`]). `offer_dlss` then fetches without asking, as it does
+/// for the F1 menu's DLSS.
+fn dlss_picked(menu: &[(String, String)]) -> bool {
+    let saved = |k: &str| {
+        menu.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+    };
+    choices::dlss_selected(saved(choices::UPSCALER), saved(choices::DLSS))
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
-/// `picked`: DLSS was turned on in the F1 menu, which says they are fetched at
-/// the next start: they are, without asking, also after an earlier "no"
-/// (players who said no and later picked DLSS in F1 saw it turn off again at
+/// `picked`: DLSS was turned on in a menu — the F1 menu's DLSS mode, or the game's Settings'
+/// Upscaler row — which says they are fetched at the next start: they are, without asking, also
+/// after an earlier "no" (players who said no and later picked DLSS in F1 saw it turn off again at
 /// every start, #514).
 fn offer_dlss(picked: bool) {
     let Ok(to) = nvidia_home() else { return };
     if picked {
-        println!("DLSS was picked in the F1 menu: fetching NVIDIA's DLSS and frame generation files from");
+        println!("DLSS was picked in a settings menu: fetching NVIDIA's DLSS and frame generation files from");
         println!("github.com/NVIDIA-RTX/Streamline (NVIDIA's own, under NVIDIA's licences; about 70 MB, once).");
         let _ = std::fs::remove_file(to.join("declined"));
         if let Err(e) = fetch(&to) {
@@ -1207,11 +1239,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
-    let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+    let picked = dlss_picked(&menu);
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
-        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+        offer_dlss(picked);
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
@@ -1676,6 +1708,106 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    /// The Upscaler row (`VICTORY_MENU_UPSCALER`): Auto is the DLSS line's mode, as before; DLSS runs
+    /// DLSS, and where the DLSS line leaves it off, quality; Title leaves the game's own upscaler in
+    /// control — no DLSS, no Streamline, no frame generation prepared, its request kept for the menu.
+    #[test]
+    fn the_upscaler_row_picks_what_runs() {
+        let dir = Path::new(r"C:\nvidia");
+        fn get<'a>(s: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+            s.get(k).map(String::as_str)
+        }
+        // Unset, Auto, or anything else the file holds: the DLSS line, as before.
+        for menu in ["", "VICTORY_MENU_UPSCALER=auto\r\n", "VICTORY_MENU_UPSCALER=no such\r\n"] {
+            let (s, _) = settings(&options(), &parse_menu(menu), Some(dir));
+            assert_eq!(
+                (get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::UPSCALER)),
+                (Some("1"), Some("quality"), Some("auto")),
+                "{menu}"
+            );
+        }
+        // DLSS with the DLSS line off, empty or unset: quality, also with `--dlss off`.
+        for menu in [
+            "VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=off\r\n",
+            "VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=\r\n",
+            "VICTORY_MENU_UPSCALER=dlss\r\n",
+        ] {
+            for dlss in ["quality", "off"] {
+                let o = Play { dlss: dlss.to_owned(), ..options() };
+                let (s, _) = settings(&o, &parse_menu(menu), Some(dir));
+                assert_eq!(
+                    (get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::DLSS)),
+                    (Some("1"), Some("quality"), Some("quality")),
+                    "{menu} --dlss {dlss}"
+                );
+            }
+        }
+        // DLSS with a mode: that mode.
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=performance\r\n"), Some(dir));
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::DLSS)), (Some("performance"), Some("performance")));
+        // Title: the game's own upscaler, whatever the DLSS line says; frame generation is not
+        // prepared, and its request is kept for the menu.
+        let mut o = options();
+        o.framegen = Some(2);
+        for (menu, shown) in [
+            ("VICTORY_MENU_UPSCALER=title\r\n", "off"),
+            ("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_DLSS=performance\r\n", "performance"),
+        ] {
+            let (s, _) = settings(&o, &parse_menu(menu), Some(dir));
+            assert!(
+                !s.contains_key("VICTORY_DLSS")
+                    && !s.contains_key("VICTORY_STREAMLINE_DIR")
+                    && !s.contains_key("VICTORY_FSR_FRAMEGEN")
+                    && !s.contains_key("VICTORY_FRAMEGEN"),
+                "{menu}"
+            );
+            assert_eq!(
+                (get(&s, choices::UPSCALER), get(&s, choices::DLSS), get(&s, "VICTORY_MENU_FRAMEGEN")),
+                (Some("title"), Some(shown), Some("2")),
+                "{menu}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_frame_generation_request_survives_an_unprepared_start() {
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=2");
+        let (settings, _) = settings(&options(), &menu, None);
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+    }
+
+    #[test]
+    fn an_explicit_title_upscaler_leaves_generation_unprepared() {
+        let mut o = options();
+        o.fg_type = "fsr".to_owned();
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_UPSCALER=title");
+        let (settings, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_DLSS"));
+    }
+
+    /// DLSS picked in a menu (the F1 menu's DLSS mode, or the game's Settings' Upscaler row) is
+    /// fetched without asking (`offer_dlss`); what Auto or Title leaves is asked as before.
+    #[test]
+    fn dlss_picked_in_a_menu_is_fetched_without_asking() {
+        assert!(!dlss_picked(&[]));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_DLSS=quality\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_DLSS=dlaa\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_DLSS=off\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_DLSS=no such\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=off\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_DLSS=quality\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=auto\r\nVICTORY_MENU_DLSS=off\r\n")));
+        // The last line of a setting wins.
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_UPSCALER=title\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_UPSCALER=dlss\r\n")));
     }
 
     #[test]
