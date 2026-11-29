@@ -3198,39 +3198,6 @@ fn sweep_ahead() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
 }
 
-/// With [`sweep_ahead`], the sweep runs on a thread of its own below normal
-/// priority instead of the submitting thread (`VICTORY_SWEEP_ASIDE=1`; off
-/// by default): it took the submitting thread some 45 ms once a second
-/// (8-9 ms a frame, run of 29.11), and with flights in the air it already
-/// lets go only through [`retire`].
-fn sweep_aside() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASIDE").is_some_and(|v| v == "1"))
-}
-
-/// [`sweep`] on the thread `victory-sweep`, unless the last one is still going.
-fn sweep_on_side() {
-    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let spawned = std::thread::Builder::new().name("victory-sweep".into()).spawn(|| {
-        // SAFETY: lowers this thread's own priority.
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetThreadPriority(
-                windows::Win32::System::Threading::GetCurrentThread(),
-                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-            );
-        }
-        sweep();
-        BUSY.store(false, Ordering::Release);
-    });
-    if spawned.is_err() {
-        BUSY.store(false, Ordering::Release);
-        sweep();
-    }
-}
-
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -7157,11 +7124,7 @@ impl Host {
             && sweep_ahead()
             && !upcheck::on()
         {
-            if sweep_aside() {
-                sweep_on_side();
-            } else {
-                sweep();
-            }
+            sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
