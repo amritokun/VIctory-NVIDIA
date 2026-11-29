@@ -2507,6 +2507,30 @@ fn raw_view_range(
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Title views whose slot is past the host heap, counted at
+/// [`HostHeap::mirror_inner`]'s refusal since the start, and the highest
+/// slot seen there (a heap capped at [`PORTABLE_VIEWS`], NVIDIA: the
+/// title's views past it read the null slot; #2625).
+pub(crate) static PAST_CAP_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAST_CAP_HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Notes a title view whose slot `index` is past the capped host heap:
+/// counts it and keeps the highest slot seen. Returns the highest seen
+/// before, so the caller can warn about a new one.
+pub(crate) fn note_past_cap_view(index: u32) -> u32 {
+    PAST_CAP_VIEWS.fetch_add(1, Ordering::Relaxed);
+    PAST_CAP_HIGHEST.fetch_max(index, Ordering::Relaxed)
+}
+
+/// Title views past the capped heap since the last call, and the highest
+/// slot seen there ever (the highest is not reset: it only grows).
+pub(crate) fn take_past_cap_views() -> (u64, u32) {
+    (
+        PAST_CAP_VIEWS.swap(0, Ordering::Relaxed),
+        PAST_CAP_HIGHEST.load(Ordering::Relaxed),
+    )
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -5380,9 +5404,8 @@ impl HostHeap {
     ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+            // host heap seen so far, and every refusal counted.
+            if note_past_cap_view(index) < index {
                 tracing::warn!(
                     index,
                     count = self.count,
@@ -10642,6 +10665,24 @@ mod view_limit_tests {
             }
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
+    }
+
+    /// A view whose title slot is past the capped host heap is counted every
+    /// time it is refused, and the highest slot seen there stays kept; the
+    /// count empties when it is taken for a report.
+    #[test]
+    fn a_view_past_the_cap_is_counted_and_the_highest_slot_kept() {
+        let (past, _) = take_past_cap_views();
+        note_past_cap_view(42);
+        assert!(
+            note_past_cap_view(17) >= 42,
+            "the second note sees the first's slot as the highest so far"
+        );
+        let (now, highest) = take_past_cap_views();
+        assert_eq!(now, past + 2, "both refusals are counted");
+        assert!(highest >= 42, "the highest slot past the cap stays kept");
+        let (again, _) = take_past_cap_views();
+        assert_eq!(again, 0, "taking empties the count");
     }
 }
 

@@ -348,7 +348,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
+        format!("DRAWS {:.0}  DROPPED {:.0}  PAST CAP {}", c[10], c[8], crate::descriptor::host::PAST_CAP_VIEWS.load(Ordering::Relaxed)),
         format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
