@@ -83,6 +83,8 @@ fn library_dir() -> Option<PathBuf> {
 /// library's file there, so that two runs sharing it do not write one
 /// temporary file at once. Tried for `wait`; `None` if another run still
 /// holds it.
+// `File::try_lock` is stable since 1.89, above the workspace `rust-version`; the pinned toolchain has it.
+#[allow(clippy::incompatible_msrv)]
 fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
