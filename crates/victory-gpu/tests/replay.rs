@@ -1784,12 +1784,15 @@ fn a_frame_is_recorded_and_replayed() {
         ..Default::default()
     };
     let mut player = Player::load(dir.path(), &plain).unwrap();
-    check(&mut player, &plain, &expected, "unchanged");
+    let unchanged = check(&mut player, &plain, &expected, "unchanged");
+    assert!(unchanged.original_gpu_ms.is_some_and(|ms| ms > 0.0));
+    assert!(unchanged.text("unchanged").contains("drawing queue: original"));
     let detailed = Options {
         detailed: true,
         ..plain.clone()
     };
     let report = check(&mut player, &detailed, &expected, "detailed");
+    assert!(report.original_gpu_ms.is_none(), "detailed queries alter the measurement");
     let count = |kind: &str| {
         report
             .categories
