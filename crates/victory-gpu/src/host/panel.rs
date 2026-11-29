@@ -843,7 +843,7 @@ fn advice(s: &Sample) -> Vec<String> {
         };
         let idle = format!("{:.0}", (s.ms - s.gpu_ms).max(0.0));
         let ms = format!("{:.0}", s.ms);
-        let line = i18n::format("LIMIT: YOUR CPU (THE GPU WAITS {idle} OF EVERY {ms} MS)", &[("idle", &idle), ("ms", &ms)]);
+        let line = i18n::format("LIMIT: CPU SUBMISSION (GPU WAITS {idle} OF {ms} MS)", &[("idle", &idle), ("ms", &ms)]);
         add(line, help);
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
@@ -1146,7 +1146,7 @@ mod tests {
         assert!(lines[1].starts_with("LIMIT: YOUR GPU"), "{lines:?}");
         assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
-        assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        assert!(cpu[1].starts_with("LIMIT: CPU SUBMISSION") && cpu[1].contains("WAITS 30"), "{cpu:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
