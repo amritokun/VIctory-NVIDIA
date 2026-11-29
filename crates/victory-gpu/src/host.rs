@@ -1826,6 +1826,11 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached COM interface casts (`QueryInterface` once per list lifetime).
+    list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
+    list2: OnceLock<Option<ID3D12GraphicsCommandList2>>,
+    list6: OnceLock<Option<ID3D12GraphicsCommandList6>>,
+    list7: OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -6769,6 +6774,10 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                list1: OnceLock::new(),
+                list2: OnceLock::new(),
+                list6: OnceLock::new(),
+                list7: OnceLock::new(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -11129,13 +11138,29 @@ impl HostList {
         Some(unsafe { card.map_or_else(|| buffer.GetGPUVirtualAddress() + offset, |card| card.GetGPUVirtualAddress()) })
     }
 
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    pub(crate) fn list2(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        self.list2.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.list6.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.list7.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
     /// The budget's words in the card's own memory ([`card_budget`]), if
     /// the list can zero them itself (`WriteBufferImmediate`).
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list2()?;
         let buffer = uav_pool::take_uav(host()?, uav_pool::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -11145,7 +11170,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list2() else {
             return;
         };
         // SAFETY: a live buffer.
