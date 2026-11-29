@@ -664,6 +664,22 @@ fn the_24_bit_multiplies_lower_both_halves() {
 }
 
 #[test]
+fn v_cvt_f32_u32_rounds_without_an_inexact_cast() {
+    INSPECT_OFFSETS.set(Some(|m| {
+        let result = m.call_args("dx.op.rawBufferStore.i32").next().unwrap()[4];
+        for x in [0, 1, 0x0100_0001, 0x0100_0003, 0xDE84_975E, 0xFFFF_FF7F, u32::MAX] {
+            assert_eq!(
+                m.scalar_bits(result, &[x]),
+                Some((x as f32).to_bits()),
+                "v_cvt_f32_u32({x:#010x})"
+            );
+        }
+    }));
+    lower_valu(&[0x7E00_0D01]).unwrap(); // v_cvt_f32_u32 v0, v1
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
 fn buffer_cache_invalidations_lower_as_no_ops() {
     // MUBUF opcode 0x071/0x072 with no data operand: the title asks the
     // host to invalidate its cached view of a buffer.
