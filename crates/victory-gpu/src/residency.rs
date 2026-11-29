@@ -261,6 +261,11 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+pub(crate) fn tight_host_ram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 16 * GIB))
+}
+
 /// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
 /// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
 /// the submission send spares, the buffers made ahead — add up past what is
