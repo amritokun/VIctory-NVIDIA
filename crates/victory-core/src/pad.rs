@@ -4,6 +4,18 @@
 //! the player names the key from it, so both agree. It knows nothing of
 //! readings or devices.
 
+/// Prefix for the F1 keyboard button overrides used with native mouse aiming.
+pub const NATIVE_BUTTON_PREFIX: &str = "Native.";
+
+/// Whether raw mouse aiming owns the cursor in the mouse-and-keyboard mode.
+pub fn native_mouse_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
 /// The Windows virtual key of Backspace.
 pub const VK_BACK: u8 = 0x08;
 /// The Windows virtual key of Tab.

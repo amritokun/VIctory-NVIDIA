@@ -440,6 +440,12 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             !(driving && matches!(vk, 0xA0..=0xA3)) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
+    #[cfg(windows)]
+    let buttons = if native_mouse_enabled() {
+        mnk::native_buttons(keys, driving).unwrap_or(buttons)
+    } else {
+        buttons
+    };
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
@@ -1817,12 +1823,6 @@ const WHEEL_MIN_DEFLECTION: f32 = 0.90;
 const WHEEL_MIN_PHASE_US: u64 = 45_000;
 const WHEEL_STALL_CAP_US: u64 = 500_000;
 
-/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
-/// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
-static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
-        && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
-});
 static MOUSE_INVERT_Y: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
 static WHEEL_SCROLL_INVERT: LazyLock<bool> =
@@ -1921,9 +1921,7 @@ fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu:
     enabled && user_wants && focused && !in_menu
 }
 
-pub fn native_mouse_enabled() -> bool {
-    *NATIVE_MOUSE_ON
-}
+pub use victory_core::pad::native_mouse_enabled;
 
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
