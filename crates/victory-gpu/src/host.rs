@@ -5521,7 +5521,19 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
+                    // Coalesce consecutive pieces from the same source buffer
+                    // whose source ranges are contiguous: the destination `at`
+                    // is cumulative, so a merged run stays contiguous there too.
+                    // Cuts the per-frame CopyBufferRegion count (was one per
+                    // 64 KiB piece) without changing bytes moved.
+                    let mut k = 0usize;
+                    while k < pieces.len() {
+                        let (i, lo, mut hi, at) = pieces[k];
+                        k += 1;
+                        while k < pieces.len() {
+                            let (i2, lo2, hi2, _) = pieces[k];
+                            if i2 == i && lo2 == hi { hi = hi2; k += 1; } else { break; }
+                        }
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
