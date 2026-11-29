@@ -749,25 +749,60 @@ fn near(at: usize) -> Option<usize> {
 }
 
 /// Writes `bytes` at `at` inside the mapped image: make it writable,
-/// copy, restore the protection, flush the instruction cache.
+/// copy, restore the protection, flush the instruction cache. A failed
+/// protection change, restore or flush is an error, not a shrug: the
+/// caller's site check then names the place that could not be written.
 #[cfg(windows)]
-fn write_site(at: usize, bytes: &[u8]) -> bool {
+fn write_site(at: usize, bytes: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    write_site_with(
+        at,
+        bytes,
+        PAGE_EXECUTE_READWRITE,
+        |at, bytes| {
+            // SAFETY: the page was made writable by `write_site_with`'s
+            // protect call; `at` is inside the mapped image and its stock
+            // bytes were verified first, and nothing of the title runs
+            // yet.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) }
+        },
+        |at, len, protect, old| unsafe { VirtualProtect(at as *const _, len, protect, old) } != 0,
+        |at, len| unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const _, len) } != 0,
+    )
+}
+
+/// [`write_site`]'s work over the calls it makes, as values so the tests
+/// can fail any of them: `writable` is the protection the write is made
+/// under, `store` is the copy itself, `protect` is `VirtualProtect` (`at`,
+/// `len`, the new protection, where the old goes; whether it succeeded)
+/// and `flush` is `FlushInstructionCache` (`at`, `len`; whether it
+/// succeeded). The protection is always put back and the cache always
+/// flushed once the write is made writable, and a failure of either is
+/// reported with the write's own.
+#[cfg(any(windows, test))]
+fn write_site_with(
+    at: usize,
+    bytes: &[u8],
+    writable: u32,
+    mut store: impl FnMut(usize, &[u8]),
+    mut protect: impl FnMut(usize, usize, u32, &mut u32) -> bool,
+    mut flush: impl FnMut(usize, usize) -> bool,
+) -> Result<(), String> {
     let mut old = 0;
-    // SAFETY: `at` is inside the mapped image and its stock bytes were
-    // verified first; the page is made writable for the copy and put
-    // back, and nothing of the title runs yet.
-    unsafe {
-        if VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+    if !protect(at, bytes.len(), writable, &mut old) {
+        return Err(format!("VirtualProtect({at:#x}) failed: {}", std::io::Error::last_os_error()));
     }
-    true
+    store(at, bytes);
+    let mut errors = Vec::new();
+    if !protect(at, bytes.len(), old, &mut old) {
+        errors.push(format!("the protection of {at:#x} could not be restored: {}", std::io::Error::last_os_error()));
+    }
+    if !flush(at, bytes.len()) {
+        errors.push(format!("the instruction cache of {at:#x} could not be flushed: {}", std::io::Error::last_os_error()));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 /// C1: the widget factory's type-12 jump-table target. Only the two struct
@@ -1794,7 +1829,7 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
     // SAFETY: our own fresh RWX page, written before anything can run it.
     unsafe { std::ptr::copy_nonoverlapping(caves.as_ptr(), page as *mut u8, caves.len()) };
     for (rva, bytes) in &patches {
-        anyhow::ensure!(write_site(image_base + *rva as usize, bytes), "pc settings: site {rva:#x} could not be written");
+        write_site(image_base + *rva as usize, bytes).map_err(|e| anyhow::anyhow!("pc settings: site {rva:#x} could not be written: {e}"))?;
     }
     if let Some(rows) = &rows {
         let names = if rows.struct_rows {
@@ -2782,5 +2817,83 @@ mod tests {
         assert_eq!(saved_resolution(&file), None);
         std::fs::write(&file, "resolution=7680x4320\n").unwrap();
         assert_eq!(saved_resolution(&file), None);
+    }
+
+    /// `write_site_with` writes through its store and reports every
+    /// failure it is given: a refused protection change is an error and
+    /// nothing is stored; a failed restore or flush is an error too, and
+    /// both are still attempted.
+    #[test]
+    fn write_site_reports_what_fails() {
+        let bytes = [0x90u8; 8];
+        let mut stored = Vec::new();
+        // Everything works.
+        assert_eq!(
+            write_site_with(
+                0x1000,
+                &bytes,
+                0x40,
+                |_, b| stored.extend_from_slice(b),
+                |_, _, _, _| true,
+                |_, _| true,
+            ),
+            Ok(())
+        );
+        assert_eq!(stored, bytes);
+        // The first protect fails: an error, and nothing is stored.
+        stored.clear();
+        let err = write_site_with(
+            0x1000,
+            &bytes,
+            0x40,
+            |_, b| stored.extend_from_slice(b),
+            |_, _, _, _| false,
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("VirtualProtect"), "{err}");
+        assert!(stored.is_empty());
+        // The restore fails but the flush runs: both attempted, both named.
+        let mut protect_calls = 0;
+        let mut flushed = false;
+        let err = write_site_with(
+            0x1000,
+            &bytes,
+            0x40,
+            |_, _| {},
+            |_, _, _, _| {
+                protect_calls += 1;
+                protect_calls == 1 // writable, then restore fails
+            },
+            |_, _| {
+                flushed = true;
+                false // flush fails too
+            },
+        )
+        .unwrap_err();
+        assert_eq!(protect_calls, 2, "restore attempted after the copy");
+        assert!(flushed, "flush attempted after the restore");
+        assert!(err.contains("could not be restored"), "{err}");
+        assert!(err.contains("could not be flushed"), "{err}");
+        // The store runs between the writable and the restore.
+        let order = std::cell::RefCell::new(Vec::new());
+        let _ = write_site_with(
+            0x1000,
+            &bytes,
+            0x40,
+            |_, b| order.borrow_mut().extend_from_slice(b),
+            |_, _, _, _| {
+                order.borrow_mut().push(b'p');
+                true
+            },
+            |_, _| {
+                order.borrow_mut().push(b'f');
+                true
+            },
+        );
+        let mut want = vec![b'p'];
+        want.extend_from_slice(&bytes);
+        want.extend_from_slice(b"pf");
+        assert_eq!(order.into_inner(), want);
     }
 }
