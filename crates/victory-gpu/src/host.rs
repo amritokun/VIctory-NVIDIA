@@ -13954,6 +13954,8 @@ impl Meter {
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
+            let [capacity_misses, fragmentation_misses] = crate::descriptor::host::take_dynamic_slot_misses();
+            let recovered_tables = crate::draw::take_table_slot_recoveries();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -14258,6 +14260,15 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if capacity_misses > 0 || fragmentation_misses > 0 || recovered_tables > 0 || table_slot_drops > 0 {
+                tracing::info!(
+                    capacity_misses,
+                    fragmentation_misses,
+                    recovered_tables,
+                    dropped_binds = table_slot_drops,
+                    "dynamic descriptor slots in this interval: allocator misses include retries and root views"
+                );
+            }
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(

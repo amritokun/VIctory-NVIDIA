@@ -2890,6 +2890,20 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Allocator attempts for valid requests, including retries and root views.
+static DYNAMIC_SLOT_MISSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_dynamic_slot_miss(misses: &[AtomicU64; 2], requested: u32, free: u32) -> bool {
+    let fragmented = free >= requested;
+    misses[usize::from(fragmented)].fetch_add(1, Ordering::Relaxed);
+    fragmented
+}
+
+/// Allocation misses due to capacity and fragmentation, since the last report.
+pub(crate) fn take_dynamic_slot_misses() -> [u64; 2] {
+    DYNAMIC_SLOT_MISSES.each_ref().map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 /// Maximum dynamic slots permitted on a host view heap capped at
 /// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
 /// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
@@ -3284,9 +3298,13 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let Some(first) = slots.alloc(n) else {
+            let free = slots.free();
             drop(slots);
+            let fragmented = note_dynamic_slot_miss(&DYNAMIC_SLOT_MISSES, n, free);
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            ONCE.call_once(|| {
+                tracing::warn!(n, free, capacity = self.dynamic, fragmented, "no free dynamic descriptor slots: a table is not made")
+            });
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -9468,6 +9486,28 @@ void main() {
             assert_eq!(in_queue, want_queued, "slot {slot} queue presence mismatch");
             assert_eq!(marked, want_queued, "slot {slot} mark presence mismatch");
         }
+    }
+
+    #[test]
+    fn dynamic_slot_misses_distinguish_capacity_from_fragmentation() {
+        let misses = [const { AtomicU64::new(0) }; 2];
+        let mut slots = DynamicSlots::new(8);
+        for first in [0, 2, 4, 6] {
+            assert_eq!(slots.alloc(2), Some(first));
+        }
+
+        slots.release(0, 2);
+        assert_eq!(slots.alloc(4), None);
+        assert!(!note_dynamic_slot_miss(&misses, 4, slots.free()));
+
+        slots.release(4, 2);
+        assert_eq!(slots.free(), 4);
+        assert_eq!(slots.alloc(4), None);
+        assert!(note_dynamic_slot_miss(&misses, 4, slots.free()));
+        assert_eq!(misses.each_ref().map(|count| count.load(Ordering::Relaxed)), [1, 1]);
+
+        slots.release(2, 2);
+        assert!(slots.alloc(4).is_some());
     }
 
     #[test]

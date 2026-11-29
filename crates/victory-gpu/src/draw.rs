@@ -1544,11 +1544,17 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
+static TABLE_SLOT_RECOVERIES: AtomicU64 = AtomicU64::new(0);
 
 /// Direct and indirect bind calls dropped because a fresh descriptor table
 /// could not obtain its contiguous dynamic slots, since the last report.
 pub(crate) fn take_table_slot_drops() -> u64 {
     TABLE_SLOT_DROPS.swap(0, Ordering::Relaxed)
+}
+
+/// Fresh tables obtained after an allocation miss, since the last report.
+pub(crate) fn take_table_slot_recoveries() -> u64 {
+    TABLE_SLOT_RECOVERIES.swap(0, Ordering::Relaxed)
 }
 
 /// Marks the last traced draw as not run on the host.
@@ -5788,9 +5794,15 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
+            let Some(first) = host.dynamic(n).or_else(|| {
+                let recovered = unparked_room(heap_key.0, host, n).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(n)
+                });
+                if recovered.is_some() {
+                    TABLE_SLOT_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+                }
+                recovered
             }) else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
@@ -5800,6 +5812,7 @@ impl State {
                     && same_tables()
                     && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
                 {
+                    TABLE_SLOT_RECOVERIES.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
                         crate::copystat::add(crate::copystat::C::FreshSameUsed, 1);
