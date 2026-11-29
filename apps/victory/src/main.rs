@@ -526,6 +526,12 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            // MFG Unlocker where `VICTORY_MFG_UNLOCKER_DLL` names it, as `play` does: a launcher
+            // that starts `run` itself (VILauncher) had no way to load it.
+            #[cfg(windows)]
+            if execute {
+                play::load_mfg();
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
