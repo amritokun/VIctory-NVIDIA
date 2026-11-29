@@ -589,7 +589,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if p.graphics.is_none() && compute_waits() && compute_room(frame) && !crate::residency::pressured() {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
@@ -998,6 +998,9 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
+    // Waiting for an allocation that cannot be admitted does not free RAM.
+    // Keep the submission thread moving so its normal reclamation can run.
+    let budget = if crate::residency::pressured() { budget.min(Duration::from_millis(100)) } else { budget };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
@@ -1038,7 +1041,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1601,7 +1604,7 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
+        None if limited_ram => (processors / 2).clamp(2, 4),
         None => (processors * 2 / 3).clamp(2, 16),
     }
 }
@@ -1864,9 +1867,9 @@ mod tests {
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
+        assert_eq!(worker_count_for(None, 8, true), 4);
+        assert_eq!(worker_count_for(None, 16, true), 4);
+        assert_eq!(worker_count_for(None, 24, true), 4);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
     }
 

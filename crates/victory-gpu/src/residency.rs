@@ -32,6 +32,17 @@ fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
+/// A possible future pagefile expansion is not usable memory for a driver
+/// compile now. On constrained hosts use the same current commit headroom
+/// as memguard; otherwise texture admission can consume its entire reserve.
+fn admission_commit(current: u64, projected: u64, limited: bool) -> u64 {
+    if limited { current } else { projected.max(current) }
+}
+
+fn commit_for_admission(status: &MEMORYSTATUSEX) -> u64 {
+    admission_commit(status.ullAvailPageFile, available_commit(status), limited_host_ram())
+}
+
 /// How much more the system's commit limit can grow: Windows grows a
 /// system-managed pagefile (the default) when commit reaches the limit, up to
 /// three times the RAM (at least 4 GB) and an eighth of its volume, and a
@@ -207,7 +218,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(commit_for_admission(&status), Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -288,7 +299,9 @@ pub(crate) fn small_host_ram() -> bool {
 /// The default of a switch whose size follows [`small_host_ram`]: the value
 /// read decides when given, else the small host's value or the large one's.
 pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
-    scaled_default_with(small_host_ram(), found, small, large)
+    // The speculative L0 pools compete with compiler commit on 32 GiB too.
+    // Apply the small cache sizes without changing placement of live resources.
+    scaled_default_with(limited_host_ram(), found, small, large)
 }
 
 /// [`scaled_default`] with the host size a parameter, so a test can replay it.
@@ -307,7 +320,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+    let (physical, commit) = (status.ullAvailPhys, commit_for_admission(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -386,11 +399,18 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// Reclaim optional storage before the compiler is starved of current
+/// commit on limited hosts. This does not lower the compiler's safety floor.
+fn critical_floor(limited: bool, compile_floor: u64) -> u64 {
+    if limited { compile_floor.max(1536 * MIB) } else { 1536 * MIB }
+}
+
+/// True when commit is critically low or an allocation just failed with
+/// `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < critical_floor(limited_host_ram(), crate::memguard::floors().commit)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -408,6 +428,15 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_hosts_do_not_spend_unallocated_pagefile_growth() {
+        assert_eq!(admission_commit(2 * GIB, 90 * GIB, true), 2 * GIB);
+        assert_eq!(admission_commit(2 * GIB, 90 * GIB, false), 90 * GIB);
+        assert_eq!(critical_floor(true, 4 * GIB), 4 * GIB);
+        assert_eq!(critical_floor(false, 4 * GIB), 1536 * MIB);
+        assert_eq!(critical_floor(true, 0), 1536 * MIB);
+    }
 
     #[test]
     fn pagefile_entries_say_their_volume_and_largest_size() {
