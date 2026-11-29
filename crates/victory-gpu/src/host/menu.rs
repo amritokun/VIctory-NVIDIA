@@ -31,7 +31,9 @@
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
-//! buffer, in the middle of the picture.
+//! buffer, in the middle of the picture. GAME SETTINGS' SHOW MENU NAMES closes the box for a
+//! narrow list at the picture's right edge instead ([`names`]): the title has the keys again,
+//! as with the box closed, and F1 puts the box back where it was.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -50,6 +52,7 @@ use super::{Host, HostList, transition};
 mod game;
 mod help;
 mod i18n;
+mod names;
 // X3D OPTION and VRAM PRESETS: pages of their own.
 mod pages;
 mod store;
@@ -1091,6 +1094,8 @@ struct Buffers {
     /// The lines the picture written last has (the box drawn is that tall; the buffer has room
     /// for [`TALL`]).
     lines: u32,
+    /// Each of those lines' length in characters (SHOW MENU NAMES copies each line on its own).
+    widths: Vec<usize>,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
@@ -1120,7 +1125,7 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false, lines: LINES })
+        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false, lines: LINES, widths: Vec::new() })
     }
 
     fn write(&mut self, lines: &[String]) {
@@ -1133,6 +1138,10 @@ impl Buffers {
         self.fresh = true;
     }
 }
+
+/// How long after SHOW MENU NAMES the box waits before it gives way to the list: longer than a
+/// tap of the pad's A, whose release the menu does not see (the keyboard's Enter it does).
+const NAMES_AFTER: Duration = Duration::from_millis(300);
 
 /// The menu of a presenter.
 pub(super) struct Menu {
@@ -1159,6 +1168,11 @@ pub(super) struct Menu {
     game: Option<game::Page>,
     /// X3D OPTION or VRAM PRESETS, while one is shown.
     pages: pages::Pages,
+    /// SHOW MENU NAMES: the list of the hidden rows is shown instead of the box (which is closed,
+    /// GAME SETTINGS kept for F1).
+    names: bool,
+    /// SHOW MENU NAMES was asked then: the box closes once Enter is let go ([`NAMES_AFTER`]).
+    names_asked: Option<std::time::Instant>,
 }
 
 impl Menu {
@@ -1180,7 +1194,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None }
     }
 
     fn open() -> bool {
@@ -1219,6 +1233,9 @@ impl Menu {
 
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
         let lang = self.lang();
+        if self.names && !Self::open() {
+            return names::lines(lang);
+        }
         if self.picking {
             return self.pick_lines(lang);
         }
@@ -1630,6 +1647,15 @@ impl Menu {
         self.import_at = picked.and_then(|p| self.imports.iter().position(|n| *n == p)).unwrap_or(0);
     }
 
+    /// The box opens: what may have changed while the title had the keys is read again (the saves
+    /// in `Saves`; F8 switches the vehicle camera's auto-centre outside the menu).
+    fn read_while_closed(&mut self) {
+        self.read_imports();
+        if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
+            self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+        }
+    }
+
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
@@ -1768,6 +1794,29 @@ impl Menu {
         }
     }
 
+    /// SHOW MENU NAMES asked: the box closes, the title has the keys back and the list stands
+    /// instead, once Enter is let go and [`NAMES_AFTER`] has passed. Closed at once, the title
+    /// would find Enter (or the pad's A, which the menu reads as Enter) still down and take it as
+    /// a press in its own menu. Anything else that left GAME SETTINGS or the box first drops it,
+    /// as any other key there does (`frame`, which asks this after the frame's keys: a key of the
+    /// wait's last frame is still the box's, not the title's or the list's).
+    fn names_after_enter(&mut self) {
+        let Some(asked) = self.names_asked else { return };
+        if !Self::open() || self.game.is_none() {
+            self.names_asked = None;
+            return;
+        }
+        // SAFETY: a plain query.
+        let held = unsafe { GetAsyncKeyState(i32::from(VK_RETURN)) } < 0;
+        if held || asked.elapsed() < NAMES_AFTER {
+            return;
+        }
+        self.names_asked = None;
+        self.names = true;
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        self.changed = true;
+    }
+
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
@@ -1777,6 +1826,7 @@ impl Menu {
         };
         if pressed.is_empty() {
             self.hear_binding();
+            self.names_after_enter();
             return;
         }
         let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
@@ -1787,6 +1837,19 @@ impl Menu {
                 MenuKey::Pad(_) => continue,
             };
             let open = Self::open();
+            // F1 while the list of SHOW MENU NAMES is shown: the box again, at GAME SETTINGS as
+            // it was (any other key is the title's, as with the box closed).
+            if self.names && !open {
+                if vk == VK_F1 {
+                    self.names = false;
+                    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                    self.note.clear();
+                    // The title had the keys meanwhile, F8 among them.
+                    self.read_while_closed();
+                    self.changed = true;
+                }
+                continue;
+            }
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.waiting.take().is_none() {
@@ -1816,6 +1879,10 @@ impl Menu {
                     self.game = None;
                 }
                 self.note = done.note.unwrap_or_default();
+                // SHOW MENU NAMES: the box closes once Enter is up (`names_after_enter`); any
+                // other key before that drops it (the line picked may be another by then, or
+                // UNLOCK HIDDEN SETTINGS off).
+                self.names_asked = done.names.then(std::time::Instant::now);
                 self.changed = true;
                 continue;
             }
@@ -1827,10 +1894,7 @@ impl Menu {
                 self.game = None;
                 self.pages.close();
                 if !open {
-                    self.read_imports();
-                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
-                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
-                    }
+                    self.read_while_closed();
                 }
                 self.changed = true;
                 continue;
@@ -1950,6 +2014,7 @@ impl Menu {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
+        self.names_after_enter();
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -1957,10 +2022,12 @@ impl Menu {
         if self.failed {
             return;
         }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
+        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate;
+        // or the list of SHOW MENU NAMES at the right edge.
         let open = Self::open();
-        let line = if open { None } else { fps_line() };
-        if !open && line.is_none() {
+        let names = !open && self.names;
+        let line = if open || names { None } else { fps_line() };
+        if !open && !names && line.is_none() {
             return;
         }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
@@ -1982,11 +2049,19 @@ impl Menu {
         if let Some(lines) = lines {
             self.changed = false;
             buffers.write(&lines);
+            buffers.widths = lines.iter().map(|l| l.chars().count()).collect();
         }
-        // The whole box in the middle ([`placed`]), or of it the first line's part in the corner.
-        let (x, y, w, h) = match &line {
-            Some(l) => (0, 0, ((l.len() as u32 * CELL.0 + 2 * RIM) * scale).min(width), ((CELL.1 + 2 * RIM) * scale).min(height)),
-            None => placed((width, height), scale, buffers.lines),
+        // The whole box in the middle ([`placed`]), or of it the first line's part in the corner;
+        // the list of SHOW MENU NAMES line by line at the right edge, each only as wide as it is.
+        let parts: Vec<[u32; 5]> = if names {
+            let widest = buffers.widths.iter().copied().max().unwrap_or(0);
+            buffers.widths.iter().enumerate().filter_map(|(i, &n)| names::line_box((width, height), scale, widest, i, n)).collect()
+        } else {
+            let (x, y, w, h) = match &line {
+                Some(l) => (0, 0, ((l.len() as u32 * CELL.0 + 2 * RIM) * scale).min(width), ((CELL.1 + 2 * RIM) * scale).min(height)),
+                None => placed((width, height), scale, buffers.lines),
+            };
+            vec![[x, y, 0, w, h]]
         };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
@@ -2013,8 +2088,10 @@ impl Menu {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+            for [x, y, top, w, h] in parts {
+                let part = D3D12_BOX { left: 0, top, front: 0, right: w, bottom: top + h, back: 1 };
+                list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+            }
         }
     }
 }
@@ -2230,7 +2307,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -2317,7 +2394,7 @@ mod tests {
     fn profile_one_round_trips_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("victory-profile-1.txt");
-        let blank = || Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let blank = || Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
         let (fast, render, fps) = (row("VICTORY_FAST_INPUT"), row(super::RENDER_PATH), row("VICTORY_MENU_FPS"));
         let mut saved = blank();
@@ -2424,7 +2501,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2452,7 +2529,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -2467,7 +2544,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2584,7 +2661,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2648,7 +2725,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2670,7 +2747,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2689,11 +2766,16 @@ mod tests {
         // SAFETY: isolated env var check inside menu unit tests.
         let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
-        let menu = Menu::new();
+        let mut menu = Menu::new();
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
         assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        // F8 switched it while the box was closed (or SHOW MENU NAMES' list stood): the box that
+        // opens again shows it.
+        unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1") };
+        menu.read_while_closed();
+        assert_eq!(shown_value(item, &menu.values[idx]), "ON");
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
@@ -2705,7 +2787,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, game: None, pages: Default::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, game: None, pages: Default::default(), names: false, names_asked: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -2742,7 +2824,7 @@ mod tests {
 
     fn blank() -> Menu {
         let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default() }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None, pages: Default::default(), names: false, names_asked: None }
     }
 
     /// A line as the box draws it: every character has a picture, and it fits.
@@ -2878,7 +2960,7 @@ mod tests {
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
             game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
-            game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_HIDDEN, game::ABOUT_NOT_ACTIVE,
+            game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_HIDDEN, game::ABOUT_NAMES, game::ABOUT_NOT_ACTIVE,
         ]);
         all
     }
@@ -2943,7 +3025,7 @@ mod tests {
         ];
         let mut shown = std::collections::HashSet::new();
         let mut lacking = Vec::new();
-        for source in [include_str!("menu.rs"), include_str!("menu/game.rs"), include_str!("../game_settings.rs")] {
+        for source in [include_str!("menu.rs"), include_str!("menu/game.rs"), include_str!("menu/names.rs"), include_str!("../game_settings.rs")] {
             for lit in literals(source) {
                 if lit.bytes().any(|b| b.is_ascii_lowercase()) || !lit.bytes().any(|b| b.is_ascii_uppercase()) || lit.starts_with("VICTORY_") || skip.contains(&lit.as_str()) {
                     continue;
@@ -3082,10 +3164,17 @@ mod tests {
             "SAVED, APPLIES AT THE NEXT START", "COULD NOT SAVE: NOT FOR THE NEXT START",
             "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "ONLY 0.7 TO 1.5",
             "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT", "SAVED, BUT NOT ACTIVE: NOTHING CHANGES IN THE GAME",
+            names::OFF, names::NOT_ACTIVE,
         ];
         for note in refusals.iter().map(String::as_str).chain(game_notes) {
             seen.extend(page.lines(Lang::De, false, note, ROWS));
         }
+        // SHOW MENU NAMES' list, as the box draws it.
+        menu.names = true;
+        let list = menu.lines();
+        assert_eq!(list, names::lines(Lang::De));
+        seen.extend(list);
+        menu.names = false;
         let missed = i18n::missed();
         assert!(missed.is_empty(), "not in German: {missed:?}");
         for line in &seen {

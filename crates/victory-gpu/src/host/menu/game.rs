@@ -22,7 +22,10 @@
 //! them. A line whose hook is not in says so (NOT ACTIVE, MISSING) instead of seeming to work.
 //! UNLOCK HIDDEN SETTINGS (on or off, `VICTORY_HIDDEN_SETTINGS`) is the third: it shows the game's
 //! own first-person rows its console build hides (`victory_hle::hiddenrows`), in the game's menu
-//! from the next time that lists them; their values are the game's, saved by the game.
+//! from the next time that lists them; their values are the game's, saved by the game. SHOW MENU
+//! NAMES, under it, closes the box for a list of those rows' names at the right edge
+//! (`super::names`), the game's menu usable beside it, F1 back; with the rows off or not found it
+//! only says so (a list of rows the game's menu does not have would mislead).
 //! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
 use std::path::PathBuf;
@@ -42,12 +45,14 @@ const LENS: usize = 1;
 const VIGNETTE: usize = 2;
 const DOF: usize = 3;
 const HIDDEN: usize = 4;
-pub(super) const OWN: usize = 5;
+const NAMES: usize = 5;
+pub(super) const OWN: usize = 6;
 const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
 const LENS_LABEL: &str = "LENS FLARES";
 const VIGNETTE_LABEL: &str = "VIGNETTE";
 const DOF_LABEL: &str = "DEPTH OF FIELD (DOF)";
 const HIDDEN_LABEL: &str = "UNLOCK HIDDEN SETTINGS";
+const NAMES_LABEL: &str = "SHOW MENU NAMES";
 /// Said after each change of them.
 const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
@@ -89,8 +94,17 @@ const HELP_LENS: [&str; 2] = [
     "OFF: the flares of the sun and lamps in the picture, like a camera without a lens hood, are turned down to the least, with the game's own photo mode setting, every frame. ON: as the game has it. Applies at once. MISSING: the game has not loaded that setting (yet), and OFF does nothing then."];
 #[rustfmt::skip]
 const HELP_HIDDEN: [&str; 2] = [
-    "AN: das Spielmenü zeigt Zeilen, die die Konsolenfassung versteckt, wie eine zugeklebte Schublade, die immer da war. Kamera > Ego-Perspektive: Sichtfeld zu Fuß und im Fahrzeug, Ausrichten, Kopfwippen, Ego-Sicht bei Sturz, in Deckung, im Fahrzeug, Haubenkamera, unter Wasser. Steuerung > Ego-Zielen und Umsehen: Empfindlichkeit, Beschleunigung. Maus bleibt versteckt. Das Spiel speichert die Werte selbst. Kamerazeilen evtl. ohne Namen. Ab nächstem Öffnen des Spielmenüs, sonst Neustart. Ungetestet.",
-    "ON: the game's menu shows rows its console build hides, like a drawer that was always there, only taped shut. Camera > First Person: field of view on foot and in vehicles, auto level, head bob, first person in ragdoll, cover, vehicles, hood camera, underwater. Controller > First Person Aim and Look: sensitivity, acceleration. Mouse rows stay hidden. The game saves the values itself. Camera rows may lack names. From the next opening of the game's menu, else a restart. Not tested."];
+    "AN: das Spielmenü zeigt Zeilen, die die Konsolenfassung versteckt, wie eine zugeklebte Schublade, die immer da war. Kamera > Ego-Perspektive: Sichtfeld zu Fuß und im Fahrzeug, Ausrichten, Kopfwippen, Ego-Sicht bei Sturz, in Deckung, im Fahrzeug, Haubenkamera, unter Wasser. Steuerung > Ego-Zielen und Umsehen: Empfindlichkeit, Beschleunigung. Maus bleibt versteckt. Das Spiel speichert die Werte selbst. Kamerazeilen ohne Namen: siehe MENÜ-NAMEN ANZEIGEN. Ab nächstem Öffnen des Spielmenüs, sonst Neustart. Ungetestet.",
+    "ON: the game's menu shows rows its console build hides, like a drawer that was always there, only taped shut. Camera > First Person: field of view on foot and in vehicles, auto level, head bob, first person in ragdoll, cover, vehicles, hood camera, underwater. Controller > First Person Aim and Look: sensitivity, acceleration. Mouse rows stay hidden. The game saves the values itself. Camera rows have no names: see SHOW MENU NAMES. From the next opening of the game's menu, else a restart. Not tested."];
+#[rustfmt::skip]
+const HELP_NAMES: [&str; 2] = [
+    "Zeigt rechts am Bildrand eine nummerierte Liste der Zeilen, die VERSTECKTE EINSTELLUNGEN im Spielmenü einblendet, nach Seite (Kamera, Steuerung), wie ein Spickzettel neben dem Menü. Die Kamerazeilen haben im Spiel keinen Namen, die Steuerungszeilen heißen wie die normalen (jeder Name zweimal). Das Spielmenü bleibt bedienbar; F1 holt dieses Menü zurück. Reihenfolge laut Spieldaten, im Spiel nicht geprüft. Nur mit VERSTECKTE EINSTELLUNGEN an.",
+    "Shows a numbered list at the right edge of the rows UNLOCK HIDDEN SETTINGS adds to the game's menu, by page (camera, controller), like a cheat sheet beside the menu. The camera rows have no name in the game, the controller rows are named like the usual ones (each name twice). The game's menu stays usable; F1 brings this menu back. Order as in the game's data, not checked in the game. Only with UNLOCK HIDDEN SETTINGS on."];
+pub(super) const ABOUT_NAMES: [&str; 3] = [
+    "ENTER: THIS BOX CLOSES AND THE HIDDEN ROWS' NAMES STAND",
+    "AT THE RIGHT EDGE, NUMBERED, BESIDE THE GAME'S MENU. F1",
+    "BRINGS THIS BOX BACK. ONLY WITH THE LINE ABOVE ON.",
+];
 pub(super) const ABOUT_HIDDEN: [&str; 3] = [
     "ON: THE GAME'S MENU SHOWS ITS HIDDEN FIRST PERSON ROWS",
     "(CAMERA, CONTROLLER). THE GAME SAVES THEIR VALUES ITSELF.",
@@ -218,14 +232,16 @@ pub(super) const ABOUT_BACK: [&str; 3] = [
 pub(super) struct Done {
     pub(super) note: Option<String>,
     pub(super) back: bool,
+    /// SHOW MENU NAMES was asked, and the rows are shown: the box gives way to their list.
+    pub(super) names: bool,
 }
 
 impl Done {
     fn say(note: impl Into<String>) -> Done {
-        Done { note: Some(note.into()), back: false }
+        Done { note: Some(note.into()), back: false, names: false }
     }
     fn quiet() -> Done {
-        Done { note: None, back: false }
+        Done { note: None, back: false, names: false }
     }
 }
 
@@ -392,6 +408,16 @@ impl Page {
         Done::say(hidden_note(vfx::hidden_state(), saved))
     }
 
+    /// SHOW MENU NAMES: the list, if the game's menu has the rows; else why not (on, but not
+    /// found: NOT ACTIVE; off: turn it on first).
+    fn names(&self) -> Done {
+        match (self.hidden_on, vfx::hidden_state()) {
+            (true, State::Active) => Done { note: None, back: false, names: true },
+            (true, _) => Done::say(super::names::NOT_ACTIVE),
+            (false, _) => Done::say(super::names::OFF),
+        }
+    }
+
     /// `var` set to `value` in this run's environment and in the settings file; the note.
     fn saved(&self, var: &str, value: &str) -> &'static str {
         // (Not in tests: they run side by side and share the environment.)
@@ -510,7 +536,7 @@ impl Page {
             VK_DOWN => self.at = (self.at + 1) % n,
             _ if leaving => {
                 if self.changes().is_empty() || std::mem::replace(&mut self.warned, true) {
-                    return Done { note: None, back: true };
+                    return Done { note: None, back: true, names: false };
                 }
                 return Done::say(LEAVE);
             }
@@ -526,6 +552,7 @@ impl Page {
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == VIGNETTE => return self.toggle_vignette(),
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == DOF => return self.toggle_dof(),
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == HIDDEN => return self.toggle_hidden(),
+            VK_RETURN if self.at == NAMES => return self.names(),
             VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
                 return Done::say(self.no_file.unwrap_or_default());
             }
@@ -672,6 +699,9 @@ impl Page {
             let mark = state_mark(vfx::hidden_state());
             return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, HIDDEN_LABEL), tr(lang, if self.hidden_on { "ON" } else { "OFF" }), tr(lang, mark));
         }
+        if row == NAMES {
+            return format!("{cursor} {}", tr(lang, NAMES_LABEL));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -763,6 +793,7 @@ impl Page {
             None if self.at == VIGNETTE => HELP_VIGNETTE,
             None if self.at == DOF => HELP_DOF,
             None if self.at == HIDDEN => HELP_HIDDEN,
+            None if self.at == NAMES => HELP_NAMES,
             None if self.at == self.header() => HELP_ADVANCED,
             None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
@@ -790,6 +821,7 @@ impl Page {
             None if self.at == VIGNETTE => own(vfx::vignette_state(), ABOUT_VIGNETTE),
             None if self.at == DOF => own(vfx::dof_state(), ABOUT_DOF),
             None if self.at == HIDDEN => own(vfx::hidden_state(), ABOUT_HIDDEN),
+            None if self.at == NAMES => fixed(ABOUT_NAMES),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let i = self.spec().unwrap_or_default();
@@ -1014,6 +1046,38 @@ pub(super) mod tests {
         vfx::set_fov(1.0);
         vfx::set_lens_flare_off(false);
         vfx::set_hidden(false);
+    }
+
+    /// SHOW MENU NAMES, under UNLOCK HIDDEN SETTINGS: Enter asks for the list only while the rows
+    /// are shown in the game's menu (on, and found); else the note says why, and the box stays.
+    /// Left/Right do nothing there.
+    #[test]
+    fn show_menu_names_asks_for_the_list_only_with_the_rows_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        p.at = NAMES;
+        assert_eq!(p.row(Lang::En, NAMES), "> SHOW MENU NAMES");
+        assert_eq!(p.row(Lang::De, NAMES), "> MENÜ-NAMEN ANZEIGEN");
+        assert_eq!(NAMES, HIDDEN + 1, "right under the hidden rows' line");
+        p.hidden_on = false;
+        let off = p.key(VK_RETURN);
+        assert!(!off.names && !off.back && off.note.as_deref() == Some(super::super::names::OFF));
+        p.hidden_on = true;
+        for not_in in [State::NotInstalled, State::Refused, State::Missing] {
+            vfx::set_hidden_state(not_in);
+            let done = p.key(VK_RETURN);
+            assert!(!done.names && done.note.as_deref() == Some(super::super::names::NOT_ACTIVE), "{not_in:?}");
+        }
+        vfx::set_hidden_state(State::Active);
+        let done = p.key(VK_RETURN);
+        assert!(done.names && !done.back && done.note.is_none());
+        for vk in [VK_LEFT, VK_RIGHT] {
+            assert!(!p.key(vk).names);
+        }
+        assert_eq!(p.at, NAMES);
+        assert!(p.lines(Lang::En, false, "", 20).iter().any(|l| l == ABOUT_NAMES[0]));
+        assert!(p.lines(Lang::De, true, "", 20).iter().any(|l| l.starts_with("Zeigt rechts am Bildrand")));
+        vfx::set_hidden_state(State::NotInstalled);
     }
 
     /// VIGNETTE switches live, as LENS FLARES; DEPTH OF FIELD is saved for the next start and says
