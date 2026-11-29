@@ -381,7 +381,6 @@ fn card_limits() -> (u64, u64) {
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
-            card_small_share_percent = card_small_share(),
             "card buffer limits"
         );
         (min_bytes, max_bytes)
@@ -553,60 +552,6 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
     true
 }
 
-/// Copies smaller than this are small for [`card_small_share`]: 16 MiB, the
-/// least size of a card copy before 65dc0af3, which kept the allowance for
-/// the big ones (`small_card_copies_leave_the_big_ones_their_share`).
-const SMALL_COPY: u64 = 16 << 20;
-
-/// The share of [`card_limits`]' second number, in hundredths, that copies
-/// under [`SMALL_COPY`] may fill (`VICTORY_CARD_SMALL_SHARE=<percent>`, 1 to
-/// 100; 75 unless set; 100: as before). What lies above it is the big
-/// copies' alone.
-///
-/// Why: copies are made first come, first served, most of them in one burst
-/// when the world loads (run 189: 94 of 95 within two seconds), and since the
-/// least size went to half a MiB on cards of 12 GiB or less (64 KiB with the
-/// launcher) the small ones can spend the whole allowance before a big one is
-/// asked for: 1,294 copies of 1 MiB, then no room for one of 64 MiB, on an RTX
-/// 4060's budget (the test above, after #946). A copy turned down is not asked
-/// for again ([`card_room_kept_on`]), so such a big buffer is read over the bus
-/// for as long as the title keeps it, and the big ones are what the title's
-/// shaders read nearly all their buffer data from ([`cards`]: 190-330 MB of
-/// ranges of a 174 MB heap per list, 0-13 MB elsewhere; one skinning group of
-/// 32 threads 1.8 ms on the card for its loads over the bus). A card that is
-/// fully busy at a fraction of its power is what that looks like.
-///
-/// Nothing new is counted: a small copy is taken only while the copies made
-/// so far and it stay under the share, so only big copies can take the bytes
-/// above it, and every copy's bytes are let go as before.
-///
-/// shortcut: 75 is not measured. It keeps a quarter of the allowance (505 MB
-/// of a 12 GB card's 2,021) for the big copies, more than the 174 MB heap;
-/// where no big copy comes that quarter stays unused, and the small copies it
-/// turns down are searched for shader writes on the CPU, as all of them were
-/// before 65dc0af3.
-fn card_small_share() -> u64 {
-    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SHARE.get_or_init(|| small_share_of(std::env::var("VICTORY_CARD_SMALL_SHARE").ok().as_deref()))
-}
-
-/// [`card_small_share`] of the variable's value: 1 to 100, else 75.
-fn small_share_of(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|p| (1..=100).contains(p)).unwrap_or(75)
-}
-
-/// The most bytes the copies may hold with a copy of `size` taken: all of
-/// `most` for a big one, `share` hundredths of it for a small one
-/// ([`card_small_share`]; 100, all of it).
-fn card_copy_most(size: u64, most: u64, share: u64) -> u64 {
-    if size < SMALL_COPY && share < 100 { most / 100 * share } else { most }
-}
-
-/// Title buffers turned down for a copy in the card's memory because the
-/// copies' allowance ([`card_limits`], [`card_small_share`]) was taken, and
-/// their bytes, since the start.
-static CARD_FULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -655,28 +600,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    let share = card_small_share();
-    let up_to = card_copy_most(size, most, share);
-    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, up_to) {
-        // Said as the turn-downs for the card's budget are (silent before:
-        // a log said how many copies were made, not which were not).
-        let n = CARD_FULL[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_FULL[1].fetch_add(size, Ordering::Relaxed) + size;
-        if n <= 64 || n.is_multiple_of(32) {
-            tracing::info!(
-                "no card copy for a title buffer of {} KiB: the copies made hold {} MB and one of its size is made up to {} MB \
-                 (at most {} MB in all, VICTORY_CARD_BUFFERS_MB; copies under 16 MiB up to VICTORY_CARD_SMALL_SHARE={}% of it); \
-                 {} buffers turned down for the allowance so far ({} MB), frame {}",
-                size >> 10,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
-                up_to >> 20,
-                most >> 20,
-                share,
-                n,
-                bytes >> 20,
-                crate::frame::current()
-            );
-        }
+    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
@@ -9381,58 +9305,30 @@ mod window_tests {
     }
 
     #[test]
-    fn small_card_copies_leave_the_big_ones_their_share() {
-        use super::{AtomicU64, card_copy_most, card_copy_size_allowed, reserve_card_copy_bytes};
+    fn small_card_copy_burst_can_displace_a_large_buffer() {
+        use super::{AtomicU64, card_copy_size_allowed, reserve_card_copy_bytes};
         const MIB: u64 = 1 << 20;
         const LARGE: u64 = 64 * MIB;
         // Use the RTX 4060's reported DXGI budget from #946, with synthetic requests.
         let (default_min, limit) = resolve_card_limits(Some(7189 * MIB), None, None);
-        let run = |minimum, share| {
+        let run = |minimum| {
             let bytes = AtomicU64::new(0);
             let admit = |size| {
-                card_copy_size_allowed(size, minimum)
-                    && reserve_card_copy_bytes(&bytes, size, card_copy_most(size, limit, share))
+                card_copy_size_allowed(size, minimum) && reserve_card_copy_bytes(&bytes, size, limit)
             };
             let small_copies = (0..1536).filter(|_| admit(MIB)).count();
             let large_admitted = admit(LARGE);
             (small_copies, large_admitted, bytes.into_inner())
         };
 
-        // All of it for the small ones (`VICTORY_CARD_SMALL_SHARE=100`, as before): the
-        // launcher's 64 KiB minimum spends the allowance before the large copy arrives.
-        assert_eq!(run(64 << 10, 100), (1294, false, 1294 * MIB));
+        // The launcher's 64 KiB minimum spends the allowance before the large copy arrives.
+        assert_eq!(run(64 << 10), (1294, false, 1294 * MIB));
         // A 16 MiB minimum (the default before 65dc0af3) keeps the allowance for the large copy.
-        assert_eq!(run(16 * MIB, 100), (0, true, LARGE));
+        assert_eq!(run(16 * MIB), (0, true, LARGE));
         // Since 65dc0af3 a card of 12 GiB or less keeps copies from half a MiB, so small copies
         // take the allowance first: measured faster there (CPU search 377 MB to 14.7 MB a frame).
         assert_eq!(default_min, 512 << 10);
-        assert_eq!(run(default_min, 100), (1294, false, 1294 * MIB));
-        // Three quarters for the small ones (the default): 970 of them, and the large copy
-        // still finds its room.
-        assert_eq!(run(64 << 10, 75), (970, true, 1034 * MIB));
-        assert_eq!(run(default_min, 75), (970, true, 1034 * MIB));
-        assert_eq!(run(16 * MIB, 75), (0, true, LARGE));
-    }
-
-    #[test]
-    fn the_small_share_bounds_only_the_small_copies() {
-        use super::{SMALL_COPY, card_copy_most, small_share_of};
-        const MIB: u64 = 1 << 20;
-        assert_eq!(card_copy_most(MIB, 2000 * MIB, 75), 2000 * MIB / 100 * 75);
-        assert_eq!(card_copy_most(SMALL_COPY - 1, 2000 * MIB, 50), 1000 * MIB);
-        // From 16 MiB up, all of it; at 100, all of it to the byte.
-        assert_eq!(card_copy_most(SMALL_COPY, 2000 * MIB, 50), 2000 * MIB);
-        assert_eq!(card_copy_most(MIB, 2021 * MIB + 99, 100), 2021 * MIB + 99);
-        // An override that saturated stays the most there is for the big ones.
-        assert_eq!(card_copy_most(SMALL_COPY, u64::MAX, 75), u64::MAX);
-        assert_eq!(card_copy_most(MIB, u64::MAX, 75), u64::MAX / 100 * 75);
-        // 1 to 100; anything else is the default.
-        assert_eq!(small_share_of(None), 75);
-        assert_eq!(small_share_of(Some(" 50 ")), 50);
-        assert_eq!(small_share_of(Some("100")), 100);
-        assert_eq!(small_share_of(Some("0")), 75);
-        assert_eq!(small_share_of(Some("101")), 75);
-        assert_eq!(small_share_of(Some("most")), 75);
+        assert_eq!(run(default_min), (1294, false, 1294 * MIB));
     }
 
     #[test]
