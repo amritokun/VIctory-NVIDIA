@@ -7430,10 +7430,12 @@ impl HostList {
         let aliased_rt = copy.aliased_rt;
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_use = false;
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
+                first_use = true;
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -7445,10 +7447,12 @@ impl HostList {
             }
         };
         drop(states);
-        // An aliased transient RT/DS/UAV transitioning into a write state
-        // requires an aliasing barrier to flush/invalidate prior tile metadata.
+        // An aliased transient RT/DS/UAV entering a write state requires an
+        // inline aliasing barrier — including on its first use in this list,
+        // because an earlier pass in the same list may have written another
+        // target sharing the same physical tiles.
         const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400;
-        if aliased_rt && out.is_some() && wanted & WRITE_STATES != 0 {
+        if aliased_rt && (first_use || out.is_some()) && wanted & WRITE_STATES != 0 {
             let barrier = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
