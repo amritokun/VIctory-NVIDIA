@@ -182,6 +182,25 @@ them yet. Watch the release notes.
 
 Fixed in v2026.11.27.4 (PR #58). Update to the latest release.
 
+### Move the shader cache to another drive
+
+Set `VICTORY_CACHE_DIR` to an absolute path outside the repository. From
+the folder with `victory.exe`, run these commands in PowerShell.
+
+```powershell
+$env:VICTORY_CACHE_DIR = 'D:\Victory Cache'
+.\victory.exe config
+```
+
+Check `cache_dir` for the new path and `data_dir` for your save location.
+Start Victory from the same PowerShell window. For future sessions, run
+`setx VICTORY_CACHE_DIR "D:\Victory Cache"` and open a fresh terminal from
+Start.
+
+With Victory closed, copy the contents of the old cache folder to the new
+one to reuse existing shaders. Starting with an empty cache can make the
+first loads slower while Victory translates shaders again.
+
 ### C: drive full
 
 Set `VICTORY_HOME` to another folder once, in a command prompt:
