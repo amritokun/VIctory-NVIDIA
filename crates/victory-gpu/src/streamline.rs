@@ -1019,15 +1019,7 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
-        // As the title's device (`host::create`): on the first adapter where
-        // the card takes none.
-        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
-            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
-        }
-        if device.is_none() {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-        }
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
         device?
     };
     device_shader_model(&device)
@@ -3700,10 +3692,12 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
-        assert!(
-            crate::host::BUFFERS >= 8,
-            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
-        );
+        const {
+            assert!(
+                crate::host::BUFFERS >= 8,
+                "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+            );
+        }
     }
 
     #[test]
