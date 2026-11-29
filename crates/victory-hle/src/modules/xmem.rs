@@ -25,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -146,6 +146,156 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// (page 0x1fffff, "pages that had no copy"); placed there it loses vehicle
 /// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
 const TITLE_TOP_BITS: u32 = 37;
+const TITLE_TOP_BYTES: usize = 1usize << TITLE_TOP_BITS;
+// Compile-time lock matching `victory_shader::emit::MEMORY_PAGES` (2^21 * 64 KiB = 128 GiB).
+const _: () = assert!(TITLE_TOP_BYTES == (1usize << 21) * (64 * 1024));
+
+/// VA bifurcation boundary inside `[4 GiB, 128 GiB)` (#2356, #2339):
+/// - Small/medium allocations (`< VA_LARGE_THRESHOLD`) prefer `[4 GiB, 96 GiB)`.
+/// - Large arenas (`>= VA_LARGE_THRESHOLD`, e.g. the 6.09 GiB `TileHeap`) prefer
+///   `[96 GiB, 128 GiB)`, keeping the upper 32 GiB unfragmented strictly below
+///   `1 << TITLE_TOP_BITS` (zero GPU directory corruption risk).
+const VA_SPLIT_BOUNDARY: usize = 96 << 30;
+const VA_LARGE_THRESHOLD: usize = 512 << 20;
+/// Early boot-time placeholder guard slab reserved in `[96 GiB, 128 GiB)` before
+/// D3D12, Streamline, and pipeline caches can fragment the upper 32 GiB (0 bytes
+/// of physical RAM / Windows commit).
+const GUARD_SLAB_BYTES: usize = 16 << 30;
+
+/// Whether VA range bifurcation + guard slab are enabled (`VICTORY_VA_BIFURCATION=0`
+/// restores the legacy flat `[4 GiB, 128 GiB)` search).
+fn va_bifurcation_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_VA_BIFURCATION") {
+        Ok(ref v) if v.trim() == "0" => false,
+        Ok(ref v) if v.trim() == "1" => true,
+        Ok(ref v) => {
+            tracing::warn!(
+                var = "VICTORY_VA_BIFURCATION",
+                value = v.as_str(),
+                "xmem: invalid boolean (expected 0 or 1); keeping VA bifurcation enabled"
+            );
+            true
+        }
+        Err(_) => true,
+    })
+}
+
+/// Early boot-time contiguous placeholder slab inside `[96 GiB, 128 GiB)`.
+static GUARD_SLAB: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+static GUARD_SLAB_INIT: OnceLock<()> = OnceLock::new();
+
+/// Reserves the 16 GiB placeholder guard slab inside `[96 GiB, 128 GiB)` once
+/// during early xmem initialization so D3D12/Streamline/caches cannot fragment it.
+fn reserve_guard_slab_once() {
+    if !va_bifurcation_enabled() {
+        return;
+    }
+    GUARD_SLAB_INIT.get_or_init(|| {
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: VA_SPLIT_BOUNDARY as *mut c_void,
+            HighestEndingAddress: (TITLE_TOP_BYTES - 1) as *mut c_void,
+            Alignment: 2 * MIB,
+        };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: pure VA placeholder reservation (0 commit, 0 RAM); `req` outlives call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                GUARD_SLAB_BYTES,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &mut param,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *GUARD_SLAB.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, GUARD_SLAB_BYTES));
+            tracing::debug!(
+                at = format_args!("{:#x}", at as usize),
+                size_gb = GUARD_SLAB_BYTES >> 30,
+                "xmem: reserved upper-32 GiB placeholder guard slab (< 128 GiB)"
+            );
+        }
+    });
+}
+
+/// Carves a contiguous placeholder of `size` bytes (strictly `< 1 << TITLE_TOP_BITS`)
+/// from the early guard slab when a large placeholder request (`>= VA_LARGE_THRESHOLD`)
+/// cannot find a hole via normal `VirtualAlloc2`.
+fn take_from_guard_slab(size: usize, alignment: usize) -> *mut c_void {
+    if size < VA_LARGE_THRESHOLD || !size.is_multiple_of(PAGE) {
+        return std::ptr::null_mut();
+    }
+    let align = alignment.max(PAGE);
+    let mut guard = GUARD_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((base, avail)) = *guard else {
+        return std::ptr::null_mut();
+    };
+    if avail < size || !base.is_multiple_of(align) {
+        return std::ptr::null_mut();
+    }
+    if avail == size {
+        *guard = None;
+        return base as *mut c_void;
+    }
+    // Split `[base, base + size)` off the front of the guard placeholder while
+    // keeping `[base + size, base + avail)` reserved as a placeholder (zero race window).
+    // SAFETY: `base` is the start of our placeholder slab and `size < avail` is 64 KiB aligned.
+    let ok = unsafe { VirtualFree(base as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+    if ok != 0 {
+        *guard = Some((base + size, avail - size));
+        base as *mut c_void
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Summary of `[lowest, highest]` VA occupancy for actionable refusal diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+struct VaSummary {
+    largest_free: usize,
+    total_free: usize,
+    free_regions: u32,
+    reserved_regions: u32,
+    committed_regions: u32,
+}
+
+fn summarize_va_range(lowest: usize, highest: usize) -> VaSummary {
+    let mut s = VaSummary::default();
+    let mut cur = lowest;
+    // SAFETY: pseudo handle for current process; `mbi` is POD.
+    let proc_handle = unsafe { GetCurrentProcess() };
+    while cur <= highest {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            VirtualQueryEx(proc_handle, cur as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if got == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let region_end = cur.saturating_add(mbi.RegionSize).min(highest.saturating_add(1));
+        let clipped = region_end.saturating_sub(cur);
+        if mbi.State == MEM_FREE {
+            s.free_regions += 1;
+            s.total_free = s.total_free.saturating_add(clipped);
+            s.largest_free = s.largest_free.max(clipped);
+        } else if mbi.State == MEM_COMMIT {
+            s.committed_regions += 1;
+        } else {
+            s.reserved_regions += 1;
+        }
+        let next = cur.saturating_add(mbi.RegionSize);
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    s
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -165,6 +315,25 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// Preferred and fallback address ranges for a constrained `XMemVirtualAlloc`
+/// of `size` bytes, strictly within `address_range(flags)` (`< 1 << 37` for
+/// 64-bit, `[0, u32::MAX]` for `ADDRESS_32BIT`).
+fn address_ranges_for_size(
+    flags: u64,
+    size: usize,
+    bifurcation: bool,
+) -> ((usize, usize), Option<(usize, usize)>) {
+    let full = address_range(flags);
+    if flags & ADDRESS_32BIT != 0 || !bifurcation || full.1 < VA_SPLIT_BOUNDARY {
+        return (full, None);
+    }
+    if size >= VA_LARGE_THRESHOLD {
+        ((VA_SPLIT_BOUNDARY, full.1), Some(full))
+    } else {
+        ((full.0, VA_SPLIT_BOUNDARY - 1), Some(full))
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -176,15 +345,20 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
-    let (lowest, highest) = address_range(flags);
+    if base.is_null() && flags & ADDRESS_32BIT == 0 {
+        reserve_guard_slab_once();
+    }
+    let ((lowest, highest), fallback_range) =
+        address_ranges_for_size(flags, size, va_bifurcation_enabled());
+    let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & ALIGN_2M != 0 {
+        2 * MIB
+    } else {
+        0
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & ALIGN_2M != 0 {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: alignment,
     };
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
@@ -214,9 +388,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
     // A reservation can be watched at a title-chosen address too. Keep
@@ -234,26 +405,46 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut allocate = |kind| unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let allocate = |kind, req: &mut MEM_ADDRESS_REQUIREMENTS| {
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (req as *mut MEM_ADDRESS_REQUIREMENTS).cast();
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut param
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
-    let mut at = allocate(kind);
+    let mut at = allocate(kind, &mut requirements);
+    if at.is_null() && constrained {
+        // For large placeholder arenas (e.g. 6.09 GiB TileHeap, #2356), try
+        // carving from the early upper-32 GiB guard slab before falling back
+        // to the full `< 1 << 37` range.
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 && flags & ADDRESS_32BIT == 0 && va_bifurcation_enabled() {
+            at = take_from_guard_slab(size, alignment);
+        }
+        if at.is_null()
+            && let Some((fb_low, fb_high)) = fallback_range
+        {
+            requirements.LowestStartingAddress = fb_low as *mut c_void;
+            requirements.HighestEndingAddress = fb_high as *mut c_void;
+            at = allocate(kind, &mut requirements);
+        }
+    }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
-        at = allocate(kind);
+        at = allocate(kind, &mut requirements);
         if !at.is_null() {
             tracing::warn!(
                 size,
@@ -282,10 +473,17 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
+            let (full_low, full_high) = address_range(flags);
+            let va = summarize_va_range(full_low, full_high);
             tracing::warn!(
                 size,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
+                largest_free_hole_mb = va.largest_free >> 20,
+                total_free_mb = va.total_free >> 20,
+                free_regions = va.free_regions,
+                reserved_regions = va.reserved_regions,
+                committed_regions = va.committed_regions,
                 %error,
                 "XMemVirtualAlloc refused"
             );
@@ -3716,6 +3914,7 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
 }
 
 pub(crate) fn module() -> HleModule {
+    reserve_guard_slab_once();
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
@@ -3786,6 +3985,88 @@ mod tests {
         }
         // 32-bit requests keep the low 4 GiB.
         assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    // Mutation probe (2026-11-29):
+    //   Disabling bifurcation in `address_ranges_for_size` (returning `(full, None)` for all sizes)
+    //   fails `va_bifurcation_separates_small_and_large_arenas_under_128gib` and
+    //   `scattered_small_allocations_leave_contiguous_tileheap_hole_below_128gib`.
+    #[test]
+    fn va_bifurcation_separates_small_and_large_arenas_under_128gib() {
+        for field in 0..8u64 {
+            let flags = field << 12;
+            let full = address_range(flags);
+            // Small allocation (< 512 MiB) prefers [4 GiB, 96 GiB) with full < 128 GiB fallback.
+            let (small_pref, small_fb) = address_ranges_for_size(flags, 64 * MIB, true);
+            assert_eq!(small_pref, (1 << 32, VA_SPLIT_BOUNDARY - 1));
+            assert_eq!(small_fb, Some(full));
+            assert!(small_pref.1 < TITLE_TOP_BYTES);
+            // Large arena (>= 512 MiB, e.g. 6.09 GiB TileHeap) prefers [96 GiB, 128 GiB).
+            let (large_pref, large_fb) = address_ranges_for_size(flags, 0x1_85c0_0000, true);
+            assert_eq!(large_pref, (VA_SPLIT_BOUNDARY, TITLE_TOP_BYTES - 1));
+            assert_eq!(large_fb, Some(full));
+            assert!(large_pref.1 < TITLE_TOP_BYTES);
+            // Kill switch VICTORY_VA_BIFURCATION=0 restores legacy flat [4 GiB, 128 GiB).
+            assert_eq!(address_ranges_for_size(flags, 64 * MIB, false), (full, None));
+            assert_eq!(address_ranges_for_size(flags, 0x1_85c0_0000, false), (full, None));
+        }
+        // 32-bit requests stay strictly within [0, u32::MAX] regardless of size or bifurcation.
+        let (low, high) = address_ranges_for_size(ADDRESS_32BIT, 0x1_85c0_0000, true).0;
+        assert_eq!((low, high), (0, u32::MAX as usize));
+        assert!(address_ranges_for_size(ADDRESS_32BIT, 64 * MIB, true).1.is_none());
+    }
+
+    #[test]
+    fn scattered_small_allocations_leave_contiguous_tileheap_hole_below_128gib() {
+        const TILE_HEAP_BYTES: usize = 0x1_85c0_0000; // 6.09 GiB (#2356)
+        let mut smalls = Vec::new();
+        for _ in 0..32 {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                16 * MIB,
+                MEM_RESERVE,
+                0,
+                PAGE_NOACCESS,
+            );
+            assert!(!p.is_null(), "small reservation must succeed");
+            let addr = p as usize;
+            assert!(
+                addr >= (1 << 32) && addr + 16 * MIB <= VA_SPLIT_BOUNDARY,
+                "small allocation landed outside [4 GiB, 96 GiB): {addr:#x}"
+            );
+            smalls.push(p);
+        }
+
+        // Reserve the 6.09 GiB TileHeap placeholder (kind=0x42000 -> PAGES_64K | MEM_RESERVE, flags=0x23).
+        let tile_heap = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            TILE_HEAP_BYTES,
+            MEM_RESERVE | PAGES_64K,
+            0x23,
+            PAGE_NOACCESS,
+        );
+        assert!(!tile_heap.is_null(), "6.09 GiB TileHeap placeholder must succeed below 128 GiB");
+        let th_addr = tile_heap as usize;
+        assert!(
+            th_addr >= VA_SPLIT_BOUNDARY && th_addr + TILE_HEAP_BYTES <= TITLE_TOP_BYTES,
+            "TileHeap must land in [96 GiB, 128 GiB) strictly < 1 << 37: {th_addr:#x}"
+        );
+
+        // Clean up all test reservations.
+        // SAFETY: each pointer was returned by XMemVirtualAlloc above.
+        unsafe {
+            assert_ne!(VirtualFree(tile_heap, 0, MEM_RELEASE), 0);
+            for p in smalls {
+                assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn summarize_va_range_reports_free_space_under_128gib() {
+        let s = summarize_va_range(1 << 32, TITLE_TOP_BYTES - 1);
+        assert!(s.free_regions > 0);
+        assert!(s.largest_free >= 1 << 30, "expected >= 1 GiB free hole below 128 GiB, got {:?}", s);
     }
 
     #[test]
