@@ -101,19 +101,27 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
-        // Hash-identical misses in the same cache share one conversion.
-        // Canonicalize the existing root so independent Cache instances and
-        // root aliases converge, without changing the returned path.
+        self.with_key_gate(&key, || {
+            // A preceding converter may have published while we were waiting.
+            if !path.is_file() {
+                Self::publish(&path, converter, input)?;
+            }
+            Ok(path)
+        })?
+    }
+
+    /// Runs a miss handler under the same per-key gate as `get_or_convert`.
+    /// The handler must recheck its entry and must not acquire this gate again.
+    /// If the cache root cannot be canonicalized, the handler is not called.
+    pub fn with_key_gate<T>(&self, key: &CacheKey, handle: impl FnOnce() -> T) -> io::Result<T> {
+        // Independent Cache instances and root aliases converge without
+        // changing the caller's path. No global lock covers file I/O.
+        let path = self.path_for(key);
         let gate_path = std::fs::canonicalize(&self.root)?
             .join(path.strip_prefix(&self.root).expect("cache key is under root"));
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
-        // A preceding converter may have published while we were waiting.
-        if path.is_file() {
-            return Ok(path);
-        }
-        Self::publish(&path, converter, input)?;
-        Ok(path)
+        Ok(handle())
     }
 
     /// Convert and atomically publish without looking for an existing entry.
@@ -284,6 +292,27 @@ mod tests {
         let entries = gates().lock().unwrap();
         assert!(!entries.contains_key(&a));
         assert!(!entries.contains_key(&b));
+    }
+
+    #[test]
+    fn key_gate_uses_canonical_root_and_releases_on_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let alias = Cache::open(root.join("..").join("cache")).unwrap();
+        let converter = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&converter, b"abc");
+        let path = cache.path_for(&key);
+        let gate_path = std::fs::canonicalize(&root).unwrap().join(path.strip_prefix(&root).unwrap());
+        let result = alias.with_key_gate(&key, || {
+            let same = Flight::acquire(&gate_path);
+            assert!(same.gate.as_ref().unwrap().try_lock().is_err());
+            42
+        }).unwrap();
+        assert_eq!(result, 42);
+        assert!(!gates().lock().unwrap().contains_key(&gate_path));
+        std::fs::remove_dir(&root).unwrap();
+        assert!(cache.with_key_gate(&key, || panic!("gate setup failed")).is_err());
     }
 
     #[test]
