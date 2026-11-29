@@ -480,7 +480,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
+                .filter(|s| s.refusal().is_some())
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
@@ -2414,7 +2414,7 @@ mod tests {
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
-                translated: OnceLock::from(None),
+                translated: OnceLock::from(Err(String::new())),
                 masked: false,
                 masked_twin: OnceLock::new(),
             })

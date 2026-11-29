@@ -311,9 +311,9 @@ pub fn keep_library() {
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds, and why there
+/// is no host pipeline when there is none ([`why_none`]).
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, Option<String>)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -337,10 +337,33 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+        let parsed = parse(entry, &mut read);
+        let made = parsed
+            .as_ref()
+            .and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref()))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        let why = (!made).then(|| match &parsed {
+            Some((shaders, _)) => why_none(shaders),
+            None => "its entry or one of its shaders could not be read".to_owned(),
+        });
+        each(*n, Some((ms, why)));
+    }
+}
+
+/// Why `shaders` got no host pipeline, in short: each of them that does not
+/// translate, with the translator's reason; else "refused" (a stage, or mesh
+/// shaders, the host has no form for, or a root signature or pipeline the
+/// driver did not make: a run's log says which).
+fn why_none(shaders: &[Arc<Shader>]) -> String {
+    let failed: Vec<String> = shaders
+        .iter()
+        .filter_map(|s| Some(format!("{s:?} does not translate: {}", s.refusal()?)))
+        .collect();
+    if failed.is_empty() {
+        format!("refused {shaders:?}")
+    } else {
+        failed.join("; ")
     }
 }
 
@@ -687,5 +710,34 @@ mod tests {
         assert_eq!(keys(&dir)[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pipeline without a host pipeline is told with each of its shaders
+    /// that does not translate and the translator's reason, else as refused.
+    #[test]
+    fn why_a_pipeline_has_none_names_the_shader_and_the_reason() {
+        let shader = |stage: &'static str, hash: &str, translated: OnceLock<Result<crate::pipeline::Translated, String>>| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                mirror: None,
+                translated,
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        let wave64 = "converter shader.dxil v1: GFX10 code at 0x0: no wave32 lowering for this wave64 program is not supported";
+        let cs = shader("compute", "660814153af43185", OnceLock::from(Err(wave64.to_owned())));
+        assert_eq!(why_none(&[cs]), format!("compute 660814153af43185 does not translate: {wave64}"));
+        // Shaders that translate, or were not tried: the pipeline was refused.
+        let vs = shader("vertex", "1122334455667788", OnceLock::new());
+        let ps = shader("pixel", "99aabbccddeeff00", OnceLock::new());
+        assert_eq!(why_none(&[vs.clone(), ps]), "refused [vertex 1122334455667788, pixel 99aabbccddeeff00]");
+        // Of two, the one that does not translate.
+        let data = "a descriptor read only as data is not supported";
+        let ps = shader("pixel", "0123456789abcdef", OnceLock::from(Err(data.to_owned())));
+        assert_eq!(why_none(&[vs, ps]), format!("pixel 0123456789abcdef does not translate: {data}"));
     }
 }
