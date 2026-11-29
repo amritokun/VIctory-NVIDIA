@@ -299,7 +299,7 @@ Ce que la release règle autrement que la PR (lu dans les switches de l'en-tête
   d'envoi, +45 % sur les remises à jour) vont tous dans le même sens que les fps. Pour
   retrouver G, il faut chercher ce qui a changé entre la .03 et la .01 dans les remises à jour (`refreshes`).
 
-Le log et le relevé de mémoire de I restent hors du dépôt, dans `%LOCALAPPDATA%ictory\logs` :
+Le log et le relevé de mémoire de I restent hors du dépôt, dans `%LOCALAPPDATA%\victory\logs` :
 `victory-nvidia-play-20261129-130029-19252.log` et `victory-mem-20261129-140029.csv`. `cargo xtask policy` refuse les `.gz` et les
 `.csv` (types hors liste, binaire, plus de 1 Mo). Les deux fichiers de H déjà dans `docs/logs/` (commit da37c74c) sont refusés de la
 même façon.
