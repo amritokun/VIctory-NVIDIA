@@ -4065,9 +4065,12 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
+            let keep = list_views_keep();
             if views.recording != recording {
                 views.recording = recording;
-                views.made.clear();
+                if !keep {
+                    views.made.clear();
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -4082,13 +4085,34 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
+            // Made in an earlier recording ([`list_views_keep`]): used again if
+            // it is a buffer view still on the same host copy, else made again
+            // in its own slots.
+            let mut again = None;
             if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+                if made.recording == recording {
+                    return Some(emit(made, views));
+                }
+                if made.identity.is_some() && made.identity == buffer_identity(&made.view) {
+                    let made = views.made.get_mut(&words)?;
+                    made.recording = recording;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                    return Some(emit(&views.made[&words], views));
+                }
+                again = Some(made.at);
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            if matches!(view, View::Constant(..)) {
+                return None;
+            }
+            let at = match again {
+                Some(at) => at,
+                None if keep => 2 * views.pair_for(words, recording),
+                None => 2 * views.made.len() as u32,
+            };
+            if at >= ListViews::slots() {
                 return None;
             }
             let twin = twinned(&view);
@@ -4100,7 +4124,8 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let identity = if keep { buffer_identity(&view) } else { None };
+            let entry = ListView { view, at, twin, stride_word, kept, listed, recording, identity };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -8553,6 +8578,11 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The recording it was made or last used again in.
+    recording: u64,
+    /// What a buffer view's descriptor was made on ([`buffer_identity`]);
+    /// `None`: not to be used in another recording.
+    identity: Option<[u64; 6]>,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -8571,10 +8601,43 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// With [`list_views_keep`]: the record each pair of slots was given to.
+    owners: Vec<[u32; 3]>,
+    /// Where [`ListViews::pair_for`] looks for a pair to take next.
+    hand: usize,
 }
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+
+    /// Slots of a thread's heap: eight times as many with [`list_views_keep`]
+    /// (a CPU-only heap: 65,536 descriptors are about 2 MiB a thread).
+    fn slots() -> u32 {
+        if list_views_keep() { 8 * Self::SLOTS } else { Self::SLOTS }
+    }
+
+    /// With [`list_views_keep`], a pair of slots for the record `words`: a
+    /// free one, else one taken from another record, preferring one
+    /// `recording` has not used (clearing all when full threw away views
+    /// still in use). A source slot can be written again at once: what a
+    /// table copied from it is the table's own.
+    fn pair_for(&mut self, words: [u32; 3], recording: u64) -> u32 {
+        let pairs = (Self::slots() / 2) as usize;
+        if self.owners.len() < pairs {
+            self.owners.push(words);
+            return self.owners.len() as u32 - 1;
+        }
+        let used = |owner: &[u32; 3]| self.made.get(owner).is_some_and(|m| m.recording == recording);
+        // shortcut: up to 8 looked at, a clock; a real LRU only if views in use get evicted often.
+        let pair = (0..8).map(|i| (self.hand + i) % pairs).find(|&p| !used(&self.owners[p])).unwrap_or(self.hand);
+        self.hand = (pair + 1) % pairs;
+        let old = std::mem::replace(&mut self.owners[pair], words);
+        // (Not a view that failed to be made here and was made in another pair since.)
+        if self.made.get(&old).is_some_and(|m| m.at == 2 * pair as u32) {
+            self.made.remove(&old);
+        }
+        pair as u32
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -8584,20 +8647,100 @@ impl ListViews {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: Self::SLOTS,
+                    NumDescriptors: Self::slots(),
                     ..Default::default()
                 })
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), owners: Vec::new(), hand: 0 })
         }
     }
 
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
+        debug_assert!(i < Self::slots() && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
+}
+
+/// Whether a thread's list views outlive the recording they were made in
+/// (`VICTORY_LIST_VIEWS_KEEP=1`; off by default): views were made again in
+/// every recording, `make_twinned` 15 % of the translating threads in a
+/// profile of 29.11. A view made in another recording is used again only if
+/// it is a buffer view whose host copy, buffer, bytes and place in the copy
+/// are the same ([`buffer_identity`]); others are made again.
+fn list_views_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// What the descriptor of a buffer view is made on, as [`buffer_srv`] and
+/// [`buffer_uav`] find it: the host copy it lies in, that copy's buffer and
+/// width, the bytes and where the view begins in the copy. `None` for any
+/// other view (textures), or one the host makes nothing of.
+fn buffer_identity(view: &View) -> Option<[u64; 6]> {
+    let srv = |words: &[u32; 10]| {
+        let desc = srv_desc(words);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        let raw = own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        (element_size(&desc), own.FirstElement, own.NumElements, (own.StructureByteStride, raw, desc.Format.0 as u32))
+    };
+    let uav = |words: &[u32; 10]| {
+        let desc = uav_desc(words);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        let raw = own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        let unit = if own.StructureByteStride > 0 {
+            u64::from(own.StructureByteStride)
+        } else if raw {
+            4
+        } else {
+            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+        };
+        (unit, own.FirstElement, own.NumElements, (own.StructureByteStride, raw, desc.Format.0 as u32))
+    };
+    let ((data, len), (unit, first, count, kind)) = match view {
+        View::Shader(resource, Some(words)) => {
+            let resource = *resource as crate::object::This;
+            if crate::resource::host_copy(resource).is_some() {
+                return None;
+            }
+            (crate::resource::buffer_bytes(resource).map(|(d, l)| (d as u64, l))?, srv(words))
+        }
+        View::Unordered(resource, _, Some(words)) => {
+            let resource = *resource as crate::object::This;
+            if crate::resource::host_resource(resource).is_some() {
+                return None;
+            }
+            (crate::resource::buffer_bytes(resource).map(|(d, l)| (d as u64, l))?, uav(words))
+        }
+        // Title buffer memory without a resource object, as `make_twinned`
+        // views it (95 % of the views first made in a list, run of 28.11).
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            if len == 0 {
+                return None;
+            }
+            ((address, len), if *unordered { uav(words) } else { srv(words) })
+        }
+        _ => return None,
+    };
+    let shadow = crate::shadow::find(data, len)?;
+    let home = view_home(shadow, data + first * unit, u64::from(count) * unit, kind);
+    use windows::core::Interface;
+    Some([
+        std::sync::Arc::as_ptr(&home) as u64,
+        home.buffer.as_raw() as u64,
+        home.width(),
+        data,
+        len,
+        // (Kept copies are used again for other ranges, #181: where the view
+        // begins in the copy says which.)
+        home.offset(data + first * unit),
+    ])
 }
 
 thread_local! {
