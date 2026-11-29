@@ -70,13 +70,20 @@ struct TableGroup {
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
+    /// Per-entry: whether a buffer store/atomic in this stage can write this descriptor.
+    written: Vec<bool>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        used_written: &[bool],
+        write_unknown: bool,
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -92,12 +99,16 @@ impl TablePlan {
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
+                written: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
         let mut direct = Vec::new();
-        for &u in used.iter().filter(|u| u.root == RootType::Table) {
+        for (idx, &u) in used.iter().enumerate() {
+            if u.root != RootType::Table {
+                continue;
+            }
             let i = slots
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
@@ -110,6 +121,8 @@ impl TablePlan {
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
+            let writes = write_unknown || used_written.get(idx).copied().unwrap_or(true);
+            group.written.push(writes);
         }
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
@@ -126,6 +139,15 @@ impl TableGroup {
             .binary_search_by_key(&descriptor, |item| item.0)
             .ok()?;
         Some(&self.entries[self.by_descriptor[i].1])
+    }
+
+    fn entry_with_write(&self, descriptor: u32) -> Option<(&UsedResource, bool)> {
+        let i = self
+            .by_descriptor
+            .binary_search_by_key(&descriptor, |item| item.0)
+            .ok()?;
+        let at = self.by_descriptor[i].1;
+        Some((&self.entries[at], self.written[at]))
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
@@ -186,6 +208,10 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a table descriptor is bound: whether this binding may be written.
+    /// Derived from the store instruction's descriptor when known; falls back
+    /// to `STORES` (the whole stage). Ported from `uiliannn/VItoriaBr@6d97bea`.
+    static BINDING_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -2739,10 +2765,12 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            BINDING_WRITES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
             let made = self.tables(list, &t.tables, compute);
+            BINDING_WRITES.set(true);
             STORES.set(true);
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.tables", &mut mark);
@@ -5665,6 +5693,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                BINDING_WRITES.set(group.written[e]);
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
@@ -5759,9 +5788,10 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for (u, &writes) in entries.iter().zip(&group.written).filter(|(u, _)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        BINDING_WRITES.set(writes);
                         readable(list, u.kind, &view);
                     }
                 }
@@ -5773,6 +5803,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
+                        BINDING_WRITES.set(STORES.get());
                         readable(list, kind, &view);
                     }
                 }
@@ -5874,18 +5905,18 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let used = group.entry_with_write(k);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = group
-                        .entry(k)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                    let kind = used
+                        .map(|(u, w)| (u.kind, w))
+                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind).map(|k| (k, STORES.get())));
                     let was = (listed.ready, listed.tabled);
-                    if let Some(kind) = kind {
+                    if let Some((kind, writes)) = kind {
                         let tested = TESTED_DEPTH.get();
                         if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
@@ -5894,6 +5925,7 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
+                            BINDING_WRITES.set(writes);
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
@@ -5923,7 +5955,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
@@ -5954,10 +5985,15 @@ impl State {
                     }
                     Some(view) => {
                         host.make_at(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                        let kind = used.map(|(u, w)| (u.kind, w)).or_else(|| {
+                            selected
+                                .binary_search(&k)
+                                .ok()
+                                .and_then(|_| view_kind(&view))
+                                .map(|kind| (kind, STORES.get()))
                         });
-                        if let Some(kind) = kind {
+                        if let Some((kind, writes)) = kind {
+                            BINDING_WRITES.set(writes);
                             readable(list, kind, &view);
                         }
                         // The title's slot is a table's: out of the queue
@@ -7426,9 +7462,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            // A shader that cannot store to buffers (or whose stores name other
+            // descriptors) leaves the range as the title has it.
+            if (BINDING_WRITES.get() && STORES.get()) || !write_skip() {
                 shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]

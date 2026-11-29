@@ -1907,7 +1907,7 @@ mod tests {
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[], false),
             stores,
             stores_by_address: false,
             writes: stores,
