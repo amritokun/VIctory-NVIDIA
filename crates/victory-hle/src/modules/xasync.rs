@@ -2857,6 +2857,7 @@ mod tests {
             queue: usize,
             events: Mutex<Vec<&'static str>>,
             done: std::sync::mpsc::Sender<()>,
+            returned: std::sync::mpsc::Sender<()>,
         }
         fn own(context: *mut c_void) -> &'static Own {
             // SAFETY: the test's leaked `Own`.
@@ -2867,6 +2868,7 @@ mod tests {
             let queue = own.queue as *const Queue;
             assert_eq!(XTaskQueueTerminate(queue, true, context, Some(terminated)), S_OK);
             lock(&own.events).push("returned");
+            own.returned.send(()).unwrap();
         }
         extern "system" fn terminated(context: *mut c_void) {
             let own = own(context);
@@ -2876,14 +2878,17 @@ mod tests {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
         let (done, done_rx) = std::sync::mpsc::channel();
+        let (returned, returned_rx) = std::sync::mpsc::channel();
         let own: &'static Own = Box::leak(Box::new(Own {
             queue: q as usize,
             events: Mutex::default(),
             done,
+            returned,
         }));
         let context = std::ptr::from_ref(own).cast_mut().cast();
         assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(terminates)), S_OK);
         done_rx.recv_timeout(LONG).expect("the termination never completed");
+        returned_rx.recv_timeout(LONG).expect("the waiting terminate did not return");
         assert_eq!(*lock(&own.events), ["terminated", "returned"]);
         XTaskQueueCloseHandle(q);
     }
