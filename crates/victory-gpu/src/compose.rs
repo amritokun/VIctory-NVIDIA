@@ -560,30 +560,6 @@ mod tests {
         check_composite(DXGI_FORMAT_B8G8R8X8_UNORM);
     }
 
-    #[test]
-    fn bgrx_plane_selects_a_typed_view() {
-        for (storage, expected) in [
-            (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-            ),
-        ] {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                DepthOrArraySize: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Format: storage,
-                ..Default::default()
-            };
-            assert_eq!(view(&desc), Some(expected));
-        }
-    }
-
     fn check_composite(base_format: DXGI_FORMAT) {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
@@ -771,6 +747,48 @@ mod tests {
             shown(Placement { source: Some([0, 0, 1, 1]), dest: Some([0.5, 0.0, 1.0, 1.0]) }),
             [0, 0, 0, 255, 255, 0, 0, 255]
         );
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn display_planes_select_unorm_views() {
+        // Display-space bytes must not be decoded from sRGB before they
+        // are written to the screen, for any of the three 8-bit families.
+        for (typeless, unorm, srgb) in [
+            (
+                DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            ),
+            (
+                DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            ),
+            (
+                DXGI_FORMAT_B8G8R8X8_TYPELESS,
+                DXGI_FORMAT_B8G8R8X8_UNORM,
+                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+            ),
+        ] {
+            for storage in [typeless, unorm, srgb] {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DepthOrArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Format: storage,
+                    ..Default::default()
+                };
+                assert_eq!(view(&desc), Some(unorm), "storage {storage:?}");
+            }
+        }
     }
 }
 
