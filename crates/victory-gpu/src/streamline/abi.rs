@@ -660,7 +660,7 @@ pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const D
 /// `DLSSOptimalSettings` with its own type id ([`DLSSD_OPTIMAL_SETTINGS`]).
 pub type SlDlssdGetOptimalSettings = unsafe extern "C" fn(*const DlssdOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssdSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssdOptions) -> i32;
-pub type SlDlssgSetOptions =unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
+pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;

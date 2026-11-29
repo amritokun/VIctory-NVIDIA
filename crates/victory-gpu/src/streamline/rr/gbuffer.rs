@@ -192,15 +192,22 @@ struct Probe {
     /// Bindings first seen in this frame so far.
     in_frame: u64,
     seen: BTreeMap<String, Seen>,
+    /// The report was given: nothing more is counted, and it is not given again. Kept here,
+    /// under the probe's lock: a list recorded on another thread that waited for the lock
+    /// while the report was made had read `PROBE_DONE` before, and wrote the file a second time.
+    done: bool,
 }
 
 impl Probe {
     const fn new() -> Self {
-        Probe { start: None, frame: 0, in_frame: 0, seen: BTreeMap::new() }
+        Probe { start: None, frame: 0, in_frame: 0, seen: BTreeMap::new(), done: false }
     }
 
-    /// Counts a binding of frame `frame`; the report once `frames` frames are counted.
+    /// Counts a binding of frame `frame`; the report, once, when `frames` frames are counted.
     fn bound(&mut self, frame: u64, slots: &[Slot], depth: Option<Slot>, frames: u64) -> Option<String> {
+        if self.done {
+            return None;
+        }
         if self.start.is_none() {
             let wide = slots.iter().filter(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2).count();
             if wide < G_BUFFER_LIKE.0 {
@@ -211,7 +218,11 @@ impl Probe {
         }
         let start = self.start?;
         if frame >= start + frames {
-            return Some(self.report(start, frames));
+            self.done = true;
+            let report = self.report(start, frames);
+            // What was counted is in the report: its memory goes.
+            self.seen = BTreeMap::new();
+            return Some(report);
         }
         if frame != self.frame {
             self.frame = frame;
@@ -381,6 +392,10 @@ mod tests {
         assert!(report.contains("depth : 0x30  f40"), "{report}");
         let second = report.lines().find(|l| l.starts_with("#1")).unwrap();
         assert!(second.contains("pass:28") && second.contains("bound 6 times in 3 of 3 frames") && second.contains("~1.0"), "{second}");
+        // Once: a binding that waited for the probe's lock on another thread gets no second report.
+        assert_eq!(probe.bound(13, &ui, None, 3), None);
+        assert_eq!(probe.bound(14, &gbuffer, depth, 3), None);
+        assert!(probe.seen.is_empty());
     }
 
     #[test]

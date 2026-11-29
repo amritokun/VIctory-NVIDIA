@@ -371,10 +371,10 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
         return fallback(&format!("the G-buffer pass {} was not seen in this run", gbuffer::pass_key(&map.pass)));
     };
     if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+        // (Without the count of frames: it grows with every frame, and each would be said.)
         return fallback(&format!(
-            "the G-buffer pass {} was last seen {} frames ago",
-            gbuffer::pass_key(&map.pass),
-            now - bound.frame
+            "the G-buffer pass {} was not bound in the last {FRESH_FRAMES} frames",
+            gbuffer::pass_key(&map.pass)
         ));
     }
     let mut textures = Vec::new();
