@@ -14,10 +14,19 @@
 //! answer as the title's own. When VIctory has no text for the key, the cave
 //! runs the title's lookup as before.
 //!
-//! Two tables answer:
+//! Three sources answer, in this order:
 //!
-//! - `TEXT` holds the English for the keys the rows name. It is fixed and
-//!   built at compile time.
+//! - `TEXT` holds the English for the keys of VIctory's own that the rows
+//!   name: the Graphics tab's and its sections' titles, the Video and the
+//!   launcher rows, and the keys [`LABELS`] gives the rows built without a
+//!   label. It is fixed and built at compile time.
+//! - The stock Graphics rows' English is `victory_core::settings::stock_labels`'s
+//!   (#1382: the 69 rows with a label ID, the help of the rows without a help
+//!   ID, two group headings and the eight nameless rows). `WORDING` holds
+//!   the English #1981 wrote for 64 of the rows first, and wins for their IDs,
+//!   so the menu reads as it did; every other ID `stock_labels` has is
+//!   answered from its tables (`STOCK`, built the first time it is asked
+//!   for).
 //! - The rows register the names of their values the first time they are
 //!   built, one per [`value_key`] ([`register`]): every resolution, refresh
 //!   rate, window mode and vSync, and the launcher rows' values (frame
@@ -26,14 +35,17 @@
 //!
 //! Every text lookup of the title passes through the hook, the game's own
 //! texts included, and most of them are misses here. So a lookup takes no lock
-//! and allocates nothing: a binary search, then a probe that a free slot ends.
+//! and allocates nothing, after the first (which builds `STOCK`): binary
+//! searches, then a probe that a free slot ends.
 //! (A diagnostics build also logs each key the first time it is asked for.)
 
 use std::ffi::CStr;
 use std::io::Write;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use victory_core::settings::{stock_labels, Text};
 
 /// The title's text lookup (`GetTextFromKey(cache, key, missPolicy)`), where
 /// [`text_cave`] is entered from.
@@ -46,7 +58,7 @@ pub const TEXT_SITE_STOCK: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
 
 /// The text-key hash computed in pieces, so a key need not be built first
 /// ([`value_key`]): joaat over the lowercased bytes, as the title hashes its
-/// text keys.
+/// text keys, or over the bytes as written, as it hashes a setting's name.
 #[derive(Clone, Copy)]
 struct Joaat(u32);
 
@@ -55,16 +67,32 @@ impl Joaat {
         Joaat(0)
     }
 
+    const fn push(self, byte: u8) -> Self {
+        let mut h = self.0.wrapping_add(byte as u32);
+        h = h.wrapping_add(h << 10);
+        Joaat(h ^ (h >> 6))
+    }
+
+    /// Feeds `bytes`, each lowercased first.
     const fn feed(self, bytes: &[u8]) -> Self {
-        let mut h = self.0;
+        let mut h = self;
         let mut i = 0;
         while i < bytes.len() {
-            h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
-            h = h.wrapping_add(h << 10);
-            h ^= h >> 6;
+            h = h.push(bytes[i].to_ascii_lowercase());
             i += 1;
         }
-        Joaat(h)
+        h
+    }
+
+    /// Feeds `bytes` as written.
+    const fn feed_as_written(self, bytes: &[u8]) -> Self {
+        let mut h = self;
+        let mut i = 0;
+        while i < bytes.len() {
+            h = h.push(bytes[i]);
+            i += 1;
+        }
+        h
     }
 
     const fn finish(self) -> u32 {
@@ -81,8 +109,13 @@ pub const fn joaat(key: &str) -> u32 {
     Joaat::new().feed(key.as_bytes()).finish()
 }
 
-/// `entries` sorted by hash for [`static_text`]'s binary search. A test
-/// checks that no hash appears twice.
+/// The title's hash of a setting's member name: joaat over the name as
+/// written, without the lowercasing a text key gets ([`LABELS`]).
+const fn member(name: &str) -> u32 {
+    Joaat::new().feed_as_written(name.as_bytes()).finish()
+}
+
+/// `entries` sorted by hash for [`lookup`]'s binary search. A test
 const fn by_hash<const N: usize>(mut entries: [(u32, &'static CStr); N]) -> [(u32, &'static CStr); N] {
     let mut i = 1;
     while i < N {
@@ -98,13 +131,9 @@ const fn by_hash<const N: usize>(mut entries: [(u32, &'static CStr); N]) -> [(u3
     entries
 }
 
-/// The English for the keys the rows name. A key whose name is known is
-/// hashed from that name. For the other keys, the entry holds the hash that the
-/// row's label or description attribute holds in the retail image (the
-/// Graphics section's descriptors `0x6C368E0..=0x6C36970`, the Advanced
-/// Graphics section's `0x6C370A0..=0x6C37300`), with the row's member named
-/// beside it. The members' names are known only as hashes too, and were
-/// matched by hashing candidate names.
+/// The English for the keys of VIctory's own that the rows name, each hashed
+/// from the key's name. The stock Graphics rows' English is [`WORDING`]'s and
+/// `stock_labels`'s.
 static TEXT: &[(u32, &CStr)] = &by_hash([
     // The Graphics tab's title, and the header of its Graphics section.
     (joaat("pm_scr_graphics"), c"Graphics"),
@@ -112,7 +141,8 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     // The video rows' section, which `pc_settings` moves to the Display tab.
     (joaat("pm_pane_vid"), c"Video"),
     // The video rows. adapterIndex's row shows the Window Mode label, and
-    // outputIndex's and frameRateLimit's the launcher's rows below.
+    // outputIndex's and frameRateLimit's the launcher's rows below. VSync's,
+    // Triple Buffering's and Adapter's stock rows are [`WORDING`]'s.
     (joaat("vid_window_mode"), c"Window Mode"),
     (
         joaat("vid_window_mode_desc"),
@@ -128,20 +158,8 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
         joaat("vid_refresh_desc"),
         c"The refresh rate the display is switched to in Fullscreen, at its current resolution, when Settings is left: at once, without changing the game's own settings. 60 Hz, Windowed and Borderless keep the desktop's refresh rate.",
     ),
-    (joaat("vid_vsync"), c"VSync"),
-    (
-        joaat("vid_vsync_desc"),
-        c"Synchronizes the frame rate with the display's refresh rate to prevent screen tearing.",
-    ),
-    (joaat("triple_buffer"), c"Triple Buffering"),
-    (
-        joaat("triple_buffer_desc"),
-        c"Lets more finished frames wait for the display: smoother motion with VSync on, at some cost in input latency. On keeps eight buffers, off two. Applies when Settings is left, at once, without changing the game's own settings; frame generation keeps its own buffering.",
-    ),
     (joaat("vid_framerate_limit"), c"Frame Rate Limit"),
     (joaat("vid_framerate_limit_desc"), c"The highest frame rate the game runs at."),
-    (joaat("vid_adapter"), c"Adapter"),
-    (joaat("vid_adapter_desc"), c"The graphics adapter the game runs on."),
     // The launcher's own rows: outputIndex's (the Monitor row's member,
     // relabelled), frameRateLimit's and uiOverlay's.
     (joaat("vid_framegen"), c"DLSS Frame Generation"),
@@ -159,6 +177,41 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
         joaat("vid_dlss_model_desc"),
         c"The DLSS upscaler's model: Default leaves the choice to the driver; Auto picks it by the DLSS mode (M for Performance, L for Ultra Performance, K for the rest); K, J, M and L name one. Applies when Settings is left, at once while DLSS runs, else at the next start.",
     ),
+    // The Advanced Graphics rows the title builds without a label ([`LABELS`]).
+    (joaat("vx_texture_streaming_quality"), c"Texture Streaming Quality"),
+    (
+        joaat("vx_texture_streaming_quality_desc"),
+        c"How much texture detail is streamed in ahead of time. Higher settings use more video memory.",
+    ),
+    (joaat("vx_lens_flare_resolution"), c"Lens Flare Resolution Divider"),
+    (
+        joaat("vx_lens_flare_resolution_desc"),
+        c"Lens flares are drawn at the screen resolution divided by two to this power. Higher values cost less and look softer.",
+    ),
+    (joaat("vx_ped_max_texture_quality"), c"Pedestrian Texture Quality"),
+    (joaat("vx_ped_max_texture_quality_desc"), c"The highest texture detail of pedestrians."),
+    (joaat("vx_sharpen"), c"Sharpening"),
+    (joaat("vx_sharpen_desc"), c"Sharpens the picture, as strongly as Sharpening Intensity says."),
+    (joaat("vx_water_reflection_width"), c"Water Reflection Width"),
+    (joaat("vx_water_reflection_width_desc"), c"The width, in pixels, of the image water reflections are drawn into."),
+    (joaat("vx_water_reflection_height"), c"Water Reflection Height"),
+    (joaat("vx_water_reflection_height_desc"), c"The height, in pixels, of the image water reflections are drawn into."),
+]);
+
+/// #1981's English for the stock Graphics rows, by the IDs their label and
+/// description attributes hold in the retail image (the Graphics section's
+/// descriptors `0x6C368E0..=0x6C36970`, the Advanced Graphics section's
+/// `0x6C370A0..=0x6C37300`; the video rows' keys are known by name), each
+/// with the row's member named beside it. A key whose name is known is hashed
+/// from that name. The members' names are known only as hashes too, and were
+/// matched by hashing candidate names.
+///
+/// `stock_labels` has English for these rows too, which this wording
+/// precedes: an ID here is answered from here, never from [`STOCK`], so the
+/// menu reads as it did. To change such a row's English, change it here; to
+/// take `stock_labels`'s, delete its entries here. A test keeps the tables
+/// apart: every ID here is one `stock_labels` has, and none is in [`TEXT`].
+static WORDING: &[(u32, &CStr)] = &by_hash([
     // The Graphics section's rows, in the title's order (by member name).
     (0x6896_de76, c"Ambient Lighting Quality"), // ambientLightingQuality
     (0x0651_dd7e, c"The quality of the soft light that fills areas in shade."),
@@ -207,12 +260,12 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (0x3591_e44e, c"The quality of volumetric effects such as fog and light shafts."),
     (0xc43d_3b9f, c"Water Quality"), // waterQuality
     (0x0026_e7f8, c"The detail of water and its effects."),
-    // The Advanced Graphics section's rows, in the title's order. Four rows'
-    // label keys (0x328DC9F4, 0x601B87D8, 0x0BF61C5C, 0x4B91C0F1, of members
-    // 0x630804F1, 0xAA0A86F2, 0x56D25A85, 0x830EE97F) have no text: no name
-    // tried hashes to their members, so what they set is not known. The
-    // members without a label attribute get keys from `LABELS`, except
-    // 0xB44951E0, whose name is not known either.
+    // The Advanced Graphics section's rows, in the title's order. The rows
+    // only `stock_labels` has English for ("Ray tracing BVH quality",
+    // "Parallax occlusion mapping", "Upscaling mode" and "Wave simulation
+    // quality": label keys 0x328DC9F4, 0x601B87D8, 0x0BF61C5C and
+    // 0x4B91C0F1) are answered from it. The members without a label
+    // attribute get their keys from `LABELS`.
     (0xd1cc_b6de, c"Async Compute"), // asyncComputeEnabled
     (
         0x133d_df31,
@@ -298,46 +351,78 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (0x7444_526c, c"The quality of the shadows hills and tall buildings cast over long distances."),
     (0x9781_55a1, c"Map Anti-Aliasing"), // mapMSAA
     (0x8d01_bf56, c"Smooths jagged edges on the map."),
-    // The Advanced Graphics rows the title builds without a label ([`LABELS`]).
-    (joaat("vx_texture_streaming_quality"), c"Texture Streaming Quality"),
+    // The Video section's stock rows, which are the stock Graphics tab's
+    // last with a label: Display adapter, Triple buffering and V-Sync, by
+    // their keys' names. The Monitor row between the first two is only
+    // `stock_labels`'s.
+    (joaat("vid_adapter"), c"Adapter"),
+    (joaat("vid_adapter_desc"), c"The graphics adapter the game runs on."),
+    (joaat("vid_vsync"), c"VSync"),
     (
-        joaat("vx_texture_streaming_quality_desc"),
-        c"How much texture detail is streamed in ahead of time. Higher settings use more video memory.",
+        joaat("vid_vsync_desc"),
+        c"Synchronizes the frame rate with the display's refresh rate to prevent screen tearing.",
     ),
-    (joaat("vx_lens_flare_resolution"), c"Lens Flare Resolution Divider"),
+    (joaat("triple_buffer"), c"Triple Buffering"),
     (
-        joaat("vx_lens_flare_resolution_desc"),
-        c"Lens flares are drawn at the screen resolution divided by two to this power. Higher values cost less and look softer.",
+        joaat("triple_buffer_desc"),
+        c"Lets more finished frames wait for the display: smoother motion with VSync on, at some cost in input latency. On keeps eight buffers, off two. Applies when Settings is left, at once, without changing the game's own settings; frame generation keeps its own buffering.",
     ),
-    (joaat("vx_ped_max_texture_quality"), c"Pedestrian Texture Quality"),
-    (joaat("vx_ped_max_texture_quality_desc"), c"The highest texture detail of pedestrians."),
-    (joaat("vx_sharpen"), c"Sharpening"),
-    (joaat("vx_sharpen_desc"), c"Sharpens the picture, as strongly as Sharpening Intensity says."),
-    (joaat("vx_water_reflection_width"), c"Water Reflection Width"),
-    (joaat("vx_water_reflection_width_desc"), c"The width, in pixels, of the image water reflections are drawn into."),
-    (joaat("vx_water_reflection_height"), c"Water Reflection Height"),
-    (joaat("vx_water_reflection_height_desc"), c"The height, in pixels, of the image water reflections are drawn into."),
 ]);
 
 /// The settings rows the title builds without a label or description: the
 /// Advanced Graphics members whose attributes name none (`sharpenEnabled`
 /// has no attributes at all), and uiOverlay, the DLSS Model row's member.
 /// `apps/victory/src/pc_settings.rs` gives their widgets these keys as they
-/// are made. Each is `(member name hash, label key, description key)`; the
-/// keys are VIctory's own, answered by `TEXT`.
-pub const LABELS: [(u32, u32, u32); 7] = [
-    (0xf4e9_3d4c, joaat("vx_texture_streaming_quality"), joaat("vx_texture_streaming_quality_desc")), // textureStreamingQuality
-    (0x0af3_377d, joaat("vx_lens_flare_resolution"), joaat("vx_lens_flare_resolution_desc")), // lensFlaresScreenResDivExponent
-    (0xa8d2_e681, joaat("vx_ped_max_texture_quality"), joaat("vx_ped_max_texture_quality_desc")), // pedMaxTextureQuality
-    (0x9f90_65ee, joaat("vx_sharpen"), joaat("vx_sharpen_desc")), // sharpenEnabled
-    (0xe63a_6729, joaat("vx_water_reflection_width"), joaat("vx_water_reflection_width_desc")), // waterReflectionResX
-    (0xe071_5b97, joaat("vx_water_reflection_height"), joaat("vx_water_reflection_height_desc")), // waterReflectionResY
-    (0x091f_9f90, joaat("vid_dlss_model"), joaat("vid_dlss_model_desc")), // uiOverlay
+/// are made. Each is `(member name hash, label key, description key)`, in
+/// the title's order. A member name hash is the title's hash of the
+/// setting's name as written (`member`). The keys are VIctory's own:
+/// #1382's for the two rows it named by their place
+/// (`pedPropMaxTextureQuality`, `imposterQuality`), answered from
+/// `STOCK`; #1981's for the rest, answered by `TEXT`.
+pub const LABELS: [(u32, u32, u32); 9] = [
+    (member("textureStreamingQuality"), joaat("vx_texture_streaming_quality"), joaat("vx_texture_streaming_quality_desc")),
+    (member("lensFlaresScreenResDivExponent"), joaat("vx_lens_flare_resolution"), joaat("vx_lens_flare_resolution_desc")),
+    (member("pedMaxTextureQuality"), joaat("vx_ped_max_texture_quality"), joaat("vx_ped_max_texture_quality_desc")),
+    (member("pedPropMaxTextureQuality"), joaat("victory_stock_accessory_textures"), joaat("victory_stock_accessory_textures_desc")),
+    (member("sharpenEnabled"), joaat("vx_sharpen"), joaat("vx_sharpen_desc")),
+    (member("imposterQuality"), joaat("victory_stock_distant_objects"), joaat("victory_stock_distant_objects_desc")),
+    (member("waterReflectionResX"), joaat("vx_water_reflection_width"), joaat("vx_water_reflection_width_desc")),
+    (member("waterReflectionResY"), joaat("vx_water_reflection_height"), joaat("vx_water_reflection_height_desc")),
+    (member("uiOverlay"), joaat("vid_dlss_model"), joaat("vid_dlss_model_desc")),
 ];
 
-/// `TEXT`'s text for `hash`.
+/// `table`'s, sorted by hash, text for `hash`.
+fn lookup(table: &[(u32, &'static CStr)], hash: u32) -> Option<&'static CStr> {
+    table.binary_search_by_key(&hash, |&(key, _)| key).ok().map(|at| table[at].1)
+}
+
+/// Every text `stock_labels` has: the stock Graphics rows' names and help,
+/// the help of the rows without a help ID, the group headings, and the
+/// nameless rows' names and help.
+fn stock_english() -> impl Iterator<Item = Text> {
+    stock_labels::EN
+        .iter()
+        .flat_map(|row| row.texts())
+        .chain(stock_labels::EN_EXTRA_HELP.iter().map(|extra| extra.help))
+        .chain(stock_labels::EN_HEADINGS.iter().map(|group| group.heading))
+        .chain(stock_labels::EN_UNNAMED.iter().flat_map(|row| [row.name, row.help]))
+}
+
+/// `stock_labels`'s English by ID, sorted. Its strings are `str`s, so each
+/// is copied once, NUL-terminated, the first time a key is asked for that
+/// neither [`TEXT`] nor [`WORDING`] answers; from then on a lookup is a
+/// binary search like theirs.
+static STOCK: LazyLock<Vec<(u32, &'static CStr)>> = LazyLock::new(|| {
+    let mut table: Vec<_> =
+        stock_english().map(|text| (text.id(), terminated(text.english()))).collect();
+    table.sort_unstable_by_key(|&(id, _)| id);
+    table
+});
+
+/// VIctory's fixed text for `hash`: [`TEXT`]'s, else the stock Graphics
+/// rows': [`WORDING`]'s where it has the ID, else [`STOCK`]'s.
 fn static_text(hash: u32) -> Option<&'static CStr> {
-    TEXT.binary_search_by_key(&hash, |&(key, _)| key).ok().map(|at| TEXT[at].1)
+    lookup(TEXT, hash).or_else(|| lookup(WORDING, hash)).or_else(|| lookup(&STOCK[..], hash))
 }
 
 /// Slots of the run-time table. The number is a power of two and far more than
@@ -371,7 +456,8 @@ fn registered_text(hash: u32) -> *const u8 {
 /// for it: a NUL-terminated UTF-8 string that stays alive for the process.
 /// Null means the title's own dictionaries are asked. [`text_cave`] calls it
 /// on the asking thread, which may hold the title's text lock, so it takes no
-/// lock, allocates nothing and calls nothing of the title's.
+/// lock and calls nothing of the title's, and allocates nothing after the
+/// first call, which builds `STOCK`.
 pub extern "win64" fn victory_text(hash: u32) -> *const u8 {
     let text = match static_text(hash) {
         Some(text) => text.as_ptr().cast(),
@@ -420,8 +506,8 @@ fn asked(hash: u32, answered: bool) {
 /// [`value_key`]. Registering the same text again changes nothing. Another
 /// text replaces the old one, which stays alive because a reader may hold it.
 /// The title reads a text only up to its first NUL, so anything after one is
-/// dropped. Hash 0 (no key), a key of VIctory's own table (which answers
-/// first) and a full table are refused with a log line.
+/// dropped. Hash 0 (no key), a key `static_text` answers (it answers first)
+/// and a full table are refused with a log line.
 pub fn register(hash: u32, mut text: String) {
     if hash == 0 || static_text(hash).is_some() {
         tracing::warn!("settings text: nothing is registered under {hash:#010x} (no key, or one of VIctory's own)");
@@ -461,6 +547,12 @@ fn leak(mut text: String) -> *mut u8 {
     text.leak().as_mut_ptr()
 }
 
+/// `english`, NUL-terminated and alive for the rest of the process.
+fn terminated(english: &str) -> &'static CStr {
+    let text = format!("{english}\0").leak();
+    CStr::from_bytes_with_nul(text.as_bytes()).expect("a NUL in the English")
+}
+
 /// How many values a row's keys leave room for ([`value_key`]).
 pub const ROW_VALUES: u32 = 0x1000;
 
@@ -471,8 +563,9 @@ pub const ROW_VALUES: u32 = 0x1000;
 /// stepper steps through them as its value: the first is the joaat of
 /// `victory_row_<row as 8 hex digits>`, its low 12 bits cleared and moved
 /// into `0x4000_0000..0x8000_0000`, so no key is 0 and the stepper's range
-/// never crosses a sign. If any key of the row's room is one of VIctory's
-/// own table, a `_` is appended to the name until none is. No allocation.
+/// never crosses a sign. If any key of the row's room is one `static_text`
+/// answers, a `_` is appended to the name until none is. No allocation once
+/// `STOCK` is built.
 pub fn value_key(row: u32, index: u32) -> u32 {
     let mut name = [0u8; 20]; // "victory_row_" + 8
     let mut rest = &mut name[..];
@@ -483,7 +576,9 @@ pub fn value_key(row: u32, index: u32) -> u32 {
     loop {
         let first = key.finish() & 0x3fff_f000 | 0x4000_0000;
         let room = first..first + ROW_VALUES;
-        if !TEXT.iter().any(|(hash, _)| room.contains(hash)) {
+        let tables = [TEXT, WORDING, &STOCK[..]];
+        let taken = tables.into_iter().flatten().any(|&(hash, _)| room.contains(&hash));
+        if !taken {
             return first + index;
         }
         key = key.feed(b"_");
@@ -558,9 +653,11 @@ mod tests {
     /// search would find only one of them).
     #[test]
     fn every_key_of_the_table_answers_its_text() {
-        assert!(TEXT.windows(2).all(|pair| pair[0].0 < pair[1].0), "a hash twice in TEXT");
-        for &(hash, text) in TEXT {
-            assert_eq!(answer(hash), Some(text), "{hash:#010x}");
+        for table in [TEXT, WORDING] {
+            assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "a hash twice in a table");
+            for &(hash, text) in table {
+                assert_eq!(answer(hash), Some(text), "{hash:#010x}");
+            }
         }
         assert_eq!(answer(joaat("pm_scr_graphics")), Some(c"Graphics"));
         assert_eq!(answer(joaat("vid_window_mode")), Some(c"Window Mode"));
@@ -568,14 +665,75 @@ mod tests {
     }
 
     /// The keys given to the rows without a label answer text, and no
-    /// member is named twice.
+    /// member is named twice. The two #1382 named by their place answer
+    /// `stock_labels`'s English under keys of its own.
     #[test]
     fn rows_without_a_label_get_keys_with_text() {
         for (member, label, desc) in LABELS {
             assert!(answer(label).is_some() && answer(desc).is_some(), "{member:#010x}");
             assert_eq!(LABELS.iter().filter(|(m, _, _)| *m == member).count(), 1, "{member:#010x}");
         }
-        assert_eq!(answer(LABELS[3].1), Some(c"Sharpening"), "sharpenEnabled");
+        let row = |name: &str| LABELS.iter().find(|entry| entry.0 == member(name)).expect(name);
+        let sharpening = row("sharpenEnabled");
+        assert_eq!(answer(sharpening.1), Some(c"Sharpening"));
+        let own: Vec<u32> = stock_english().map(|text| text.id()).collect();
+        for (name, english) in [
+            ("pedPropMaxTextureQuality", "Accessory texture quality"),
+            ("imposterQuality", "Distant object quality"),
+        ] {
+            let &(_, label, desc) = row(name);
+            assert!(own.contains(&label) && own.contains(&desc), "{name}: foreign keys");
+            assert_eq!(answer(label).map(CStr::to_bytes), Some(english.as_bytes()), "{name}");
+        }
+    }
+
+    /// The stock Graphics rows' English is `stock_labels`'s, behind #1981's
+    /// ([`WORDING`]) where it has the ID: every ID there is one `stock_labels`
+    /// has, none of them is in [`TEXT`], and every ID `stock_labels` has
+    /// answers #1981's text or its own.
+    #[test]
+    fn stock_rows_answer_from_stock_labels_behind_the_wording() {
+        let stock: Vec<Text> = stock_english().collect();
+        for &(hash, _) in WORDING {
+            assert!(stock.iter().any(|text| text.id() == hash), "{hash:#010x} is no stock ID");
+        }
+        for &(hash, _) in TEXT {
+            assert!(stock.iter().all(|text| text.id() != hash), "{hash:#010x} is a stock ID");
+        }
+        assert!(STOCK.windows(2).all(|pair| pair[0].0 < pair[1].0), "an ID twice in stock_labels");
+        assert_eq!(STOCK.len(), stock.len());
+        for text in stock {
+            let id = text.id();
+            let got = answer(id).unwrap_or_else(|| panic!("{id:#010x} answers nothing"));
+            match lookup(WORDING, id) {
+                Some(wording) => assert_eq!(got, wording, "{id:#010x}: #1981's wording wins"),
+                None => assert_eq!(got.to_bytes(), text.english().as_bytes(), "{id:#010x}"),
+            }
+        }
+    }
+
+    /// A setting's member name is hashed as written, unlike a text key:
+    /// [`member`] gives the member hashes the retail image holds for the
+    /// names `LABELS` hashes, in its order.
+    #[test]
+    fn member_names_hash_as_written() {
+        const NAMED: [(&str, u32); 9] = [
+            ("textureStreamingQuality", 0xf4e9_3d4c),
+            ("lensFlaresScreenResDivExponent", 0x0af3_377d),
+            ("pedMaxTextureQuality", 0xa8d2_e681),
+            ("pedPropMaxTextureQuality", 0xb449_51e0),
+            ("sharpenEnabled", 0x9f90_65ee),
+            ("imposterQuality", 0x6cba_1e7f),
+            ("waterReflectionResX", 0xe63a_6729),
+            ("waterReflectionResY", 0xe071_5b97),
+            ("uiOverlay", 0x091f_9f90),
+        ];
+        let members: Vec<u32> = LABELS.iter().map(|&(member, _, _)| member).collect();
+        assert_eq!(members, NAMED.iter().map(|&(_, hash)| hash).collect::<Vec<_>>());
+        for (name, hash) in NAMED {
+            assert_eq!(member(name), hash, "{name}");
+            assert_ne!(joaat(name), hash, "{name}: a text key is lowercased first");
+        }
     }
 
     /// The rows' names answer under their keys. Registering a name again keeps

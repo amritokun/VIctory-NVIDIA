@@ -98,9 +98,9 @@ to the game's own dictionaries, as before. VIctory answers:
 
 - the Graphics tab's title and the headers of its Graphics and Advanced
   Graphics sections;
-- the labels and descriptions of the Graphics section's rows, and of the
-  Advanced Graphics rows, except five whose settings are not known (see
-  below);
+- the labels and descriptions of the Graphics section's rows and of the
+  Advanced Graphics rows, except the descriptions of five rows whose
+  attributes name no description key (see below);
 - the Video section's header, and the labels and descriptions of its rows;
 - the names of the Resolution (`2560 x 1440`), Refresh Rate (`120 Hz`),
   Window Mode (`Windowed`, `Borderless`, `Fullscreen`), VSync (`Off`,
@@ -112,22 +112,37 @@ to the game's own dictionaries, as before. VIctory answers:
 The game knows these rows only by hashes: their label and description
 keys and the names of the settings they change. A row's English is
 written for the setting whose name hashes to the row's (a few label keys
-hash from their own names too, such as `gfx_grass_lod`). Four Advanced
-Graphics rows' settings match no name tried, so what they change is not
-known and they stay blank: the row after Alpha Transmission, the one
-before Ray-Traced Sun Shadows, the one after Ray-Traced Dynamic Shadows
-and the one after Water Physics Quality.
+hash from their own names too, such as `gfx_grass_lod`). The stock
+Graphics tab's 77 rows (69 with a label key, 8 without) have their
+English in two places, and `pc_text.rs` is asked first: it holds #1981's
+wording for the 64 rows it had text for, which the menu keeps, and
+answers every other key from
+`crates/victory-core/src/settings/stock_labels.rs`, #1382's English for
+all 77 rows: the rows after Alpha Transmission, before Ray-Traced Sun
+Shadows, after Ray-Traced Dynamic Shadows and after Water Physics
+Quality (Ray tracing BVH quality, Parallax occlusion mapping, Upscaling
+mode and Wave simulation quality), whose settings #1981 had not matched,
+and the Monitor row. No stock row's label is blank.
 
-Seven Advanced Graphics rows have no label key at all: their settings'
+Eight Advanced Graphics rows have no label key at all: their settings'
 attributes name none (Sharpening's setting has no attributes). VIctory
-gives six of them keys of its own as their widgets are made: at the end
-of the widget constructor (`0x1423A3289`), a widget that came out without
-a label whose setting's name hash is in `pc_text::LABELS` gets that
+gives them keys of its own as their widgets are made: at the end of the
+widget constructor (`0x1423A3289`), a widget that came out without a
+label whose setting's name hash is in `pc_text::LABELS` gets that
 entry's label and description keys. They read Texture Streaming Quality,
-Lens Flare Resolution Divider, Pedestrian Texture Quality, Sharpening,
-Water Reflection Width and Water Reflection Height. The seventh, right
-after Pedestrian Texture Quality, is of a setting no name tried matches
-(`0xB44951E0`) and stays blank.
+Lens Flare Resolution Divider, Pedestrian Texture Quality, Accessory
+Texture Quality, Sharpening, Distant Object Quality, Water Reflection
+Width and Water Reflection Height. A setting's name is hashed as
+written, unlike a text key, which is lowercased first: so
+`pedPropMaxTextureQuality`, which no lowercased name matched, is
+`0xB44951E0`.
+
+Still blank, though `stock_labels.rs` has their English: the
+descriptions of the five rows whose attributes name no description key
+(Alpha Transmission and the four Ray-Traced shadow rows: the widget is
+given no description key to look up), and the headings of the two groups
+the title builds without one (its Display and Advanced groups: the group
+is built without a label key).
 
 The Resolution, Refresh Rate, Window Mode, VSync, Triple Buffering and
 launcher rows are the game's stepper, which shows its value looked up as
