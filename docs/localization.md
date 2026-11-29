@@ -70,9 +70,11 @@ Each menu line is limited to 60 display cells and each F3 line to 40 cells.
 The F2 box is 68 cells wide; notice lines are 52. Long help text is wrapped
 automatically, while dynamic values remain subject to their widget's width.
 
-This first implementation targets left-to-right text. Arabic and Hebrew
-right-to-left shaping need a later layout pass; a translation file for them
-will currently display in logical order.
+This first implementation targets left-to-right text and paints characters
+individually. Arabic and Hebrew right-to-left shaping, and complex Indic or
+combining-mark clusters, need a later shaping pass; a catalog for them will
+currently display in logical order. Prefer precomposed characters where the
+target language offers them.
 
 ## Safety and fallback
 
