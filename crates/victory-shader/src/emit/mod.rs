@@ -952,6 +952,7 @@ fn emit_strict(
             && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
+            && !lower::wide_fallback_skipped()
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
@@ -960,8 +961,16 @@ fn emit_strict(
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
-                // `VICTORY_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                // Cap pre-widen folding at 255 host VGPRs (`fits_host_regs`) so >126-VGPR
+                // shaders (e.g. `2561af9577c47289`) do not spill to VRAM (18-21 ms/frame)
+                // when deep skips / wave-wide forms handle them cleanly; `folded (last resort)`
+                // below still catches any program no other form takes. `VICTORY_WAVE_FOLDED=0`
+                // leaves both out.
+                if !crate::fold::enabled()
+                    && crate::fold::last_resort()
+                    && crate::fold::fits_host_regs(native.vgprs)
+                    && fold_named(c)
+                {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
