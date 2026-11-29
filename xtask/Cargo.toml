@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 fluent-syntax.workspace = true
+proc-macro2 = { version = "1", features = ["span-locations"] }
 serde_json.workspace = true
 victory-i18n.workspace = true
 walkdir.workspace = true

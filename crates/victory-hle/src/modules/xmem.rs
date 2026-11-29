@@ -188,11 +188,16 @@ pub fn reserve_title_spare() {
         )
     };
     if at.is_null() {
-        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        let error = std::io::Error::last_os_error();
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-title-spare-not-reserved",
+            {}, mb, %error,
+        );
         return;
     }
     *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
-    tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-title-spare-reserved",
+        {}, mb, at = format_args!("{at:p}"),
+    );
 }
 
 /// Gives [`TITLE_SPARE`] back: whether there was one.
@@ -356,7 +361,8 @@ pub extern "system" fn XMemVirtualAlloc(
         if spare {
             at = allocate(kind);
         }
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemvirtualalloc-no-room",
+            {},
             size,
             kind = format_args!("{kind:#x}"),
             flags = format_args!("{flags:#x}"),
@@ -365,7 +371,6 @@ pub extern "system" fn XMemVirtualAlloc(
             free_runs = runs,
             spare_given_back = spare,
             at = format_args!("{at:p}"),
-            "XMemVirtualAlloc: no room at first in the title's window"
         );
     }
     if at.is_null() && watch_placement {

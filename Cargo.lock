@@ -1065,6 +1065,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fluent-syntax",
+ "proc-macro2",
  "serde_json",
  "victory-i18n",
  "walkdir",

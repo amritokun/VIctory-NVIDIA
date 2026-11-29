@@ -4,6 +4,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Pattern, PatternElement};
+use victory_i18n::tr;
+
+#[path = "i18n_display.rs"]
+mod display;
 
 type Parameters = BTreeSet<String>;
 type MessageIndex = BTreeMap<String, Parameters>;
@@ -21,14 +25,16 @@ pub fn run(root: &Path, generate: bool) -> Result<()> {
     let english = &languages["en"];
     for (tag, messages) in &languages {
         for (id, args) in messages {
-            ensure!(english.get(id) == Some(args), "{tag}/{id}: unknown message or different arguments");
+            ensure!(english.get(id) == Some(args), "{}", tr!("xtask-i18n-resource-mismatch",
+                "locale" => *tag, "id" => id.as_str()));
         }
         if *tag == "zh-CN" {
             let missing: Vec<_> = english.keys().filter(|id| !messages.contains_key(*id)).collect();
-            ensure!(missing.is_empty(), "{tag}: missing messages: {missing:?}");
+            ensure!(missing.is_empty(), "{}", tr!("xtask-i18n-missing-messages",
+                "locale" => *tag, "ids" => format!("{missing:?}")));
         }
     }
-    check_rust_messages(root, english)?;
+    display::check(root, english, !generate)?;
 
     let output = root.join("scripts/i18n/messages.json");
     let json = serde_json::to_string_pretty(&scripts)? + "\n";
@@ -38,35 +44,10 @@ pub fn run(root: &Path, generate: bool) -> Result<()> {
     } else {
         ensure!(
             fs::read_to_string(&output).ok().is_some_and(|content| content.replace("\r\n", "\n") == json),
-            "script catalog is stale; run cargo xtask i18n generate"
+            "{}", tr!("xtask-i18n-script-stale")
         );
     }
-    println!("{}", victory_i18n::tr!("i18n-checked", "locales" => languages.len(), "messages" => english.len()));
-    Ok(())
-}
-
-fn check_rust_messages(root: &Path, english: &MessageIndex) -> Result<()> {
-    for directory in ["apps", "crates", "xtask/src"] {
-        for item in walkdir::WalkDir::new(root.join(directory)) {
-            let item = item?;
-            let file = item.path();
-            if file.extension().is_none_or(|extension| extension != "rs") {
-                continue;
-            }
-            let text = fs::read_to_string(file)?;
-            for (start, _) in text.match_indices("tr!(") {
-                if start > 0 && (text.as_bytes()[start - 1].is_ascii_alphanumeric() || text.as_bytes()[start - 1] == b'_') {
-                    continue;
-                }
-                let Some(rest) = text[start..].strip_prefix("tr!(\"") else { continue };
-                let Some((id, _)) = rest.split_once('"') else { continue };
-                if !id.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-') {
-                    continue;
-                }
-                ensure!(english.contains_key(id), "{}: unregistered message {id}", file.display());
-            }
-        }
-    }
+    println!("{}", tr!("i18n-checked", "locales" => languages.len(), "messages" => english.len()));
     Ok(())
 }
 
@@ -78,9 +59,11 @@ fn read(directory: &Path) -> Result<(MessageIndex, ScriptMessages)> {
         if file.extension().is_none_or(|ext| ext != "ftl") {
             continue;
         }
-        let text = fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        let text = fs::read_to_string(&file)
+            .with_context(|| tr!("xtask-i18n-read", "path" => file.display().to_string()))?;
         let resource = fluent_syntax::parser::parse(text.as_str())
-            .map_err(|(_, errors)| anyhow::anyhow!("{}: {errors:?}", file.display()))?;
+            .map_err(|(_, errors)| anyhow::anyhow!(tr!("xtask-i18n-resource-parse",
+                "path" => file.display().to_string(), "error" => format!("{errors:?}"))))?;
         let for_script = file.file_name().is_some_and(|name| name == "scripts.ftl");
         for entry in resource.body {
             let Entry::Message(message) = entry else { continue };
@@ -92,9 +75,10 @@ fn read(directory: &Path) -> Result<(MessageIndex, ScriptMessages)> {
             for attribute in &message.attributes {
                 pattern_parameters(&attribute.value, &mut args);
             }
-            ensure!(messages.insert(id.to_owned(), args).is_none(), "{}: duplicate {id}", file.display());
+            ensure!(messages.insert(id.to_owned(), args).is_none(), "{}", tr!("xtask-i18n-duplicate",
+                "path" => file.display().to_string(), "id" => id));
             if for_script {
-                let pattern = message.value.with_context(|| format!("script message {id} has no value"))?;
+                let pattern = message.value.with_context(|| tr!("xtask-i18n-script-empty", "id" => id))?;
                 let mut text = String::new();
                 for element in pattern.elements {
                     match element {
@@ -104,7 +88,7 @@ fn read(directory: &Path) -> Result<(MessageIndex, ScriptMessages)> {
                             text.push_str(id.name);
                             text.push('}');
                         }
-                        _ => bail!("script message {id} must use text and named arguments only"),
+                        _ => bail!("{}", tr!("xtask-i18n-script-complex", "id" => id)),
                     }
                 }
                 scripts.insert(id.to_owned(), text);

@@ -252,6 +252,8 @@ log-hle-xmem-the-title-asks-the-system-s-memory = the title asks the system's me
 log-hle-xmem-title-memory-asked-for-as-protection-protect = title memory asked for as protection { $protect }, kind { $kind }, flags { $flags }: { $n } times, { $value1 } MB, last { $at }+{ $size }
 log-hle-xmem-title-pages-are-mapped-by-victory-map = title pages are mapped by { $value1 } (VICTORY_MAP_THREADS): { $value2 } ms of the last { $value3 } ms went into mapping calls
 log-hle-xmem-title-pages-are-mapped-on-the-host = title pages are mapped on the host when first touched (VICTORY_LAZY_VIEWS=1)
+log-hle-xmem-title-spare-not-reserved = title spare not reserved
+log-hle-xmem-title-spare-reserved = address space kept for the title (VICTORY_TITLE_SPARE_MB)
 log-hle-xmem-title-views-are-kept-in-the-books = title views are kept in the books alone until the title's CPU touches them (VICTORY_SOFT_VIEWS)
 log-hle-xmem-xmem-allocation-hooks = xmem allocation hooks
 log-hle-xmem-xmem-backing-section-closing = xmem backing section closing
@@ -269,6 +271,7 @@ log-hle-xmem-xmemmapphysicalpagesscatter-unknown-page = XMemMapPhysicalPagesScat
 log-hle-xmem-xmemsetoption-logged-only = XMemSetOption: logged only
 log-hle-xmem-xmemtransfermemory = XMemTransferMemory
 log-hle-xmem-xmemvirtualalloc = XMemVirtualAlloc
+log-hle-xmem-xmemvirtualalloc-no-room = XMemVirtualAlloc: no room at first in the title's window
 log-hle-xmem-xmemvirtualalloc-placement-taken-unwatched = XMemVirtualAlloc placement taken unwatched
 log-hle-xmem-xmemvirtualalloc-refused = XMemVirtualAlloc refused
 log-hle-xmem-xmemvirtualalloc-without-write-watching-the-title-s = XMemVirtualAlloc without write watching (the title's own address, or a placeholder)

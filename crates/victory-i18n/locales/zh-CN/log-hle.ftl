@@ -252,6 +252,8 @@ log-hle-xmem-the-title-asks-the-system-s-memory = 游戏询问系统的内存状
 log-hle-xmem-title-memory-asked-for-as-protection-protect = 游戏请求分配内存，保护属性 { $protect }、类型 { $kind }、标志 { $flags }：{ $n } 次共 { $value1 } MB，最近一次 { $at }+{ $size }
 log-hle-xmem-title-pages-are-mapped-by-victory-map = 标题页由{ $value1 }(VICTORY_MAP_THREADS)绘制: { $value2 }ms 上一个{ $value3 }ms进入绘图呼叫中
 log-hle-xmem-title-pages-are-mapped-on-the-host = 标题页在主机上首次触摸时映射 (VICTORY_LAZY_VIEWS = 1)
+log-hle-xmem-title-spare-not-reserved = 未能为游戏预留备用地址空间
+log-hle-xmem-title-spare-reserved = 已为游戏预留备用地址空间（VICTORY_TITLE_SPARE_MB）
 log-hle-xmem-title-views-are-kept-in-the-books = 仅记录游戏的延迟映射视图，等游戏在 CPU 上访问时再建立实际映射（VICTORY_SOFT_VIEWS）
 log-hle-xmem-xmem-allocation-hooks = XMem 内存分配钩子
 log-hle-xmem-xmem-backing-section-closing = xmem 备份部分关闭
@@ -269,6 +271,7 @@ log-hle-xmem-xmemmapphysicalpagesscatter-unknown-page = XMemMapPhysical PagesScl
 log-hle-xmem-xmemsetoption-logged-only = XMemSet 选项:仅登录
 log-hle-xmem-xmemtransfermemory = XMem 传输记忆
 log-hle-xmem-xmemvirtualalloc = XMemVirtual Alloc 数据
+log-hle-xmem-xmemvirtualalloc-no-room = XMemVirtualAlloc：首次分配时，游戏的地址范围内空间不足
 log-hle-xmem-xmemvirtualalloc-placement-taken-unwatched = XMemVirtual Alloc 投放未观察
 log-hle-xmem-xmemvirtualalloc-refused = XMemVirtualAlloc 拒绝
 log-hle-xmem-xmemvirtualalloc-without-write-watching-the-title-s = XMemVirtualAlloc 未启用写入监视（游戏自身地址或占位区域）
