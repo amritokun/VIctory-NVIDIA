@@ -27,38 +27,32 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
-/// Configurable via `VICTORY_POOL_BLOCK_MB` (16, 32, 64, 128, 256). Default 64 MiB.
+///
+/// `VICTORY_POOL_BLOCK_MB` sets the size (16, 32, 64, 128 or 256; default 64).
+/// The same value sizes texture blocks, staging blocks, and both CPU buffer
+/// heap pools (upload and shared). It is read once, on the first use.
+#[cfg(not(test))]
 fn block_size() -> u64 {
-    static SIZE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-    let mut guard = SIZE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(size) = *guard {
-        return size;
-    }
-    // Check test override first
-    #[cfg(test)]
-    {
-        if let Some(test_size) = *TEST_BLOCK_SIZE.lock().unwrap_or_else(|e| e.into_inner()) {
-            *guard = Some(test_size);
-            return test_size;
-        }
-    }
-    let size = std::env::var("VICTORY_POOL_BLOCK_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&mb| mb.is_power_of_two() && (16..=256).contains(&mb))
-        .map(|mb| mb << 20)
-        .unwrap_or(64 << 20);
-    *guard = Some(size);
-    size
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| parse_block_mb(&std::env::var("VICTORY_POOL_BLOCK_MB").unwrap_or_default()))
 }
 
-#[cfg(test)]
-static TEST_BLOCK_SIZE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+/// Parse the setting on an explicit string. Anything outside 16..=256, or not
+/// a power of two, falls back to 64 MiB. Kept separate from [`block_size`] so
+/// it can be tested without depending on a process-wide cache or the environment.
+fn parse_block_mb(raw: &str) -> u64 {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&mb| mb.is_power_of_two() && (16..=256).contains(&mb))
+        .map(|mb| mb << 20)
+        .unwrap_or(64 << 20)
+}
 
-/// Set the block size for tests. Must be called before any pool function uses `block_size()`.
+/// Unit tests use a fixed size, so no test depends on another test's setting.
 #[cfg(test)]
-pub(crate) fn set_test_block_size(size: u64) {
-    *TEST_BLOCK_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
+fn block_size() -> u64 {
+    64 << 20
 }
 
 /// Test constant for the default block size (64 MiB).
@@ -671,11 +665,12 @@ fn stats() {
     let mb = |bytes: u64| bytes >> 20;
     let bs = block_size();
     tracing::info!(
-        "texture blocks (VICTORY_POOL_BLOCK_MB=1): {} of them ({} MB), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
+        "texture blocks (VICTORY_POOL_STATS=1; block size {} MiB): {} of them ({} MB), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
          {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
          under a half, {} under three quarters, {} above; textures by their piece: {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to \
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
+        mb(bs),
         c.blocks,
         mb(c.blocks * bs),
         mb(HELD.load(Ordering::Relaxed)),
@@ -1263,6 +1258,19 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 mod tests {
     use super::*;
 
+    /// The setting is parsed on explicit inputs, independent of the process
+    /// cache: the accepted powers of two, and everything else falling back.
+    #[test]
+    fn block_size_setting_accepts_only_the_supported_powers_of_two() {
+        for mb in [16, 32, 64, 128, 256] {
+            assert_eq!(parse_block_mb(&mb.to_string()), mb << 20);
+            assert_eq!(parse_block_mb(&format!(" {mb} ")), mb << 20);
+        }
+        for raw in ["", "1", "15", "17", "24", "512", "0", "-32", "abc", "32 MiB"] {
+            assert_eq!(parse_block_mb(raw), 64 << 20, "{raw:?}");
+        }
+    }
+
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
     fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
@@ -1430,7 +1438,6 @@ mod tests {
 
     #[test]
     fn the_census_counts_what_is_free_resting_and_how_full_blocks_are() {
-        set_test_block_size(TEST_BLOCK);
         let mut pool: Pool<u32> = Pool::new(2);
         let (kept, ..) = pool.take(TEST_BLOCK / 2, 64 << 10, 0, || Some(1)).unwrap();
         let (given, ..) = pool.take(1 << 20, 64 << 10, 0, || Some(1)).unwrap();
@@ -1451,7 +1458,6 @@ mod tests {
 
     #[test]
     fn budget_room_tracks_free_ranges_through_release_reuse_and_trim() {
-        set_test_block_size(TEST_BLOCK);
         let mut pool = Pool::new(2);
         let (first, ..) = pool.take(TEST_BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (second, ..) = pool.take(TEST_BLOCK / 2, 1, 0, || Some(2)).unwrap();
@@ -1477,7 +1483,6 @@ mod tests {
 
     #[test]
     fn rejected_texture_placement_stays_charged_until_reclaim() {
-        set_test_block_size(TEST_BLOCK);
         static POOL: Mutex<Pool<u32>> = Mutex::new(Pool::new(2));
         let (piece, ..) = take_from(&POOL, TEST_BLOCK / 4, 1, || Ripe::ALL, || Some(1)).unwrap();
         let mut pool = lock(&POOL);
@@ -1498,7 +1503,6 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        set_test_block_size(TEST_BLOCK);
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
@@ -1519,7 +1523,6 @@ mod tests {
 
     #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
-        set_test_block_size(TEST_BLOCK);
         let mut pool = Pool::new(STAGING_KEPT);
         let (held, _, _) = pool.take(TEST_BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(TEST_BLOCK / 2, 1, 0, || Some(2)).unwrap();
@@ -1582,7 +1585,6 @@ mod tests {
     /// counted off again whether it was made or not.
     #[test]
     fn blocks_are_made_with_the_pool_let_go() {
-        set_test_block_size(TEST_BLOCK);
         static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE_KEPT));
         let made = std::cell::Cell::new(0u64);
         let make = || {
@@ -1620,7 +1622,6 @@ mod tests {
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        set_test_block_size(TEST_BLOCK);
         let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
         let made = std::cell::Cell::new(0);
         let make = || {
@@ -1761,7 +1762,6 @@ mod tests {
     /// each in a piece of its own.
     #[test]
     fn threads_that_place_textures_at_once_make_blocks_and_keep_their_pieces_apart() {
-        set_test_block_size(TEST_BLOCK);
         let Some(host) = crate::host::host() else { return };
         // 4 MiB each: 16 to a block, so 8 threads of 24 need new blocks
         // while others place theirs.
