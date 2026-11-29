@@ -351,6 +351,15 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Scripted moves of the player for test sessions (VICTORY_TELEPORT,
+    // VICTORY_TELEPORT_FILE; VICTORY_TELEPORT_PROBE=1 only logs the position;
+    // all off without them): the global that holds the player's ped is found
+    // in the title's code here and logged; the moves run from the input's
+    // start (victory-hle's gameinput), as VICTORY_KEYS does.
+    if execute {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::teleport::prepare(image.base(), image.info()) };
+    }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (victory-gpu), and the title

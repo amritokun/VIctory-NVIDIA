@@ -902,6 +902,7 @@ fn work(scheduler: &'static Scheduler) {
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        victory_gpu::longframe::add(victory_gpu::longframe::at::DSTORAGE, started.elapsed().as_micros() as u64);
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1463,6 +1464,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    victory_loader::teleport::stream_read(u64::from(request.destination_size));
     let note = Note::enqueued(&request);
     queue(this, Command::Read(Read { request, note }));
 }

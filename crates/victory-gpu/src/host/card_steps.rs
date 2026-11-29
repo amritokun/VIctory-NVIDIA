@@ -93,8 +93,7 @@ pub(super) fn stage() -> u32 {
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
+    if let Some(on) = crate::ab_pick!("VICTORY_PLACED_ORDER") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -110,6 +109,9 @@ fn placed_order() -> bool {
 /// frame of the submitting thread (runs v2q and cloud4, 2026-11-27, RTX 4070 SUPER: 37.9 ms a
 /// frame where the title asks for 33.3).
 fn placed_reads() -> bool {
+    if let Some(on) = crate::ab_pick!("VICTORY_PLACED_READS") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
 }
@@ -233,7 +235,7 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 const BETWEEN: u64 = 4 << 20;
 
 /// The most steps of a submission done this way.
-const MOST: usize = 12288;
+const MOST: usize = 32768;
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -504,15 +506,22 @@ fn plan_with(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut check = |k: usize| {
             let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+            if at >= level
+                && let Some((jr, jw)) = reads_writes(&does[j])
+                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+            {
                 level = at + 1;
+            }
+        };
+        if writes {
+            for k in 0..out.len() {
+                check(k);
+            }
+        } else {
+            for &k in &copies {
+                check(k);
             }
         }
         if writes {
