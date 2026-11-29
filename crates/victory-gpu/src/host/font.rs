@@ -730,4 +730,32 @@ mod tests {
             );
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn painted_chinese_keeps_lower_strokes_at_ui_scales() {
+        let text = Text::new(&["国".to_owned()], 2, 1, false);
+        for scale in [1, 2, 4] {
+            let width = 2 * CELL.0 * scale;
+            let height = CELL.1 * scale;
+            let mut pixels = vec![0u8; (width * height) as usize];
+            text.paint(
+                &mut pixels,
+                scale,
+                &[255],
+                width as usize,
+                width,
+                height,
+                (0, 0),
+            );
+            let last = pixels
+                .chunks_exact(width as usize)
+                .rposition(|row| row.iter().any(|pixel| *pixel != 0))
+                .expect("painted Chinese produced no pixels");
+            assert!(
+                last >= (height * 3 / 4) as usize,
+                "lower strokes clipped at UI scale {scale}: last painted row {last} of {height}"
+            );
+        }
+    }
 }
