@@ -1,14 +1,15 @@
 //! PlayStation symbols in place of the letters of the title's Xbox button
 //! pictures.
 //!
-//! Only the letters change: each icon keeps its back shape (the button's
-//! frame), any shapes between, and the colour of the letters. A, B, X and Y
-//! become cross, circle, square and triangle, drawn here from lines and
-//! arcs as thin outlines, about half their disc across and centred in it.
-//! LB, RB, LT and RT read L1, R1, L2 and R2 in the host's font, in the room of
-//! the title's own lettering. View becomes the touchpad. Menu keeps its
-//! picture (its three lines are those of Options), as do the sticks and the
-//! direction pad.
+//! Mostly only the letters change: an icon keeps its back shape (the
+//! button's frame), any shapes between, and the colour of the letters. A,
+//! B, X and Y become cross, circle, square and triangle, drawn here from
+//! lines and arcs as outlines about two thirds of their disc across and
+//! centred in it. LB, RB, LT and RT read L1, R1, L2 and R2 in the host's
+//! font, in the room of the title's own lettering, and the stick clicks
+//! read L3 and R3 in a plain disc. View becomes the touchpad: a white
+//! silhouette with no disc. Menu keeps its picture (its three lines are
+//! those of Options), as do the sticks' directions and the direction pad.
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -22,30 +23,30 @@ use super::{EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 type Twips = [f64; 2];
 
 /// The share of its disc a letter of the title's button pictures takes
-/// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The symbols are
-/// sized against the disc found from it.
+/// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
+/// symbols are sized against the disc found from it.
 const LETTER_IN_DISC: f64 = 0.46;
-/// Each symbol's own bounds, as a share of the disc: thin outlines with
-/// room inside, as a PlayStation pad's symbols are drawn. The circle's
-/// diameter, the triangle's width, the square's side and the cross's.
-const CIRCLE: f64 = 0.54;
-const TRIANGLE: f64 = 0.56;
-const SQUARE: f64 = 0.46;
-const CROSS: f64 = 0.48;
-/// Every symbol's stroke, and the cross's bars, as a share of the disc.
-const STROKE: f64 = 0.07;
+/// Each face symbol's own width and its stroke (the cross's bars), as
+/// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
+const CIRCLE: [f64; 2] = [0.68, 0.105];
+const TRIANGLE: [f64; 2] = [0.68, 0.12];
+const SQUARE: [f64; 2] = [0.58, 0.10];
+const CROSS: [f64; 2] = [0.55, 0.12];
 /// The triangle's height, as a share of its width.
-const TRIANGLE_HEIGHT: f64 = 6.0 / 7.0;
+const TRIANGLE_HEIGHT: f64 = 15.0 / 17.0;
 /// How far the triangle's bounds are raised from the frame's middle, as a
 /// share of its height, so that it looks centred (its centroid is low in
 /// its bounds).
 const TRIANGLE_RAISE: f64 = 1.0 / 12.0;
-/// The touchpad: a wide, shallow rounded rectangle, its width and height
-/// as shares of the disc and its corners' radius as a share of its height,
-/// outlined with the symbols' stroke.
-const TOUCHPAD_WIDTH: f64 = 0.60;
-const TOUCHPAD_HEIGHT: f64 = 0.30;
-const TOUCHPAD_CORNER: f64 = 0.25;
+/// The room of a stick click's L3 or R3, its width and height as shares of
+/// the frame: as tall as the title's L and R of the sticks' directions.
+const STICK_LETTERING: [f64; 2] = [0.70, 0.43];
+/// The touchpad, as shares of the frame: its top edge's width, its bottom
+/// edge's, its height, and how far its bottom edge bows down.
+const TOUCHPAD_TOP: f64 = 1.2;
+const TOUCHPAD_BOTTOM: f64 = 1.0;
+const TOUCHPAD_HEIGHT: f64 = 0.5;
+const TOUCHPAD_BOW: f64 = 0.06;
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +67,11 @@ enum Redraw {
     /// The two front shapes, the title's two letters, become the two
     /// characters, in the room of both.
     Trigger(&'static str),
-    /// The front shape becomes the touchpad.
+    /// The front shape becomes the lettering in a plain disc; the shapes
+    /// between go.
+    Stick(&'static str),
+    /// The back shape becomes the touchpad, in the frame's colour; the
+    /// others go.
     Touchpad,
 }
 
@@ -81,6 +86,8 @@ fn redraw(controls: &[PadControl]) -> Option<Redraw> {
         [C::RightShoulder] => Redraw::Bumper("R1"),
         [C::LeftTrigger] => Redraw::Trigger("L2"),
         [C::RightTrigger] => Redraw::Trigger("R2"),
+        [C::LeftStick] => Redraw::Stick("L3"),
+        [C::RightStick] => Redraw::Stick("R3"),
         [C::View] => Redraw::Touchpad,
         _ => return None,
     })
@@ -140,28 +147,6 @@ fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     Contour { start, edges }
 }
 
-/// The same outline run the other way, which turns a filled one into a
-/// hole.
-fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
-    let ends: Vec<Twips> = std::iter::once(contour.start)
-        .chain(contour.edges.iter().map(|edge| edge.points()[1]))
-        .collect();
-    let edges = contour
-        .edges
-        .iter()
-        .zip(&ends)
-        .rev()
-        .map(|(edge, &from)| match *edge {
-            Edge::Line(_) => Edge::Line(from),
-            Edge::Curve { control, .. } => Edge::Curve { control, to: from },
-        })
-        .collect();
-    Contour {
-        start: ends[ends.len() - 1],
-        edges,
-    }
-}
-
 /// The triangle's three corners, apex first, `width` wide, its bounds
 /// raised from `middle` so that it looks centred there.
 fn triangle_corners(middle: Twips, width: f64) -> [Twips; 3] {
@@ -195,7 +180,13 @@ fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
 
 /// A face button's symbol around `middle`, in a disc `disc` across.
 fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
-    let stroke = disc * STROKE;
+    let [size, stroke] = match symbol {
+        Symbol::Cross => CROSS,
+        Symbol::Circle => CIRCLE,
+        Symbol::Square => SQUARE,
+        Symbol::Triangle => TRIANGLE,
+    }
+    .map(|share| share * disc);
     let [x, y] = middle;
     match symbol {
         Symbol::Cross => {
@@ -203,7 +194,7 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
             // turned an eighth of a turn: its corners then reach half the
             // cross's side.
             let half = stroke / 2.0;
-            let reach = disc * CROSS * FRAC_1_SQRT_2 - half;
+            let reach = size * FRAC_1_SQRT_2 - half;
             let plus = [
                 [half, reach],
                 [half, half],
@@ -223,21 +214,28 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
             vec![polygon(&turned, true)]
         }
         Symbol::Circle => {
-            let radius = disc * CIRCLE / 2.0;
+            let radius = size / 2.0;
             vec![
                 circle(middle, radius, true),
                 circle(middle, radius - stroke, false),
             ]
         }
         Symbol::Square => {
-            let half = disc * SQUARE / 2.0;
+            let square = |half: f64| {
+                [
+                    [x - half, y - half],
+                    [x + half, y - half],
+                    [x + half, y + half],
+                    [x - half, y + half],
+                ]
+            };
             vec![
-                rectangle(middle, [half; 2], 0.0, true),
-                rectangle(middle, [half - stroke; 2], 0.0, false),
+                polygon(&square(size / 2.0), true),
+                polygon(&square(size / 2.0 - stroke), false),
             ]
         }
         Symbol::Triangle => {
-            let corners = triangle_corners(middle, disc * TRIANGLE);
+            let corners = triangle_corners(middle, size);
             vec![
                 polygon(&corners, true),
                 polygon(&inset(corners, stroke), false),
@@ -246,47 +244,30 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
     }
 }
 
-/// A rectangle around `middle`, `half` its width and height, with corners
-/// rounded by `radius`; clockwise when `filled`, a hole otherwise.
-fn rectangle(middle: Twips, half: [f64; 2], radius: f64, filled: bool) -> Contour<Twips> {
+/// The touchpad around `middle`, sized against a frame `frame` across: a
+/// filled silhouette wider than the frame and short, its top edge wider
+/// than its bottom one, which bows down.
+fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
     let [x, y] = middle;
-    let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
-    let corner = |control: Twips, to: Twips| {
-        if radius > 0.0 {
-            Edge::Curve { control, to }
-        } else {
-            Edge::Line(to)
-        }
-    };
-    let start = [left + radius, top];
-    let outline = Contour {
+    let (top, bottom) = (
+        y - frame * TOUCHPAD_HEIGHT / 2.0,
+        y + frame * TOUCHPAD_HEIGHT / 2.0,
+    );
+    let (wide, narrow) = (frame * TOUCHPAD_TOP / 2.0, frame * TOUCHPAD_BOTTOM / 2.0);
+    let start = [x - wide, top];
+    Contour {
         start,
         edges: vec![
-            Edge::Line([right - radius, top]),
-            corner([right, top], [right, top + radius]),
-            Edge::Line([right, bottom - radius]),
-            corner([right, bottom], [right - radius, bottom]),
-            Edge::Line([left + radius, bottom]),
-            corner([left, bottom], [left, bottom - radius]),
-            Edge::Line([left, top + radius]),
-            corner([left, top], start),
+            Edge::Line([x + wide, top]),
+            Edge::Line([x + narrow, bottom]),
+            // A quadratic bows half as far as its control point.
+            Edge::Curve {
+                control: [x, bottom + 2.0 * frame * TOUCHPAD_BOW],
+                to: [x - narrow, bottom],
+            },
+            Edge::Line(start),
         ],
-    };
-    if filled { outline } else { reversed(&outline) }
-}
-
-/// The touchpad around `middle`, in a disc `disc` across: a wide, shallow
-/// rounded rectangle outlined with the symbols' stroke.
-fn touchpad(middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
-    let stroke = disc * STROKE;
-    let half = [disc * TOUCHPAD_WIDTH / 2.0, disc * TOUCHPAD_HEIGHT / 2.0];
-    let radius = disc * TOUCHPAD_HEIGHT * TOUCHPAD_CORNER;
-    // The hole's corners are rounded in the same proportion.
-    let inner = half.map(|side| side - stroke);
-    vec![
-        rectangle(middle, half, radius, true),
-        rectangle(middle, inner, radius * inner[1] / half[1], false),
-    ]
+    }
 }
 
 /// The left, top, right and bottom edges of a shape or of contours.
@@ -372,15 +353,35 @@ fn redrawn(
     let [back, .., front] = *shapes else {
         return None;
     };
-    let (frame, _) = look(movie, back)?;
+    let (frame, frame_rgba) = look(movie, back)?;
     let (room, rgba) = look(movie, front)?;
     let drawn = |contours: &[Contour<Twips>]| gfx::shape(front, rgba, &rounded(contours));
-    // The disc, from the letter's height; the View picture is about as tall
-    // as a letter.
+    // The face symbols' disc, from the letter's height.
     let disc = (room[3] - room[1]) / LETTER_IN_DISC;
+    let across = (frame[2] - frame[0]).min(frame[3] - frame[1]);
+    // The shapes between the back and the front, drawn empty.
+    let between = || {
+        shapes[1..shapes.len() - 1]
+            .iter()
+            .map(|&shape| gfx::shape(shape, rgba, &[]))
+    };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
-        Redraw::Touchpad => vec![drawn(&touchpad(middle(frame), disc))?],
+        Redraw::Stick(text) => {
+            let [x, y] = middle(frame);
+            let [width, height] = STICK_LETTERING.map(|share| share * across / 2.0);
+            let room = [x - width, y - height, x + width, y + height];
+            let mut bodies = vec![drawn(&lettering(text, glyphs, room)?.concat())?];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
+        Redraw::Touchpad => {
+            let silhouette = [touchpad(middle(frame), across)];
+            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&silhouette))?];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies.push(gfx::shape(front, rgba, &[])?);
+            bodies
+        }
         Redraw::Bumper(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
         Redraw::Trigger(text) => {
             // The two front shapes, left one first.
@@ -407,7 +408,7 @@ fn redrawn(
 }
 
 /// `movie` with PlayStation symbols in the known icons, the lettering of
-/// L1, R1, L2 and R2 drawn with `glyph`'s outlines.
+/// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
@@ -417,7 +418,7 @@ pub(crate) fn playstation(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR12"
+    let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
@@ -541,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_letters_of_the_face_shoulder_and_view_buttons_change() {
+    fn only_the_known_buttons_change() {
         use PadControl as C;
         let original = title_like();
 
@@ -553,26 +554,25 @@ mod tests {
             .filter(|(before, after)| before != after)
             .map(|((id, _), _)| id)
             .collect();
-        let mut expected: Vec<u16> = [
-            C::A,
-            C::B,
-            C::X,
-            C::Y,
-            C::LeftShoulder,
-            C::RightShoulder,
-            C::View,
-        ]
-        .into_iter()
-        .map(front)
-        .collect();
-        for trigger in [C::LeftTrigger, C::RightTrigger] {
-            expected.extend([front(trigger) - 1, front(trigger)]);
+        // The letters of the face buttons and the shoulders; the two
+        // letters of each trigger; a stick click's letter and the shape
+        // between; and all three shapes of View.
+        let mut expected: Vec<u16> = [C::A, C::B, C::X, C::Y, C::LeftShoulder, C::RightShoulder]
+            .into_iter()
+            .map(front)
+            .collect();
+        for pair in [C::LeftTrigger, C::RightTrigger, C::LeftStick, C::RightStick] {
+            expected.extend([front(pair) - 1, front(pair)]);
         }
+        let view = front(C::View);
+        expected.extend([view - 2, view - 1, view]);
         expected.sort_unstable();
         assert_eq!(changed, expected);
-        // Every new shape keeps the letters' colour.
+        // Every new shape keeps the letters' colour, but the touchpad,
+        // which takes the frame's.
         for id in expected {
-            assert_eq!(look(&redrawn, id).unwrap().rgba, Some(LETTERS), "{id}");
+            let colour = if id == view - 2 { WHITE } else { LETTERS };
+            assert_eq!(look(&redrawn, id).unwrap().rgba, Some(colour), "{id}");
         }
     }
 
@@ -581,14 +581,14 @@ mod tests {
         let redrawn = playstation(&title_like(), &square).unwrap();
 
         // The letter was 640 twips tall, 46% of a 1391-twip disc, around the
-        // frame's middle at 640. The cross is 48% of the disc (668), the
-        // square 46% (640); the triangle 56% wide (779), 6/7 as tall (668),
-        // and raised a twelfth of its height (56).
+        // frame's middle at 640. The cross is 55% of the disc (765), the
+        // square 58% (807); the triangle 68% wide (946), 60% tall (835), and
+        // raised a twelfth of its height (70).
         let point = |x, y| Point { x, y };
         for (button, bounds) in [
-            (PadControl::A, (point(306, 306), point(974, 974))),
-            (PadControl::X, (point(320, 320), point(960, 960))),
-            (PadControl::Y, (point(250, 250), point(1030, 918))),
+            (PadControl::A, (point(257, 257), point(1023, 1023))),
+            (PadControl::X, (point(237, 237), point(1043, 1043))),
+            (PadControl::Y, (point(167, 153), point(1113, 988))),
         ] {
             let drawn = look(&redrawn, front(button)).unwrap();
             assert_eq!((drawn.low, drawn.high), bounds, "{button:?}");
@@ -606,50 +606,71 @@ mod tests {
     }
 
     #[test]
-    fn the_strokes_are_thin_and_every_hole_is_wide_open() {
-        let disc = 1280.0;
-        let stroke = disc * super::STROKE;
-        assert!((0.065..=0.075).contains(&(stroke / disc)), "{stroke}");
-        // The square's hole is one stroke in from each side, and the
-        // circle's ring one stroke wide, 54% of the disc across.
-        let square = symbol(Symbol::Square, [640.0; 2], disc);
+    fn each_symbol_has_its_stroke_and_keeps_its_hole_open() {
+        let disc = 1000.0;
+        // The square's hole is a tenth of the disc in from each side, and
+        // the circle's ring 10.5% wide, 68% of the disc across.
+        let square = symbol(Symbol::Square, [500.0; 2], disc);
         let (top, _) = extent(&square[1..]);
-        assert!((top - (640.0 - disc * 0.23 + stroke)).abs() < 1e-9);
-        let circle = symbol(Symbol::Circle, [640.0; 2], disc);
-        assert!((circle[0].start[0] - circle[1].start[0] - stroke).abs() < 1e-9);
-        assert!((circle[0].start[0] - 640.0 - disc * 0.27).abs() < 1e-9);
-        // Every hole is more than half as tall as its outline.
-        let mut drawn: Vec<(String, Vec<Contour<Twips>>)> =
-            [Symbol::Circle, Symbol::Square, Symbol::Triangle]
-                .into_iter()
-                .map(|face| (format!("{face:?}"), symbol(face, [640.0; 2], disc)))
-                .collect();
-        drawn.push(("touchpad".to_owned(), touchpad([640.0; 2], disc)));
-        for (name, contours) in &drawn {
+        assert!((top - (500.0 - 290.0 + 100.0)).abs() < 1e-9);
+        let circle = symbol(Symbol::Circle, [500.0; 2], disc);
+        assert!((circle[0].start[0] - circle[1].start[0] - 105.0).abs() < 1e-9);
+        assert!((circle[0].start[0] - 500.0 - 340.0).abs() < 1e-9);
+        // The cross's bars are 12% of the disc wide: its shortest edges
+        // are their flat ends.
+        let cross = &symbol(Symbol::Cross, [500.0; 2], disc)[0];
+        let mut from = cross.start;
+        let mut shortest = f64::MAX;
+        for edge in &cross.edges {
+            let to = edge.points()[1];
+            shortest = shortest.min((to[0] - from[0]).hypot(to[1] - from[1]));
+            from = to;
+        }
+        assert!((shortest - 120.0).abs() < 1e-9, "{shortest}");
+        // Every hole stays more than a third as tall as its outline.
+        for face in [Symbol::Circle, Symbol::Square, Symbol::Triangle] {
+            let contours = symbol(face, [500.0; 2], disc);
             let (outer, inner) = (extent(&contours[..1]), extent(&contours[1..]));
-            assert!((inner.1 - inner.0) / (outer.1 - outer.0) > 0.5, "{name}");
+            assert!((inner.1 - inner.0) / (outer.1 - outer.0) > 0.35, "{face:?}");
         }
     }
 
     #[test]
-    fn the_touchpad_is_a_wide_shallow_rounded_rectangle() {
-        let disc = 1000.0;
-        let outline = touchpad([500.0; 2], disc);
+    fn the_touchpad_is_a_wide_short_silhouette_narrower_at_the_bottom() {
+        let outline = touchpad([500.0; 2], 1000.0);
 
-        let xs = || outline[0].points().map(|[x, _]| x);
-        let width = xs().fold(f64::MIN, f64::max) - xs().fold(f64::MAX, f64::min);
-        let (top, bottom) = extent(&outline[..1]);
-        assert!((width - 600.0).abs() < 1e-9 && (bottom - top - 300.0).abs() < 1e-9);
-        // Four rounded corners, each a quarter of its height across.
-        let curves = |contour: &Contour<Twips>| {
-            contour
-                .edges
-                .iter()
-                .filter(|edge| matches!(edge, Edge::Curve { .. }))
-                .count()
-        };
-        assert_eq!((curves(&outline[0]), curves(&outline[1])), (4, 4));
-        assert_eq!(outline[0].start, [200.0 + 75.0, 350.0]);
+        // 1.2 frames wide at the top, one at the bottom, half a frame tall,
+        // the bottom bowing down 0.06 of a frame (its control twice that).
+        let corners: Vec<Twips> = outline.edges.iter().map(|edge| edge.points()[1]).collect();
+        assert_eq!(outline.start, [-100.0, 250.0]);
+        assert_eq!(
+            corners,
+            [
+                [1100.0, 250.0],
+                [1000.0, 750.0],
+                [0.0, 750.0],
+                [-100.0, 250.0]
+            ]
+        );
+        assert_eq!(outline.edges[2].points()[0], [500.0, 870.0]);
+    }
+
+    #[test]
+    fn a_stick_click_reads_its_label_in_a_plain_disc() {
+        let redrawn = playstation(&title_like(), &square).unwrap();
+        let click = front(PadControl::LeftStick);
+
+        let label = look(&redrawn, click).unwrap();
+        let between = look(&redrawn, click - 1).unwrap();
+
+        // "L3", two half-em squares 1.1 ems wide, fill the 896 twips (70%
+        // of the frame) of its room, around the frame's middle.
+        assert_eq!((label.low.x, label.high.x), (192, 1088));
+        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
+        assert_eq!(
+            (between.low, between.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
     }
 
     #[test]
@@ -730,7 +751,7 @@ mod tests {
         .into_iter()
         .map(|face| (format!("{face:?}"), symbol(face, [640.0, 640.0], 640.0)))
         .collect();
-        drawn.push(("touchpad".to_owned(), touchpad([640.0; 2], 1280.0)));
+        drawn.push(("touchpad".to_owned(), vec![touchpad([640.0; 2], 1280.0)]));
         for (name, contours) in &drawn {
             assert!(turning(&corners(&contours[0])) > 0.0, "{name}");
             for hole in &contours[1..] {
@@ -740,7 +761,6 @@ mod tests {
             assert!(gfx::shape(1, WHITE, &rounded(contours)).is_some(), "{name}");
         }
         assert_eq!(symbol(Symbol::Cross, [0.0; 2], 6.0).len(), 1);
-        assert_eq!(touchpad([0.0; 2], 1280.0).len(), 2);
     }
 
     #[test]
@@ -756,9 +776,11 @@ mod tests {
                 [C::RightShoulder] => Some(Redraw::Bumper("R1")),
                 [C::LeftTrigger] => Some(Redraw::Trigger("L2")),
                 [C::RightTrigger] => Some(Redraw::Trigger("R2")),
+                [C::LeftStick] => Some(Redraw::Stick("L3")),
+                [C::RightStick] => Some(Redraw::Stick("R3")),
                 [C::View] => Some(Redraw::Touchpad),
-                // Menu's three lines are those of Options; the sticks and
-                // the direction pad look alike on both pads.
+                // Menu's three lines are those of Options; the sticks'
+                // directions and the direction pad keep their pictures.
                 _ => None,
             };
             assert_eq!(redraw(controls), expected, "icon {number}");
@@ -768,13 +790,13 @@ mod tests {
             .filter(|(_, controls)| redraw(controls).is_some())
             .map(|&(number, _)| number)
             .collect();
-        assert_eq!(redrawn, [30, 31, 32, 33, 34, 35, 36, 37, 39]);
+        assert_eq!(redrawn, [16, 25, 30, 31, 32, 33, 34, 35, 36, 37, 39]);
     }
 
     #[test]
     fn every_drawn_outline_is_closed_and_stays_in_the_cell() {
         let in_cell = |point: Twips| point.iter().all(|&at| (0.0..=1280.0).contains(&at));
-        let mut outlines: Vec<Vec<Contour<Twips>>> = [
+        let outlines: Vec<Vec<Contour<Twips>>> = [
             Symbol::Cross,
             Symbol::Circle,
             Symbol::Square,
@@ -783,19 +805,20 @@ mod tests {
         .into_iter()
         .map(|face| symbol(face, [640.0, 640.0], 640.0))
         .collect();
-        outlines.push(touchpad([640.0, 640.0], 1280.0));
         for contours in &outlines {
             assert!(contours.iter().flat_map(Contour::points).all(in_cell));
             for contour in rounded(contours) {
                 assert_eq!(contour.edges.last().unwrap().points()[1], contour.start);
             }
         }
-        // And every shape of a redrawn movie, curves' controls included.
+        // And every shape of a redrawn movie, curves' controls included,
+        // but the touchpad, which is wider than its frame.
         let original = title_like();
         let redrawn = playstation(&original, &square).unwrap();
+        let touchpad = front(PadControl::View) - 2;
         for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
             let after = after.unwrap();
-            if Some(after) != before {
+            if Some(after) != before && id != touchpad {
                 assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
                 assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
             }
