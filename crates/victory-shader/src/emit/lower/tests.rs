@@ -930,6 +930,38 @@ fn scalar_bit_tests_lower() {
 }
 
 #[test]
+fn an_impossible_branch_cannot_bring_an_unavailable_word_to_a_join() {
+    let mut words = [
+        0xF490_0180, 0, // s_memtime s[6:7]
+        0xBEFE_03C1,    // s_mov_b32 exec_lo, -1
+        0xBF88_0001,    // s_cbranch_execz past the overwrite
+        0xBE86_0381,    // s_mov_b32 s6, 1
+        0xBF07_8006,    // s_cmp_lg_u32 s6, 0
+        0xBF85_0001,
+        0xBE83_0380,
+        S_ENDPGM,
+    ];
+    lowers(&words, 0).expect("every lane receives the overwrite");
+    // A first, live branch can leave the timestamp in s6. Its join only
+    // feeds the impossible edge of the second join, even under strict joins.
+    let first = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0 (group id X)
+        0xBF85_0001,
+        0xBE86_0380, // s_mov_b32 s6, 0
+    ];
+    let nested = [&words[..2], &first, &words[2..]].concat();
+    lowers(&nested, 1 << 7).expect("the earlier join cannot reach the read");
+    words[2] = 0xBEFE_0380; // No lanes in EXEC: the other edge is selected.
+    let direct = [&words[..2], &words[5..]].concat();
+    let refusal = |code: &[u32]| match lowers(code, 0) {
+        Ok(()) => None,
+        Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(refusal(&words), refusal(&direct));
+}
+
+#[test]
 #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
 fn a_missing_value_stays_missing_through_two_live_joins() {
     let mut words = [
@@ -1126,7 +1158,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad);
+    let mut l = Lower::new(&parts, &bad, false);
     let ballot = "dx.op.waveActiveBallot";
 
     // A one-source broadcast in a block not every lane runs takes the guard.

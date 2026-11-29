@@ -147,8 +147,9 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let mut scalar_mask_words = false;
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, scalar_mask_words).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -157,6 +158,14 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
                         what: "a phi that does not settle",
                     });
                 }
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: MASK_ELSEWHERE, .. }))
+                if !scalar_mask_words && parts.native.stage == HwStage::Cs && !parts.p.wave64 =>
+            {
+                // A packed scalar may also flow into a lane mask. Keep its full word when
+                // its inputs have numeric forms, then reconsider joins that depended on it.
+                scalar_mask_words = true;
+                bad.clear();
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -308,6 +317,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    scalar_mask_words: bool,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -368,6 +378,9 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
+    /// Edges kept in the DXIL graph whose final branch condition is a literal
+    /// selecting the other successor. No lane can bring a phi input along them.
+    untaken_edges: HashSet<(usize, usize)>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -1196,7 +1209,7 @@ pub(super) fn code_table_after() -> bool {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, scalar_mask_words: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1501,6 +1514,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            scalar_mask_words,
             s,
             x,
             bad,
@@ -1565,6 +1579,7 @@ impl<'a> Lower<'a> {
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
+            untaken_edges: HashSet::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -6606,6 +6621,23 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+    /// A Wave32 SOP can pack bits from full scalar words even when its result also has
+    /// a lane predicate. A ballot here would lose bits belonging to inactive lanes.
+    fn has_scalar_words(&self, inst: &Inst, src: &[Operand]) -> bool {
+        src.iter().all(|op| match *op {
+            Operand::Scalar { code, .. } => inst.read(Reg::S(code)).is_some_and(|v| {
+                match self.vals.get(&v) {
+                    Some(Val::I32(_)) => true,
+                    None => self.params.contains_key(&v),
+                    _ => false,
+                }
+            }),
+            Operand::Literal(_) => true,
+            Operand::Const(code) => crate::resource::inline(code).is_some(),
+            _ => false,
+        })
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -6617,8 +6649,17 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() {
             return Err(LANE_MASK);
+        }
+        if self.is_mask(lo) {
+            let keep_word = self.scalar_mask_words
+                && dst_code.is_some_and(|code| code < crate::ir::VCC)
+                && matches!(name, "s_and_b32" | "s_or_b32" | "s_xor_b32")
+                && self.has_scalar_words(inst, src);
+            if !keep_word {
+                return Err(LANE_MASK);
+            }
         }
         if matches!(
             name,
@@ -13681,6 +13722,10 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // Use the emitted condition, after wave-wide branching and loop limits.
+                if taken != not_taken && let Some(value) = self.s.m.int_value(cond) {
+                    self.untaken_edges.insert((b, if value == 0 { taken } else { not_taken }));
+                }
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -13950,8 +13995,12 @@ impl<'a> Lower<'a> {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+            let block = &p.blocks[b];
+            for (&q, &a) in block.preds.iter().zip(&block.phis[i].args) {
+                if !self.untaken_edges.contains(&(q, b))
+                    && self.phi_at.contains_key(&a)
+                    && self.read_phis.insert(a)
+                {
                     work.push(a);
                 }
             }
@@ -13988,6 +14037,9 @@ impl<'a> Lower<'a> {
                 }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                    _ if self.untaken_edges.contains(&(q, b)) => {
+                        self.s.m.undef(if bit { self.s.t.i1 } else { self.s.t.i32 })
+                    }
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>
                     {
