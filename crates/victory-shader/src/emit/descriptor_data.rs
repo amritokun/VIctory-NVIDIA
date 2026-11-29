@@ -304,8 +304,15 @@ impl<'a> Lower<'a> {
                         1 => self.write(inst, reg, hi, None),
                         _ => {
                             if let Some(v) = inst.write(reg) {
-                                self.vals.insert(v, Val::Missing(OTHER));
-                                self.stale.insert(v);
+                                if self.patch_only(v, site) {
+                                    // The patch's input again: undefined,
+                                    // the handle from the load's operands.
+                                    self.vals
+                                        .insert(v, Val::I32(self.s.m.undef(self.s.t.i32)));
+                                } else {
+                                    self.vals.insert(v, Val::Missing(OTHER));
+                                    self.stale.insert(v);
+                                }
                             }
                         }
                     }
@@ -485,8 +492,17 @@ impl<'a> Lower<'a> {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(OTHER));
-                        self.stale.insert(v);
+                        // A dword the code only feeds back into the
+                        // descriptor an access uses (the patch's input):
+                        // undefined, where the handle comes from the
+                        // load's own operands all the same.
+                        if self.patch_only(v, site) {
+                            self.vals
+                                .insert(v, Val::I32(self.s.m.undef(self.s.t.i32)));
+                        } else {
+                            self.vals.insert(v, Val::Missing(OTHER));
+                            self.stale.insert(v);
+                        }
                     }
                 }
             }

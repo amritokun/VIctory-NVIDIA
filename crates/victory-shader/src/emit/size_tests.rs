@@ -13,8 +13,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 /// Lowers a wave32 compute program of one thread with the table of views at
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
-/// resource at the table's first entry (the third is a raw UAV).
+/// resource at the table's first entry (the third is a raw UAV). Without
+/// `heap` the layout has no heap root: the heap's base dword is one no
+/// record names, and the loads through it run on the gate that binds it.
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_kept(words, srv, true)
+}
+
+fn build_kept(words: &[u32], srv: (u8, u32), heap: bool) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -37,7 +43,11 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 32,
-        layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
+        layout: if heap {
+            vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)]
+        } else {
+            vec![param(RootType::Table, 0)]
+        },
         used: vec![
             range(ResourceType::Srv, 0, srv.0, srv.1),
             range(ResourceType::Uav, 16, 4, 0),
@@ -137,6 +147,92 @@ const COUNT: &[u32] = &[
     0xBE84_030A, // s_mov_b32 s4, s10
     0xBE85_0380, // s_mov_b32 s5, 0
 ];
+
+/// The heap base dword no record names (the records of other programs name
+/// it the resource heap root): every read of it feeds the heap the loads
+/// pick descriptors from by an index the heap machinery recomputes, so it
+/// binds zero and the program translates, reading the heap's bytes from
+/// the host copy of title memory the way the console does.
+#[test]
+fn the_heap_base_no_record_names_binds_zero() {
+    let words = [TABLE, FROM_HEAP, SIZES, STORE].concat();
+    let shader = build_kept(&words, (8, 0), false).expect("translates");
+    assert!(
+        shader.root_srvs.contains(&super::SLOT_MEMORY),
+        "the memory machinery is bound: {shader:?}"
+    );
+}
+
+/// A read of the heap base that goes anywhere else (a number the program
+/// computes with) is not the heap's own, and the program refuses.
+#[test]
+fn the_heap_base_read_as_a_number_is_refused() {
+    let words = [
+        TABLE,
+        &[
+            0x8084_0501, // s_add_u32 s4, s1, s5
+        ][..],
+        STORE,
+    ]
+    .concat();
+    let err = build_kept(&words, (0, 0), false).unwrap_err();
+    assert!(
+        matches!(&err, ShaderError::Unsupported { what, .. } if what == &"a hardware SGPR input"),
+        "{err:?}"
+    );
+}
+
+/// A descriptor the code patches in place (`s_and_b32` over its second
+/// dword, a stride cleared): the dword it reads is only ever the patch's
+/// input, the access lowers from the load's own operands, and the program
+/// translates with the dword undefined.
+#[test]
+fn the_patch_input_of_a_descriptor_stays_undefined() {
+    let words = [
+        TABLE,
+        &[
+            0xF408_0601, // s_load_dwordx4 s[24:27], s[2:3], null
+            0xFA00_0000,
+            0x8719_FF19, // s_and_b32 s25, s25, 0xc000ffff
+            0xC000_FFFF,
+            0xE030_0000, // buffer_load_dword v5, off, s[24:27], 0
+            0x8006_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_0380, // s_mov_b32 s4, 0
+        ][..],
+        STORE,
+    ]
+    .concat();
+    build(&words, (4, 4)).expect("translates");
+}
+
+/// The same, with the patched dword (the third: a format or stride field)
+/// also read as a number (the store's data): the value is one the program
+/// keeps, and the program refuses.
+#[test]
+fn the_patch_input_read_as_a_number_is_refused() {
+    let words = [
+        TABLE,
+        &[
+            0xF408_0601, // s_load_dwordx4 s[24:27], s[2:3], null
+            0xFA00_0000,
+            0x871B_FF1B, // s_and_b32 s27, s27, 0xc000ffff
+            0xC000_FFFF,
+            0xE030_0000, // buffer_load_dword v5, off, s[24:27], 0
+            0x8006_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_031B, // s_mov_b32 s4, s27  (the patched dword as data too)
+        ][..],
+        STORE,
+    ]
+    .concat();
+    let err = build(&words, (4, 4)).unwrap_err();
+    assert!(
+        matches!(&err, ShaderError::Unsupported { what, .. }
+            if what == &"a descriptor's address or format read as data"),
+        "{err:?}"
+    );
+}
 
 /// A puddle pass of the title picks three textures from the view heap,
 /// reads the first one's size and samples the other two.
