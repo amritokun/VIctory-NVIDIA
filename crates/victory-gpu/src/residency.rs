@@ -286,11 +286,19 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+/// The pressure lines with the commit limit a parameter, so a test can
+/// replay them: the commit's enter and clear lines scale with the limit
+/// (an eighth free enters, a fifth clears — on a 20 GiB limit 4 GiB is a
+/// fifth and the flat lines over-throttle), and the absolute GiB stay as
+/// the floors that keep small hosts protected. The physical lines are
+/// flat, as they were.
+fn next_pressure_with(limit: u64, was: bool, physical: u64, commit: u64) -> bool {
+    let enter = (limit / 8).max(4 * GIB);
+    let clear = (limit / 5).max(6 * GIB);
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 5 * GIB || commit < clear
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 3 * GIB || commit <= enter
     }
 }
 
@@ -300,7 +308,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_with(status.ullTotalPageFile, was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -434,12 +442,31 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        // No limit known (0): the flat GiB lines, as they were.
+        assert!(next_pressure_with(0, false, 12 * GIB, 4 * GIB));
+        assert!(next_pressure_with(0, false, 3 * GIB, 16 * GIB));
+        assert!(next_pressure_with(0, true, 4 * GIB, 7 * GIB));
+        assert!(next_pressure_with(0, true, 6 * GIB, 5 * GIB));
+        assert!(!next_pressure_with(0, true, 5 * GIB, 6 * GIB));
+        assert!(!next_pressure_with(0, false, 4 * GIB, 5 * GIB));
+    }
+
+    /// The commit lines scale with the limit while the GiB floors hold:
+    /// on a 20 GiB limit 4 GiB free is a fifth, and the flat lines entered
+    /// pressure a big host did not need (#589); on the floors' side of the
+    /// scale, a small host enters as it always did.
+    #[test]
+    fn the_commit_lines_scale_with_the_limit() {
+        let gib = 1u64 << 30;
+        // A 64 GiB limit: an eighth is 8 GiB — 4 GiB free enters, 9 does not.
+        assert!(next_pressure_with(64 * gib, false, 16 * GIB, 4 * GIB));
+        assert!(!next_pressure_with(64 * gib, false, 16 * GIB, 9 * GIB));
+        // Clearing wants a fifth back: 13 GiB clears, 12 does not.
+        assert!(!next_pressure_with(64 * gib, true, 16 * GIB, 13 * GIB));
+        assert!(next_pressure_with(64 * gib, true, 16 * GIB, 12 * GIB));
+        // A 20 GiB limit: the floors still enter and clear as before.
+        assert!(next_pressure_with(20 * gib, false, 16 * GIB, 2 * GIB));
+        assert!(!next_pressure_with(20 * gib, true, 16 * GIB, 7 * GIB));
     }
 
     #[test]
