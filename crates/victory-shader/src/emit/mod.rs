@@ -345,6 +345,17 @@ pub(crate) fn bvh_no_hit_for(
     no_hit_env.is_some_and(|v| v == "1") && builder_env.is_none_or(|v| v != "1")
 }
 
+/// Whether the structure builder's views of title memory are globally coherent only in
+/// programs that load or store past their wave's cache (`VICTORY_BVH_COHERENT_GLC=1`; unset,
+/// all of them are, as before). Of the builder's 52 programs 3 do (the refits that read what
+/// other groups wrote); a coherent view is not kept in the card's first-level cache, and the
+/// two rehydration programs took a quarter less with plain views (RTX, a recorded loading
+/// frame, 2026-11-28). Part of the translation: the shader cache keys on it when it is on.
+pub fn builder_coherent_glc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

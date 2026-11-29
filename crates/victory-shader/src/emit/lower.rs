@@ -328,6 +328,8 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// Whether the program loads or stores past its wave's cache ([`past_wave_cache`]).
+    past_cache: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -661,6 +663,24 @@ pub(super) fn meet_lds_sites() -> (u32, u32) {
         MEET_LDS_READS.load(std::sync::atomic::Ordering::Relaxed),
         MEET_LDS_WRITES.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a buffer or memory
+/// load or store (on an atomic, `glc` asks for the value from before instead). The console's
+/// compiler sets them where other groups of the dispatch write what the program reads, or read
+/// what it writes (`globallycoherent` in the source).
+fn past_wave_cache(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        let access = ["buffer_", "tbuffer_", "global_", "flat_"]
+            .iter()
+            .any(|k| n.strip_prefix(k).is_some_and(|r| r.starts_with("load") || r.starts_with("store")));
+        let cache = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
+            _ => None,
+        };
+        access && cache.is_some_and(|c| c.glc || c.dlc)
+    })
 }
 
 /// Runs `f` with the two host waves of each console wave meeting on their own
@@ -1518,6 +1538,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            past_cache: past_wave_cache(p),
             root_copy: None,
             page_there: None,
             looks: Vec::new(),
@@ -3245,8 +3266,15 @@ impl<'a> Lower<'a> {
     fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
         let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        // refit climbs from children to parents): globally coherent (with
+        // `VICTORY_BVH_COHERENT_GLC=1` only in programs that ask for it).
+        let coherent = if crate::spill::is_spilled(self.x.native)
+            && (!super::builder_coherent_glc() || self.past_cache)
+        {
+            0x4000
+        } else {
+            0
+        };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
