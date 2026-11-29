@@ -2467,7 +2467,10 @@ impl Staging {
     /// recorded.
     pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
+        let Some(gpu) = &self.gpu else {
+            return false;
+        };
+        let Some(detiler) = crate::gpudetile::detiler() else {
             return false;
         };
         if gpu.recorded.swap(submission, Relaxed) == submission {
