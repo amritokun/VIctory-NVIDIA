@@ -139,6 +139,8 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
 | `VICTORY_RAYMISS_CLEAR` | on (default) | where the reflections' miss program is left out (`VICTORY_RAYMISS_KEEP` unset), its image is cleared in its place: windows and glass no longer show another target's bytes (red, green and purple glitter on Series S); `0` leaves it as it was |
 | `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
+| `VICTORY_WAVE_FOLDED` | on | wave64 programs folded onto 32-lane waves before any other form (with folding off, v2026.11.29.02, an RTX 5060 Ti hung, `DEVICE_HUNG`, within 1-2 minutes in the world; main's default since v2026.11.29.03 folds only what the other forms do not take) |
+| `VICTORY_BVH_MISS`, `VICTORY_NAN_SCRUB` | on | as `victory play`: rays miss every node while the structure builder is off (no purple vegetation), and NaN or infinity written as colour becomes 0 (no black blobs); no card time on a replayed frame |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
 | `VICTORY_FAULT_UNLOCKED` | on | the title's write faults open guarded blocks without the guards' lock (fewer waits on the submitting thread) |

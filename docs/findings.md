@@ -697,3 +697,53 @@ as before the merge (`POOL_SMALL=0`, `LEVELS_ON_DEMAND=0`, `TEXTURE_STAGE_MS=16`
 `RELAY=2`); the reflection estimate off (`VICTORY_AMBIENT_SPECULAR=0`); no wave-wide form
 (`VICTORY_WAVE_WIDE_FALLBACK=0`); rays missing every node (`VICTORY_BVH_MISS=1`), alone and with the NaN
 scrub (`VICTORY_NAN_SCRUB=1`).
+
+Seen on the way: `victory play` (`apps/victory/src/play.rs`) and `scripts/play-foxhound.ps1` no longer start
+the title alike (upstream #2323 found the same); measured in the next section.
+
+## The launcher against `victory play`, and main's hotfix without folding
+
+`victory play` sets what the launcher did not: `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`,
+`VICTORY_SAMPLED_MARKS=1`, `VICTORY_POOL_SMALL=0`, `VICTORY_TEXTURE_CATCHUP=1`, `VICTORY_TEXTURE_STAGE_MS=24`,
+`VICTORY_AMBIENT_AIR=1`, and the reflection estimate (`VICTORY_AMBIENT_SPECULAR`) off. Its
+`VICTORY_LEVELS_ON_DEMAND=0`, `VICTORY_SAMPLED_EVICT=0` and `VICTORY_RELAY=2` are what the launcher gets
+anyway on a 16 GB card (`auto` turns the levels on only up to an 8 GiB budget; the eviction is off unless
+asked for; the relay runs unless told not to).
+
+Release, the save point, in turns (2026-11-29, before main's hotfix): A, the launcher as it was, 18.3 and
+18.3 fps; B, with all of play.rs's switches but the reflection estimate kept, 14.0 and 9.7; C, play.rs's as
+they are, 6.9 and 7.2. B and C kept their translations in a cache of their own (`VICTORY_CACHE_DIR`). B took
+2.7 GB more of the card's memory (12.2 against 9.5 GB in use) and 3.5 GB more committed by the PC (29
+against 25.5 GB), with ten times the memory-pressure lines. C's figures say nothing: with the reflection
+estimate off the title runs passes it otherwise does not, whose pipelines no run had made, and frames took
+about a second each while they were made. Noisy even so: at this save point the camera moved on its own
+(1,300 to 10,900 draws within a run), and frame generation makes no frames while the window is not in front
+("DLSS-G disabled: window not focused").
+
+The shader switches alone, on the card, from one frame recorded at the save point (diagnostics,
+`docs/replay.md`): the frame's 1,394 shaders translated with each set (`--retranslate`, the title's files
+named with `VICTORY_GAME_DIR`) and run turn by turn against the launcher's (`--compare --shaders-b`, nine
+loops each): 37.37 ms against 37.16 with `BVH_MISS` and `NAN_SCRUB` (801 of the shaders differ); 37.86
+against 37.32 with `SAMPLED_MARKS`. Neither costs card time; the cost of the texture switches is memory.
+The replay says nothing of wave64 folding: of its 1,175 pipelines 135 refused the folder's shaders and ran
+as recorded, and its pictures are black (the present path is not in a capture).
+
+Main's hotfix v2026.11.29.02 turned wave64 folding off by default (5c262d7b: on many cards the folded
+programs cost much card time). Here every release run without it lost the device, `DXGI_ERROR_DEVICE_HUNG`
+43, 73 and 92 s into the world (one of them the build before the hotfix with `VICTORY_WAVE_FOLDED=0`), and
+none of ten with it on did; upstream #3050 has the same on an RTX 5080 (a hang every 40-190 s, 28.03
+stable). A run that lost its device goes on counting frames (every fence then reads `u64::MAX`), so its fps
+lines mean nothing: a "faster without folding" 21.3 fps was that.
+
+Main's v2026.11.29.03 (05d1c564) has since brought folding back by default for the programs that the plain
+retries and the local-wave idiom do not take, before the deep skips, wave-wide branches and approximate
+forms (foliage flickered from an empty cache). That default was not measured here; `VICTORY_WAVE_FOLDED=1`
+still folds first, which is what ran without a lost device.
+
+So the launcher now sets `VICTORY_WAVE_FOLDED=1`, `VICTORY_BVH_MISS=1` and `VICTORY_NAN_SCRUB=1`, and keeps its
+texture switches and the reflection estimate (the garbage colours that turned it off in play.rs came with
+the aliasing main has now turned off, 4ffb47bb, and with the miss image `VICTORY_RAYMISS_CLEAR` fills). With
+that, on the hotfix build (the cache preloaded first): three runs, 5, 5 and 2 minutes in the world, no device
+lost; 20.6 and 15.0 fps rendered (medians 21.2 and 19.3; the second with 8,800 draws a frame, the idle
+camera flying around the house), frame generation idle as the window had no focus. Eight screenshots:
+vegetation green, glass and water clean.

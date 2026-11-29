@@ -160,6 +160,19 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
+    # Wave64 programs folded onto 32-lane waves before any other form. With folding off (v2026.11.29.02, 5c262d7b)
+    # the card hung (DXGI_ERROR_DEVICE_HUNG) 43-92 s into the world in every release run on an RTX 5060 Ti (upstream
+    # #3050: the same on an RTX 5080); with it on, no device lost in ten runs (docs/findings.md). Main's default
+    # since v2026.11.29.03 (05d1c564) folds only what the plain retries and the local-wave idiom do not take, which
+    # was not measured here.
+    VICTORY_WAVE_FOLDED = '1'
+    # As `victory play` (apps/victory/src/play.rs): rays miss every node while the structure builder is off (no
+    # purple/magenta vegetation from unbuilt structures on NVIDIA), and NaN or infinity written as colour becomes 0
+    # (no black blobs spread by bloom, blur and the upscaler). The same frame replayed, RTX 5060 Ti: 37.4 ms on the
+    # card without them, 37.2 with them (docs/findings.md). play.rs's texture switches (POOL_SMALL=0,
+    # TEXTURE_CATCHUP=1, STAGE_MS=24, SAMPLED_MARKS=1) are left out: with them the save point took 2.7 GB more of the
+    # card's memory and 3.5 GB more of the PC's, and ran slower.
+    VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
