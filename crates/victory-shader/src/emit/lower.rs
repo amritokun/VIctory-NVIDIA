@@ -147,8 +147,9 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let mut scalar_mask_words = false;
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, scalar_mask_words).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -157,6 +158,14 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
                         what: "a phi that does not settle",
                     });
                 }
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: MASK_ELSEWHERE, .. }))
+                if !scalar_mask_words && parts.native.stage == HwStage::Cs && !parts.p.wave64 =>
+            {
+                // A packed scalar may also flow into a lane mask. Keep its full word when
+                // its inputs have numeric forms, then reconsider joins that depended on it.
+                scalar_mask_words = true;
+                bad.clear();
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -308,6 +317,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    scalar_mask_words: bool,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1196,7 +1206,7 @@ pub(super) fn code_table_after() -> bool {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, scalar_mask_words: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1501,6 +1511,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            scalar_mask_words,
             s,
             x,
             bad,
@@ -6606,6 +6617,23 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+    /// A Wave32 SOP can pack bits from full scalar words even when its result also has
+    /// a lane predicate. A ballot here would lose bits belonging to inactive lanes.
+    fn has_scalar_words(&self, inst: &Inst, src: &[Operand]) -> bool {
+        src.iter().all(|op| match *op {
+            Operand::Scalar { code, .. } => inst.read(Reg::S(code)).is_some_and(|v| {
+                match self.vals.get(&v) {
+                    Some(Val::I32(_)) => true,
+                    None => self.params.contains_key(&v),
+                    _ => false,
+                }
+            }),
+            Operand::Literal(_) => true,
+            Operand::Const(code) => crate::resource::inline(code).is_some(),
+            _ => false,
+        })
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -6617,8 +6645,17 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() {
             return Err(LANE_MASK);
+        }
+        if self.is_mask(lo) {
+            let keep_word = self.scalar_mask_words
+                && dst_code.is_some_and(|code| code < crate::ir::VCC)
+                && matches!(name, "s_and_b32" | "s_or_b32" | "s_xor_b32")
+                && self.has_scalar_words(inst, src);
+            if !keep_word {
+                return Err(LANE_MASK);
+            }
         }
         if matches!(
             name,

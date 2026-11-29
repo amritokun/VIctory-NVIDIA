@@ -821,6 +821,73 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     eprintln!("ran on the hardware device: the mask's bits, or the number");
 }
 
+/// A scalar join can hold either a compare ballot or a root constant. Pack bits into the
+/// joined word with only the lanes below s0 active. The tag survives even in an 8-thread
+/// group where the lane numbered by its top bit does not exist.
+#[test]
+fn a_packed_wave32_scalar_keeps_bits_outside_the_active_lanes() {
+    use crate::fold::{Asm, Src, sgpr};
+
+    let mut code = Asm::default();
+    code.words.push(0x7D88_0000); // v_cmp_gt_u32 vcc_lo, s0, v0
+    code.sop1("s_mov_b32", 20, sgpr(crate::ir::VCC));
+    code.words.push(0xBF06_8001); // s_cmp_eq_u32 s1, 0
+    code.sopp("s_cbranch_scc1", 1);
+    code.sop1("s_mov_b32", 20, sgpr(1));
+    code.sop1("s_and_saveexec_b32", 16, sgpr(crate::ir::VCC));
+    code.sop2("s_or_b32", 22, sgpr(20), Src::Lit(0x8000_0000));
+    code.sop2("s_and_b32", 23, sgpr(22), Src::Lit(0x8000_0fff));
+    code.sop2("s_xor_b32", 24, sgpr(23), Src::Lit(0x0040_0000));
+    code.vop1("v_mov_b32", 5, sgpr(24));
+    code.words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | 2 << 16 | 5 << 8]);
+    code.sop1("s_mov_b32", crate::ir::EXEC, sgpr(16));
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for threads in [8, 32] {
+        let native = native_of(&code.words, false, threads);
+        let p = ir::build(&native.code, false, native.vgprs).expect("IR");
+        let shader = lowered(&native, &p, &HashSet::new()).expect("lower packed word");
+        if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut shader.dxil.clone()).expect("valid DXIL");
+        }
+        for (limit, scalar) in [(3, 0), (32, 0), (2, 0x1abc), (0, 0x1abc)] {
+            let lanes = limit.min(threads);
+            let ballot = ((1u64 << lanes) - 1) as u32;
+            let word = if scalar == 0 { ballot } else { scalar };
+            let expected = if lanes == 0 { 0 } else { 0x8040_0000 | (word & 0xfff) };
+            let Some(got) = on_the_card(&shader, [limit, scalar]) else { return };
+            assert_eq!(got, expected, "{threads} threads, {limit} selected, scalar {scalar:#x}");
+        }
+    }
+    eprintln!("ran the packed scalar and ballot cases on hardware");
+}
+
+/// A complemented predicate still has bits for lanes outside EXEC. A scalar OR cannot
+/// supply those bits if its register operand only has a per-lane representation.
+#[test]
+fn packing_a_wave32_word_requires_full_scalar_operands() {
+    use crate::fold::{Asm, Src, sgpr};
+
+    let mut code = Asm::default();
+    code.words.push(0x7D88_0000); // v_cmp_gt_u32 vcc_lo, s0, v0
+    code.sop1("s_and_saveexec_b32", 16, sgpr(crate::ir::VCC));
+    code.sop1("s_not_b32", 20, sgpr(crate::ir::VCC));
+    code.sop2("s_or_b32", 22, sgpr(20), Src::Lit(1));
+    code.vop1("v_mov_b32", 5, sgpr(22));
+    code.words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | 2 << 16 | 5 << 8]);
+
+    let native = native_of(&code.words, false, 8);
+    let p = ir::build(&native.code, false, native.vgprs).expect("IR");
+    let shader = match lowered(&native, &p, &HashSet::new()) {
+        Err(ShaderError::Unsupported { what: lower::MASK_ELSEWHERE, .. }) => return,
+        other => other.expect("lowering the complement must conserve the inactive bits"),
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(got) = on_the_card(&shader, [3, 0]) {
+        assert_eq!(got, !0b111u32 | 1);
+    }
+}
+
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
 /// the join: the skip brings the SCC of `s_and_saveexec` ("some lane is left") along
 /// (`rtdirectionalshadows:CS_RTShadowTrace32HQ_TiledFarOnly`, 0x360-0x39c). On the console
