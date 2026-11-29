@@ -21,6 +21,11 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+#[path = "lifecycle_raw_aim.rs"]
+mod raw_aim;
+
+static RAW_AIM_OWNER: AtomicUsize = AtomicUsize::new(0);
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
@@ -358,6 +363,8 @@ struct MouseCapture {
     center: (i32, i32),
     reference: Option<(i32, i32)>,
     hidden: i32,
+    raw_aim: raw_aim::Aim,
+    raw_owner: raw_aim::OwnershipCheck,
 }
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
@@ -413,8 +420,10 @@ fn capture_mouse(hwnd: HWND, active: bool) {
     }
 }
 
-pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() { return None; }
+type CapturedMotion = ((i64, i64), u32);
+
+pub(super) fn captured_mouse_delta(menu_open: bool, buttons: impl FnOnce() -> u32) -> (Option<CapturedMotion>, bool) {
+    if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() { return (None, false); }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -422,15 +431,40 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
             || MOUSE_DRAGGING.load(Ordering::Relaxed)
             || wm::GetForegroundWindow() as usize != state.window
         {
-            return None;
+            state.raw_owner.clear();
+            return (None, state.raw_aim.reset());
         }
+        // Keep the mouse connected while F1 owns it. Leave the cursor where
+        // the user moved it and start a fresh motion sample when F1 closes.
+        if menu_open && super::gameinput::pads_only() && super::gameinput::legacy_raw_rmb_enabled() {
+            state.reference = None;
+            state.raw_owner.clear();
+            return (Some(((0, 0), 0)), state.raw_aim.reset());
+        }
+        let buttons = buttons();
+        let rmb = buttons & 0b10 != 0;
+        let window = state.window;
+        let owns_registration = if rmb && state.raw_aim.can_use_relative()
+            && RAW_AIM_OWNER.load(Ordering::Relaxed) == window
+        {
+            state.raw_owner.current(std::time::Instant::now(), || raw_aim::owns(window as HWND))
+        } else {
+            state.raw_owner.clear();
+            false
+        };
+        let (relative, switched) = state.raw_aim.sample(rmb, owns_registration);
+        if switched { state.reference = None; }
+        if let Some(delta) = relative { return (Some((delta, buttons)), switched); }
         let mut point = POINT::default();
-        if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
+        if wm::GetCursorPos(&mut point) == 0 {
+            state.reference = None;
+            return (None, switched);
+        }
         let point = (point.x, point.y);
         let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
         let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
             .then_some(state.center);
-        Some(mouse_motion(&mut state.reference, point, warped))
+        (Some((mouse_motion(&mut state.reference, point, warped), buttons)), switched)
     }
 }
 
@@ -630,6 +664,13 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
+            if !super::gameinput::native_mouse_enabled() && mouse_capture_enabled()
+                && super::gameinput::pads_only() && super::gameinput::legacy_raw_rmb_enabled()
+                && RAW_AIM_OWNER.compare_exchange(0, usize::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                let owner = if raw_aim::register_if_free(hwnd) { hwnd as usize } else { 0 };
+                RAW_AIM_OWNER.store(owner, Ordering::Relaxed);
+            }
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
@@ -706,6 +747,21 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_INPUT => {
+            if wparam as u8 == wm::RIM_INPUT as u8
+                && RAW_AIM_OWNER.load(Ordering::Relaxed) == hwnd as usize
+            {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
+                let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: foreground and button queries for the current opted-in window.
+                if f1_open || MOUSE_DRAGGING.load(Ordering::Relaxed)
+                    || state.window != hwnd as usize || unsafe { wm::GetForegroundWindow() } != hwnd
+                {
+                    state.raw_aim.reset();
+                } else {
+                    state.raw_aim.on_input(lparam, unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON)) } < 0);
+                }
+                // The pads-only branch forwards WM_INPUT to DefWindowProc for cleanup.
+            }
             if super::gameinput::mouse_captured() {
                 super::gameinput::on_raw_input(hwnd, lparam);
                 return 0;
@@ -717,6 +773,9 @@ extern "system" fn window_proc(
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
+            if RAW_AIM_OWNER.compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                raw_aim::unregister_if_owned(hwnd);
+            }
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(hwnd);
@@ -1006,7 +1065,7 @@ mod tests {
 
     #[test]
     fn mouse_reference_handles_focus_reset_and_warp() {
-        if !mouse_capture_enabled() { assert_eq!(captured_mouse_delta(), None); }
+        if !mouse_capture_enabled() { assert_eq!(captured_mouse_delta(false, || 0), (None, false)); }
         let mut reference = None;
         assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
         assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));

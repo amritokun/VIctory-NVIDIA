@@ -221,6 +221,13 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
     **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
     `bindings.ini`.
+- **Legacy captured mouse as the right stick**: for the foreground pad route
+  with `VICTORY_NATIVE_MOUSE=0` and `VICTORY_MOUSE_CAPTURE=1`,
+  `--set VICTORY_MOUSE_RMB_RAW=1` enables an experimental relative-input source
+  while the right mouse button is held. Sensitivity is per device count for
+  this source, so speed can differ from cursor pixels. Cursor sampling is
+  used if relative input cannot be selected for the hold. Relative motion
+  starts with the report after the button-down report.
 
 **Building it yourself instead**
 
