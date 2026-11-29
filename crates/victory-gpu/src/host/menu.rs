@@ -260,7 +260,7 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
                     if all.iter().any(|(v, _)| *v == name) {
                         continue;
                     }
-                    let gb = (desc.DedicatedVideoMemory as u64 + (512 << 20)) >> 30;
+                    let gb = (desc.DedicatedVideoMemory as u64).div_ceil(1 << 30);
                     let shown = format!("{} {gb} GB", name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_ascii_uppercase());
                     all.push((Box::leak(name.into_boxed_str()), Box::leak(shown.into_boxed_str())));
                 }
