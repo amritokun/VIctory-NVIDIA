@@ -139,8 +139,12 @@ that.
   it, held the bytes 16 further on: the package's extraction had gone wrong.
   The title's table names a zlib block there (it starts with `0x78`), the bytes
   did not unpack, and the title stopped on the data it went without. Five runs
-  stopped at the same place.
+  stopped at the same place. In #3334 it was `pack\story000\story000.rpf`: a
+  copy that had not finished left bytes that differed from the source. Copying
+  it again ended the stop, and with it subtitles that hung and lines of dialogue
+  that did not play at their time.
 - **What to do:** look in the play log for `hr=0x8007000d` just before the stop.
   If an archive is named there, take that file from a complete copy; its size
-  alone does not show the damage.
-- **Reports:** #3335; the same address in #3334, where the cause is not known.
+  alone does not show the damage. Comparing the files byte for byte with their
+  source finds it too.
+- **Reports:** #3334, #3335.
