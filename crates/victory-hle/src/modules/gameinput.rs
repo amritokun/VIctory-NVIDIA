@@ -212,13 +212,19 @@ struct PadState {
 /// `ms slot buttons lt rt lx ly rx ry`, all in hex (the floats' bits). In a
 /// replayed file a line `wait` holds the readings until the file
 /// `<file>.go` exists; the times after it count from that moment.
+/// Replay skips blank lines and accepts slots 0 through 3. A malformed row,
+/// including one with the wrong number of fields or an invalid hexadecimal
+/// value, causes replay to reject the entire tape before using any readings.
+/// Replay also rejects empty tapes.
 mod padtape {
     use super::{PADS, PadState};
     use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     type Pads = [Option<PadState>; PADS];
+    type Sample = (u64, usize, Option<PadState>);
 
     struct Record {
         file: std::fs::File,
@@ -227,13 +233,49 @@ mod padtape {
 
     struct Replay {
         /// `None`: a `wait` line.
-        steps: Vec<Option<(u64, usize, Option<PadState>)>>,
+        steps: Vec<Option<Sample>>,
         at: usize,
         now: Pads,
         /// The milliseconds the times of the steps count from.
         from: u64,
-        go: std::path::PathBuf,
+        go: PathBuf,
         asked: u64,
+    }
+
+    impl Replay {
+        fn load(path: &Path) -> Result<Self, String> {
+            let text = std::fs::read_to_string(path).map_err(|error| format!("cannot read tape: {error}"))?;
+            let steps = parse(&text)?;
+            let mut go = path.as_os_str().to_owned();
+            go.push(".go");
+            Ok(Self { steps, at: 0, now: [None; PADS], from: 0, go: go.into(), asked: 0 })
+        }
+
+        fn pads_at(&mut self, ms: u64) -> Pads {
+            while let Some(&step) = self.steps.get(self.at) {
+                match step {
+                    None => {
+                        // Asked four times a second at most.
+                        if ms < self.asked + 250 {
+                            break;
+                        }
+                        self.asked = ms;
+                        if !self.go.exists() {
+                            break;
+                        }
+                        self.from = ms;
+                    }
+                    Some((at, slot, pad)) => {
+                        if at > ms - self.from {
+                            break;
+                        }
+                        self.now[slot] = pad;
+                    }
+                }
+                self.at += 1;
+            }
+            self.now
+        }
     }
 
     fn start() -> Instant {
@@ -241,65 +283,88 @@ mod padtape {
         *START.get_or_init(Instant::now)
     }
 
-    fn line(text: &str) -> Option<(u64, usize, Option<PadState>)> {
+    fn line(text: &str) -> Result<Sample, &'static str> {
         let mut words = text.split_whitespace();
-        let ms = u64::from_str_radix(words.next()?, 16).ok()?;
-        let slot = usize::from_str_radix(words.next()?, 16).ok().filter(|&s| s < PADS)?;
-        let rest: Vec<u32> = words.map_while(|w| u32::from_str_radix(w, 16).ok()).collect();
-        let pad = (rest.len() == 7).then(|| PadState {
-            buttons: rest[0],
-            left_trigger: f32::from_bits(rest[1]),
-            right_trigger: f32::from_bits(rest[2]),
-            left_x: f32::from_bits(rest[3]),
-            left_y: f32::from_bits(rest[4]),
-            right_x: f32::from_bits(rest[5]),
-            right_y: f32::from_bits(rest[6]),
-        });
-        Some((ms, slot, pad))
+        let ms = u64::from_str_radix(words.next().ok_or("missing timestamp")?, 16)
+            .map_err(|_| "invalid hexadecimal timestamp")?;
+        let slot = usize::from_str_radix(words.next().ok_or("missing slot")?, 16)
+            .map_err(|_| "invalid hexadecimal slot")?;
+        if slot >= PADS {
+            return Err("pad slot out of range");
+        }
+        let state = words.next().ok_or("missing pad state")?;
+        let pad = if state == "-" {
+            None
+        } else {
+            let buttons = u32::from_str_radix(state, 16).map_err(|_| "invalid hexadecimal buttons")?;
+            let mut axis = || {
+                u32::from_str_radix(words.next().ok_or("incomplete pad state")?, 16)
+                    .map(f32::from_bits)
+                    .map_err(|_| "invalid hexadecimal axis")
+            };
+            Some(PadState {
+                buttons,
+                left_trigger: axis()?,
+                right_trigger: axis()?,
+                left_x: axis()?,
+                left_y: axis()?,
+                right_x: axis()?,
+                right_y: axis()?,
+            })
+        };
+        if words.next().is_some() {
+            return Err("unexpected extra fields");
+        }
+        Ok((ms, slot, pad))
+    }
+
+    fn parse(text: &str) -> Result<Vec<Option<Sample>>, String> {
+        let mut steps = Vec::new();
+        for (index, row) in text.lines().enumerate() {
+            match row.trim() {
+                "" => (),
+                "wait" => steps.push(None),
+                row => {
+                    let sample = line(row).map_err(|error| format!("line {}: {error}", index + 1))?;
+                    steps.push(Some(sample));
+                }
+            }
+        }
+        if steps.is_empty() {
+            return Err("empty tape".into());
+        }
+        Ok(steps)
     }
 
     pub(super) fn apply(pads: &mut Pads) {
-        static REPLAY: OnceLock<Option<Mutex<Replay>>> = OnceLock::new();
+        static REPLAY: OnceLock<Result<Option<Mutex<Replay>>, ()>> = OnceLock::new();
         static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
         let ms = start().elapsed().as_millis() as u64;
         let replay = REPLAY.get_or_init(|| {
-            let path = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty())?;
-            let text = std::fs::read_to_string(&path).ok()?;
-            let steps: Vec<_> = text
-                .lines()
-                .filter_map(|l| if l.trim() == "wait" { Some(None) } else { line(l).map(Some) })
-                .collect();
-            println!("input          replayed from a file: {} steps", steps.len());
-            let mut go = path.clone();
-            go.push(".go");
-            Some(Mutex::new(Replay { steps, at: 0, now: [None; PADS], from: 0, go: go.into(), asked: 0 }))
-        });
-        if let Some(replay) = replay {
-            let mut r = replay.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(&step) = r.steps.get(r.at) {
-                match step {
-                    None => {
-                        // Asked four times a second at most.
-                        if ms < r.asked + 250 {
-                            break;
-                        }
-                        r.asked = ms;
-                        if !r.go.exists() {
-                            break;
-                        }
-                        r.from = ms;
-                    }
-                    Some((at, slot, pad)) => {
-                        if at > ms - r.from {
-                            break;
-                        }
-                        r.now[slot] = pad;
-                    }
+            let Some(path) = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty()) else {
+                return Ok(None);
+            };
+            let path = Path::new(&path);
+            match Replay::load(path) {
+                Ok(replay) => {
+                    println!("input          replayed from a file: {} steps", replay.steps.len());
+                    Ok(Some(Mutex::new(replay)))
                 }
-                r.at += 1;
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "VICTORY_INPUT_REPLAY rejected. Using live pad input");
+                    Err(())
+                }
             }
-            *pads = r.now;
-            return;
+        });
+        match replay {
+            Ok(Some(replay)) => {
+                let mut replay = replay.lock().unwrap_or_else(|e| e.into_inner());
+                *pads = replay.pads_at(ms);
+                return;
+            }
+            // A rejected replay still takes precedence over recording.
+            Err(()) => return,
+            Ok(None) => {}
         }
         let record = RECORD.get_or_init(|| {
             let path = std::env::var_os("VICTORY_INPUT_RECORD").filter(|v| !v.is_empty())?;
@@ -329,6 +394,192 @@ mod padtape {
                 };
             }
             r.last = Some(*pads);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_connected_and_disconnected_pads_and_wait() {
+            let tape = " \r\n0 0 -\r\n\tA 3 A5 3F000000 3F800000 BF000000 0 3E800000 BE800000\r\n wait \r\n0 3 -\r\n";
+            let pad = PadState {
+                buttons: 0xa5,
+                left_trigger: 0.5,
+                right_trigger: 1.0,
+                left_x: -0.5,
+                left_y: 0.0,
+                right_x: 0.25,
+                right_y: -0.25,
+            };
+            assert_eq!(
+                parse(tape).unwrap(),
+                vec![Some((0, 0, None)), Some((10, 3, Some(pad))), None, Some((0, 3, None))],
+            );
+            assert_eq!(parse("wait").unwrap(), vec![None]);
+        }
+
+        #[test]
+        fn rejects_missing_and_incomplete_fields() {
+            assert_eq!(line("0"), Err("missing slot"));
+            assert_eq!(line("0 0"), Err("missing pad state"));
+            assert_eq!(line("0 0 1 0 0 0 0 0"), Err("incomplete pad state"));
+        }
+
+        #[test]
+        fn rejects_extra_fields_in_all_row_forms() {
+            for row in ["0 0 - extra", "0 0 1 0 0 0 0 0 0 ff", "0 0 1 0 0 0 0 0 0 zz"] {
+                assert_eq!(line(row), Err("unexpected extra fields"), "{row}");
+            }
+            assert!(parse("wait extra").is_err());
+        }
+
+        #[test]
+        fn rejects_invalid_hex_and_overflow() {
+            assert_eq!(line("zz 0 -"), Err("invalid hexadecimal timestamp"));
+            assert_eq!(line("0 zz -"), Err("invalid hexadecimal slot"));
+            assert_eq!(line("0 0 zz 0 0 0 0 0 0"), Err("invalid hexadecimal buttons"));
+            assert_eq!(line("0 0 1 0 zz 0 0 0 0"), Err("invalid hexadecimal axis"));
+            assert_eq!(line("0 0 1 0 100000000 0 0 0 0"), Err("invalid hexadecimal axis"));
+        }
+
+        #[test]
+        fn rejects_slots_outside_the_pad_array() {
+            assert_eq!(line("0 4 -"), Err("pad slot out of range"));
+            assert_eq!(line("0 ff -"), Err("pad slot out of range"));
+        }
+
+        #[test]
+        fn rejects_empty_and_blank_tapes() {
+            for tape in ["", "\r\n \t\n"] {
+                assert_eq!(parse(tape), Err("empty tape".into()));
+            }
+        }
+
+        #[test]
+        fn reports_read_errors_and_the_first_invalid_line() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("replay.txt");
+            assert!(Replay::load(&path).err().unwrap().starts_with("cannot read tape: "));
+            std::fs::write(&path, [0xff]).unwrap();
+            assert!(Replay::load(&path).err().unwrap().starts_with("cannot read tape: "));
+            std::fs::write(&path, "0 0 -\n\n01 1 1\n02 4 -\n").unwrap();
+            assert_eq!(Replay::load(&path).err().as_deref(), Some("line 3: incomplete pad state"));
+        }
+
+        fn live_pads() -> Pads {
+            let mut pads = [None; PADS];
+            pads[0] = Some(PadState { buttons: 0x11, left_x: -0.25, ..PadState::default() });
+            pads
+        }
+
+        // Each scenario gets its own replay and record OnceLocks.
+        fn apply_in_child(replay: Option<&Path>, record: &Path, replay_active: bool) {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let name = format!("{}::poll_child", module_path!().split_once("::").unwrap().1);
+            command.args(["--exact", &name, "--ignored", "--nocapture"]);
+            command.env("VICTORY_INPUT_RECORD", record);
+            if let Some(path) = replay {
+                command.env("VICTORY_INPUT_REPLAY", path);
+            } else {
+                command.env_remove("VICTORY_INPUT_REPLAY");
+            }
+            command.env("PADTAPE_TEST_REPLAY_ACTIVE", if replay_active { "1" } else { "0" });
+            let run = command.output().unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).contains("padtape child polled"),
+                "{run:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "runs in a subprocess with explicit tape paths"]
+        fn poll_child() {
+            let Ok(active) = std::env::var("PADTAPE_TEST_REPLAY_ACTIVE") else { return };
+            let live = live_pads();
+            let expected = if active == "1" { [None; PADS] } else { live };
+            for _ in 0..2 {
+                let mut pads = live;
+                apply(&mut pads);
+                assert_eq!(pads, expected);
+            }
+            println!("padtape child polled");
+        }
+
+        #[test]
+        fn rejected_replay_preserves_the_tape_at_the_record_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let tape = b"0 0 -\r\n0 1 44";
+            let path = temp.path().join("tape.txt");
+            std::fs::write(&path, tape).unwrap();
+
+            apply_in_child(Some(&path), &path, false);
+
+            assert_eq!(std::fs::read(&path).unwrap(), tape);
+        }
+
+        #[test]
+        fn rejected_replay_preserves_a_separate_record_destination() {
+            let temp = tempfile::tempdir().unwrap();
+            let replay = temp.path().join("replay.txt");
+            let record = temp.path().join("record.txt");
+            let tape = b"0 0 -\n0 1 44";
+            std::fs::write(&replay, tape).unwrap();
+            std::fs::write(&record, b"previous recording").unwrap();
+
+            apply_in_child(Some(&replay), &record, false);
+
+            assert_eq!(std::fs::read(&replay).unwrap(), tape);
+            assert_eq!(std::fs::read(&record).unwrap(), b"previous recording");
+        }
+
+        #[test]
+        fn records_live_pads_when_replay_is_unset() {
+            let temp = tempfile::tempdir().unwrap();
+            let record = temp.path().join("record.txt");
+
+            apply_in_child(None, &record, false);
+
+            let mut tape = Replay::load(&record).unwrap();
+            assert_eq!(tape.steps.len(), PADS);
+            assert_eq!(tape.pads_at(u64::MAX), live_pads());
+        }
+
+        #[test]
+        fn valid_replay_takes_precedence_over_recording() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("tape.txt");
+            let tape = b"0 0 -\r\n0 1 -\r\n0 2 -\r\n0 3 -\r\n";
+            std::fs::write(&path, tape).unwrap();
+
+            apply_in_child(Some(&path), &path, true);
+
+            assert_eq!(std::fs::read(&path).unwrap(), tape);
+        }
+
+        #[test]
+        fn wait_keeps_the_current_pads_and_rebases_after_go() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("replay.txt");
+            std::fs::write(&path, "0 0 1 0 0 0 0 0 0\nwait\n10 0 -\n10 3 2 0 0 0 0 0 0\n").unwrap();
+            let mut replay = Replay::load(&path).unwrap();
+            let first = Some(PadState { buttons: 1, ..PadState::default() });
+            let second = Some(PadState { buttons: 2, ..PadState::default() });
+            let before = [first, None, None, None];
+            assert_eq!(replay.pads_at(0), before);
+            assert_eq!(replay.pads_at(250), before);
+            std::fs::write(temp.path().join("replay.txt.go"), "").unwrap();
+            assert_eq!(replay.pads_at(499), before);
+            assert_eq!(replay.pads_at(500), before);
+            assert_eq!(replay.pads_at(515), before);
+            assert_eq!(replay.pads_at(516), [None, None, None, second]);
         }
     }
 }
