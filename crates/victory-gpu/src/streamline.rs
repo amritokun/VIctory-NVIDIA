@@ -2088,8 +2088,9 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // upscaling was dropped (a black picture). DLSS takes any render between the mode's
     // minimum and maximum: where the optimal size is smaller than the scene but the range
     // holds it, the mode is offered at its maximum. `VICTORY_DLSS_RANGE=0`: as before.
-    // Decided here, not cached: the same output and mode see other render sizes.
-    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
+    // Decided here, not cached per mode: the same output and mode see other render sizes.
+    static DLSS_RANGE: OnceLock<bool> = OnceLock::new();
+    let range = *DLSS_RANGE.get_or_init(|| std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0"));
     let render = camera.render;
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
         let [opt, min, max] = answered(calls, mode)?;
@@ -2293,18 +2294,22 @@ pub(crate) fn before_target_draw(
     let composite = triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            tracing::info!(
-                pipeline = %pipeline.name,
-                state = %pipeline.state,
-                triangle,
-                after_the_copy_in_its_list = list.hudless() != 0,
-                "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
-            );
+        static SEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        if SEEN_COUNT.load(Relaxed) < 24 {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let key = std::ptr::from_ref(pipeline) as usize;
+            let mut seen = lock(&SEEN);
+            if !seen.contains(&key) && seen.len() < 24 {
+                seen.push(key);
+                SEEN_COUNT.store(seen.len(), Relaxed);
+                tracing::info!(
+                    pipeline = %pipeline.name,
+                    state = %pipeline.state,
+                    triangle,
+                    after_the_copy_in_its_list = list.hudless() != 0,
+                    "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
+                );
+            }
         }
         return;
     }
