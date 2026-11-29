@@ -423,6 +423,31 @@ mod memory_map_tests {
     use super::format_biggest_groups;
     use std::collections::HashMap;
 
+    #[test]
+    fn overlapping_pieces_identify_the_backing_allocation_once() {
+        use super::{MappedRange, MappingPool, mapping_owners};
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE};
+
+        let regions = [
+            (100, 100, 20, true, MEM_PRIVATE, 0),
+            (100, 120, 20, false, MEM_PRIVATE, 0),
+            (100, 140, 20, true, MEM_PRIVATE, 0),
+            (160, 160, 20, true, MEM_PRIVATE, 0),
+            (180, 180, 20, true, MEM_MAPPED, 0),
+        ];
+        let range = |start, end, pool| MappedRange { start, end, pool };
+        let owners = mapping_owners(&regions, vec![
+            range(102, 110, MappingPool::Window),
+            range(106, 120, MappingPool::Window),
+            range(120, 140, MappingPool::Send),
+            range(145, 160, MappingPool::Staging),
+            range(177, 195, MappingPool::Upload),
+        ]);
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[&100], (1 << MappingPool::Window as u8) | (1 << MappingPool::Staging as u8));
+        assert_eq!(owners[&160], 1 << MappingPool::Upload as u8);
+    }
+
     /// One allocation of `kind`, `whole` bytes wide, holding `committed`
     /// bytes of which `in_memory` are in the PC's memory: `by_allocation`,
     /// `whole` and `present_by_base` as `log_memory_map` builds them.

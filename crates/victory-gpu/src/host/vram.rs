@@ -170,6 +170,8 @@ pub(crate) fn log(census: &procmem::Census) {
         bridge_private_mb = mb(bridge),
         uncategorised_mb = mb(unnamed),
         uncategorised_pct = if private == 0 { 0.0 } else { (100.0 * unnamed as f64) / private as f64 },
+        allocator_trims = super::ALLOCATOR_TRIMS[0].load(Relaxed),
+        prelude_trims = super::ALLOCATOR_TRIMS[1].load(Relaxed),
         idle_lists = super::LISTS[3].load(Relaxed),
         lists_alive = super::ALIVE[0].load(Relaxed),
         window_retained_mb = mb(window_retained),

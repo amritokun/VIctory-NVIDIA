@@ -3850,7 +3850,10 @@ struct Deferred {
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, data: *mut u8, size: u64) {
+        if let Some(mapping) = vram::Mapping::optional(vram::MappingPool::Upload, data, size) {
+            self.upload_mappings.push(mapping);
+        }
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
@@ -10894,11 +10897,7 @@ impl HostList {
             recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
         };
         name(&buffer, || format!("list upload {size:#x}"));
-        let mut deferred = self.deferred();
-        deferred.hold_upload(buffer.clone(), size);
-        if let Some(mapping) = vram::Mapping::optional(vram::MappingPool::Upload, data, size) {
-            deferred.upload_mappings.push(mapping);
-        }
+        self.deferred().hold_upload(buffer.clone(), data, size);
         Some((buffer, data))
     }
 
@@ -10948,7 +10947,7 @@ impl HostList {
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let out_buf = need_buffer.then(|| buffer.clone());
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, data, len);
             return Some((out_buf, gpu, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the

@@ -583,7 +583,11 @@ struct Census {
 
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
-struct Upload(ID3D12Resource, *mut u8);
+struct Upload {
+    _mapping: Option<std::sync::Arc<crate::host::vram::Mapping>>,
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
@@ -881,20 +885,21 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         }
         let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {
             crate::host::name(&buffer, || "staging of textures (a block)".into());
-            Upload(buffer, data)
+            let mapping = crate::host::vram::Mapping::optional(crate::host::vram::MappingPool::Staging, data, BLOCK);
+            Upload { _mapping: mapping.map(std::sync::Arc::new), buffer, data }
         });
         BlockGrowth::Attempted(made)
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
-    let data = unsafe { memory.1.add(piece.start as usize) };
+    let data = unsafe { memory.data.add(piece.start as usize) };
     if again {
         // What is not detiled into it (an unmapped texture) uploads zeros,
         // as from a buffer of its own.
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.buffer, piece.start, data))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
