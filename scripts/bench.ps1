@@ -26,11 +26,11 @@ The title is started as `victory play <exe> --dlss .. --set ..`: the
 launcher's settings (ray tracing, the pipeline book, ...) with the options
 below on top. `play` clears every other VICTORY_* variable, so the run's own
 (keys file, capture folder) go through --set. The F1 menu's saved choices
-(%LOCALAPPDATA%\victory\victory-settings.txt) would override --dlss, the
-frame generation options and the resolution: the script stops when they
-differ from what it was asked for (-AllowMenuFile runs anyway); other saved
-switches are listed in the summary's notes. What `play` finally used (its log
-file's header) is in summary.json as `effective`.
+(victory-settings.txt in VICTORY_HOME, else in %LOCALAPPDATA%\victory) would
+override --dlss, the frame generation options and the resolution: the script
+stops when they differ from what it was asked for (-AllowMenuFile runs
+anyway); other saved switches are listed in the summary's notes. What `play`
+finally used (its log file's header) is in summary.json as `effective`.
 
 Every run starts from the same saves: the title's data folder (the configured
 data_dir, or -Seed) is copied for the run, so the run's autosaves never reach
@@ -609,9 +609,11 @@ $config = [ordered]@{
     route            = $(if (-not $Route) { $null } elseif (Test-Path -LiteralPath $Route -PathType Leaf) { "$(Split-Path -Leaf $Route) ($routeHash)" } else { "inline ($routeHash)" })
 }
 
+# Where `play` keeps its files (home() in play.rs). It starts in $root, so a relative VICTORY_HOME is under that.
+$victoryHome = if ($env:VICTORY_HOME) { [IO.Path]::Combine($root, $env:VICTORY_HOME) } else { Join-Path $env:LOCALAPPDATA 'victory' }
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
+$menuFile = Join-Path $victoryHome 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
@@ -646,7 +648,7 @@ if ($Dlss -ne 'off') {
     $sl = @()
     if ($env:VICTORY_STREAMLINE_DIR) { $sl += $env:VICTORY_STREAMLINE_DIR }
     $here = Split-Path -Parent $victory
-    $sl += (Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
+    $sl += (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
     if (-not ($sl | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') })) {
         throw "no NVIDIA files (sl.interposer.dll) for -Dlss ${Dlss}: run 'victory get-dlss' first, or use -Dlss off"
     }
