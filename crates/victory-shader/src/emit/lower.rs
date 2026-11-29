@@ -12835,6 +12835,40 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked buffer")?;
+        // A descriptor built around a table in the code (as the s_buffer_load
+        // ones are, `smem`): the table's dwords, 0 at bytes past the
+        // descriptor's size as on the console. Refused, the load's registers
+        // were missing, and the joins after it read 0: the pre-built form of
+        // the title's ACES table bake (CS_BakeACESWithGamutCompressLUT,
+        // 048a0deb1306b112) reads its spline coefficients so, and the 32^3
+        // table it bakes came out one colour.
+        if let Source::Built { address, bits, words } = src
+            && address.param == CODE
+        {
+            if store || atomic.is_some() || typed || narrow.is_some() || index.is_some() || bits >> 16 != 0 {
+                return Err("an access to a table in the code but a load of dwords");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let base = self.s.m.i32(address.offset);
+            let mut at = self.s.m.bin(c, Bin::Add, off, base);
+            if let Some(d) = address.dynamic {
+                let d = self.i32_of(d)?;
+                at = self.s.m.bin(c, Bin::Add, at, d);
+            }
+            let (size, zero) = (self.s.m.i32(words[0]), self.s.m.i32(0));
+            for k in 0..count {
+                let four = self.s.m.i32(4 * k);
+                let byte = self.s.m.bin(c, Bin::Add, at, four);
+                let x = self.code_dword(byte)?;
+                let rel = self.s.m.bin(c, Bin::Add, off, four);
+                let inside = self.s.m.cmp(c, pred::IULT, rel, size);
+                let x = self.s.m.select(c, inside, x, zero);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
+            }
+            return Ok(());
+        }
         let used = self.used_kind(src);
         // The element the console's range check sees, before the host's
         // byte offset is made from it.
