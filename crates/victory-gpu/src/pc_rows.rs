@@ -75,6 +75,7 @@ use crate::graphics_choices::{
 };
 use crate::launcher_settings;
 use crate::pc_text;
+use crate::streamline::Mode;
 use victory_core::settings::Choice;
 
 /// resolutionFullscreen's name hash: the Resolution row.
@@ -833,6 +834,7 @@ fn take_launcher_choices() -> Vec<(&'static str, String)> {
             crate::streamline::framegen_live(),
             crate::streamline::fg_type_live(&value),
             crate::streamline::upscaling(),
+            SCENE_LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         );
         tracing::info!("settings rows: {:?} saved as {value:?}; {when}", row);
         saved.push((var, value));
@@ -844,11 +846,12 @@ fn take_launcher_choices() -> Vec<(&'static str, String)> {
 /// the run take at once — frame generation's level where frame generation was loaded at the start
 /// (`framegen_live`), its type as well unless it is to or from experimental FSR 4 (`type_live`),
 /// the DLSS model where DLSS upscales (`dlss_live`) — and anything else at the next start.
-fn taken(row: Row, framegen_live: bool, type_live: bool, dlss_live: bool) -> &'static str {
+fn taken(row: Row, framegen_live: bool, type_live: bool, dlss_live: bool, scene_live: bool) -> &'static str {
     match row {
         Row::FrameGen if framegen_live => "this run takes it at the next presents",
         Row::FgType if framegen_live && type_live => "this run takes it at the next presents",
         Row::DlssModel if dlss_live => "DLSS takes it from the next upscaling",
+        _ if scene_live => "this run takes it at the device reset the settings' apply triggers",
         _ => "the next start runs it",
     }
 }
@@ -987,6 +990,186 @@ fn pair_series_s(changed: Row, value: &str) {
     }
 }
 
+/// What the scene rows' choice comes to at the menu's apply, as
+/// `apps/victory`'s `pc_settings` applies it: the DLSS Quality, Series S
+/// Render Resolution and Series X Picture rows' picks together name the
+/// scene the title draws ([`scene_pick`]). `Live` is a scene the running
+/// title takes at its next device reset — the settings' apply the menu's
+/// Apply and Accept hand SetSettings triggers one same-size — with the
+/// DLSS mode whose scale and FidelityFX mode it takes (`None`: the
+/// title's own path, the 1080p-to-1440p picture); `NextStart` is a choice
+/// only the next start runs.
+/// The scene a live pick names, as `apps/victory`'s `pc_settings` writes
+/// it into the image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LiveScene {
+    /// The title's FidelityFX path at the mode's scale and FidelityFX mode
+    /// (the scale literal and mode byte the scene apply writes).
+    Ffx(Mode),
+    /// The title's own temporal pass, its scene at `render_1080p`'s rule
+    /// (Series X's 1080p-to-1440p picture flips it to 1080 lines): the
+    /// temporal scale the scene apply writes.
+    Temporal(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScenePick {
+    /// No scene row's choice changes what the title draws.
+    None,
+    /// The scene the title takes at the device reset its settings' apply
+    /// triggers.
+    Live(LiveScene),
+    /// The choice runs at the next start only.
+    NextStart,
+}
+
+/// The scene the rows' choices ask for at `output` (`w`, `h`), where
+/// `fidelityfx` says the title renders through its FidelityFX path (the
+/// upscaler was patched in: DLSS upscaling or the title's own FidelityFX
+/// at a scale) and `render_1080p` whether the session's temporal scene is
+/// the 1080-line one. The launcher settings as the menu holds them — a
+/// choice pending in a row counting at once, as [`offered`] reads them.
+///
+/// The live apply needs the same-size device reset the settings' change
+/// detector triggers, which is risky at a 3840x2160 output (2 of 3 observed
+/// resets there hung, both same-size): there every scene choice is the
+/// next start's, unless `VICTORY_STOCK_GRAPHICS_4K=1`. DLAA's full-size
+/// scene fits the render-target heap only up to 2560x1440's pixels, and
+/// needs DLSS upscaling, not the title's own path: with FSR 3 frame
+/// generation running it is refused (the next start's as well, since the
+/// choice stays saved). With no FidelityFX path the scene is the title's
+/// own temporal pass's, which the Series X picture's 1080p-to-1440p flips
+/// to 1080 lines, live, where it differs from the session's; the output
+/// sizes are the Resolution row's own live change. With the title's own
+/// upscaler the FidelityFX scene is fixed, and no scene row's choice
+/// changes it live.
+pub fn scene_pick(output: (u32, u32), fidelityfx: bool, render_1080p: bool) -> ScenePick {
+    scene_pick_for(
+        output,
+        fidelityfx,
+        render_1080p,
+        &held_now(graphics_choices::CONSOLE),
+        &held_now(graphics_choices::UPSCALER),
+        &held_now(graphics_choices::DLSS),
+        &held_now(graphics_choices::S_RES),
+        &held_now(graphics_choices::X_RES),
+        crate::streamline::framegen_kind() == Some("FSR 3"),
+    )
+    .0
+}
+
+/// [`scene_pick`]'s decision over the launcher settings as strings (what
+/// [`held_now`] answers) and whether FSR 3 frame generation runs — the
+/// arguments as values so the tests set them. See [`scene_pick`] for the
+/// rules. The second answer is the launcher keys whose pending choice the
+/// live pick ran on (for [`taken`]'s line), empty for a next-start or no
+/// pick.
+#[allow(clippy::too_many_arguments)] // the launcher settings as values, for the tests
+pub fn scene_pick_for(
+    output: (u32, u32),
+    fidelityfx: bool,
+    render_1080p: bool,
+    console: &str,
+    upscaler: &str,
+    dlss: &str,
+    s_res: &str,
+    x_res: &str,
+    fsr3_fg: bool,
+) -> (ScenePick, Vec<&'static str>) {
+    if console == "series-s" {
+        // The scene's size and the DLSS mode are one choice
+        // ([`pair_series_s`]): the size names the mode, 720 with DLSS off
+        // or unset the title's own 2/3 (quality). Series S's scene is the
+        // FidelityFX path's always.
+        if !fidelityfx || upscaler == "title" {
+            return (ScenePick::None, Vec::new());
+        }
+        let mode = graphics_choices::series_s_mode(s_res, dlss)
+            .and_then(Mode::from_name)
+            .unwrap_or(Mode::Quality);
+        return (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode))), vec![graphics_choices::S_RES, graphics_choices::DLSS]);
+    }
+    if !fidelityfx {
+        // No FidelityFX path: the title's own temporal pass, whose scene
+        // the Series X picture's 1080p-to-1440p flips to 1080 lines — live
+        // where it differs from the session's.
+        let want = x_res == "1080to1440";
+        return if want != render_1080p {
+            (live_or_next(output, ScenePick::Live(LiveScene::Temporal(want))), vec![graphics_choices::X_RES])
+        } else {
+            (ScenePick::None, Vec::new())
+        };
+    }
+    if !graphics_choices::dlss_selected(upscaler, dlss) {
+        // The title's own FidelityFX path at its scale: no scene row's
+        // choice changes what it draws live.
+        return (ScenePick::None, Vec::new());
+    }
+    let mode = match dlss {
+        "off" => return (ScenePick::None, Vec::new()),
+        "dlaa" => {
+            // DLAA is DLSS as anti-aliasing at the picture's full size:
+            // frame generation's FSR 3 needs DLSS upscaling, which it is
+            // not, so with FSR 3 running the choice is refused — it stays
+            // the next start's, which refuses it the same way.
+            if fsr3_fg {
+                tracing::info!("settings rows: DLAA is not applied while FSR 3 frame generation runs: it needs DLSS upscaling");
+                return (ScenePick::NextStart, Vec::new());
+            }
+            Mode::Dlaa
+        }
+        "balanced" => Mode::Balanced,
+        "performance" => Mode::Performance,
+        "ultraperformance" => Mode::UltraPerformance,
+        _ => Mode::Quality,
+    };
+    let keys = if upscaler == "title" { vec![graphics_choices::DLSS] } else { vec![graphics_choices::DLSS, graphics_choices::UPSCALER] };
+    (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode))), keys)
+}
+
+/// `pick` where the output allows the same-size reset live, else the next
+/// start's: at 3840x2160 the reset is the risky one (see [`scene_pick`]).
+fn live_or_next(output: (u32, u32), pick: ScenePick) -> ScenePick {
+    let dlaa_too_big = matches!(pick, ScenePick::Live(LiveScene::Ffx(Mode::Dlaa)))
+        && u64::from(output.0) * u64::from(output.1) > 2560 * 1440;
+    if (output == (3840, 2160) && !through_4k()) || dlaa_too_big { ScenePick::NextStart } else { pick }
+}
+
+/// `VICTORY_STOCK_GRAPHICS_4K=1`: the stock Graphics rows apply at a
+/// 3840x2160 output too (`settings_accept`'s), so the same-size reset's
+/// live gate lifts with it.
+fn through_4k() -> bool {
+    static THROUGH_4K: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_STOCK_GRAPHICS_4K").is_ok_and(|v| v.trim() == "1"));
+    *THROUGH_4K
+}
+
+/// The launcher keys whose pending choice the last live scene pick ran
+/// on, for [`taken`]'s line; empty where none did.
+static SCENE_LIVE_KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Records what [`scene_pick`] answered at the settings' apply, for
+/// [`taken`]'s line; `apps/victory`'s scene apply calls it.
+pub fn note_scene_pick(pick: ScenePick) {
+    let mut keys = SCENE_LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    keys.clear();
+    if !matches!(pick, ScenePick::Live(_)) {
+        return;
+    }
+    // The rows whose pending choice differs from what the launcher setting
+    // holds are the ones the pick ran on; the Console row's own change is
+    // never live (the title reads it once, at its start).
+    for row in LAUNCHER_ROWS {
+        let Some((var, _)) = row.launcher() else { continue };
+        if var == graphics_choices::CONSOLE {
+            continue;
+        }
+        if pending(row).is_some_and(|value| value != launcher_settings::value(var)) {
+            keys.push(var);
+        }
+    }
+}
+
 /// A host-side row's `choice`, not saved yet, goes with the menu's other
 /// changes.
 fn reverted(row: Row, choice: Option<u32>) {
@@ -1013,6 +1196,7 @@ pub extern "win64" fn victory_settings_reverted() {
             tracing::info!("settings rows: a choice of {:?} ({value:?}) is dropped with the menu's other changes", row);
         }
     }
+    SCENE_LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// The menu closes: a choice still pending — the Resolution row's, the
@@ -1347,16 +1531,28 @@ mod tests {
     fn a_saved_launcher_row_says_when_it_runs() {
         let (now, upscaling, next) =
             ("this run takes it at the next presents", "DLSS takes it from the next upscaling", "the next start runs it");
-        assert_eq!(taken(Row::FrameGen, true, true, true), now);
-        assert_eq!(taken(Row::FrameGen, false, true, true), next, "frame generation not loaded at the start");
-        assert_eq!(taken(Row::FgType, true, true, false), now);
-        assert_eq!(taken(Row::FgType, true, false, true), next, "to or from experimental FSR 4");
-        assert_eq!(taken(Row::FgType, false, true, true), next);
-        assert_eq!(taken(Row::DlssModel, false, false, true), upscaling);
-        assert_eq!(taken(Row::DlssModel, true, true, false), next, "no DLSS in this run");
+        assert_eq!(taken(Row::FrameGen, true, true, true, false), now);
+        assert_eq!(taken(Row::FrameGen, false, true, true, false), next, "frame generation not loaded at the start");
+        assert_eq!(taken(Row::FgType, true, true, false, false), now);
+        assert_eq!(taken(Row::FgType, true, false, true, false), next, "to or from experimental FSR 4");
+        assert_eq!(taken(Row::FgType, false, true, true, false), next);
+        assert_eq!(taken(Row::DlssModel, false, false, true, false), upscaling);
+        assert_eq!(taken(Row::DlssModel, true, true, false, false), next, "no DLSS in this run");
         for row in [Row::Console, Row::SeriesXPicture, Row::SeriesSPicture, Row::Upscaler, Row::DlssQuality] {
-            assert_eq!(taken(row, true, true, true), next, "{row:?}: the next start reads it");
+            assert_eq!(taken(row, true, true, true, false), next, "{row:?}: the next start reads it");
+            assert_eq!(
+                taken(row, true, true, true, false),
+                next,
+                "{row:?}: a scene pick the live apply refused is the next start's"
+            );
+            assert_eq!(
+                taken(row, true, true, true, true),
+                "this run takes it at the device reset the settings' apply triggers",
+                "{row:?}: a live scene pick"
+            );
         }
+        // A live scene pick says nothing of the launcher's own rows.
+        assert_eq!(taken(Row::DlssModel, false, false, true, true), upscaling);
     }
 
     /// DLSS Frame Generation's range is what the run offers, as the F1
@@ -1682,5 +1878,46 @@ mod tests {
         assert_eq!(victory_row_text(WINDOW_MODE, 3), 0, "past the values");
         assert_eq!(victory_row_text(TRIPLE_BUFFERED, 2), 0, "past the values");
         launcher_settings::set(launcher_settings::FG_TYPE, &was);
+    }
+    /// The scene rows' pick at the menu's apply: the DLSS mode live below
+    /// 3840x2160, the next start's there and for DLAA past 2560x1440's
+    /// pixels or with FSR 3 frame generation; the title's own temporal
+    /// pass's 1080p-to-1440p likewise; Series S's size names its mode.
+    #[test]
+    fn scene_pick_decides_live_next_start_or_none() {
+        let pick = |output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3| {
+            scene_pick_for(output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3).0
+        };
+        // Series X, DLSS upscaling: the mode is live below 4K.
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "quality", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Quality)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "balanced", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Balanced)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "performance", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "ultraperformance", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::UltraPerformance)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "dlss", "off", "", "", false), ScenePick::None, "DLSS off is the title's own path: no scene row's live change");
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "title", "quality", "", "", false), ScenePick::None, "the title's upscaler: no DLSS mode to take");
+        // At 3840x2160 the same-size reset is the risky one: the next start's.
+        assert_eq!(pick((3840, 2160), true, false, "series-x", "auto", "quality", "", "", false), ScenePick::NextStart);
+        // DLAA: live up to 2560x1440's pixels, the next start's past them,
+        // and refused while FSR 3 frame generation runs.
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Dlaa)));
+        assert_eq!(pick((3840, 2160), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::NextStart, "4K's reset gate first");
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", true), ScenePick::NextStart, "FSR 3 frame generation needs DLSS upscaling");
+        // A DLAA past 2560x1440's pixels that is not 4K: e.g. 2560x1600.
+        assert_eq!(pick((2560, 1600), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::NextStart);
+        // No FidelityFX path (the title's own temporal pass): the picture
+        // row's 1080p-to-1440p flips the scene to 1080 lines, live, when it
+        // differs from the session's; the FidelityFX path's own scene has
+        // no such flip.
+        assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::Live(LiveScene::Temporal(true)));
+        assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1440", false), ScenePick::Live(LiveScene::Temporal(false)), "back from a 1080p scene");
+        assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1440", false), ScenePick::None, "already the session's scene");
+        assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::None, "already the session's scene");
+        assert_eq!(pick((2560, 1440), true, true, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::None, "the FidelityFX path's scene is not the temporal pass's");
+        // Series S: the size names the mode; the title upscaler or no
+        // FidelityFX path leaves it.
+        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "quality", "540", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
+        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "", "720", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Quality)), "720 with DLSS unset is quality's 2/3");
+        assert_eq!(pick((1920, 1080), true, false, "series-s", "title", "quality", "540", "", false), ScenePick::None);
+        assert_eq!(pick((1920, 1080), false, false, "series-s", "auto", "quality", "540", "", false), ScenePick::None);
     }
 }

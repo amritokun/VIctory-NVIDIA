@@ -511,19 +511,38 @@ and a mismatch skips the rows with the one line.
 
 The members are never written. A choice is pending until the menu is left,
 and the menu's NO drops it, as the launcher's rows'. Left with the menu,
-it is written to `victory-settings.txt` and applies at the next start —
-the rows' descriptions say so, and why: the title reads the console type
-once, at its start, to choose its renderer, memory heaps and pools, and
-the renderer and NVIDIA's Streamline are set up before the title starts.
-Two things a session takes at once:
+it is written to `victory-settings.txt`; most of it applies at the next
+start — the rows' descriptions say so, and why: the title reads the
+console type once, at its start, to choose its renderer, memory heaps and
+pools, and the renderer and NVIDIA's Streamline are set up before the
+title starts. Three things a session takes at once:
 
 - **Series X Picture**, 2560x1440 or 3840x2160, where the output follows
   the Resolution row live (see [Resolution](#resolution)): the size goes
   into the menu's working copy as a Resolution pick does, written through
   the Resolution row's member, so the menu counts it as a change and its
   apply makes it the output, saved as `resolution=WxH` with it. 1080p to
-  1440p changes what the title draws, and is the next start's; so is
-  every choice on a Series S session, where the output does not change.
+  1440p changes the scene the title draws — live below 3840x2160 where
+  the title's own temporal pass runs (no upscaler), the next start's
+  otherwise, as the scene rows' rule below says — and every choice on a
+  Series S session is the next start's, where the output does not
+  change.
+- **DLSS Quality**, **Series S Render Resolution** and **Series X
+  Picture**'s 1080p to 1440p change the scene live where the title's
+  FidelityFX path was patched in (DLSS upscaling, or the title's own
+  upscaler at the asked scale): the scene's scale literal and FidelityFX
+  mode — or the temporal scale for the title's own path — are written
+  into the image, and the settings' apply makes the title reset its
+  device for them same-size, the change detector triggered by an
+  outputIndex toggle the title's apply never reads. The rule is the
+  same-size reset's: live only while the output is below 3840x2160 — at
+  3840x2160 two of three observed same-size resets hung, so there the
+  choice is saved for the next start — and DLAA only while the output has
+  no more pixels than 2560x1440, its full-size scene needing the
+  render-target heap's room; DLAA is also refused, next start's as well,
+  while FSR 3 frame generation runs, which needs DLSS upscaling. The
+  choice is still written to `victory-settings.txt` either way, and the
+  log says which ran when it is saved.
 - On Series S, **Series S Render Resolution** and **DLSS Quality** are one
   choice: each size is a DLSS mode, and a change of either sets the other
   (1280x720 is Quality's size, and DLSS off leaves it there), as the F1

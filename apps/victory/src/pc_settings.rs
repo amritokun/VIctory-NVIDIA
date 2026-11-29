@@ -522,6 +522,11 @@ pub(crate) struct Parts {
     /// output path, whose settings copy is left as it is: the stub's legacy
     /// UI values would overflow the stock UI pool (`int3` at `0x56A2AFD`).
     pub(crate) native_output: Option<((u32, u32), Scene)>,
+    /// The scene the rows' choices can change live
+    /// ([`native_1440p::SceneLive`]): the title's FidelityFX path patched
+    /// in — Series X's with the native output path, Series S's always —
+    /// with the rows. None where no live scene apply is possible.
+    pub(crate) scene_live: Option<native_1440p::SceneLive>,
 }
 
 /// The live output's words in the page, and how the scene follows the
@@ -535,6 +540,7 @@ struct LiveOutput {
 }
 
 static LIVE_OUTPUT: OnceLock<LiveOutput> = OnceLock::new();
+
 
 /// APPLY's call, as the menu applies `settings` — its working copy, which it
 /// hands SetSettings next — on the title's UI thread. A resolutionFullscreen
@@ -1294,10 +1300,13 @@ struct Live {
 /// the rows ([`Rows::apply_hook`]) for its guard, and calls the output apply
 /// only where the output changes live. Pure: the tests call it with chosen
 /// addresses.
-fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Native>) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Native>, scene_live: Option<native_1440p::SceneLive>) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     let mut caves = vec![0xcc; PAGE_USED];
     let mut patches = Vec::new();
     let hook = |rva: u32, cave: usize, len: usize| (rva, jump_patch(image_base + rva as usize, page + cave, len));
+    // The OUTPUT word the guards read: the native output path's, and the
+    // scene apply's on Series S, where there is no native output.
+    let output_word = (native.is_some() || scene_live.is_some()).then_some(page + OUTPUT);
     if let Some(rows) = rows {
         let text_site = image_base + pc_text::TEXT_SITE_RVA as usize;
         put(&mut caves, BOOL_GATE, &cave_bool_gate(image_base, page + BOOL_GATE, page + ROW_TABLE));
@@ -1305,7 +1314,7 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         put(
             &mut caves,
             GUARD,
-            &cave_guard(page + GUARD, rows.host.settings_accept, native.map(|_| page + OUTPUT)),
+            &cave_guard(page + GUARD, rows.host.settings_accept, output_word),
         );
         put(&mut caves, TAB, &cave_tab(image_base, page + TAB));
         put(&mut caves, C2, &cave_c2(image_base, page + C2, page + VTABLES, page + ROW_TABLE));
@@ -1330,7 +1339,7 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             put(
                 &mut caves,
                 APPLY_GUARD,
-                &cave_apply_guard(image_base, page + APPLY_GUARD, rows.host.settings_apply, native.map(|_| page + OUTPUT)),
+                &cave_apply_guard(image_base, page + APPLY_GUARD, rows.host.settings_apply, output_word),
             );
         }
         put(&mut caves, ROW_TABLE, &row_table());
@@ -1417,6 +1426,21 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         put(&mut caves, OUTPUT, &pair(native.size.0, native.size.1));
         put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, page + OUTPUT));
         patches.push(hook(SETTINGS_STORE_SITE, SETTINGS, 11));
+    }
+    // The scene apply's words: OUTPUT on Series S too (the guards' output
+    // source, the scene pick's size), SCALE the temporal scale it writes —
+    // the starting one, `live`'s where the Resolution row's live change
+    // has it, the session mode's otherwise.
+    if native.is_none() && scene_live.is_some() {
+        // Series S's output is its preset's; the scene apply reads the
+        // settings' own resFS, but the guards' word is the same size.
+        put(&mut caves, OUTPUT, &pair(native_1440p::SERIES_S_OUTPUT.0, native_1440p::SERIES_S_OUTPUT.1));
+    }
+    if let Some(live_scene) = scene_live {
+        let scale = native.and_then(|n| n.live).map(|live| live.scale).unwrap_or_else(|| live_scene.mode.map_or(0, |mode| mode.scale().to_bits()));
+        put(&mut caves, SCALE, &scale.to_le_bytes());
+    }
+    if let Some(native) = native {
         // The live change is the Resolution row's: it exists with the rows
         // only (the apply's `live` is had so), whatever the test's `Native`
         // says.
@@ -1535,6 +1559,24 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         },
         _ => None,
     };
+    // The scene rows' live apply: where the title's FidelityFX path was
+    // patched in (`scene` is an upscaler's share) and the rows are in —
+    // Series X's with the native output path, Series S's with none (its
+    // output is the preset's). A full-size scene (DLAA's, Ultra
+    // Performance's 1/3 aside) has no room past the output's own size, as
+    // `live` above says; the rows' choices then wait for the next start.
+    let scene_live = match (rows.is_some(), parts.scene_live) {
+        // The title's own temporal pass (`mode` None) writes the page's
+        // SCALE word, which only the temporal cave feeds — the Resolution
+        // row's live change's (`live`); without it there is no live scene.
+        (true, Some(l)) if l.mode.is_none() && live.is_none() => None,
+        (true, Some(live)) if !live.scene.full_size() => Some(live),
+        (true, Some(_)) => {
+            println!("display        the scene stays the one the session starts at: a full-size scene has no room past the output's own size");
+            None
+        }
+        _ => None,
+    };
     if rows.is_none() && parts.native_output.is_none() {
         return Ok(false);
     }
@@ -1546,13 +1588,20 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         return Ok(false);
     };
     let native = parts.native_output.map(|(size, _)| Native { size, live });
-    let (caves, patches) = build(image_base, page, rows.as_ref(), native);
+    let (caves, patches) = build(image_base, page, rows.as_ref(), native, scene_live);
     if let (Some(_), Some((_, scene))) = (live, parts.native_output) {
         // SAFETY: the page's own words, aligned (OUTPUT to 8, SCALE to 4),
         // which stay for the life of the process; the title reads them with
         // plain loads.
         let words = unsafe { (&*((page + OUTPUT) as *const AtomicU64), &*((page + SCALE) as *const AtomicU32)) };
         let _ = LIVE_OUTPUT.set(LiveOutput { output: words.0, scale: words.1, scene });
+    }
+    if let Some(scene) = scene_live {
+        // SAFETY: as above; the scene apply's words are the page's own.
+        let words = unsafe { &*((page + SCALE) as *const AtomicU32) };
+        native_1440p::set_scene_apply_words(words, scene, image_base);
+        settings_accept::set_scene_apply(native_1440p::victory_scene_apply);
+        println!("display        the DLSS Quality, Series S Render Resolution and Series X Picture rows change the scene live, through the settings' device reset");
     }
     // SAFETY: our own fresh RWX page, written before anything can run it.
     unsafe { std::ptr::copy_nonoverlapping(caves.as_ptr(), page as *mut u8, caves.len()) };
@@ -1649,7 +1698,7 @@ mod tests {
         );
         assert_eq!(check_site(stock(MENU_CLOSE_TAIL), Some(&jmp_to(MENU_CLOSE_TAIL, MENU_CLOSE_NEXT))), Ok(()));
 
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         assert_eq!(caves.len(), PAGE_USED);
     }
 
@@ -1728,6 +1777,7 @@ mod tests {
                 TEST_PAGE,
                 with_rows.then_some(&with_struct_rows),
                 with_native.then_some(native(true)),
+                None,
             );
             let want = cave_guard(TEST_PAGE + GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
             if with_rows {
@@ -1903,7 +1953,7 @@ mod tests {
         assert!(c2.len() <= TEXT - C2);
 
         // The factory's entries are offsets from the jump table itself.
-        let (_, patches) = build(base, TEST_PAGE, Some(&rows(true)), Some(native(false)));
+        let (_, patches) = build(base, TEST_PAGE, Some(&rows(true)), Some(native(false)), None);
         for (entry, cave) in [(FACTORY_STRUCT_ENTRY, C1), (FACTORY_ENUM_ENTRY, ENUM_GATE)] {
             let (_, bytes) = patches.iter().find(|(rva, _)| *rva == entry).unwrap();
             let offset = i32::from_le_bytes(bytes[..].try_into().unwrap());
@@ -1915,7 +1965,7 @@ mod tests {
     /// ends it, where the caves' lookups read it, and comes with the rows only.
     #[test]
     fn the_rows_table_lists_the_rows_and_ends() {
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None);
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None, None);
         let table: Vec<u32> = caves[ROW_TABLE..ROW_TABLE + (WIDGET_ROWS.len() + 1) * ROW_ENTRY]
             .chunks_exact(ROW_ENTRY)
             .map(|entry| u32::from_le_bytes(entry.try_into().unwrap()))
@@ -1924,7 +1974,7 @@ mod tests {
         assert_eq!(row_table().len(), (WIDGET_ROWS.len() + 1) * ROW_ENTRY);
         assert!(caves[ROW_TABLE + table.len() * ROW_ENTRY..ENUM_GATE].iter().all(|b| *b == 0xcc), "the table's spare room");
         assert!(WIDGET_ROWS.iter().all(|row| *row != 0), "a zero name hash would end the table early");
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)), None);
         assert!(caves[ROW_TABLE..GUARD].iter().all(|b| *b == 0xcc), "no rows' table or enum gate without the rows");
     }
 
@@ -1996,7 +2046,7 @@ mod tests {
         assert!(code.len() <= LABEL_TABLE - LABELS);
         let site = ROWS.iter().find(|s| s.rva == WIDGET_CTOR_TAIL).unwrap();
         assert_eq!(check_site(site, Some(&code[code.len() - site.len..])), Ok(()), "the tail it displaces");
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         let entries: Vec<[u32; 3]> = caves[LABEL_TABLE..LABEL_TABLE_END]
             .chunks_exact(LABEL_ENTRY)
             .map(|e| std::array::from_fn(|i| u32::from_le_bytes(e[4 * i..4 * i + 4].try_into().unwrap())))
@@ -2010,7 +2060,7 @@ mod tests {
     /// slots the stubs'.
     #[test]
     fn the_rows_vtables_are_the_widgets_with_the_stubs() {
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         let slots: Vec<usize> = caves[VTABLES..VTABLES + VT_SLOTS * 8]
             .chunks_exact(8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -2054,7 +2104,7 @@ mod tests {
         let site_va = TEST_BASE + pc_text::TEXT_SITE_RVA as usize;
         let site = ROWS.iter().find(|s| s.rva == pc_text::TEXT_SITE_RVA).unwrap();
         assert_eq!(check_site(site, Some(pc_text::TEXT_SITE_STOCK)), Ok(()), "the bytes pc_text displaces");
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         let (_, patch) = patches.iter().find(|(rva, _)| *rva == pc_text::TEXT_SITE_RVA).unwrap();
         assert_eq!(patch.len(), pc_text::TEXT_SITE_STOCK.len());
         assert_eq!(branch_target(patch, 0, site_va), TEST_PAGE + TEXT);
@@ -2078,7 +2128,7 @@ mod tests {
             if query(b2) != b3 { 2 } else { u8::from(query(b0) != b1) }
         };
         assert_eq!(state(SHOWN_COND), 0);
-        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         for rva in [RESOLUTION_COND, REFRESH_COND] {
             assert!(patches.contains(&(rva, SHOWN_COND.to_vec())), "cond {rva:#x}");
         }
@@ -2185,7 +2235,7 @@ mod tests {
         assert_eq!(check_site(stock(LEGACY_FREE), Some(&skip)), Ok(()));
 
         // The words start as the session's output and scale.
-        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)), None);
         assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
         assert_eq!(caves[SCALE..SCALE + 4], 1.0f32.to_le_bytes());
         assert_eq!(OUTPUT % 8 + SCALE % 4, 0, "the words are aligned for the atomics that write them");
@@ -2233,7 +2283,7 @@ mod tests {
         let with_struct_rows = rows(true);
         for (with_native, live, page_word) in [(false, false, false), (true, false, true), (true, true, true)] {
             let native = Native { size: (2560, 1440), live: live.then_some(Live { scale: 1.0f32.to_bits(), apply: 0x7ff6_1000_00a0 }) };
-            let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&with_struct_rows), with_native.then_some(native));
+            let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&with_struct_rows), with_native.then_some(native), None);
             let want = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
             assert_eq!(caves[APPLY_GUARD..APPLY_GUARD + want.len()], want[..]);
             assert!(caves[APPLY_GUARD + want.len()..].iter().all(|b| *b == 0xcc), "nothing past the apply's guard");
@@ -2246,13 +2296,13 @@ mod tests {
         }
         // Without the rows, or where the apply's site is not the retail
         // bytes: no hook and no guard; Accept's guard is written still.
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY));
         let bad: Vec<(usize, u8)> = caves[APPLY..].iter().enumerate().filter(|(_, b)| **b != 0xcc).map(|(i, b)| (APPLY + i, *b)).collect();
         assert!(bad.is_empty(), "no apply cave without the rows: {bad:?}");
         let mut unhooked = rows(true);
         unhooked.apply_hook = false;
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&unhooked), Some(native(true)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&unhooked), Some(native(true)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY), "the apply is hooked only where its site is the retail bytes");
         assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc) && caves[APPLY_GUARD..].iter().all(|b| *b == 0xcc));
         assert_ne!(caves[GUARD], 0xcc, "Accept's guard is written still");
@@ -2261,7 +2311,7 @@ mod tests {
     /// The page's caves sit where the hooks jump.
     #[test]
     fn hooks_jump_into_their_caves() {
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)), None);
         for (rva, cave) in [
             (BOOL_GATE_SITE, BOOL_GATE),
             (ACCEPT_SITE, ACCEPT),
@@ -2291,13 +2341,13 @@ mod tests {
     /// apply.
     #[test]
     fn the_settings_store_goes_with_the_native_output_only() {
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None);
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None, None);
         assert!(patches.iter().all(|(rva, _)| *rva != SETTINGS_STORE_SITE));
         assert!(caves[SETTINGS..TAB].iter().all(|b| *b == 0xcc));
         let plain = cave_apply(TEST_BASE, TEST_PAGE + APPLY, None, TEST_PAGE + APPLY_GUARD);
         assert!(patches.contains(&(MENU_APPLY, jump_patch(TEST_BASE + MENU_APPLY as usize, TEST_PAGE + APPLY, 6))));
         assert_eq!(caves[APPLY..APPLY + plain.len()], plain[..], "the apply's guard, no output apply");
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(false)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(false)), None);
         assert_eq!(patches.iter().map(|(rva, _)| *rva).collect::<Vec<_>>(), [SETTINGS_STORE_SITE]);
         assert!(caves[C2..OUTPUT].iter().all(|b| *b == 0xcc), "no widget, text, vtables or labels without the rows");
         assert!(caves[ROW_TABLE..].iter().all(|b| *b == 0xcc), "no rows' table, enum gate or guard without the rows");
@@ -2306,7 +2356,7 @@ mod tests {
         // The live change is the Resolution row's: `apply` hads it with the
         // rows only, so a `Native` that says otherwise writes nothing past
         // the settings stub.
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)), None);
         let live: Vec<u32> = patches.iter().map(|(rva, _)| *rva).filter(|rva| *rva != SETTINGS_STORE_SITE).collect();
         assert_eq!(live, [] as [u32; 0], "the live change is the rows' only");
         assert!(caves[APPLY..].iter().all(|b| *b == 0xcc), "no apply cave without the rows");
@@ -2317,7 +2367,7 @@ mod tests {
     #[test]
     fn struct_rows_follow_their_switch() {
         for struct_rows in [false, true] {
-            let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(struct_rows)), None);
+            let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(struct_rows)), None, None);
             for site in STRUCT_ROW_SITES {
                 assert_eq!(patches.iter().any(|(rva, _)| *rva == site.rva), struct_rows, "site {:#x}", site.rva);
             }
@@ -2345,7 +2395,7 @@ mod tests {
     /// patched), and every stock site is patched.
     #[test]
     fn patches_cover_the_stock_sites() {
-        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
+        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)), None);
         let stock: Vec<&Stock> = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE]).chain(LIVE_SITES).collect();
         assert_eq!(patches.len(), stock.len());
         for (rva, bytes) in &patches {

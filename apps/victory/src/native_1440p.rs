@@ -38,9 +38,13 @@
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
 //! against the stock bytes first: another build is refused, not patched.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
 use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_hle::streamline::Mode;
+use victory_gpu::pc_rows::{LiveScene, ScenePick};
 use victory_loader::PreparedImage;
 
 use super::heap_budget::STOCK_UNITS;
@@ -362,6 +366,15 @@ const SCALED_LOAD: u32 = 0x028e_f6b2;
 const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
 /// The scale the scaled branch loads (shared with other code: not written).
 const UPSCALER_SCALE: u32 = 0x0615_d95c;
+/// The literal the scaled branch's load reads, written for every upscaler
+/// mode now that `pc_settings` changes the mode live: the immediate of the
+/// native branch's `mov eax, [rip+..]` (`NATIVE_LOAD`'s operand).
+pub(crate) const SCALE_LITERAL: u32 = NATIVE_LOAD + 4;
+/// The FidelityFX quality mode the sizing notes: the low byte of the
+/// `mov eax, imm32` `prepare_upscaler` writes at `UPSCALER_SIZING` (+1).
+pub(crate) const FFX_MODE: u32 = UPSCALER_SIZING + 1;
+/// The Series S output the settings rows keep: its picture's size.
+pub(crate) const SERIES_S_OUTPUT: (u32, u32) = (1920, 1080);
 
 /// `VICTORY_RENDERER_TEMPORAL=1`: the title's own temporal pass (renderer 6)
 /// every time, also where it takes its FidelityFX path without DLSS (Series
@@ -412,14 +425,13 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
     *field::<14>(image, UPSCALER_SIZING)? = [0xb8, mode.ffx_mode(), 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
-    if mode != Mode::Quality {
-        // The jump leaves the native branch unreached: its load's operand
-        // becomes a literal of ours, which the scaled branch loads.
-        let literal = NATIVE_LOAD + 4;
-        *field::<4>(image, literal)? = mode.scale().to_le_bytes();
-        let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
-        *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
-    }
+    // The jump leaves the native branch unreached: its load's operand
+    // becomes a literal of ours, which the scaled branch loads — for every
+    // mode, Quality's included, so `pc_settings` can change the mode live
+    // (its scene apply writes it again).
+    *field::<4>(image, SCALE_LITERAL)? = mode.scale().to_le_bytes();
+    let displacement = SCALE_LITERAL as i32 - (SCALED_LOAD as i32 + 8);
+    *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
     *field::<4>(image, TEMPORAL_SCALE)? = mode.scale().to_le_bytes();
     Ok(())
 }
@@ -450,6 +462,209 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
         .try_into()
         .context("invalid display profile field length")
 }
+
+/// The scene the settings rows' live apply writes into: what the session
+/// runs through the title's FidelityFX path (`pc_settings`'s `Parts`), and
+/// the page's words it changes. Set once the page's caves are written.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneLive {
+    /// The session's scene: an upscaler mode's share, or the title's own
+    /// temporal pass (the 1080p-to-1440p picture's flips it to 1080 lines).
+    pub(crate) scene: Scene,
+    /// The DLSS mode the scene is at, for its FidelityFX mode byte and
+    /// scale literal; None where the scene is the title's own path's.
+    pub(crate) mode: Option<Mode>,
+}
+
+/// The scene apply's words, set once the page's caves are written
+/// (`pc_settings`'s `SceneWords`): the page's OUTPUT and SCALE words, which
+/// stay for the life of the process.
+struct SceneWords {
+    scale: &'static AtomicU32,
+}
+
+static SCENE_WORDS: OnceLock<SceneWords> = OnceLock::new();
+/// The session's scene, for the apply.
+static SCENE_LIVE: OnceLock<SceneLive> = OnceLock::new();
+/// The mapped image's base, for the scene apply's literal writes.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The settings rows' scene apply, registered with
+/// `victory_gpu::settings_accept::set_scene_apply` once the page's caves
+/// are written: called on the title's UI thread before SetSettings on both
+/// paths (Accept's object and the menu's apply), with `applied` what
+/// SetSettings is handed, `current` the current settings and `working` the
+/// menu's working copy — settings objects, the video collection at `+0x450`
+/// (`RES_FS` `+0x654`, outputIndex `+0x648`). The rows' choice
+/// ([`pc_rows::scene_pick`]) over the output `applied`'s resFS names: a
+/// live one writes the scene's scale literal and FidelityFX mode byte (the
+/// upscaler path's) or the temporal scale (the title's own), and toggles
+/// `applied`'s outputIndex — a member the title's apply never reads but
+/// its change detector resets the device on — so the reset the settings'
+/// apply triggers is the same-size one the scene needs; a next-start one
+/// writes nothing. On Accept `applied` is not `working`, so the toggle goes
+/// into `working` too: the choice is applied once, and the close's apply —
+/// which finds `working` and `current` differing — does not flip the
+/// outputIndex back and reset the device a second time.
+///
+/// # Safety
+///
+/// `applied`, `current` and `working` are settings objects, this thread's:
+/// their `+0x648` and `+0x654` fields readable and `applied`'s and
+/// `working`'s writable; the image is mapped and [`IMAGE_BASE`] set.
+pub(crate) unsafe fn victory_scene_apply(applied: *mut u8, current: *const u8, working: *mut u8) {
+    let (Some(live), Some(words)) = (SCENE_LIVE.get(), SCENE_WORDS.get()) else { return };
+    // SAFETY: the caller's promise; the collection's resFS is a `{w, h}`
+    // pair of u32s at `+0x654` (`RES_FS`), read unaligned as the cave does.
+    let output = unsafe { applied.add(RES_FS).cast::<u64>().read_unaligned() };
+    let output = ((output & 0xffff_ffff) as u32, (output >> 32) as u32);
+    let pick = victory_gpu::pc_rows::scene_pick(
+        output,
+        matches!(live.scene, Scene::Upscaled(_)),
+        matches!(live.scene, Scene::Native { render_1080p: true }),
+    );
+    victory_gpu::pc_rows::note_scene_pick(pick);
+    let Some(decision) = decide(pick, live.scene, current, applied == working) else { return };
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let (toggle, mirror_working) = match &decision {
+        SceneDecision::Ffx { toggle, mirror_working, .. } | SceneDecision::Temporal { toggle, mirror_working, .. } => (*toggle, *mirror_working),
+    };
+    match decision {
+        SceneDecision::Ffx { mode, .. } => {
+            // The scaled branch's scene share and the FidelityFX mode the
+            // sizing notes: the literals `prepare_upscaler` wrote.
+            // SAFETY: the fields are inside the mapped image, writable;
+            // `prepare_upscaler` patched them for this path.
+            unsafe {
+                ((base + SCALE_LITERAL as usize) as *mut f32).write(mode.scale());
+                ((base + FFX_MODE as usize) as *mut u8).write(mode.ffx_mode());
+            }
+            words.scale.store(mode.scale().to_bits(), Ordering::Relaxed);
+        }
+        SceneDecision::Temporal { render_1080p, .. } => {
+            // The title's own temporal pass at the picture row's scene:
+            // the scale its pass reads (`SCALE`, which its store cave
+            // feeds).
+            let scale = Scene::Native { render_1080p }.scale(output.0, output.1);
+            words.scale.store(scale.to_bits(), Ordering::Relaxed);
+        }
+    }
+    // The same-size reset's trigger: outputIndex toggled off the committed
+    // value, which the detector's `changed` sees and the apply never reads.
+    // SAFETY: the caller's promise; `applied`, `current` and `working` are
+    // settings objects whose `+0x648` (outputIndex) is a u32, `applied`'s
+    // and `working`'s writable.
+    unsafe {
+        applied.add(OUTPUT_INDEX).cast::<u32>().write_unaligned(toggle);
+        // Accept's object is not the working copy: the same toggle goes
+        // into `working`, so the close's apply finds them equal on it and
+        // the detector does not reset again. On the menu's own apply
+        // `applied` is `working`.
+        if mirror_working {
+            working.add(OUTPUT_INDEX).cast::<u32>().write_unaligned(toggle);
+        }
+    }
+    // Recorded once the writes landed: a pick equal to it — the pending
+    // choice still held until the menu closes — is a no-op next time.
+    *APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(decision.scene());
+    println!("settings rows: the scene is applied live at {}x{} (the settings' apply resets the device same-size)", output.0, output.1);
+}
+
+/// What a live scene pick writes into the image's words and `applied`'s
+/// outputIndex: the scene itself, the toggle value (off `current`'s
+/// committed outputIndex) and whether `working` gets it too (Accept's
+/// object is not the working copy).
+enum SceneDecision {
+    /// The upscaler path's literals: the mode's scale and FidelityFX mode.
+    Ffx { mode: Mode, toggle: u32, mirror_working: bool },
+    /// The title's own temporal pass at the picture row's scene.
+    Temporal { render_1080p: bool, toggle: u32, mirror_working: bool },
+}
+
+impl SceneDecision {
+    /// The live scene the decision writes, as [`decide`] compared it.
+    fn scene(&self) -> LiveScene {
+        match *self {
+            SceneDecision::Ffx { mode, .. } => LiveScene::Ffx(mode),
+            SceneDecision::Temporal { render_1080p, .. } => LiveScene::Temporal(render_1080p),
+        }
+    }
+}
+
+/// The decision [`victory_scene_apply`] acts on, pure over the pick, the
+/// session's scene and the settings objects' fields: `None` where nothing
+/// is written — the pick is not live, the session's scene cannot take it,
+/// or it is the scene the last live apply already wrote (the pending
+/// choice outlives the apply that took it until the menu closes, and
+/// without this the second SetSettings would toggle outputIndex back and
+/// reset the device a second time).
+///
+/// `same_object` is `applied == working`: the menu's own apply hands
+/// SetSettings the working copy itself, where the toggle goes once.
+fn decide(
+    pick: ScenePick,
+    session: Scene,
+    current: *const u8,
+    same_object: bool,
+) -> Option<SceneDecision> {
+    let ScenePick::Live(scene) = pick else { return None };
+    // The scene the last live apply wrote: a pick equal to it is a no-op.
+    {
+        let applied_scene = APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner());
+        if *applied_scene == Some(scene) {
+            println!("settings rows: the scene is already the one applied live; nothing is written");
+            return None;
+        }
+    }
+    // What the pick writes, where the session's scene takes it: the
+    // FidelityFX literals on the upscaler path, the temporal scale on the
+    // title's own. A pick the session's scene cannot take writes nothing —
+    // and triggers no reset.
+    let wrote = matches!(
+        (session, scene),
+        (Scene::Upscaled(_), LiveScene::Ffx(_)) | (Scene::Native { .. }, LiveScene::Temporal(_))
+    );
+    if !wrote {
+        return None;
+    }
+    // The same-size reset's trigger: outputIndex toggled off the committed
+    // value, which the detector's `changed` sees and the apply never reads.
+    // SAFETY: the caller's promise; `current` is a settings object whose
+    // `+0x648` (outputIndex) is a readable u32.
+    let toggle = unsafe {
+        let committed = current.add(OUTPUT_INDEX).cast::<u32>().read_unaligned();
+        if committed == 0 { u32::MAX } else { 0 }
+    };
+    let mirror_working = !same_object;
+    Some(match scene {
+        LiveScene::Ffx(mode) => SceneDecision::Ffx { mode, toggle, mirror_working },
+        LiveScene::Temporal(render_1080p) => SceneDecision::Temporal { render_1080p, toggle, mirror_working },
+    })
+}
+
+/// The scene the last live apply wrote ([`victory_scene_apply`]), so a pick
+/// equal to it is a no-op: the pending choice outlives the apply that took
+/// it (the menu saves it at its close), and without this the second
+/// SetSettings would toggle outputIndex back and reset the device again.
+static APPLIED_SCENE: std::sync::Mutex<Option<LiveScene>> = std::sync::Mutex::new(None);
+
+/// Sets the scene apply's words and the image base, once the page's caves
+/// are written (`pc_settings`'s `apply`).
+pub(crate) fn set_scene_apply_words(scale: &'static AtomicU32, live: SceneLive, image_base: usize) {
+    let _ = SCENE_WORDS.set(SceneWords { scale });
+    let _ = SCENE_LIVE.set(live);
+    IMAGE_BASE.store(image_base, Ordering::Relaxed);
+}
+
+/// The settings object's outputIndex, the change detector's same-size
+/// reset trigger (`settings_accept`'s `field` names it).
+const OUTPUT_INDEX: usize = 0x648;
+/// resolutionFullscreen's offset in a settings object (`pc_settings`'s
+/// `RES_FS`, the same).
+const RES_FS: usize = 0x654;
 
 #[cfg(test)]
 mod tests {
@@ -638,7 +853,13 @@ mod tests {
                 assert_eq!(UPSCALER_SIZING + 14 + 0x0a, SCALED_LOAD);
                 let disp = i32::from_le_bytes(*field::<4>(&mut image, SCALED_LOAD + 4).unwrap());
                 let loaded = (SCALED_LOAD + 8).wrapping_add_signed(disp);
+                assert_eq!(loaded as u32, SCALE_LITERAL, "the scaled load reads the literal `pc_settings` rewrites live");
                 assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()), mode.scale());
+                // The live scene apply's two writes land inside the patched
+                // instructions: the scale literal and the FidelityFX mode's
+                // immediate (`mov eax, mode` at UPSCALER_SIZING).
+                assert_eq!(FFX_MODE, UPSCALER_SIZING + 1);
+                assert_eq!(SCALE_LITERAL, NATIVE_LOAD + 4);
                 assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), mode.scale());
                 // The shared constant stays as it was.
                 assert_eq!(*field::<4>(&mut image, UPSCALER_SCALE).unwrap(), (2.0f32 / 3.0).to_le_bytes());
@@ -646,6 +867,68 @@ mod tests {
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }
         }
+    }
+
+    /// The scene apply's decision, over synthetic settings objects: a live
+    /// pick writes the scene and toggles outputIndex off the committed
+    /// value, mirrored into `working` where `applied` is not it (Accept);
+    /// the same pick again — the pending choice still held until the menu
+    /// closes — is a no-op, so the close's apply does not toggle outputIndex
+    /// back and reset the device a second time.
+    #[test]
+    fn the_scene_decision_applies_once() {
+        // The tests share APPLIED_SCENE: run them one at a time.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let mut current = vec![0u8; 0x700];
+        let working = vec![0u8; 0x700];
+        let committed = current.as_ptr();
+        // current's outputIndex is 0: the toggle is u32::MAX.
+        unsafe {
+            current.as_mut_ptr().add(OUTPUT_INDEX).cast::<u32>().write_unaligned(0);
+        }
+
+        // Accept's object is not the working copy: the toggle mirrors.
+        let decision = decide(
+            ScenePick::Live(LiveScene::Temporal(true)),
+            Scene::Native { render_1080p: false },
+            current.as_ptr(),
+            false,
+        )
+        .expect("a live pick the session's scene takes");
+        let SceneDecision::Temporal { render_1080p, toggle, mirror_working } = decision else {
+            panic!("the temporal pick decides the temporal write");
+        };
+        assert!(render_1080p && mirror_working && toggle == u32::MAX);
+        // Recorded as applied: the same pick again decides nothing.
+        *APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LiveScene::Temporal(true));
+        assert!(decide(ScenePick::Live(LiveScene::Temporal(true)), Scene::Native { render_1080p: false }, committed, false).is_none());
+        // A different pick still applies.
+        assert!(decide(ScenePick::Live(LiveScene::Temporal(false)), Scene::Native { render_1080p: false }, committed, false).is_some());
+        *APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        // The menu's own apply: `applied` is `working`, no mirror.
+        let decision = decide(
+            ScenePick::Live(LiveScene::Ffx(Mode::Performance)),
+            Scene::Upscaled(Mode::Quality.scale()),
+            committed,
+            true,
+        )
+        .expect("a live pick the upscaler path takes");
+        let SceneDecision::Ffx { mode, toggle, mirror_working } = decision else {
+            panic!("the FidelityFX pick decides the literal write");
+        };
+        assert_eq!(mode, Mode::Performance);
+        assert!(toggle == u32::MAX && !mirror_working);
+        // A pick the session's scene cannot take writes nothing.
+        assert!(decide(ScenePick::Live(LiveScene::Ffx(Mode::Quality)), Scene::Native { render_1080p: false }, committed, false).is_none());
+        assert!(decide(ScenePick::Live(LiveScene::Temporal(true)), Scene::Upscaled(Mode::Quality.scale()), committed, false).is_none());
+        // Not a live pick: nothing.
+        assert!(decide(ScenePick::NextStart, Scene::Upscaled(Mode::Quality.scale()), committed, false).is_none());
+        assert!(decide(ScenePick::None, Scene::Upscaled(Mode::Quality.scale()), committed, false).is_none());
+        let _ = working;
     }
 
     /// With the retail executable (as above): the full-size scene changes

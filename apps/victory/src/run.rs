@@ -514,6 +514,10 @@ pub fn run(
     // How the scene follows the output, for a live change: as `prepare`
     // sizes it, or an upscaler mode's share.
     let mut scene = native_1440p::Scene::Native { render_1080p: false };
+    // The scene the settings rows can change live: where the title's
+    // FidelityFX path was patched in (`pc_settings::Parts::scene_live`),
+    // Series X's with the native output path and Series S's without.
+    let mut scene_live = None;
     let images = if let Some((out_w, out_h)) = native_output {
         anyhow::ensure!(matches!(console, Console::SeriesX), "a non-stock display output needs the Series X profile");
         if saved_resolution.is_some() {
@@ -543,6 +547,7 @@ pub fn run(
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 scene = native_1440p::Scene::Upscaled(mode.scale());
+                scene_live = pc_settings.as_ref().map(|_| native_1440p::SceneLive { scene, mode: Some(mode) });
                 let [rw, rh] = mode.render_size([out_w, out_h]);
                 println!(
                     "display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
@@ -554,6 +559,10 @@ pub fn run(
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
+                // No FidelityFX path: the title's own temporal pass, whose
+                // scene the Series X picture's 1080p-to-1440p flips — the
+                // rows change it live where the temporal cave is in.
+                scene_live = pc_settings.as_ref().map(|_| native_1440p::SceneLive { scene, mode: None });
                 println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
                 cfg.cache_subdir(&if (w, h) == (out_w, out_h) {
                     format!("images/native-{out_w}x{out_h}-sdr")
@@ -566,6 +575,11 @@ pub fn run(
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                // Series S's scene is the upscaler's share of its 1920x1080
+                // output; the settings rows change it live.
+                scene_live = pc_settings.as_ref().map(|_| {
+                    native_1440p::SceneLive { scene: native_1440p::Scene::Upscaled(mode.scale()), mode: Some(mode) }
+                });
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
@@ -857,7 +871,11 @@ pub fn run(
     // lets the Resolution row change the output live. The stock output
     // path's settings copy is left as it is.
     let size = image.info().size_of_image as usize;
-    let parts = crate::pc_settings::Parts { rows: pc_settings.is_some(), native_output: native_output.map(|size| (size, scene)) };
+    let parts = crate::pc_settings::Parts {
+        rows: pc_settings.is_some(),
+        native_output: native_output.map(|size| (size, scene)),
+        scene_live,
+    };
     let rows = crate::pc_settings::apply(image.base(), size, parts)?;
     // The layer reads the game's settings collection and keeps the Display
     // rows' own choices (Window Mode, Refresh Rate, VSync, Triple Buffering)

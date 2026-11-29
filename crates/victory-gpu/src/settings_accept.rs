@@ -53,7 +53,7 @@
 //! where the descriptors put them.
 
 use std::ops::Range;
-use std::sync::{LazyLock, Once};
+use std::sync::{LazyLock, Once, OnceLock};
 
 /// Where the video settings start in a settings object: the collection
 /// `display_settings` reads is the current settings', from here.
@@ -128,6 +128,25 @@ const SMALLEST_MODE: u32 = 1;
 /// 3840x2160 output too, for the same-size reset's live gate.
 static THROUGH_4K: LazyLock<bool> =
     LazyLock::new(|| std::env::var("VICTORY_STOCK_GRAPHICS_4K").is_ok_and(|v| v.trim() == "1"));
+
+/// The scene rows' live apply, registered by `apps/victory`'s `pc_settings`
+/// once its image patches are in: called on the title's UI thread before
+/// SetSettings on both paths (Accept's object and the menu's apply), with
+/// `applied` what SetSettings is handed, `current` the current settings and
+/// `working` the menu's working copy — settings objects, the collection at
+/// `+VIDEO`. It writes what a live scene change needs into `applied` (the
+/// outputIndex toggle that makes the title's change detector reset the
+/// device same-size) and into the image, and — `applied` being Accept's
+/// object, not `working` — the same toggle into `working`, so the close's
+/// apply finds the two equal and the detector does not reset a second
+/// time.
+static SCENE_APPLY: OnceLock<unsafe fn(*mut u8, *const u8, *mut u8)> = OnceLock::new();
+
+/// Registers the scene rows' live apply ([`SCENE_APPLY`]); the first
+/// registration stands.
+pub fn set_scene_apply(apply: unsafe fn(*mut u8, *const u8, *mut u8)) {
+    let _ = SCENE_APPLY.set(apply);
+}
 
 /// The share of the output scalingMode `mode` names ([`RATIOS`]); 1:1 for
 /// value 0 and any past 15.
@@ -393,10 +412,14 @@ fn log(report: &Report, output: (u32, u32), which: &'static str) {
 /// current settings, `applied` what SetSettings is handed — Accept's object,
 /// its copied range already the working copy's, or the working copy itself —
 /// and `output` the session's output, `w | h << 32`: the page's word on the
-/// native output path, else `current`'s resolutionFullscreen. [`guard`]
-/// decides over the three collections; what it puts back is written into
-/// `applied`, and [`log`] says what happened, naming `which`. `through_4k`
-/// is `VICTORY_STOCK_GRAPHICS_4K`'s value, a parameter so the two paths
+/// native output path or the scene rows' live apply, else `current`'s
+/// resolutionFullscreen. The scene rows' live apply ([`SCENE_APPLY`],
+/// `apps/victory`'s) runs first, on `applied` and `current` themselves, so
+/// a scene change's outputIndex toggle is in `applied` before [`guard`]
+/// reads the collections; [`guard`] then decides over the three
+/// collections, what it puts back is written into `applied`, and [`log`]
+/// says what happened, naming `which`. `through_4k` is
+/// `VICTORY_STOCK_GRAPHICS_4K`'s value, a parameter so the two paths
 /// can be exercised without the process's environment.
 ///
 /// # Safety
@@ -413,7 +436,18 @@ unsafe fn guard_call(
     through_4k: bool,
 ) {
     // SAFETY: the caller's promise.
+    let (working_ptr, current_ptr) = (working as *mut u8, current);
     let (working, current) = unsafe { (stage(working), stage(current)) };
+    // A scene change the rows made live first: it may write `applied`'s
+    // outputIndex (the same-size reset's trigger) before the guard reads it.
+    if let Some(apply) = SCENE_APPLY.get() {
+        // SAFETY: the caller's promise, and `applied` is `working` or the
+        // object Accept built, this thread's to write its video fields;
+        // `current` is the settings object itself, not its staged view,
+        // and `working`'s are writable too (`victory_settings_accept`'s
+        // signature keeps it `const` for the read the stage makes).
+        unsafe { apply(applied, current_ptr, working_ptr) };
+    }
     let mut object = working;
     let output = (output as u32, (output >> 32) as u32);
     let report = guard(&working, &current, &mut object, output, through_4k);
@@ -474,6 +508,7 @@ pub unsafe extern "win64" fn victory_settings_apply(working: *mut u8, current: *
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A collection whose member bytes are `seed` plus their offset, so
     /// every field tells where it is.
@@ -919,5 +954,82 @@ mod tests {
             assert_eq!(&held[..VIDEO], &working[..VIDEO]);
             assert_eq!(&held[VIDEO + 0x1e8..VIDEO + RANGE], &working[VIDEO + 0x1e8..VIDEO + RANGE], "the video struct goes through");
         }
+    }
+
+    /// A stand-in for `apps/victory`'s scene apply, registered once for the
+    /// tests: for the working object [`SCENE_ON`] names — this test's — it
+    /// toggles `applied`'s outputIndex off `current`'s committed value and,
+    /// `applied` not being `working` (Accept's object), the same toggle
+    /// into `working`; for every other call — the other tests' — nothing,
+    /// so the process-wide hook cannot disturb them and they cannot spend
+    /// this test's one application.
+    static SCENE_ON: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn test_scene_apply(applied: *mut u8, current: *const u8, working: *mut u8) {
+        // SAFETY: the caller's promise, as `guard_call`'s.
+        unsafe {
+            if working as usize != SCENE_ON.load(Ordering::Relaxed) {
+                return;
+            }
+            SCENE_ON.store(0, Ordering::Relaxed);
+            let committed = current.add(VIDEO + 0x1f8).cast::<u32>().read_unaligned();
+            let toggle = if committed == 0 { u32::MAX } else { 0 };
+            applied.add(VIDEO + 0x1f8).cast::<u32>().write_unaligned(toggle);
+            if applied != working {
+                working.add(VIDEO + 0x1f8).cast::<u32>().write_unaligned(toggle);
+            }
+        }
+    }
+
+    /// Accept with a live scene change, then the close's apply: the scene
+    /// apply's outputIndex toggle lands in Accept's object and the working
+    /// copy both, so the two are equal on it afterwards and the second call
+    /// — the pending choice consumed — toggles nothing. Without the
+    /// working-copy write the close's apply would see outputIndex differ
+    /// and reset the device a second time.
+    #[test]
+    fn a_live_scene_apply_does_not_reset_twice() {
+        let _ = set_scene_apply(test_scene_apply);
+        let mut current = object(0x10);
+        let mut working = object(0x30);
+        SCENE_ON.store(working.as_ptr() as usize, Ordering::Relaxed);
+        // A launcher choice the scene apply runs on: the working copy's
+        // DLSS row differs from the current settings'.
+        working[VIDEO + 0x1f8..VIDEO + 0x1fc].copy_from_slice(&7u32.to_le_bytes());
+        current[VIDEO + 0x1f8..VIDEO + 0x1fc].copy_from_slice(&0u32.to_le_bytes());
+
+        // Accept: its object, the working copy's range already in it.
+        let mut applied = working.clone();
+        // SAFETY: three settings objects' worth of bytes, this thread's.
+        unsafe {
+            victory_settings_accept(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((2560, 1440)));
+        }
+        assert_eq!(
+            &applied[VIDEO + 0x1f8..VIDEO + 0x1fc],
+            &u32::MAX.to_le_bytes(),
+            "the toggle is in Accept's object"
+        );
+        assert_eq!(
+            &working[VIDEO + 0x1f8..VIDEO + 0x1fc],
+            &u32::MAX.to_le_bytes(),
+            "and in the working copy, so the close's apply finds them equal"
+        );
+
+        // The menu closes and its apply runs, the working copy itself what
+        // SetSettings is handed.
+        // SAFETY: as above.
+        unsafe {
+            victory_settings_apply(working.as_mut_ptr(), current.as_ptr(), packed((2560, 1440)));
+        }
+        assert_eq!(
+            &working[VIDEO + 0x1f8..VIDEO + 0x1fc],
+            &u32::MAX.to_le_bytes(),
+            "no second toggle: the choice was consumed once"
+        );
+        assert_eq!(
+            &applied[VIDEO + 0x1f8..VIDEO + 0x1fc],
+            &working[VIDEO + 0x1f8..VIDEO + 0x1fc],
+            "applied and working agree on outputIndex"
+        );
     }
 }
