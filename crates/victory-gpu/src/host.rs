@@ -14754,7 +14754,9 @@ impl Host {
                 [width, height],
                 format,
                 (texture, state_u32),
-                composed && overlay.is_some(),
+                // With HDR the game's planes fit no tag: the interface plane is SDR
+                // and the HDR10 scene plane is smaller than the back buffer.
+                composed && overlay.is_some() && !hdr,
                 video,
             );
             copy.close();
@@ -14798,7 +14800,7 @@ impl Host {
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
+                    overlay: overlay.filter(|_| composed && !hdr),
                     size: [width, height],
                 },
                 video,
