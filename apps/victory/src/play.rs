@@ -1171,6 +1171,20 @@ pub(crate) struct Ready {
     /// The first start of this victory.exe: every shader is made before the
     /// game runs (`preload`), since the driver has none of them yet.
     pub(crate) preload: bool,
+    log: PathBuf,
+}
+
+impl Ready {
+    /// Copy the terminal error into the play log before the process exits.
+    /// The background tracing writer might not drain its queue before then.
+    pub(crate) fn log_run_error(&self, error: &anyhow::Error) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.log)
+            .with_context(|| format!("opening {}", self.log.display()))?;
+        file.write_all(format!("Error: {error:#}\n").as_bytes())
+            .with_context(|| format!("writing {}", self.log.display()))
+    }
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1298,7 +1312,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     set_restart(&mut s, &program, &exe, o);
-    let log = log_file(&home.join("logs"))?;
+    let logs = std::path::absolute(home.join("logs")).context("resolving the play log directory")?;
+    let log = log_file(&logs)?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mods_line = if mods.is_empty() {
@@ -1327,7 +1342,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, preload })
+    Ok(Ready { exe, series_s, preload, log })
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1416,6 +1431,22 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_error_is_appended_to_the_play_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("play.log");
+        std::fs::write(&log, "# settings\n").unwrap();
+        let ready = Ready { exe: PathBuf::new(), series_s: false, preload: false, log };
+        let error = anyhow::anyhow!("invalid TOML").context("loading configuration");
+
+        ready.log_run_error(&error).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&ready.log).unwrap(),
+            "# settings\nError: loading configuration: invalid TOML\n"
+        );
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
