@@ -1247,6 +1247,17 @@ mod late {
         }
     }
 
+    /// Tests: forgets what was learned of the pages of `[from, to)` (another
+    /// test's memory, freed, may be handed out again at the same place).
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        if let Some(pages) = PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                pages.remove(&page);
+            }
+        }
+    }
+
     fn learn(from: usize, to: usize, by: &str) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
@@ -2113,6 +2124,7 @@ mod tests {
         // buffer between.
         let sent = [(kept, 32, 0), (changed, 240, 256)];
         let card = vec![0u8; 512];
+        late::forget(page, page + 3 * 4096);
         // SAFETY: inside `memory`.
         unsafe { *(changed as *mut u8).add(88) = 1 };
         assert!(!late::written(kept, kept + 32) && !late::written(changed, changed + 240));
@@ -2135,6 +2147,7 @@ mod tests {
         let upload = vec![0u8; 1024];
         let up = upload.as_ptr() as usize;
         let cpu = [(up, kept, 32), (up + 512, changed, 0x220)];
+        late::forget(page, page + 3 * 4096);
         // SAFETY: inside `memory`.
         unsafe { *(changed as *mut u8).add(0x100) = 7 };
         late::landed_cpu(&cpu);
