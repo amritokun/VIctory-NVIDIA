@@ -2282,10 +2282,30 @@ fn first_upload_decision(
     // (`widest_free`).
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
+    if needs_new_block && used.saturating_add(new_card_bytes) >= budget.saturating_sub(first_upload_card_headroom()) {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
+}
+
+/// Bytes of the card's budget first uploads leave free for uploads of textures
+/// already shown and for what the title makes next
+/// (`VICTORY_TEXTURE_FIRST_UPLOAD_CARD_HEADROOM_MB`, 0: none, the default).
+/// The 80% ceiling above weighs texture copies alone (render targets were
+/// counted twice before), so with the pool off only the whole-card guard was
+/// left, at 100%: on an RTX 3070 (2026-11-29, 7,109 MB budget) a burst of
+/// 112,000 first uploads filled the card to 6,881 MB and every upload after it
+/// was held back for room.
+#[cfg(any(windows, test))]
+fn first_upload_card_headroom() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(4096)
+    }) << 20
 }
 
 /// How many more bytes of first uploads the hard guards can take now: the
@@ -2325,7 +2345,7 @@ fn first_upload_headroom_from(
     // that need a new block. `counted` already had the free blocks taken out,
     // so charging `reserve` against it a second time shut the window whenever
     // a new scene made the target reserve come back.
-    let whole_card = budget.saturating_sub(used).saturating_add(free_blocks);
+    let whole_card = budget.saturating_sub(first_upload_card_headroom()).saturating_sub(used).saturating_add(free_blocks);
     ceiling
         .saturating_sub(filled.saturating_add(reserve))
         .min(whole_card.saturating_sub(reserve))
