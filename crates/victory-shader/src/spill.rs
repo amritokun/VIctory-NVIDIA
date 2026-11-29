@@ -27,7 +27,12 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
-    let mut p = ir::build(&native.code_for_ir(), native.wave64, native.vgprs)?;
+    let code = if native.stage == HwStage::Gs {
+        std::borrow::Cow::Owned(crate::geometry::invocation_code(native)?)
+    } else {
+        native.code_for_ir()
+    };
+    let mut p = ir::build(&code, native.wave64, native.vgprs)?;
     user_data(&mut p, native);
     Ok(p)
 }
