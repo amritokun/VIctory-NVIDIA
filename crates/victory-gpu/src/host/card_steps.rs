@@ -2586,6 +2586,10 @@ mod tests {
             b.defer_copy((start + 1_500_000) as *mut u8, (start + HALF + 600) as *const u8, 700);
             let (staging, staged) = b.upload(host, 4096).unwrap();
             b.defer_fill_buffer(&staging, staged, (start + 1_500_100) as *const u8, 500);
+            // And one at an offset in it, the bytes between left as they are.
+            // SAFETY: the list's own mapped upload memory.
+            unsafe { std::ptr::write_bytes(staged.add(500), 0xab, 524) };
+            b.defer_fill_at(&staging, 1024, unsafe { staged.add(1024) }, (start + 1_500_200) as *const u8, 300);
             b.defer_copy((start + HALF + 300) as *mut u8, (start + 8000) as *const u8, 64);
             b.close();
             host.execute_own(&b);
@@ -2612,6 +2616,10 @@ mod tests {
             // SAFETY: the mapping, which the flight wrote and has landed.
             let staged = unsafe { std::slice::from_raw_parts(staged, 500) };
             assert!(staged == &wanted[601..1101], "the fill behind it, round {round}");
+            // SAFETY: as above.
+            let at = unsafe { std::slice::from_raw_parts(staged.as_ptr().add(500), 824) };
+            assert!(at[..524].iter().all(|&x| x == 0xab), "bytes before the fill at an offset, round {round}");
+            assert!(at[524..] == wanted[701..1001], "the fill at an offset, round {round}");
             assert!(title[900_001..900_778] == wanted[400..1177], "the copy within the buffer, round {round}");
             assert!(title[1_200_000..1_201_500] == over[..], "the copy of the copy, round {round}");
             assert!(title[HALF..HALF + 100].iter().all(|&x| x == 0));
