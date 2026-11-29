@@ -48,7 +48,7 @@ pub const XML: [&str; 3] = ["storage", "settings", "settings.xml"];
 pub const BACKUP: &str = "settings.xml.victory-backup";
 /// The kept values (PERSISTENT), beside the F1 menu's `victory-settings.txt`.
 pub const KEPT: &str = "victory-game-settings.txt";
-const ROOT: &str = "rage__fwSystemSettingsCollection";
+pub const ROOT: &str = "rage__fwSystemSettingsCollection";
 
 /// `settings.xml` of the data folder `data` (`<data>\<title id>`).
 pub fn xml_path(data: &Path) -> PathBuf {

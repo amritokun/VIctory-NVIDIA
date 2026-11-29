@@ -43,6 +43,8 @@ pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
 mod registry;
+#[cfg(windows)]
+pub mod viewhook;
 pub mod runtime;
 
 pub use host::HostPolicy;

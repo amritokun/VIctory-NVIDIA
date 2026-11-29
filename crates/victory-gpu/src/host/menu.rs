@@ -732,6 +732,47 @@ fn settings_file() -> Option<std::path::PathBuf> {
     crate::game_settings::menu_file()
 }
 
+/// `var=value` into the settings file, every other line kept (GAME SETTINGS' VIEW lines, which
+/// are not the main page's `ITEMS`; [`Menu::save`] keeps them as it keeps any `VICTORY_` line).
+#[cfg(not(test))]
+fn save_var(var: &str, value: &str) -> bool {
+    let Some(path) = settings_file() else { return false };
+    save_var_in(&path, var, value)
+}
+
+/// In tests nothing is written where a real start would read it ([`save_var_in`] is tested).
+#[cfg(test)]
+fn save_var(_: &str, _: &str) -> bool {
+    true
+}
+
+fn save_var_in(path: &std::path::Path, var: &str, value: &str) -> bool {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut kept: Vec<(String, String)> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+        .filter(|(k, _)| k.starts_with("VICTORY_") && k != var)
+        .collect();
+    kept.push((var.to_owned(), value.to_owned()));
+    let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
+    for (k, v) in &kept {
+        text.push_str(&format!("{k}={v}\r\n"));
+    }
+    match std::fs::write(path, text) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), var, value, "settings menu: saved");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, var, "settings menu: not saved");
+            false
+        }
+    }
+}
+
 /// The first start of a new victory.exe: the seconds it plays before it starts
 /// again by itself (`VICTORY_WARMUP_RESTART`, set by the launcher while the exe
 /// has no mark under `%LOCALAPPDATA%\victory\warmed`). On the RTX 5070, every
@@ -2753,10 +2794,13 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), None).unwrap();
+        // Our two VIEW lines first, then the file's options, ADVANCED and its settings, the actions.
+        let own = 2;
         for lang in [Lang::En, Lang::De] {
-            for at in 0..crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
+            for at in 0..own + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
                 page.at = at;
-                let value = at < crate::game_settings::SPECS.len() || (at > crate::game_settings::SPECS.len() && at <= crate::game_settings::SPECS.len() + crate::game_settings::ADVANCED.len());
+                let header = own + crate::game_settings::SPECS.len();
+                let value = at < header || (at > header && at <= header + crate::game_settings::ADVANCED.len());
                 let [de, en] = page.help();
                 fits(lang, value, page.range_notes().len(), [&de, &en]);
                 for note in ["", "AT MOST 6 DECIMALS"] {
@@ -2794,7 +2838,8 @@ mod tests {
             ABOUT_FORCE_MFG, ABOUT_MFG, ABOUT_NO_DLSS, ABOUT_FRAMEGEN_RESTART, ABOUT_S_RES, ABOUT_SHADOW_LIFT,
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
-            game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED,
+            game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
+            game::ABOUT_NOT_ACTIVE,
         ]);
         all
     }
@@ -2956,12 +3001,20 @@ mod tests {
         // GAME SETTINGS: every option, typing and every refusal.
         let dir = tempfile::tempdir().unwrap();
         let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), Some(dir.path().join("kept.txt"))).unwrap();
-        for at in 0..crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
-            page.at = at;
-            for help in [false, true] {
-                seen.extend(page.lines(Lang::De, help, "", ROWS));
+        // The VIEW lines in each state their hooks can be in.
+        use crate::view_fx::State;
+        for state in [State::NotInstalled, State::Active, State::Missing, State::Refused] {
+            crate::view_fx::set_fov_state(state);
+            crate::view_fx::set_lens_flare_state(state);
+            for at in 0..2 + crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
+                page.at = at;
+                for help in [false, true] {
+                    seen.extend(page.lines(Lang::De, help, "", ROWS));
+                }
             }
         }
+        crate::view_fx::set_fov_state(State::NotInstalled);
+        crate::view_fx::set_lens_flare_state(State::NotInstalled);
         page.at = 0;
         use crate::game_settings::{Kind, Reject};
         let mut refusals: Vec<String> = Vec::new();
@@ -2975,6 +3028,8 @@ mod tests {
             "SAVED, BUT THE KEPT VALUES COULD NOT BE WRITTEN", "4 SAVED. APPLIES AT THE NEXT START OF THE GAME",
             "PERSISTENT ON: SAVED VALUES COME BACK AT EVERY START", "PERSISTENT OFF: SAVE WRITES ONCE",
             "COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT", "NOT SAVED: BACK AGAIN DROPS THE CHANGES",
+            "SAVED, APPLIES AT ONCE", "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE",
+            "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "ONLY 0.7 TO 1.5",
         ];
         for note in refusals.iter().map(String::as_str).chain(game_notes) {
             seen.extend(page.lines(Lang::De, false, note, ROWS));
@@ -3126,7 +3181,26 @@ mod tests {
         menu.game = Some(page);
         let lines = menu.lines();
         assert_eq!(lines[0], game::TITLE);
-        assert!(lines.iter().any(|l| l.starts_with("> GAMMA (BRIGHTNESS)") && l.contains("[=====-----] 15")), "{lines:?}");
+        // Our VIEW lines at the top, the file's options after them.
+        assert!(lines.iter().any(|l| l.starts_with("> FIELD OF VIEW (FOV)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  LENS FLARES")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  GAMMA (BRIGHTNESS)") && l.contains("[=====-----] 15")), "{lines:?}");
+    }
+
+    /// GAME SETTINGS' VIEW lines save one variable each: it replaces its old line, every other
+    /// `VICTORY_` line stays, and an empty value is written as unset.
+    #[test]
+    fn a_view_line_saves_its_one_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        std::fs::write(&file, "# x\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_FOV=1.2\r\nnot a setting\r\n").unwrap();
+        assert!(save_var_in(&file, "VICTORY_FOV", "1.05"));
+        assert!(save_var_in(&file, "VICTORY_LENS_FLARE", "0"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("VICTORY_MENU_DLSS=quality\r\n") && text.contains("VICTORY_FOV=1.05\r\n") && text.contains("VICTORY_LENS_FLARE=0\r\n"), "{text}");
+        assert_eq!(text.matches("VICTORY_FOV=").count(), 1);
+        assert!(save_var_in(&file, "VICTORY_LENS_FLARE", ""));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_LENS_FLARE=\r\n"));
     }
 
     #[test]

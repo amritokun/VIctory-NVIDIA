@@ -11,6 +11,14 @@
 //! (`game_settings::ADVANCED`), as named levels. One not in the file shows the title's default;
 //! SAVE adds only those changed, each in its group, as the file writes values; RESET ADVANCED takes
 //! every one out again. Whether the title reads them from the file is not tested.
+//!
+//! VIEW, at the top, before the file's options: our own settings for the title's view
+//! (`crate::view_fx`): FIELD OF VIEW (a factor: a slider, and Enter types one, as a decimal
+//! above) and LENS FLARES (on or off). They are not the file's: each change works at once, through
+//! hooks in the title's code (`victory_hle::viewhook`), and is saved at once into the settings
+//! file (`VICTORY_FOV`, `VICTORY_LENS_FLARE`), as the main page saves; SAVE and BACK do not touch
+//! them. A line whose hook is not in says so (NOT ACTIVE, MISSING) instead of seeming to work.
+//! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
 use std::path::PathBuf;
 
@@ -21,6 +29,50 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::i18n::{self, Lang, tr};
 use crate::game_settings::{self as gs, Advanced, Doc, Kept, Kind, Spec};
+use crate::view_fx::{self as vfx, State};
+
+/// Our own lines at the top (VIEW), before the file's options.
+const FOV: usize = 0;
+const LENS: usize = 1;
+const OWN: usize = 2;
+const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
+const LENS_LABEL: &str = "LENS FLARES";
+/// Said after each change of them.
+const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
+const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
+#[rustfmt::skip]
+const HELP_FOV: [&str; 2] = [
+    "Wie weit die Kamera sieht, als Faktor: 1 ist das Spiel selbst, über 1 zeigt mehr Umgebung (wie ein Weitwinkelobjektiv), unter 1 weniger (wie ein leichtes Tele). 0.70 bis 1.50, mit Punkt tippen. Wirkt sofort auf jede Kamera mit der Bildform der Ausgabe, auch Ego-Sicht und Zwischensequenzen. Sehr weit: Ränder verzerren, entfernte Dinge können später nachladen (nicht gemessen).",
+    "How far the camera sees, as a factor: 1 is the game itself, above 1 shows more around you (like a wide-angle lens), below 1 less (like a mild zoom). 0.70 to 1.50, typed with a point. Applies at once to every camera of the output's shape, first person and cutscenes too. Very wide: edges stretch, far things may load in later (not measured)."];
+#[rustfmt::skip]
+const HELP_LENS: [&str; 2] = [
+    "AUS: die Lichtreflexe von Sonne und Lampen im Bild, wie bei einer Kamera ohne Streulichtblende, werden auf das Mindeste gedreht, mit der Einstellung des Fotomodus des Spiels, jedes Bild. AN: wie das Spiel es hat. Wirkt sofort. FEHLT: das Spiel hat diese Einstellung (noch) nicht geladen, dann wirkt AUS nicht.",
+    "OFF: the flares of the sun and lamps in the picture, like a camera without a lens hood, are turned down to the least, with the game's own photo mode setting, every frame. ON: as the game has it. Applies at once. MISSING: the game has not loaded that setting (yet), and OFF does nothing then."];
+pub(super) const ABOUT_FOV: [&str; 3] = [
+    "THE CAMERA'S FIELD OF VIEW AS A FACTOR: 1 IS THE GAME'S.",
+    "LEFT/RIGHT MOVES THE SLIDER, ENTER TYPES ONE (0.70 TO",
+    "1.50, A POINT). APPLIES AT ONCE AND IS SAVED.",
+];
+pub(super) const ABOUT_LENS: [&str; 3] = [
+    "OFF: THE GAME'S OWN PHOTO MODE SETTING FOR THE LEAST LENS",
+    "FLARES, EVERY FRAME. ON: AS THE GAME HAS IT.",
+    "APPLIES AT ONCE AND IS SAVED.",
+];
+/// What a line of ours whose hook is not in says, and the note that goes with it.
+pub(super) const ABOUT_NOT_ACTIVE: [&str; 3] = [
+    "NOT ACTIVE: THE PLACE IN THE GAME'S CODE WAS NOT THE ONE",
+    "EXPECTED (ANOTHER BUILD?), SO NOTHING WAS CHANGED THERE.",
+    "THE LOG SAYS WHY. THE VALUE IS STILL SAVED.",
+];
+
+/// The mark after one of our lines: what its hook does.
+fn state_mark(s: State) -> &'static str {
+    match s {
+        State::Active => " LIVE",
+        State::Missing => " MISSING",
+        State::Refused | State::NotInstalled => " NOT ACTIVE",
+    }
+}
 
 /// The lines after the options.
 const SAVE: usize = 0;
@@ -137,6 +189,11 @@ pub(super) struct Page {
     adv_now: Vec<Option<u8>>,
     /// BACK was asked with changes not saved: the next one leaves.
     warned: bool,
+    /// Our VIEW lines' values ([`vfx`]), as they work now.
+    fov: f64,
+    lens_off: bool,
+    /// Why the game's file is not there (the page shows only the VIEW lines' work then).
+    no_file: Option<&'static str>,
 }
 
 /// The key's character in an input: digits (both rows), minus, point, comma (refused later).
@@ -175,22 +232,91 @@ fn number(v: f64) -> String {
 impl Page {
     /// The running game's file (`save_share::data`), or why there is none.
     pub(super) fn open() -> Result<Page, &'static str> {
-        let data = crate::save_share::data().ok_or("DATA FOLDER NOT KNOWN IN THIS START")?;
+        let Some(data) = crate::save_share::data() else { return Ok(Page::without_file("DATA FOLDER NOT KNOWN IN THIS START")) };
         let path = gs::xml_path(&data);
-        let text = std::fs::read_to_string(&path).map_err(|_| "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES")?;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(Page::without_file("NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES"));
+        };
         Page::of(path, text, gs::kept_file()).map_err(|e| {
             tracing::warn!(error = %e, "game settings: settings.xml not read");
             "SETTINGS.XML COULD NOT BE READ"
         })
     }
 
+    /// The page without the game's file (`why`): the VIEW lines, ADVANCED shown at the title's
+    /// defaults, SAVE and RESET ADVANCED saying `why`.
+    fn without_file(why: &'static str) -> Page {
+        let doc = Doc::parse(format!("<{0}></{0}>", gs::ROOT)).unwrap_or_else(|_| unreachable!("an empty root parses"));
+        let mut page = Page::with_doc(PathBuf::new(), doc, None);
+        page.no_file = Some(why);
+        page
+    }
+
     pub(super) fn of(path: PathBuf, text: String, kept: Option<PathBuf>) -> std::io::Result<Page> {
-        let doc = Doc::parse(text)?;
+        Ok(Page::with_doc(path, Doc::parse(text)?, kept))
+    }
+
+    fn with_doc(path: PathBuf, doc: Doc, kept: Option<PathBuf>) -> Page {
         let specs: Vec<&'static Spec> = gs::SPECS.iter().filter(|s| doc.get(s.key).is_some()).collect();
         let read: Vec<String> = specs.iter().map(|s| doc.get(s.key).unwrap_or_default().to_owned()).collect();
         let persistent = kept.as_deref().is_some_and(|k| Kept::read(k).on);
         let adv_read = Self::levels_in(&doc);
-        Ok(Page { path, doc, specs, values: read.clone(), read, at: 0, input: None, kept, persistent, warned: false, adv_now: adv_read.clone(), adv_read })
+        Page {
+            path,
+            doc,
+            specs,
+            values: read.clone(),
+            read,
+            at: 0,
+            input: None,
+            kept,
+            persistent,
+            warned: false,
+            adv_now: adv_read.clone(),
+            adv_read,
+            fov: f64::from(vfx::fov_factor()),
+            lens_off: vfx::lens_flare_off(),
+            no_file: None,
+        }
+    }
+
+    /// The file's option of row `row`, by its place in [`Page::specs`].
+    fn spec_of(&self, row: usize) -> Option<usize> {
+        row.checked_sub(OWN).filter(|i| *i < self.specs.len())
+    }
+
+    fn spec(&self) -> Option<usize> {
+        self.spec_of(self.at)
+    }
+
+    /// The FOV factor `f` (in range: the input and the slider see to it) from now on, and saved.
+    fn set_fov(&mut self, f: f64) -> Done {
+        self.fov = (f * 1e6).round() / 1e6;
+        vfx::set_fov(self.fov);
+        Done::say(self.saved(vfx::FOV_VAR, &vfx::fov_text(self.fov)))
+    }
+
+    /// The lens flares off or on from now on, and saved (`0`: off; unset: the game's).
+    fn toggle_lens(&mut self) -> Done {
+        self.lens_off = !self.lens_off;
+        vfx::set_lens_flare_off(self.lens_off);
+        Done::say(self.saved(vfx::LENS_FLARE_VAR, if self.lens_off { "0" } else { "" }))
+    }
+
+    /// `var` set to `value` in this run's environment and in the settings file; the note.
+    fn saved(&self, var: &str, value: &str) -> &'static str {
+        // (Not in tests: they run side by side and share the environment.)
+        #[cfg(not(test))]
+        // SAFETY: this run's own variables, read by `view_fx` once at its first use (done by
+        // now: the page read them); std holds its lock over the environment.
+        unsafe {
+            if value.is_empty() {
+                std::env::remove_var(var);
+            } else {
+                std::env::set_var(var, value);
+            }
+        }
+        if super::save_var(var, value) { OWN_SAVED } else { OWN_NOT_SAVED }
     }
 
     /// The ADVANCED settings' levels `doc` holds.
@@ -199,12 +325,12 @@ impl Page {
     }
 
     fn rows(&self) -> usize {
-        self.specs.len() + 1 + gs::ADVANCED.len() + ACTIONS.len()
+        OWN + self.specs.len() + 1 + gs::ADVANCED.len() + ACTIONS.len()
     }
 
     /// The row of the ADVANCED line.
     fn header(&self) -> usize {
-        self.specs.len()
+        OWN + self.specs.len()
     }
 
     /// The ADVANCED setting of row `row`, by its place.
@@ -250,7 +376,8 @@ impl Page {
     /// A key pressed while the page is shown.
     pub(super) fn key(&mut self, vk: u16) -> Done {
         if let Some(typed) = self.input.as_mut() {
-            let kind = self.specs[self.at].kind;
+            let spec = self.at.checked_sub(OWN).filter(|i| *i < self.specs.len());
+            let kind = spec.map_or(vfx::FOV_KIND, |i| self.specs[i].kind);
             return match vk {
                 VK_ESCAPE => {
                     self.input = None;
@@ -262,8 +389,11 @@ impl Page {
                 }
                 VK_RETURN => match gs::parse_input(kind, typed) {
                     Ok(value) => {
-                        self.values[self.at] = value;
                         self.input = None;
+                        let Some(i) = spec else {
+                            return self.set_fov(value.parse().unwrap_or(vfx::FOV_DEFAULT));
+                        };
+                        self.values[i] = value;
                         self.warned = false;
                         Done::quiet()
                     }
@@ -295,6 +425,18 @@ impl Page {
                 }
                 return Done::say(LEAVE);
             }
+            VK_LEFT | VK_RIGHT if self.at == FOV => {
+                let next: f64 = gs::stepped(vfx::FOV_KIND, &vfx::fov_text(self.fov), if vk == VK_LEFT { -1 } else { 1 }).parse().unwrap_or(vfx::FOV_DEFAULT);
+                return self.set_fov(next);
+            }
+            VK_RETURN if self.at == FOV => {
+                self.input = Some(String::new());
+                return Done::say("TYPE A VALUE, ENTER SETS IT, ESC CANCELS");
+            }
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == LENS => return self.toggle_lens(),
+            VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
+                return Done::say(self.no_file.unwrap_or_default());
+            }
             VK_LEFT | VK_RIGHT | VK_RETURN if self.action() == Some(PERSISTENT) => return self.toggle_persistent(),
             VK_RETURN if self.action() == Some(SAVE) => return self.save(),
             VK_RETURN if self.action() == Some(RESET_ADVANCED) => return self.reset_advanced(),
@@ -303,14 +445,16 @@ impl Page {
                 self.step_level(i, if vk == VK_LEFT { -1 } else { 1 });
                 self.warned = false;
             }
-            VK_LEFT | VK_RIGHT if self.at < self.header() => {
-                let kind = self.specs[self.at].kind;
-                self.values[self.at] = gs::stepped(kind, &self.values[self.at], if vk == VK_LEFT { -1 } else { 1 });
+            VK_LEFT | VK_RIGHT if self.spec().is_some() => {
+                let i = self.spec().unwrap_or_default();
+                let kind = self.specs[i].kind;
+                self.values[i] = gs::stepped(kind, &self.values[i], if vk == VK_LEFT { -1 } else { 1 });
             }
-            VK_RETURN if self.at < self.header() => {
-                let kind = self.specs[self.at].kind;
+            VK_RETURN if self.spec().is_some() => {
+                let i = self.spec().unwrap_or_default();
+                let kind = self.specs[i].kind;
                 if kind == Kind::Bool {
-                    self.values[self.at] = gs::stepped(kind, &self.values[self.at], 1);
+                    self.values[i] = gs::stepped(kind, &self.values[i], 1);
                 } else {
                     self.input = Some(String::new());
                     return Done::say("TYPE A VALUE, ENTER SETS IT, ESC CANCELS");
@@ -406,6 +550,20 @@ impl Page {
     /// Each row's line, in `lang`.
     pub(super) fn row(&self, lang: Lang, row: usize) -> String {
         let cursor = if row == self.at { '>' } else { ' ' };
+        if row == FOV {
+            let mark = state_mark(vfx::fov_state());
+            if row == self.at
+                && let Some(typed) = &self.input
+            {
+                return format!("{cursor} {:<LABEL$} {}: {typed}_", tr(lang, FOV_LABEL), tr(lang, "INPUT"));
+            }
+            let filled = gs::fraction(vfx::FOV_KIND, &vfx::fov_text(self.fov)).map_or(0, |f| (f * BAR as f64).round() as usize);
+            return format!("{cursor} {:<LABEL$} [{}{}] {:.2}{}", tr(lang, FOV_LABEL), "=".repeat(filled), "-".repeat(BAR - filled), self.fov, tr(lang, mark));
+        }
+        if row == LENS {
+            let mark = state_mark(vfx::lens_flare_state());
+            return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, LENS_LABEL), tr(lang, if self.lens_off { "OFF" } else { "ON" }), tr(lang, mark));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -415,7 +573,7 @@ impl Page {
             let default = if self.adv_now[i].is_none() { tr(lang, " (DEFAULT)") } else { String::new() };
             return format!("{cursor} {:<LABEL$} < {} >{mark}{default}", tr(lang, a.label), tr(lang, gs::LEVELS[usize::from(self.level(i))]));
         }
-        let Some(spec) = self.specs.get(row) else {
+        let Some(i) = self.spec_of(row) else {
             let a = row - self.header() - 1 - gs::ADVANCED.len();
             return if a == PERSISTENT {
                 format!("{cursor} {:<LABEL$}   < {} >", tr(lang, ACTIONS[a]), tr(lang, if self.persistent { "ON" } else { "OFF" }))
@@ -423,8 +581,9 @@ impl Page {
                 format!("{cursor} {}", tr(lang, ACTIONS[a]))
             };
         };
-        let value = &self.values[row];
-        let mark = if *value != self.read[row] { " *" } else { "" };
+        let spec = self.specs[i];
+        let value = &self.values[i];
+        let mark = if *value != self.read[i] { " *" } else { "" };
         if row == self.at
             && let Some(typed) = &self.input
         {
@@ -457,7 +616,7 @@ impl Page {
             });
             return out;
         }
-        let Some(spec) = self.specs.get(self.at) else { return Vec::new() };
+        let Some(spec) = self.spec().map(|i| self.specs[i]) else { return Vec::new() };
         let Some((min, max)) = spec.kind.range().filter(|_| spec.kind != Kind::Bool) else { return Vec::new() };
         let b = spec.bound;
         let mut out = vec![if b.known {
@@ -491,8 +650,10 @@ impl Page {
             return [Cow::Owned(format!("{de} {}", HELP_ADVANCED_ROW[0])), Cow::Owned(format!("{en} {}", HELP_ADVANCED_ROW[1]))];
         }
         let fixed = match self.action() {
+            None if self.at == FOV => HELP_FOV,
+            None if self.at == LENS => HELP_LENS,
             None if self.at == self.header() => HELP_ADVANCED,
-            None => self.specs[self.at].help,
+            None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
             Some(PERSISTENT) => HELP_PERSISTENT,
             Some(RESET_ADVANCED) => HELP_RESET_ADVANCED,
@@ -507,17 +668,21 @@ impl Page {
         if let Some(i) = self.adv() {
             return fixed(if self.adv_now[i].is_none() { ABOUT_ADVANCED_DEFAULT } else { ABOUT_ADVANCED_IN_FILE });
         }
+        let own = |s: State, about: [&str; 3]| fixed(if matches!(s, State::Active | State::Missing) { about } else { ABOUT_NOT_ACTIVE });
         match self.action() {
             Some(SAVE) => fixed(ABOUT_SAVE),
             Some(PERSISTENT) => fixed(ABOUT_PERSISTENT),
             Some(RESET_ADVANCED) => fixed(ABOUT_RESET_ADVANCED),
             Some(_) => fixed(ABOUT_BACK),
+            None if self.at == FOV => own(vfx::fov_state(), ABOUT_FOV),
+            None if self.at == LENS => own(vfx::lens_flare_state(), ABOUT_LENS),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
-                let spec = self.specs[self.at];
+                let i = self.spec().unwrap_or_default();
+                let spec = self.specs[i];
                 match spec.kind {
                     Kind::Bool => [
-                        format!("{}: NOW {}", spec.key.rsplit('/').next().unwrap_or(spec.key), self.values[self.at]).to_ascii_uppercase(),
+                        format!("{}: NOW {}", spec.key.rsplit('/').next().unwrap_or(spec.key), self.values[i]).to_ascii_uppercase(),
                         "LEFT/RIGHT OR ENTER TURNS IT ON OR OFF.".to_owned(),
                         "SAVE WRITES IT FOR THE NEXT START OF THE GAME.".to_owned(),
                     ],
@@ -548,7 +713,12 @@ impl Page {
             // The title's own default and the value now, then what is known of the range.
             let value = match self.adv() {
                 Some(i) => Some(format!("DEFAULT: {}  NOW: {}", gs::LEVELS[usize::from(gs::ADVANCED[i].default)], gs::LEVELS[usize::from(self.level(i))])),
-                None => self.specs.get(self.at).map(|spec| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[self.at]))),
+                None if self.at == FOV => {
+                    let two = |v: f64| format!("{v:.2}");
+                    Some(format!("DEFAULT: {}  NOW: {}", two(vfx::FOV_DEFAULT), two(self.fov)))
+                }
+                None if self.at == LENS => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.lens_off { "OFF" } else { "ON" })),
+                None => self.spec().map(|i| (self.specs[i], i)).map(|(spec, i)| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[i]))),
             }
             .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
             let notes: Vec<String> = self.range_notes().iter().map(|l| tr(lang, l).chars().take(super::COLUMNS as usize).collect()).collect();
@@ -576,8 +746,9 @@ pub(super) mod tests {
         Page::of(path, FILE.to_owned(), Some(dir.join(gs::KEPT))).unwrap()
     }
 
+    /// The row of the file's option `key` (after our VIEW lines).
     fn at(p: &Page, key: &str) -> usize {
-        p.specs.iter().position(|s| s.key == key).unwrap()
+        OWN + p.specs.iter().position(|s| s.key == key).unwrap()
     }
 
     fn typing(p: &mut Page, text: &str) -> Option<String> {
@@ -602,7 +773,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = page(dir.path());
         p.at = at(&p, "advancedGraphics/grassLod");
-        assert_eq!(p.specs[p.at].kind.range(), Some((0.5, 1.4)));
+        assert_eq!(p.specs[p.at - OWN].kind.range(), Some((0.5, 1.4)));
         let lines = p.lines(Lang::En, true, "", 20);
         assert!(lines.iter().any(|l| l == "DEFAULT: 1.000000  NOW: 1.000000"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "RANGE AS THE GAME'S PROGRAM DEFINES IT: 0.5 TO 1.4"), "{lines:?}");
@@ -657,6 +828,76 @@ pub(super) mod tests {
         assert!(p.row(Lang::En, p.at).ends_with("< LOW > (DEFAULT)"));
     }
 
+    /// The VIEW lines: at the top, the factor by the slider and typed (a comma, two points, out of
+    /// range refused), the lens flares switched; each change is live at once (`view_fx`), and
+    /// SAVE and BACK know nothing of them.
+    #[test]
+    fn the_view_lines_change_live_and_typing_is_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        assert_eq!(p.at, FOV);
+        assert!(p.row(Lang::En, FOV).starts_with("> FIELD OF VIEW (FOV)"), "{}", p.row(Lang::En, FOV));
+        assert!(p.row(Lang::De, LENS).starts_with("  LINSENREFLEXE"), "{}", p.row(Lang::De, LENS));
+        p.fov = 1.0;
+        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(OWN_SAVED));
+        assert!((p.fov - 1.05).abs() < 1e-9 && (vfx::fov_factor() - 1.05).abs() < 1e-6, "{}", p.fov);
+        assert!(p.row(Lang::En, FOV).contains("] 1.05"), "{}", p.row(Lang::En, FOV));
+        p.key(VK_LEFT);
+        p.key(VK_LEFT);
+        assert!((p.fov - 0.95).abs() < 1e-9);
+        // Typed: strict, as the file's decimals.
+        p.key(VK_RETURN);
+        assert_eq!(typing(&mut p, "1,"), Some("NO COMMA, USE A POINT".to_owned()));
+        assert_eq!(typing(&mut p, "2.."), Some("ONLY ONE POINT".to_owned()));
+        assert!(p.row(Lang::En, FOV).ends_with("INPUT: 12._"), "{}", p.row(Lang::En, FOV));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("NOT A NUMBER"));
+        p.key(VK_BACK);
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("ONLY 0.7 TO 1.5"));
+        assert!((p.fov - 0.95).abs() < 1e-9, "a refused value changes nothing");
+        for _ in 0..2 {
+            p.key(VK_BACK);
+        }
+        typing(&mut p, "1.25");
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(OWN_SAVED));
+        assert!(p.input.is_none() && (p.fov - 1.25).abs() < 1e-9 && (vfx::fov_factor() - 1.25).abs() < 1e-6);
+        // At the end of the range the slider stays.
+        for _ in 0..10 {
+            p.key(VK_RIGHT);
+        }
+        assert!((p.fov - 1.5).abs() < 1e-9);
+        // Lens flares: Enter and Left/Right switch it.
+        p.at = LENS;
+        let was = p.lens_off;
+        p.key(VK_RETURN);
+        assert_eq!(p.lens_off, !was);
+        assert_eq!(vfx::lens_flare_off(), !was);
+        p.key(VK_LEFT);
+        assert_eq!(p.lens_off, was);
+        // Not the file's: nothing to save, leaving does not ask.
+        assert!(p.changes().is_empty());
+        assert!(p.key(VK_ESCAPE).back);
+        vfx::set_fov(1.0);
+        vfx::set_lens_flare_off(false);
+    }
+
+    /// Without settings.xml the page opens for the VIEW lines; SAVE says why it cannot.
+    #[test]
+    fn without_the_games_file_the_view_lines_still_work() {
+        let mut p = Page::without_file("NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES");
+        assert!(p.specs.is_empty());
+        assert_eq!(p.header(), OWN);
+        p.at = p.header() + 1 + gs::ADVANCED.len() + SAVE;
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES"));
+        p.at = LENS;
+        assert!(p.row(Lang::En, LENS).starts_with("> LENS FLARES"));
+        for help in [false, true] {
+            for at in 0..p.rows() {
+                p.at = at;
+                assert!(!p.lines(Lang::De, help, "", 20).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn the_launchers_values_are_not_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -672,11 +913,11 @@ pub(super) mod tests {
         // A slider step, and a switch.
         p.at = grass;
         p.key(VK_LEFT);
-        assert_eq!(p.values[grass], "0.900000");
+        assert_eq!(p.values[grass - OWN], "0.900000");
         assert!(p.row(Lang::En, grass).contains("[====------] 0.900000 *"), "{}", p.row(Lang::En, grass));
         p.at = blur;
         p.key(VK_RETURN);
-        assert_eq!(p.values[blur], "false");
+        assert_eq!(p.values[blur - OWN], "false");
         // Typing: a comma, a second point and a minus are refused, a value out of range too.
         p.at = mip;
         p.key(VK_RETURN);
@@ -685,25 +926,25 @@ pub(super) mod tests {
         assert_eq!(p.input.as_deref(), Some("-1.5"));
         assert!(p.row(Lang::En, mip).ends_with("INPUT: -1.5_"), "{}", p.row(Lang::En, mip));
         assert!(p.key(VK_RETURN).note.is_none());
-        assert_eq!(p.values[mip], "-1.500000");
+        assert_eq!(p.values[mip - OWN], "-1.500000");
         p.at = gamma;
         p.key(VK_RETURN);
         assert_eq!(typing(&mut p, "-"), Some("NO MINUS HERE".to_owned()));
         assert_eq!(typing(&mut p, "1."), Some("WHOLE NUMBER, NO POINT".to_owned()));
         typing(&mut p, "99");
         assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("ONLY 0 TO 30"));
-        assert_eq!(p.values[gamma], "15");
+        assert_eq!(p.values[gamma - OWN], "15");
         assert_eq!(p.input.as_deref(), Some("199"));
         for _ in 0..3 {
             p.key(VK_BACK);
         }
         typing(&mut p, "20");
         p.key(VK_RETURN);
-        assert_eq!(p.values[gamma], "20");
+        assert_eq!(p.values[gamma - OWN], "20");
         // Leaving unsaved asks once.
-        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + BACK;
+        p.at = p.header() + 1 + gs::ADVANCED.len() + BACK;
         assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(LEAVE));
-        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + SAVE;
+        p.at = p.header() + 1 + gs::ADVANCED.len() + SAVE;
         let note = p.key(VK_RETURN).note.unwrap();
         assert_eq!(note, "4 SAVED. APPLIES AT THE NEXT START OF THE GAME");
         let want = FILE
@@ -717,7 +958,7 @@ pub(super) mod tests {
         let kept = Kept::read(&dir.path().join(gs::KEPT));
         assert!(!kept.on);
         assert_eq!(kept.values.len(), 4);
-        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + PERSISTENT;
+        p.at = p.header() + 1 + gs::ADVANCED.len() + PERSISTENT;
         p.key(VK_RIGHT);
         assert!(Kept::read(&dir.path().join(gs::KEPT)).on);
         assert!(p.row(Lang::En, p.at).ends_with("< ON >"));
