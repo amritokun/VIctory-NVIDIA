@@ -466,6 +466,7 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let mut native_scene = None;
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
@@ -483,6 +484,7 @@ pub fn run(
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                native_scene = Some((rw, rh));
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::width(),
@@ -495,6 +497,7 @@ pub fn run(
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
+                native_scene = Some((w, h));
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
                 cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
             }
@@ -538,6 +541,20 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    let wide_shadow_tiles = native_scene.is_some_and(|(width, height)| {
+        (4097..=8192).contains(&width) && height <= 2048
+    }) && hash.as_str() == native_1440p::RETAIL_BUILD;
+    // SAFETY: done before the title and its shader workers start.
+    unsafe {
+        if wide_shadow_tiles {
+            std::env::set_var("VICTORY_WIDE_SHADOW_TILES", "1");
+        } else {
+            std::env::remove_var("VICTORY_WIDE_SHADOW_TILES");
+        }
+    }
+    if wide_shadow_tiles {
+        println!("display        wider tile coordinates for the scene's directional shadows");
+    }
     // Room for a full-size scene on Series X (`heap_budget`): the title's
     // render-target heap and its scene pool made bigger, each in a folder of
     // its own beside the others.
