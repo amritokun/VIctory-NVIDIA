@@ -10617,9 +10617,21 @@ impl HostList {
         }
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        {
+    /// Keeps a bound pipeline and its root signature until reset. The list
+    /// summary counts distinct names, while the opt-in meter times each bind.
+    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        let first = {
+            let mut deferred = self.deferred();
+            let first = deferred.bound.insert(pso.as_raw() as usize);
+            if first {
+                deferred.kept.push(pso.clone().into());
+                if deferred.bound.insert(root.as_raw() as usize) {
+                    deferred.kept.push(root.clone().into());
+                }
+            }
+            first
+        };
+        if first {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
@@ -10630,23 +10642,6 @@ impl HostList {
             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
         }
-    }
-
-    /// The list binds a pipeline: it and its root signature are kept until
-    /// the list is reset, and its name noted, the first time only (a kept
-    /// object's address names no other).
-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
-        {
-            let mut deferred = self.deferred();
-            if !deferred.bound.insert(pso.as_raw() as usize) {
-                return;
-            }
-            deferred.kept.push(pso.clone().into());
-            if deferred.bound.insert(root.as_raw() as usize) {
-                deferred.kept.push(root.clone().into());
-            }
-        }
-        self.used_pipeline(name);
     }
 
     #[cfg(test)]
