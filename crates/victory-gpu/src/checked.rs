@@ -793,6 +793,12 @@ pub(crate) fn is_placed(resource: &ID3D12Resource) -> bool {
     crate::pool::is_pooled(resource) || unsafe { resource.GetPrivateData(&PLACED, &mut size, None) }.is_ok()
 }
 
+/// Whether D3D12 takes an aliasing barrier between these resources: each
+/// one named lies in a heap ([`is_placed`]).
+pub(crate) fn aliasing_allowed(before: Option<&ID3D12Resource>, after: Option<&ID3D12Resource>) -> bool {
+    [before, after].into_iter().flatten().all(is_placed)
+}
+
 /// A barrier as numbers.
 ///
 /// # Safety

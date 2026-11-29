@@ -1016,19 +1016,30 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+        1 => {
+            // An aliasing barrier says one resource's memory is now
+            // another's. D3D12 takes it only for resources in a heap: one
+            // naming a committed resource makes `Close` fail for the whole
+            // list (`0x80070057`; measured, `crate::checked`). The host copy
+            // of a title texture is committed whenever it was not cut from
+            // a block (large ones, the fallbacks of a full pool, targets
+            // with `VICTORY_ALIAS_TARGETS=0`), and a committed texture
+            // shares memory with nothing: its barrier is left out.
+            // `VICTORY_TITLE_ALIASING=all` forwards every one as before.
+            let texture = |r: This| crate::resource::host_resource(r);
+            let (before, after) = (
+                if b.first.is_null() { None } else { Some(texture(b.first)?) },
+                if b.second == 0 { None } else { Some(texture(b.second as This)?) },
+            );
+            if !title_aliasing(before, after) {
+                return None;
+            }
+            Some(Barrier {
+                first: before.map_or(std::ptr::null(), |h| h.as_raw().cast_const().cast()),
+                second: after.map_or(0, |h| h.as_raw() as u64),
+                ..*b
+            })
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1045,6 +1056,52 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }),
         _ => None,
     }
+}
+
+/// Whether an aliasing barrier of the title's between these host textures
+/// is recorded: only if D3D12 takes it ([`host_barrier`]). Counted either
+/// way, and said: the first four forwarded (so a log shows whether the title
+/// uses such barriers at all), the first sixteen left out and then every
+/// 1024th.
+#[cfg(windows)]
+fn title_aliasing(
+    before: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    after: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static FORWARDED: AtomicU64 = AtomicU64::new(0);
+    static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_TITLE_ALIASING").is_some_and(|v| v == "all"));
+    let legal = crate::checked::aliasing_allowed(before, after);
+    if legal || all {
+        let count = FORWARDED.fetch_add(1, Relaxed) + 1;
+        if count <= 4 {
+            tracing::info!(
+                count,
+                legal,
+                left_out = LEFT_OUT.load(Relaxed),
+                before = before.is_some(),
+                after = after.is_some(),
+                "title aliasing barrier: forwarded to the host"
+            );
+        }
+        return true;
+    }
+    let count = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+    if count <= 16 || count.is_multiple_of(1024) {
+        let describe = |r: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>| {
+            r.map(|r| (crate::checked::is_placed(r), crate::checked::Res::of(r)))
+        };
+        tracing::warn!(
+            count,
+            forwarded = FORWARDED.load(Relaxed),
+            before = ?describe(before),
+            after = ?describe(after),
+            "title aliasing barrier: left out, it names a committed host texture (Close would fail with 0x80070057)"
+        );
+    }
+    false
 }
 
 /// An unordered access barrier on every resource: earlier shader writes

@@ -783,6 +783,51 @@ fn a_refused_command_is_not_recorded() {
     assert_eq!(refused() - before, 6);
 }
 
+/// What decides whether a title's aliasing barrier is forwarded
+/// (`crate::list::host_barrier`) is what `Close` decides: a committed
+/// resource on either side fails it, resources in a heap pass.
+#[test]
+fn aliasing_is_allowed_where_close_takes_it() {
+    let Some(gpu) = WarpHarness::new() else { return };
+    let dev = &gpu.device;
+    let committed = t2(dev, 256, 256, 1, 28, RT);
+    let d = tex_desc(256, 256, 1, 28, RT, 1, 1, 3);
+    let mut h: Option<ID3D12Heap> = None;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a heap and a texture placed in it.
+    unsafe {
+        dev.CreateHeap(
+            &D3D12_HEAP_DESC { SizeInBytes: 4 << 20, Properties: heap(D3D12_HEAP_TYPE_DEFAULT), Alignment: 0, Flags: D3D12_HEAP_FLAG_NONE },
+            &mut h,
+        )
+        .unwrap();
+        dev.CreatePlacedResource(h.as_ref().unwrap(), 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
+    }
+    let placed = made.unwrap();
+    // Not known to lie in a heap until it is marked.
+    assert!(!is_placed(&placed) && !is_placed(&committed));
+    mark_placed(&placed);
+    assert!(is_placed(&placed));
+    for (before, after) in [
+        (None, None),
+        (None, Some(&placed)),
+        (Some(&placed), None),
+        (Some(&placed), Some(&placed)),
+        (None, Some(&committed)),
+        (Some(&committed), None),
+        (Some(&placed), Some(&committed)),
+        (Some(&committed), Some(&committed)),
+    ] {
+        let (_alloc, list) = fresh(dev);
+        // SAFETY: an open list and live resources; recorded unjudged.
+        let closed = unsafe {
+            list.ResourceBarrier(&[al(before, after)]);
+            list.Close()
+        };
+        assert_eq!(aliasing_allowed(before, after), closed.is_ok(), "{} -> {}", before.is_some(), after.is_some());
+    }
+}
+
 /// What the guard adds to a recorded command (describe and judge, no
 /// recording). `cargo test --release -p victory-gpu the_guard_costs_little -- --ignored --nocapture`
 #[test]
