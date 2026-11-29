@@ -20,7 +20,7 @@ The title reserves about 33 GB of memory ("commit"). With Windows' automatic pag
 | Page file | Commit left | Effect |
 |---|---|---|
 | automatic, 6.6 GB | 0.3 GB | the driver refused pipelines (`E_OUTOFMEMORY`, F3's "DRAWS SKIPPED"), 100+ memory-guard refusals, 3.5 fps |
-| fixed 64 GB | about 60 GB | 0 refusals, 18-20 fps rendered standing |
+| fixed 64 GB | about 60 GB | 0 refusals, 18-20 fps rendered standing (v2026.11.29.01) |
 
 In an **administrator** PowerShell, from the repository folder, then restart the PC:
 
