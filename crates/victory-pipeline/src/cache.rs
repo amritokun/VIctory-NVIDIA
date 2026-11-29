@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -102,10 +102,18 @@ impl Cache {
             return Ok(path);
         }
         // Hash-identical misses in the same cache share one conversion.
-        // Canonicalize the existing root so independent Cache instances and
-        // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
-            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        // Canonicalize the root so independent Cache instances and root
+        // aliases converge, without changing the returned path. A cache
+        // cleared since open is still usable.
+        let root = match std::fs::canonicalize(&self.root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.recreate_root()?;
+                std::fs::canonicalize(&self.root)
+            }
+            result => result,
+        }
+        .with_context(|| format!("resolving cache root {}", self.root.display()))?;
+        let gate_path = root.join(path.strip_prefix(&self.root).expect("cache key is under root"));
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
@@ -114,6 +122,35 @@ impl Cache {
         }
         Self::publish(&path, converter, input)?;
         Ok(path)
+    }
+
+    fn recreate_root(&self) -> Result<()> {
+        victory_core::ensure_outside_repo(&self.root)?;
+        let target = match std::fs::symlink_metadata(&self.root) {
+            Ok(metadata) if metadata.is_symlink() => {
+                // The alias still exists. Recreate its current target, not the link.
+                let link = std::fs::read_link(&self.root)
+                    .with_context(|| format!("reading cache root link {}", self.root.display()))?;
+                let target = if link.is_relative() {
+                    let parent = self.root.parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    parent.canonicalize()
+                        .with_context(|| format!("resolving cache root parent {}", parent.display()))?
+                        .join(link)
+                } else {
+                    link
+                };
+                // The policy check on a dangling alias cannot see its target.
+                victory_core::ensure_outside_repo(&target)?;
+                target
+            }
+            Ok(_) => self.root.clone(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.root.clone(),
+            Err(error) => return Err(error)
+                .with_context(|| format!("inspecting cache root {}", self.root.display())),
+        };
+        std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))
     }
 
     /// Convert and atomically publish without looking for an existing entry.
@@ -135,7 +172,7 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
-        publish_staging(&tmp, path, |staging, destination| {
+        publish_staging(&tmp, path, &output, |staging, destination| {
             std::fs::rename(staging, destination)
         })?;
         Ok(())
@@ -145,19 +182,37 @@ impl Cache {
 fn publish_staging(
     staging: &Path,
     destination: &Path,
+    output: &[u8],
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     if let Err(error) = rename(staging, destination) {
         let _ = std::fs::remove_file(staging);
         // Another publisher may have won the rename race (notably on Windows).
-        // Return its file to the existing decode validation, but do not hide
-        // the rename error when no regular file was published.
-        if destination.is_file() {
+        // A deterministic conversion must leave the expected bytes, not just
+        // a regular file: an old or damaged entry can also block replacement.
+        if matches_output(destination, output).unwrap_or(false) {
             return Ok(());
         }
         return Err(error);
     }
     Ok(())
+}
+
+fn matches_output(path: &Path, output: &[u8]) -> io::Result<bool> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() != output.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
+    let mut buffer = [0; 8192];
+    for expected in output.chunks(buffer.len()) {
+        let actual = &mut buffer[..expected.len()];
+        file.read_exact(actual)?;
+        if actual != expected {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -223,6 +278,51 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn miss_recreates_a_cache_removed_after_opening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let first = cache.get_or_convert(&conv, b"abc").unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let rebuilt = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(rebuilt, first);
+        assert_eq!(std::fs::read(&rebuilt).unwrap(), b"ABC");
+        assert_eq!(cache.get_or_convert(&conv, b"abc").unwrap(), rebuilt);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn miss_recreates_the_removed_target_of_a_relative_cache_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let alias = tmp.path().join("alias");
+        let direct = Cache::open(&root).unwrap();
+        std::os::unix::fs::symlink("cache", &alias).unwrap();
+        let cache = Cache::open(&alias).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let first = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert!(first.starts_with(&alias));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let rebuilt = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(rebuilt, first);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), Path::new("cache"));
+        assert_eq!(std::fs::read(&rebuilt).unwrap(), b"ABC");
+        let direct_path = direct.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(direct_path, root.join(rebuilt.strip_prefix(&alias).unwrap()));
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -389,10 +489,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging");
         let destination = dir.path().join("destination");
-        std::fs::write(&staging, b"local output").unwrap();
+        std::fs::write(&staging, b"converted output").unwrap();
 
-        publish_staging(&staging, &destination, |_, _| {
-            std::fs::write(&destination, b"other publisher output").unwrap();
+        publish_staging(&staging, &destination, b"converted output", |_, _| {
+            std::fs::write(&destination, b"converted output").unwrap();
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "destination was published first",
@@ -400,11 +500,28 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(
-            std::fs::read(&destination).unwrap(),
-            b"other publisher output"
-        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"converted output");
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn failed_rename_does_not_count_different_bytes_as_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        for stale in [b"stale".as_slice(), b"fresh but longer"] {
+            std::fs::write(&staging, b"fresh").unwrap();
+            std::fs::write(&destination, stale).unwrap();
+
+            let error = publish_staging(&staging, &destination, b"fresh", |_, _| {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "rename failed"))
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read(&destination).unwrap(), stale);
+            assert!(!staging.exists());
+        }
     }
 
     #[test]
@@ -414,7 +531,7 @@ mod tests {
         let destination = dir.path().join("destination");
         std::fs::write(&staging, b"local output").unwrap();
 
-        let error = publish_staging(&staging, &destination, |_, _| {
+        let error = publish_staging(&staging, &destination, b"local output", |_, _| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "rename failed",
