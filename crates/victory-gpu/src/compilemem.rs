@@ -239,7 +239,7 @@ impl Drop for Permit {
 /// permit for the compile's length.
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
-    let floors = crate::memguard::floors();
+    let floors = crate::memguard::floors_now();
     let gated = on();
     let worker = std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-"));
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
