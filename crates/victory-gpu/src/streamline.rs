@@ -2587,7 +2587,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         // The state is asked with the options the switch sets: the back buffers and the
         // picture's size, which the driver takes into what it says it generates.
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::buffers();
         options.num_frames_to_generate = wanted.max(2) - 1;
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.color_width = planes.size[0];
@@ -2606,7 +2606,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::buffers();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);

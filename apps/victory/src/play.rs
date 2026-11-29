@@ -132,6 +132,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Render targets of the title not aliased onto shared card pages: with them aliased, DLSS
+    // frame generation showed flicker and block artefacts (upstream #1917, #2247; gone with 0 in
+    // a 4X game test, 2026-11-29). F1 ALIASED RENDER TARGETS, ON, turns it on again.
+    ("VICTORY_ALIAS_TARGETS", "0"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -1655,6 +1659,18 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    #[test]
+    fn aliased_render_targets_are_off_unless_the_menu_turns_them_on() {
+        let get = |s: &BTreeMap<String, String>| s.get("VICTORY_ALIAS_TARGETS").cloned();
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("0"));
+        // F1's ON saves an empty value: unset, the layer's own default (on).
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_ALIAS_TARGETS=\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s), None);
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_ALIAS_TARGETS=0\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("0"));
     }
 
     #[test]

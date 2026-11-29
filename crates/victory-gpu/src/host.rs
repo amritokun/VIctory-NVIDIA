@@ -13467,12 +13467,67 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The number of back buffers in the swap chain.
+/// The number of back buffers in the swap chain unless `VICTORY_SWAP_BUFFERS` says otherwise.
 ///
 /// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
 /// multi-frame generation (up to 6X) presents multiple synthesized frames per
-/// engine frame.
+/// engine frame (#1233; before it, 2).
 pub const BUFFERS: u32 = 8;
+/// The values `VICTORY_SWAP_BUFFERS` takes: 2 (DXGI's least for flip-discard, the count before
+/// #1233) to [`BUFFERS`].
+pub const SWAP_BUFFERS_RANGE: std::ops::RangeInclusive<u32> = 2..=BUFFERS;
+
+/// `VICTORY_SWAP_BUFFERS`'s value as a back-buffer count: unset, [`BUFFERS`]; a number in
+/// [`SWAP_BUFFERS_RANGE`], that number; anything else, [`BUFFERS`] and `Err` with what was given.
+fn swap_buffers_from(value: Option<&str>) -> Result<u32, String> {
+    let Some(value) = value else { return Ok(BUFFERS) };
+    match value.trim().parse::<u32>() {
+        Ok(n) if SWAP_BUFFERS_RANGE.contains(&n) => Ok(n),
+        _ => Err(value.to_owned()),
+    }
+}
+
+/// The back buffers of the swap chain, everywhere the count is used together: the swap chain
+/// made (`BufferCount`), its resizes (`ResizeBuffers`) and DLSS Frame Generation's options
+/// (`numBackBuffers`, for its state query and its options alike). `VICTORY_SWAP_BUFFERS=2..8`,
+/// read once; 8 unless set. Nothing else depends on the count: the back buffer drawn into is
+/// asked of the swap chain at each present (`GetCurrentBackBufferIndex`), the FSR 3 swap chain
+/// is made from the same description, and the two copies of the colour without the interface
+/// alternate by copy, not by back buffer.
+pub fn buffers() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let value = std::env::var("VICTORY_SWAP_BUFFERS").ok();
+        match swap_buffers_from(value.as_deref()) {
+            Ok(n) => {
+                tracing::info!(buffers = n, set = value.is_some(), "swap chain: back buffers (VICTORY_SWAP_BUFFERS, 2 to 8; 8 unless set)");
+                n
+            }
+            Err(given) => {
+                tracing::warn!(given, buffers = BUFFERS, "VICTORY_SWAP_BUFFERS is not a number from 2 to 8: the swap chain keeps 8 back buffers");
+                BUFFERS
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod swap_buffers_tests {
+    use super::{BUFFERS, swap_buffers_from};
+
+    #[test]
+    fn swap_buffers_are_eight_unless_a_count_from_two_to_eight_is_set() {
+        assert_eq!(BUFFERS, 8);
+        assert_eq!(swap_buffers_from(None), Ok(8));
+        for n in 2..=8 {
+            assert_eq!(swap_buffers_from(Some(&n.to_string())), Ok(n));
+        }
+        assert_eq!(swap_buffers_from(Some(" 3 ")), Ok(3));
+        for bad in ["", "0", "1", "9", "16", "-2", "two", "2.5", "4x"] {
+            assert_eq!(swap_buffers_from(Some(bad)), Err(bad.to_owned()), "{bad:?}");
+        }
+    }
+}
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
@@ -14443,7 +14498,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain
-                        .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                        .ResizeBuffers(buffers(), width, height, format, chain_flags(p.tearing))
                 }
             })?;
             match resized {
@@ -14909,7 +14964,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()

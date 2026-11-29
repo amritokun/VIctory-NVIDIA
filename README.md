@@ -311,6 +311,87 @@ on, so the launch options are the script's own.
   the title beside it. Its switches are the built-in launcher's own, though,
   and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
 
+**Experimental: DLSS 5 neural rendering through ReShade (F1 > RENDER PATH)**
+
+An experiment, not a supported feature. It runs NVIDIA's DLSS 5 model over the
+finished picture through three projects of other people, used unchanged and
+only configured for this launcher: [ReShade](https://reshade.me) 6.8.0 (the
+add-on build, as `dxgi.dll`),
+[DLSS5-Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder) 2.0.0, and the
+RenoDX DLSS 5 consumer 8.5.0-rc10. It works with the script launcher
+(`scripts\play-foxhound.ps1`) only.
+
+1. Set it up once:
+
+   ```powershell
+   .\Get-DLSS5-Feeder.cmd -NeuralRuntime 'C:\path\to\nvngx_dlssnr.dll'
+   ```
+
+   This downloads the three from their authors' releases and checks every file
+   against a pinned SHA-256 before it is used. Nothing it downloads is run: the
+   ReShade installer is only read as the archive it carries. It puts them, with
+   this repository's settings for them (`experiment-feeder-templates\`), in
+   `experiment-feeder\runtime` (`-To` or `VICTORY_FEEDER_DIR` for another
+   folder).
+2. **`nvngx_dlssnr.dll`, NVIDIA's DLSS 5 model, you supply yourself.** It is
+   not downloaded. Name it with `-NeuralRuntime`, or the script looks in the
+   Streamline folder. It is taken only with a valid signature of NVIDIA
+   Corporation. These files belong to NVIDIA and to the projects' authors,
+   under their licences, and are not in this repository.
+
+   Where people get it: the RenoDX Discord, <https://discord.gg/renodx>, under
+   **dlss-5 downloads**, as `nvngx_dlssnr_2026_10_16.zip` (it holds
+   `nvngx_dlssnr.dll`, file version 310.9.16.0). The other files of a DLSS 5
+   setup are also collected by yumlevi's
+   [renodx-dlss-installer](https://github.com/yumlevi/renodx-dlss-installer).
+   Neither is ours or NVIDIA's own download page; the signature check above is
+   what decides whether a DLL is used. For DLSS Super Resolution and frame
+   generation this fork still takes Streamline from NVIDIA itself
+   (`Get-NVIDIA-DLSS.cmd`).
+
+   **Where every file goes** (`<repo>` is the folder of this repository):
+
+   | File | Folder | Put there by |
+   | --- | --- | --- |
+   | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll` | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd` |
+   | `nvngx_dlssnr.dll` (unpacked from the zip) | anywhere, for example `<repo>\nvidia-sdk\Streamline\bin\x64\`; then it is found without `-NeuralRuntime` | you |
+   | `dxgi.dll` (ReShade 6.8.0 add-on build), `dlss5-feed.addon64`, `renodx-dlss5.addon64`, a copy of `nvngx_dlssnr.dll` (and of `nvngx_dlss.dll`, if a signed one is in the Streamline folder), `ReShade.ini`, `ReShadePreset.ini`, `dlss5-feed.cfg` | `<repo>\experiment-feeder\runtime\` | `Get-DLSS5-Feeder.cmd` |
+   | `DLSS5_Feed.fx`, `ReShade.fxh`, `ReShadeUI.fxh` | `<repo>\experiment-feeder\runtime\reshade-shaders\Shaders\` | `Get-DLSS5-Feeder.cmd` |
+   | `victory-menu.exe` (a copy of the built `victory.exe`) | `<repo>\experiment-feeder\runtime\` | the launcher, at each feeder start |
+
+   Do not put any of these next to `game_scarlett_master.exe`, and do not copy
+   `dxgi.dll` into the game's folder: the feeder start runs from
+   `experiment-feeder\runtime`, so ReShade is loaded only there.
+3. In the game, **F1 > RENDER PATH > DLSS5 FEEDER EXPERIMENTAL**, then restart
+   (SAVE AND RESTART NOW). The next start runs the same build with the same
+   settings from the feeder's folder. **DLSS SR** goes back to the usual start.
+4. **Home (Pos1)** opens the ReShade/RenoDX overlay with the DLSS 5 options.
+
+What to expect: in our tests the DLSS 5 pass was active once, not in every
+run, and nothing is promised beyond that. There is no Ray Reconstruction. If
+the feeder's files are missing, the start stops and says which one.
+
+**FAST INPUT**
+
+**F1 > FAST INPUT** makes the layer read the controller every 2 ms instead of
+every 8 ms (`VICTORY_FAST_INPUT=1`). The script launcher starts with it on.
+It applies after a restart. It shortens the gap between two reads of the pad;
+we have not measured a lower input latency in the game from it, and it is not
+NVIDIA Reflex.
+
+**ALIASED RENDER TARGETS, off by default**
+
+Both launchers start with `VICTORY_ALIAS_TARGETS=0`: with the title's render
+targets aliased onto shared card memory, DLSS frame generation showed flicker
+and block artefacts (upstream #1917 and #2247); with it off they were gone in
+our 4X test. Off takes more of the card's memory. **F1 > ALIASED RENDER
+TARGETS > ON** turns it back on after a restart.
+
+**F1 > SWAP CHAIN BUFFERS** (`VICTORY_SWAP_BUFFERS=2..8`) sets the swap chain's
+back buffers, and the count DLSS frame generation is told, together. 8, the
+default, is upstream's count since #1233; fewer are for tests only. It
+applies after a restart.
+
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
