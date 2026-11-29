@@ -81,7 +81,9 @@ $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue 
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
 if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
-$menuFile = Join-Path $repo 'victory-settings.txt'
+$menuDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { $repo }
+# (Not Join-Path: it stops this script when VICTORY_HOME is on a drive that is not there.)
+$menuFile = [IO.Path]::Combine($menuDir, 'victory-settings.txt')
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
