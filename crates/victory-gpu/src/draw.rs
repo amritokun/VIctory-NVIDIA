@@ -1142,6 +1142,35 @@ fn first_upload_window_bytes() -> u64 {
     })
 }
 
+/// Whether the reflections' miss program runs for the surface layer it is of
+/// (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's; `u32::MAX`
+/// when the layer is not known). Only opaque ones are left out: a floor seen
+/// at a grazing angle is what the screen-space march resolves most, while
+/// glass's and water's marches rarely resolve what they look at, and without
+/// the program their reflections hold earlier frames' bytes — glass's whole
+/// window came out as blocks of them (#2440). A layer that is not known runs
+/// the program, as an unknown one did before the pass was here.
+fn miss_program_kept(layer: u32) -> bool {
+    layer != crate::ambient::MISS_OPAQUE
+}
+
+#[cfg(test)]
+mod miss_program_kept_tests {
+    use super::miss_program_kept;
+
+    /// Opaque is left out (the white-grain fix), the alpha layer and water
+    /// are kept (glass's blocks, water's earlier frames), and an unknown
+    /// layer runs the program.
+    #[test]
+    fn only_opaque_is_left_out() {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+        assert!(!miss_program_kept(MISS_OPAQUE));
+        assert!(miss_program_kept(MISS_ALPHA));
+        assert!(miss_program_kept(2)); // water
+        assert!(miss_program_kept(u32::MAX)); // unknown
+    }
+}
+
 static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
 fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
@@ -4791,18 +4820,19 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program of a surface the pass is
+    /// left out for (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing
+    /// structures nearly every ray the screen-space march does not resolve reaches it, and it
+    /// gives each the sky's light: on floors seen at a grazing angle, a white grain the title's
+    /// denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out, those
+    /// rays keep what the screen-space passes found. Water's and the alpha layer's are kept:
+    /// without them their reflections hold earlier frames' bytes (the alpha layer is glass's,
+    /// whose march rarely resolves what it looks at: blocky noise of earlier frames, #2440).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !miss_program_kept(self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
