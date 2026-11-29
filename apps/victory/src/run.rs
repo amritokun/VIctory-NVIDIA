@@ -776,6 +776,11 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    if native_1440p && hash.as_str() == native_1440p::RETAIL_BUILD {
+        victory_hle::set_world_marker_output(native_1440p::size());
+        // SAFETY: the validated image stays mapped for the title's render threads.
+        unsafe { victory_hle::mousehook::track_gameplay_hud(image.base()) };
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

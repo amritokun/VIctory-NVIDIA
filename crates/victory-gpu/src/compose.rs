@@ -22,6 +22,14 @@ pub(crate) fn shadow_lift() -> f32 {
         .clamp(0.0, 0.3)
 }
 
+pub(crate) fn center_series_x_ui() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::on("VICTORY_NATIVE_1440P")
+            && std::env::var_os("VICTORY_UI_LETTERBOX").is_none_or(|value| value != "0")
+    })
+}
+
 /// Where a plane is shown: its source rectangle (pixels of its texture,
 /// left, top, right, bottom; `None`: all of it) and its place on the screen
 /// (fractions of it, the same order; `None`: all of it), as
@@ -40,6 +48,24 @@ impl Placement {
         self.uv(width, height) == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
     }
 
+    /// Keep the legacy interface canvas proportional when spanning a wider output.
+    pub(crate) fn center_legacy_ui(self, canvas: (u64, u32), output: (u64, u32)) -> Self {
+        let (width, height) = output;
+        let (canvas_width, canvas_height) = canvas;
+        if canvas_height == 0
+            || canvas_width * 9 != u64::from(canvas_height) * 16
+            || height == 0
+            || width * 9 <= u64::from(height) * 16
+            || !self.is_whole(canvas_width, canvas_height)
+        {
+            return self;
+        }
+        let band = (u64::from(height) * 16 + 4) / 9;
+        let left = (width - band) / 2;
+        let dest = [left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0];
+        Self { dest: Some(dest), ..self }
+    }
+
     /// The shader's constants: the source as texture coordinates, then the
     /// place on the screen.
     pub(crate) fn uv(&self, width: u64, height: u32) -> [f32; 8] {
@@ -52,19 +78,32 @@ impl Placement {
     }
 }
 
-/// Root constants: each plane's source and place (8 each), whether there
-/// is a second plane, then the shadow lift.
+/// Root constants: scene and HUD placements, optional layer bits and shadow lift.
 const CONSTANTS: u32 = 18;
+const VIEWS: u32 = 5;
+static PLAYING: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+pub fn set_gameplay_hud_probe(probe: fn() -> bool) {
+    let _ = PLAYING.set(probe);
+}
+
+pub(crate) fn gameplay_hud_at_edges() -> bool {
+    std::env::var_os("VICTORY_HUD_POSITION").is_some_and(|value| value == "edges")
+        && PLAYING.get().is_some_and(|playing| playing())
+}
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
+Texture2D<float4> markers : register(t2);
+Buffer<uint> splits : register(t3);
+RWBuffer<uint> found_splits : register(u0);
 SamplerState smooth_ : register(s0);
 cbuffer Planes : register(b0) {
     float4 scene_source; float4 scene_place;
     float4 over_source; float4 over_place;
-    uint has_over; float shadow_lift;
+    uint layers; float shadow_lift;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -94,13 +133,72 @@ float clean1(float x) {
 float3 clean(float3 x) {
     return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
+groupshared uint covered[16];
+
+uint seam(uint i, uint width) {
+    const float candidates[8] = { 0.25, 0.28, 0.22, 0.31, 0.19, 0.35, 0.15, 0.10 };
+    uint x = clamp((uint)round(candidates[i % 8] * width), 1u, width - 1);
+    return i < 8 ? x : width - x;
+}
+
+// Two transparent columns protect the bilinear samples on each side of a cut.
+[RootSignature(RS)]
+[numthreads(16, 8, 1)]
+void find_splits(uint3 id : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    uint width, height;
+    over.GetDimensions(width, height);
+    if (width < 4) {
+        if (index == 0) { found_splits[0] = 0; found_splits[1] = width; }
+        return;
+    }
+    uint x = seam(id.x, width);
+    if (id.y == 0) covered[id.x] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint y = id.y; y < height; y += 8) {
+        if (over.Load(int3(x - 1, y, 0)).a != 0 || over.Load(int3(x, y, 0)).a != 0) {
+            InterlockedOr(covered[id.x], 1);
+            break;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index < 2) {
+        uint cut = index == 0 ? 0 : width;
+        for (uint i = index * 8; i < (index + 1) * 8; ++i) {
+            if (covered[i] == 0) { cut = seam(i, width); break; }
+        }
+        found_splits[index] = cut;
+    }
+}
+
+float4 edge_hud(float2 uv) {
+    uint width, height;
+    over.GetDimensions(width, height);
+    float2 cut = float2(splits[0], splits[1]) / width;
+    float span = over_place.z - over_place.x;
+    float x = (uv.x - over_place.x) / span;
+    if (uv.x < cut.x * span) {
+        x = uv.x / span;
+    } else if (uv.x > 1 - (1 - cut.y) * span) {
+        x = 1 + (uv.x - 1) / span;
+    } else if (x < cut.x || x > cut.y) {
+        return 0;
+    }
+    return over.SampleLevel(smooth_, float2(x, uv.y), 0);
+}
+
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
+    if ((layers & 2) != 0) {
+        float4 m = markers.SampleLevel(smooth_, v.uv, 0);
+        s.rgb = m.rgb + s.rgb * (1 - clean1(m.a));
+    }
+    float4 o = 0;
+    if ((layers & 4) != 0) o = edge_hud(v.uv);
+    else if ((layers & 1) != 0) o = plane(over, over_source, over_place, v.uv);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
@@ -121,9 +219,81 @@ fn clean() -> bool {
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    views: Vec<ID3D12DescriptorHeap>,
+    views: Vec<Slot>,
+    edges: std::sync::OnceLock<Option<ID3D12PipelineState>>,
     step: u32,
     format: DXGI_FORMAT,
+}
+
+struct Slot {
+    views: ID3D12DescriptorHeap,
+    splits: std::sync::OnceLock<Option<ID3D12Resource>>,
+}
+
+fn edge_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
+    let blob = compile(s!("find_splits"), s!("cs_5_1"))?;
+    // SAFETY: the root and compiled shader are alive through pipeline creation.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: blob.GetBufferPointer(), BytecodeLength: blob.GetBufferSize() },
+            ..Default::default()
+        })
+    }
+}
+
+fn edge_buffer(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+    let mut buffer = None;
+    // SAFETY: a default-heap buffer with two uints for the split coordinates.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 8,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut buffer,
+        )?;
+    }
+    buffer.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+}
+
+fn edge_views(
+    device: &ID3D12Device,
+    heap: &ID3D12DescriptorHeap,
+    step: u32,
+    splits: Option<&ID3D12Resource>,
+) {
+    // SAFETY: the caller owns the idle descriptor heap slot.
+    unsafe {
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let at = |i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step as usize };
+        device.CreateShaderResourceView(splits, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 2, ..Default::default() },
+            },
+        }), at(3));
+        device.CreateUnorderedAccessView(splits, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 2, ..Default::default() },
+            },
+        }), at(4));
+    }
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -208,6 +378,7 @@ impl Composer {
                 root,
                 pso,
                 views: Vec::new(),
+                edges: std::sync::OnceLock::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 format,
@@ -215,9 +386,7 @@ impl Composer {
         }
     }
 
-    /// Each presenter command-list slot owns its own pair of SRVs. The swap
-    /// chain may have several outstanding presents; the slot is selected by
-    /// the completion fence, and its descriptors are only overwritten on reuse.
+    /// The completion fence protects each slot's descriptors from in-flight presents.
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -225,12 +394,14 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         base: (&ID3D12Resource, DXGI_FORMAT, Placement),
         overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
+        markers: Option<&ID3D12Resource>,
+        screen_edges: bool,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
         let mut constants = [0u32; CONSTANTS as usize];
-        let planes = [Some(base), overlay];
-        for (i, plane) in planes.iter().enumerate() {
+        let planes = [Some(base), overlay, markers.map(|r| (r, DXGI_FORMAT_R8G8B8A8_UNORM, Placement::WHOLE))];
+        for (i, plane) in planes[..2].iter().enumerate() {
             let Some((resource, _, placement)) = plane else { continue };
             // SAFETY: a live resource.
             let desc = unsafe { resource.GetDesc() };
@@ -238,21 +409,37 @@ impl Composer {
                 constants[i * 8 + k] = v.to_bits();
             }
         }
-        constants[16] = u32::from(overlay.is_some());
+        constants[16] = u32::from(overlay.is_some()) | (u32::from(markers.is_some()) << 1);
         constants[17] = shadow_lift().to_bits();
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
+                        NumDescriptors: VIEWS,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })?
             };
-            self.views.push(heap);
+            edge_views(&host.device, &heap, self.step, None);
+            self.views.push(Slot { views: heap, splits: std::sync::OnceLock::new() });
         }
-        let views = &self.views[slot];
+        let slot = &self.views[slot];
+        let views = &slot.views;
+        let edges = if screen_edges && overlay.is_some() {
+            let pipeline = self.edges.get_or_init(|| edge_pipeline(&host.device, &self.root)
+                .inspect_err(|error| tracing::warn!(%error, "could not prepare screen-edge HUD placement")).ok());
+            let splits = slot.splits.get_or_init(|| {
+                let buffer = edge_buffer(&host.device)
+                    .inspect_err(|error| tracing::warn!(%error, "could not allocate the HUD split buffer"))
+                    .ok()?;
+                edge_views(&host.device, views, self.step, Some(&buffer));
+                Some(buffer)
+            });
+            pipeline.as_ref().zip(splits.as_ref())
+        } else {
+            None
+        };
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
@@ -264,7 +451,7 @@ impl Composer {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + (i * self.step as usize),
                 };
-                // No second plane: an empty view (the shader does not read it).
+                // Inactive layers bind null so all slots in the table are valid.
                 let (resource, format) = plane.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |(r, f, _)| (Some(r), f));
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
@@ -281,8 +468,18 @@ impl Composer {
                 host.device.CreateShaderResourceView(resource, Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
+            if let Some((pipeline, splits)) = edges {
+                list.SetComputeRootSignature(&self.root);
+                list.SetComputeRootDescriptorTable(1, gpu);
+                list.SetPipelineState(pipeline);
+                list.Dispatch(1, 1, 1);
+                crate::barstat::rb(list, &[crate::host::transition(
+                    splits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                constants[16] |= 4;
+            }
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
@@ -303,6 +500,11 @@ impl Composer {
                 bottom: height as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
+            if let Some((_, splits)) = edges {
+                crate::barstat::rb(list, &[crate::host::transition(
+                    splits, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
         Ok(())
     }
@@ -409,7 +611,7 @@ mod tests {
                     .device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
+                        NumDescriptors: VIEWS,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         ..Default::default()
                     })
@@ -441,14 +643,14 @@ mod tests {
                 }
                 let srv_step = gpu
                     .device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    as usize;
-                for (i, resource) in [&base, &overlay].iter().enumerate() {
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                edge_views(&gpu.device, &views, srv_step, None);
+                for (i, resource) in [&base, &overlay, &overlay].iter().enumerate() {
                     gpu.device.CreateShaderResourceView(
                         *resource,
                         None,
                         D3D12_CPU_DESCRIPTOR_HANDLE {
-                            ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * srv_step,
+                            ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * srv_step as usize,
                         },
                     );
                 }
@@ -552,12 +754,62 @@ mod tests {
 
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
-        check_composite(DXGI_FORMAT_R8G8B8A8_UNORM);
+        check_composite(DXGI_FORMAT_R8G8B8A8_UNORM, Placement::WHOLE, false, FULL_WIDTH_COMPOSITE);
     }
 
     #[test]
     fn composes_bgrx_scene_with_rgba_overlay() {
-        check_composite(DXGI_FORMAT_B8G8R8X8_UNORM);
+        check_composite(DXGI_FORMAT_B8G8R8X8_UNORM, Placement::WHOLE, false, FULL_WIDTH_COMPOSITE);
+    }
+
+    #[test]
+    fn centered_overlay_keeps_both_wings_clear_on_gpu() {
+        let placement = Placement::WHOLE.center_legacy_ui((3840, 2160), (5120, 1440));
+        check_composite(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            placement,
+            false,
+            [128, 0, 0, 255, 64, 128, 0, 255, 128, 0, 0, 255],
+        );
+    }
+
+    #[test]
+    fn world_markers_keep_their_position_beyond_the_centered_hud() {
+        let placement = Placement::WHOLE.center_legacy_ui((3840, 2160), (5120, 1440));
+        check_composite(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            placement,
+            true,
+            [128, 0, 0, 255, 0, 128, 128, 255, 0, 0, 255, 255],
+        );
+    }
+
+    const FULL_WIDTH_COMPOSITE: [u8; 12] = [128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255];
+    const OVERLAY_PIXELS: [[f32; 4]; 3] = [
+        [0.0; 4], [0.0, 0.5, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0],
+    ];
+
+    #[test]
+    fn screen_edges_move_whole_side_groups_and_keep_the_center() {
+        let placement = Placement::WHOLE.center_legacy_ui((3840, 2160), (5120, 1440));
+        let mut overlay = [[0.0; 4]; 8];
+        overlay[0] = [0.0, 1.0, 0.0, 1.0];
+        overlay[3] = [1.0; 4];
+        overlay[7] = [0.0, 0.0, 1.0, 1.0];
+        let mut expected = [[128, 0, 0, 255]; 16];
+        expected[0] = [0, 255, 0, 255];
+        expected[7] = [255; 4];
+        expected[15] = [0, 0, 255, 255];
+        check_planes(DXGI_FORMAT_R8G8B8A8_UNORM, placement, &overlay, false, true, expected.as_flattened());
+    }
+
+    #[test]
+    fn screen_edges_leave_an_overlay_without_gaps_in_the_center() {
+        let placement = Placement::WHOLE.center_legacy_ui((3840, 2160), (5120, 1440));
+        let overlay = [[0.0, 1.0, 0.0, 1.0]; 8];
+        let mut expected = [[128, 0, 0, 255]; 16];
+        expected[4..12].fill([0, 255, 0, 255]);
+        check_planes(DXGI_FORMAT_R8G8B8A8_UNORM, placement, &overlay, false, true, expected.as_flattened());
     }
 
     #[test]
@@ -584,7 +836,14 @@ mod tests {
         }
     }
 
-    fn check_composite(base_format: DXGI_FORMAT) {
+    fn check_composite(base_format: DXGI_FORMAT, placement: Placement, with_markers: bool, expected: [u8; 12]) {
+        check_planes(base_format, placement, &OVERLAY_PIXELS, with_markers, false, &expected);
+    }
+
+    fn check_planes(
+        base_format: DXGI_FORMAT, placement: Placement, colors: &[[f32; 4]],
+        with_markers: bool, screen_edges: bool, expected: &[u8],
+    ) {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;
@@ -628,19 +887,16 @@ mod tests {
         // A half-red base at one resolution. The overlay at output resolution
         // contains transparent, half-opaque green and fully opaque blue pixels.
         let base = texture(1, base_format);
-        let overlay = texture(3, format);
-        let output = texture(3, format);
+        let overlay = texture(colors.len() as u64, format);
+        let markers = with_markers.then(|| texture(3, format));
+        let width = (expected.len() / 4) as u32;
+        let output = texture(u64::from(width), format);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
         unsafe {
             cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
             let overlay_rtv = host.rtv(Some(&overlay), None);
-            let colors = [
-                [0.0, 0.0, 0.0, 0.0],
-                [0.0, 0.5, 0.0, 0.5],
-                [0.0, 0.0, 1.0, 1.0],
-            ];
             for (i, color) in colors.iter().enumerate() {
                 let rect = windows::Win32::Foundation::RECT {
                     left: i as i32,
@@ -652,17 +908,27 @@ mod tests {
             }
             crate::barstat::rb(&cmds, &[
                 crate::host::transition(&base, target, read),
-                crate::host::transition(&overlay, target, read),
+                crate::host::transition(&overlay, target, if screen_edges { read | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { read }),
             ]);
+            if let Some(markers) = &markers {
+                let marker_rtv = host.rtv(Some(markers), None);
+                cmds.ClearRenderTargetView(marker_rtv, &[0.0; 4], None);
+                cmds.ClearRenderTargetView(marker_rtv, &[0.0, 0.0, 1.0, 1.0], Some(&[
+                    windows::Win32::Foundation::RECT { left: 1, top: 0, right: 3, bottom: 1 },
+                ]));
+                crate::barstat::rb(&cmds, &[crate::host::transition(markers, target, read)]);
+            }
             compositor
                 .record(
                     host,
                     0,
                     cmds,
                     (&base, view(&base.GetDesc()).expect("sampled display plane"), Placement::WHOLE),
-                    Some((&overlay, format, Placement::WHOLE)),
+                    Some((&overlay, format, placement)),
+                    markers.as_ref(),
+                    screen_edges,
                     &output,
-                    (3, 1),
+                    (width, 1),
                 )
                 .unwrap();
             crate::barstat::rb(&cmds, &[crate::host::transition(
@@ -678,14 +944,14 @@ mod tests {
             let mut mapped = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut mapped)).unwrap();
             let start = mapped.cast::<u8>().add(footprint.Offset as usize);
-            let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
+            let pixels = std::slice::from_raw_parts(start, expected.len()).to_vec();
             buffer.Unmap(0, None);
             for (actual, expected) in pixels
                 .iter()
-                .zip([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255])
+                .zip(expected)
             {
                 assert!(
-                    actual.abs_diff(expected) <= 1,
+                    actual.abs_diff(*expected) <= 1,
                     "unexpected composite {pixels:?}"
                 );
             }
@@ -747,7 +1013,7 @@ mod tests {
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
                 cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
-                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                composer.record(host, 0, cmds, (&base, format, placement), None, None, false, &output, (2, 1)).unwrap();
                 cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
@@ -792,5 +1058,24 @@ mod placement_tests {
         assert_eq!(&uv[4..], &[0.0, 0.0, 1.0, 1.0]);
         let placed = Placement { source: None, dest: Some([0.25, 0.0, 0.75, 1.0]) };
         assert_eq!(placed.uv(8, 8), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn legacy_ui_preserves_its_aspect_on_wide_outputs() {
+        let ui = Placement { source: Some([0, 0, 3840, 2160]), dest: Some([0.0, 0.0, 1.0, 1.0]) };
+        let canvas = (3840, 2160);
+        for (output, band) in [
+            ((5120, 1440), [0.25, 0.0, 0.75, 1.0]),
+            ((3840, 1080), [0.25, 0.0, 0.75, 1.0]),
+            ((3440, 1440), [440.0 / 3440.0, 0.0, 3000.0 / 3440.0, 1.0]),
+        ] {
+            let placed = ui.center_legacy_ui(canvas, output);
+            assert_eq!(placed.dest, Some(band));
+            assert_eq!(placed.source, ui.source);
+        }
+        assert_eq!(ui.center_legacy_ui(canvas, (2560, 1440)), ui);
+        assert_eq!(Placement::WHOLE.center_legacy_ui((5120, 1440), (5120, 1440)), Placement::WHOLE);
+        let positioned = Placement { dest: Some([0.25, 0.0, 0.75, 1.0]), ..ui };
+        assert_eq!(positioned.center_legacy_ui(canvas, (5120, 1440)), positioned);
     }
 }

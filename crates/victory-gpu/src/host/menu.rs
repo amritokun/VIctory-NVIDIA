@@ -146,6 +146,7 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
+const HUD_POSITION: &str = "VICTORY_HUD_POSITION";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
@@ -245,6 +246,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    Item { var: HUD_POSITION, label: "HUD POSITION", values: &[("centered", "CENTERED"), ("edges", "SCREEN EDGES")], live: true },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -299,6 +301,11 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        HUD_POSITION => [
+            "PLACE THE ULTRAWIDE GAMEPLAY HUD IN THE CENTER OR AT",
+            "THE SCREEN EDGES. TITLE MENUS USE THE CENTERED LAYOUT.",
+            "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+        ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -962,6 +969,9 @@ impl Menu {
 
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
+        if ITEMS.get(row).is_some_and(|item| item.var == HUD_POSITION) {
+            return self.value(CONSOLE) == "series-s" || self.value(X_RES) == "4k";
+        }
         let series_s = self.value(CONSOLE) == "series-s";
         ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
     }
@@ -1835,6 +1845,35 @@ mod tests {
         for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
             about.iter().for_each(|l| fits(l));
         }
+    }
+
+    #[test]
+    fn ultrawide_hud_position_defaults_to_centered_and_switches_live() {
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect(),
+            started: Vec::new(),
+            at: 0,
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+        };
+        let row = ITEMS.iter().position(|item| item.var == HUD_POSITION).unwrap();
+        assert!(!menu.hidden(row));
+        assert_eq!(menu.value(HUD_POSITION), "centered");
+        assert!(live(&ITEMS[row]));
+        menu.change(row, 1);
+        assert_eq!(menu.value(HUD_POSITION), "edges");
+        menu.change(row, 1);
+        assert_eq!(menu.value(HUD_POSITION), "centered");
+        let console = ITEMS.iter().position(|item| item.var == CONSOLE).unwrap();
+        menu.change(console, 1);
+        assert!(menu.hidden(row));
     }
 
     #[test]

@@ -401,6 +401,10 @@ speed, in the picture and in simply being able to play it:
   switches, saved to `victory-settings.txt` and applied at the next start
   ("SAVE AND RESTART NOW" does that for you, "SAVE AND CLOSE GAME" saves and
   closes the game; lines marked LIVE change at once).
+- **HUD POSITION** in F1 switches the Series X ultrawide gameplay HUD between
+  CENTERED and SCREEN EDGES live. World markers keep their projected screen
+  positions. Menus and intro videos stay in the centered 16:9 area. Set
+  `VICTORY_UI_LETTERBOX=0` to restore the full-width interface.
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
