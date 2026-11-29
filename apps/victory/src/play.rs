@@ -561,6 +561,30 @@ fn settings(
     (s, series_s)
 }
 
+/// Physical memory up to which the host copies of title memory are cut finer, as
+/// `scripts/play-foxhound.ps1` does (5e6a8163): on a PC of 16 GB the game committed 17 to
+/// 18 GB and paged up to 270,000 times a second (docs/test-results-2026-11-29.md, runs F, G).
+const SMALL_RAM: u64 = 16_896 << 20;
+
+/// `VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1` on a PC with [`SMALL_RAM`] or less, unless
+/// the menu or `--set` named them.
+fn small_ram_windows(s: &mut BTreeMap<String, String>, ram: Option<u64>) {
+    if ram.is_some_and(|r| r <= SMALL_RAM) {
+        s.entry("VICTORY_WINDOW_KB".to_owned()).or_insert_with(|| "1024".to_owned());
+        s.entry("VICTORY_WINDOW_TAILS".to_owned()).or_insert_with(|| "1".to_owned());
+    }
+}
+
+/// The PC's physical memory.
+fn pc_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
 /// The own memory of the card the layer plays on.
 fn card_memory() -> Option<u64> {
     victory_shader::emit::host::hardware_adapter().map(|(_, _, own)| own)
@@ -1236,6 +1260,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref(), card_memory());
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    small_ram_windows(&mut s, pc_ram());
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -1806,6 +1831,24 @@ VICTORY_MENU_S_RES=360
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")), None);
         assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+    }
+
+    #[test]
+    fn pcs_of_16_gb_or_less_cut_host_copies_finer() {
+        let windows = |ram: Option<u64>, mine: Option<&str>| {
+            let mut s = BTreeMap::new();
+            if let Some(v) = mine {
+                s.insert("VICTORY_WINDOW_KB".to_owned(), v.to_owned());
+            }
+            small_ram_windows(&mut s, ram);
+            (s.get("VICTORY_WINDOW_KB").cloned(), s.get("VICTORY_WINDOW_TAILS").cloned())
+        };
+        // 16 GB says 15.1 to 16 GiB; 32 GB or unknown: as before
+        assert_eq!(windows(Some(15_507 << 20), None), (Some("1024".to_owned()), Some("1".to_owned())));
+        assert_eq!(windows(Some(32 << 30), None), (None, None));
+        assert_eq!(windows(None, None), (None, None));
+        // the menu's or --set's value wins
+        assert_eq!(windows(Some(15_507 << 20), Some("4096")).0.as_deref(), Some("4096"));
     }
 
     #[test]
