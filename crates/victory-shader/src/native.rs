@@ -595,12 +595,15 @@ fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource
 /// shorter, as observed in one title:
 ///
 /// ```text
-/// version 2  u32 2, u32 size - 0xc, u32 code dwords, u8 0x40, u8 first
-///            user-data dword, u8 count of 0x41 records, u8 0; records
-///            from +0x10 (graphics stages)
-/// version 3  u32 3, u32 size - 0x14, u32 code dwords (0 seen), u32 0,
-///            16 bytes not decoded, u32 x6 not decoded; records from +0x38
-///            (the compute stage)
+/// version 2     u32 2, u32 size - 0xc, u32 code dwords, u8 0x40, u8 first
+///               user-data dword, u8 count of 0x41 records, u8 0; records
+///               from +0x10 (graphics stages)
+/// version 3     u32 3, u32 size - 0x14, u32 code dwords (0 seen), u32 0,
+///               16 bytes not decoded, u32 x6 not decoded; records from +0x38
+///               (the compute stage)
+/// version 0x403 same layout as version 3 (size - 0x14, records from +0x38);
+///               the low byte is 3, the next byte is 4; seen in GDK builds
+///               shipping after v2026.11.29.01
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LooseMetadata {
@@ -617,7 +620,7 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let version = u32_at(meta, 0)?;
     let (head, from) = match version {
         2 => (0xc, 0x10),
-        3 => (0x14, 0x38),
+        3 | 0x0403 => (0x14, 0x38),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1707,6 +1710,18 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
         v2.push(0);
         assert!(loose_metadata(&v2).is_err());
+    }
+
+    #[test]
+    fn loose_metadata_reads_v0403() {
+        // Version 0x0403 uses the same layout as version 3 (head=0x14, records at +0x38).
+        let mut m = loose_v3();
+        m[0] = 3;
+        m[1] = 4; // version bytes: 03 04 00 00 → u32 LE 0x0403
+        let parsed = loose_metadata(&m).unwrap();
+        assert_eq!(parsed.version, 0x0403);
+        assert_eq!(parsed.layout.len(), 1);
+        assert_eq!(parsed.used.len(), 2);
     }
 
     #[test]
