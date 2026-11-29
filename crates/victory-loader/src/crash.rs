@@ -9,6 +9,14 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! Each record opens with the time as a date (UTC) besides the unix time,
+//! the build, and the log file of the run, and the log's queued lines are
+//! written out before the process goes on to end: the crash records of
+//! 2026-11-28/29 said only `unix time 1795963182, process 6328`, so which
+//! build and which of the day's logs a record belonged to had to be worked
+//! out by hand, and that run's log had lost its last seconds
+//! ([`victory_core::logging::flush`]).
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -46,6 +54,17 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The build named in each crash record ([`name_build_in_crashes`]).
+static BUILD: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// How long a crash waits for the log's queued lines to be written.
+const LOG_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Names `build` (the F3 panel's build name) in every crash record.
+pub fn name_build_in_crashes(build: &'static str) {
+    let _ = BUILD.set(build);
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -58,17 +77,21 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            victory_core::logging::flush(LOG_FLUSH);
         }));
     }
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and prints it; then waits a
+/// moment for the log's queued lines, since the callers end the process
+/// right after.
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
     append_to_log(&text);
+    victory_core::logging::flush(LOG_FLUSH);
 }
 
 fn append_to_log(text: &str) {
@@ -82,7 +105,13 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let build = BUILD.get().copied().unwrap_or("unknown");
+    let log = victory_core::logging::file().map_or_else(|| "none".to_owned(), |f| f.display().to_string());
+    let record = format!(
+        "unix time {now}, process {}\n  at {}, build {build}, log {log}\n{text}\n",
+        std::process::id(),
+        utc(now)
+    );
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // Formatting directly into the file can append fragments separately.
     // Use one append, with no lock to acquire from an exception handler.
@@ -92,6 +121,28 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
         // Retrying a short write could put another report between its pieces.
         Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
     }
+}
+
+/// `secs` after the unix epoch as a UTC date and time, `2026-11-29
+/// 14:39:42Z` (no time zone crate for one line of a crash record).
+fn utc(secs: u64) -> String {
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days to a civil date (Howard Hinnant's `civil_from_days`).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest / 60 % 60,
+        rest % 60
+    )
 }
 
 /// The title's last lines of debug output, kept for crash reports.
@@ -681,6 +732,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        victory_core::logging::flush(LOG_FLUSH);
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -992,6 +1044,8 @@ mod tests {
                 .expect("each record starts with a complete header");
             assert!(time.parse::<u64>().is_ok());
             assert_eq!(pid, process);
+            let context = lines.next().expect("the record's date, build and log");
+            assert!(context.starts_with("  at ") && context.contains(", build ") && context.contains(", log "));
             assert!(seen.insert(lines.next().expect("record identifier")));
             assert!(lines.next().is_some_and(|line| line == body));
         }
@@ -1001,6 +1055,15 @@ mod tests {
             }
         }
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn crash_records_say_the_date_in_utc() {
+        // The host GPU failure of 2026-11-29, 15:39:42 local (UTC+1).
+        assert_eq!(utc(1_795_963_182), "2026-11-29 14:39:42Z");
+        assert_eq!(utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(utc(951_782_400 - 1), "2000-02-28 23:59:59Z");
     }
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.

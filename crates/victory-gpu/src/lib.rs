@@ -33,6 +33,10 @@ pub mod screenshot;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+
+/// The build the F3 panel names (`build.rs`: `VICTORY_BUILD_NAME`, else the
+/// release tag and commits since, else the commit); crash records name it too.
+pub const BUILD: &str = env!("VICTORY_BUILD");
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
