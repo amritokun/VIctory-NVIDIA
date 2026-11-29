@@ -1608,8 +1608,9 @@ mod tests {
 
     #[test]
     fn a_stale_plain_framegen_x_does_not_override_the_menu() {
-        // #966: a leftover VICTORY_FRAMEGEN_X (e.g. 4 from an earlier run) in
-        // victory-settings.txt must not override the value the F1 menu saved.
+        // #966 (narrow): a leftover plain VICTORY_FRAMEGEN_X (e.g. 4) in
+        // victory-settings.txt must not override the value computed from
+        // VICTORY_MENU_FRAMEGEN (e.g. 2).
         let dir = Path::new(r"C:\nvidia");
         let menu = parse_menu(
             "VICTORY_MENU_CONSOLE=series-x\n\
