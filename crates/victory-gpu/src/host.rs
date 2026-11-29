@@ -1831,6 +1831,10 @@ pub(crate) struct HostList {
     /// Set once `twins` is non-empty so `twins_written` skips locking on
     /// lists with no depth twins.
     has_twins: std::sync::atomic::AtomicBool,
+    /// Last `(depth_gpu_handle, depth_size)` gathered into `ambient`'s `points`
+    /// buffer on this list since the last reset, radiance keep, or depth write.
+    ambient_gathered: Mutex<Option<(u64, [u32; 2])>>,
+    has_ambient_gathered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -6721,6 +6725,8 @@ impl Host {
                 alias_tracker: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
+                ambient_gathered: Mutex::default(),
+                has_ambient_gathered: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -9573,6 +9579,21 @@ impl Host {
 }
 
 impl HostList {
+    /// Whether `ambient::after` already ran `place` + `gather` for `key` on
+    /// this command list with no intervening reset, radiance update, or depth write.
+    pub(crate) fn ambient_gathered(&self, key: (u64, [u32; 2])) -> bool {
+        self.has_ambient_gathered.load(Ordering::Relaxed)
+            && *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) == Some(key)
+    }
+
+    pub(crate) fn set_ambient_gathered(&self, key: Option<(u64, [u32; 2])>) {
+        if key.is_none() && !self.has_ambient_gathered.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) = key;
+        self.has_ambient_gathered.store(key.is_some(), Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -9870,6 +9891,7 @@ impl HostList {
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
+        self.set_ambient_gathered(None);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10070,6 +10092,9 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = legal_for(copy.flags(), wanted);
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -10110,6 +10135,9 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
