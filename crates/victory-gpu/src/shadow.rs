@@ -784,15 +784,34 @@ fn window_mapped_most() -> u64 {
         // launcher's auto of 85a529b, lost when the script became a shim).
         // An explicit `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
         // Bigger machines keep it off, as before.
-        let unset = if crate::residency::shared_is_small() {
-            4096
-        } else if crate::residency::small_host_ram() {
-            3072
-        } else {
-            0
-        };
+        let video = host().and_then(|h| h.video_memory());
+        let unset = mapped_take_of(
+            crate::residency::shared_is_small(),
+            crate::residency::small_host_ram(),
+            video.map(|[budget, ..]| budget),
+        );
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
+}
+
+/// The unset take of CPU-mapped windows, by what the machine is: the flat
+/// 4096 where the shared budget is small and card memory can be mapped —
+/// a third of it on a card whose own budget is eight GiB or less, where
+/// the flat take was over half the card (issue #1918; the sibling reserve
+/// of the targets' room scales down on such budgets too, and the
+/// reporter's own setting was 2048); 3072 on a small host by itself; off
+/// on bigger machines.
+fn mapped_take_of(shared_small: bool, host_small: bool, budget: Option<u64>) -> u64 {
+    if shared_small {
+        match budget {
+            Some(budget) if budget <= (8u64 << 30) => 2048,
+            _ => 4096,
+        }
+    } else if host_small {
+        3072
+    } else {
+        0
+    }
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -1404,6 +1423,30 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
         emit(&mut out, s, total_pieces);
     }
     out
+}
+
+#[cfg(test)]
+mod mapped_take_tests {
+    use super::mapped_take_of;
+
+    #[test]
+    fn an_eight_gib_budget_takes_a_third_of_the_flat_bar() {
+        let gib = 1u64 << 30;
+        assert_eq!(mapped_take_of(true, false, Some(7 * gib)), 2048);
+        assert_eq!(mapped_take_of(true, false, Some(8 * gib)), 2048);
+        // The flat take stays for the bigger budgets the small-shared
+        // case asked for (issue #1520), and while no budget is known yet.
+        assert_eq!(mapped_take_of(true, false, Some(24 * gib)), 4096);
+        assert_eq!(mapped_take_of(true, false, None), 4096);
+    }
+
+    #[test]
+    fn the_other_takes_are_as_they_were() {
+        let gib = 1u64 << 30;
+        assert_eq!(mapped_take_of(false, true, Some(7 * gib)), 3072);
+        assert_eq!(mapped_take_of(false, false, Some(7 * gib)), 0);
+        assert_eq!(mapped_take_of(false, false, None), 0);
+    }
 }
 
 #[cfg(test)]
@@ -2804,7 +2847,8 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 /// nothing and 9,086 of them told so on the threads (session 2026-11-28
 /// 00:45): each took its number from one counter all the threads share, and
 /// a flush of a few small ones woke as many threads as it had pieces.
-pub(crate) fn wide_chunk() -> usize {
+    #[allow(dead_code)] // the wide-chunk sizing, not wired into the sweep yet
+    pub(crate) fn wide_chunk() -> usize {
     static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
         let chunk =
@@ -6291,6 +6335,7 @@ impl Shadow {
     /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
     /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
     /// common (no pending shader writes) path.
+    #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
