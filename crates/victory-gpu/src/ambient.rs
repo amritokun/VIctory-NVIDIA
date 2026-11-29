@@ -691,15 +691,116 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// `RS`'s count of root constants (`num32BitConstants=N`): the signature
+/// made apart must give the passes exactly what their `RS` says, and the
+/// count has moved with the passes (13, then 14 with the air bound).
+fn root_constants(source: &str) -> u32 {
+    source
+        .split("num32BitConstants=")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(13)
+}
+
+/// The passes' root signature, made from its definition in `SOURCE` (`RS`):
+/// `RootConstants(num32BitConstants = constants, b0)`,
+/// `DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE))` and, with
+/// `screens`, `DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)` — the neutral
+/// pass's is the constants and the one UAV table. Serialized by the runtime
+/// as every title root signature is: vkd3d-proton refused the one DXC
+/// extracts from the shader (E_INVALIDARG, 2026-11-29), and Wine's own
+/// compiler, which builds these passes' code, leaves `[RootSignature]` out.
+fn root_signature(device: &ID3D12Device, constants: u32, screens: bool) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE,
+        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12SerializeRootSignature, D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_SHADER_VISIBILITY_ALL,
+    };
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    let ranges = [
+        // (A 1.0 range's descriptors are volatile, as `RS` has them.)
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() },
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, ..Default::default() },
+    ];
+    let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER_0 {
+        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { pDescriptorRanges: range, NumDescriptorRanges: 1 },
+    };
+    let uav = |register: u32| D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } };
+    let parameters = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: constants },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: table(&ranges[0]),
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: table(&ranges[1]),
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: uav(1),
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: uav(2),
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let count = if screens { 5 } else { 2 };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: count,
+        pParameters: parameters.as_ptr() as *mut _,
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null_mut(),
+        Flags: Default::default(),
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the description outlives the call; the out pointers are ours.
+    let serialized = unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, Some(&mut errors)) };
+    if let Err(e) = serialized {
+        let text = errors
+            .as_ref()
+            .map(|b| unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec() })
+            .unwrap_or_default();
+        tracing::warn!(error = %e, text = %String::from_utf8_lossy(&text).trim(), "the ambient passes' root signature does not serialize");
+        return Err(e);
+    }
+    let blob = blob.ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: the blob's bytes live while it does, through the creation.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is inside the shader; plain creations.
+    let mut pipeline = |part: &str, entry: windows::core::PCSTR| -> windows::core::Result<ID3D12PipelineState> {
+        // The code from the system's compiler without a turn to DXC, and the
+        // root signature made apart (`root_signature`): vkd3d-proton refuses
+        // DXC's DXIL of these passes, and Wine's own compiler leaves out
+        // [RootSignature].
+        // SAFETY: a NUL-terminated literal of our own.
+        let entry = unsafe { entry.to_string() }.unwrap_or_default();
+        let code = crate::hlsl::system_code("a shader of ours", &format!("#define {part}\n{SOURCE}"), &entry, "cs_5_1")?;
+        if root.is_none() {
+            root = Some(root_signature(device, root_constants(SOURCE), true)?);
+        }
+        // SAFETY: plain creations; the code lives through them.
         unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -856,10 +957,10 @@ struct NeutralPass {
 }
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
-    let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
-    // SAFETY: the shader contains its root signature; the code lives through creation.
+    let code = crate::hlsl::system_code("a shader of ours", NEUTRAL_SOURCE, "neutral", "cs_5_1")?;
+    let root: ID3D12RootSignature = root_signature(device, root_constants(NEUTRAL_SOURCE), false)?;
+    // SAFETY: plain creations; the code lives through them.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -1212,8 +1313,8 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
+            let code = crate::hlsl::system_code("a shader of ours", &format!("#define {part}
+{SOURCE}"), &unsafe { entry.to_string() }.unwrap_or_default(), "cs_5_1");
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
     }
@@ -1349,6 +1450,12 @@ mod tests {
             assert_eq!(pixels[7], sentinel, "pixels outside the declared size stay intact");
             eprintln!("depth-free ambient readback: {:?}", rgb(pixels[0]));
         }
+    }
+
+    #[test]
+    fn diffuse_probe_outlier_shader_compiles() {
+        let code = format!("#define RAISE\n#define RAISE_OUTLIERS\n{SOURCE}");
+        crate::hlsl::system_code("a shader of ours", &code, "raise", "cs_5_1").unwrap();
     }
 
     #[test]
