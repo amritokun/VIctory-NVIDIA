@@ -787,8 +787,8 @@ fn advice(s: &Sample) -> Vec<String> {
     }
     if s.making == 0 && s.dropped >= 1.0 {
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
-            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+            format!("NOTE: {:.0} DRAWS OR DISPATCHES SKIPPED PER FRAME", s.dropped),
+            "CHECK THE PLAY LOG FOR DETAILS",
         );
     }
     out
@@ -1081,7 +1081,8 @@ mod tests {
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
         let skipped = advice(&Sample { dropped: 47.0, ..base });
-        assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
+        assert_eq!(skipped[3], "NOTE: 47 DRAWS OR DISPATCHES SKIPPED PER FRAME");
+        assert_eq!(skipped[4], "  TRY: CHECK THE PLAY LOG FOR DETAILS");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
