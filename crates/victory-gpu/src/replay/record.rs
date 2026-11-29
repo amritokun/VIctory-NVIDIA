@@ -1922,8 +1922,10 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             snap::other_queue(r, n);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
-        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
+        let all = if n == 0 { &[] } else { std::slice::from_raw_parts(lists, n as usize) };
+        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, |all| {
+            own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, all.len() as u32, all.as_ptr())
+        });
     }
 }
 

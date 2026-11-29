@@ -76,11 +76,59 @@ with the presented one.
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
+| `--timeout-seconds <n>` | stop the replay process after `n` seconds, including loading and GPU waits (120 by default, exit code 124) |
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
+
+### Checking GPU timing against the original
+
+From the repository root, run the synthetic calibration without starting
+the title. This records its own D3D12 scene in a temporary directory, then
+checks the replayed output and prints the telemetry.
+
+```powershell
+cargo test --locked -p victory-gpu --features diagnostics --test replay -- --nocapture
+```
+
+Look for `unchanged`, `drawing queue: original`, `replay process CPU`, and
+`replay after loops`. A result of `no adapter: skipped` means the GPU
+comparison did not run. The integration test checks that the comparison
+is available and that the data match. The 10% timing result is reported
+separately because GPU timing varies between runs.
+
+To repeat the measurement on an existing compatible local capture:
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+.\target\diag\victory.exe replay 'C:\victory-local\replay\capture-1' --loops 21
+```
+
+New captures can include a local `gpu-timing.txt` sidecar with drawing-queue
+timestamp durations for the original submissions. Run the unchanged replay
+with `--loops 21` and the default timing mode. For a compatible single-frame
+capture on the same adapter with matching submission coverage and image,
+the report compares original GPU work with median replay work and shows
+whether the absolute relative difference is within 10%. CPU-delta copies
+inserted by the player are reported separately. Older captures still replay.
+
+The report also shows how long the player takes to prepare its lists.
+It reports process user and kernel CPU time per loop from restore through
+GPU completion. This excludes image verification. Short loops can fall
+below the resolution of Windows process CPU accounting.
+
+Memory snapshots after loading, after preparing, and after the loops show
+process resident RAM and private commit, process lifetime peaks and page
+faults since load, DXGI local and non-local usage and budgets, and system
+pagefile usage and capacity if available. System pagefile usage includes
+other processes. The process commit counter describes committed private
+memory, and the page fault count includes faults that need no disk I/O.
+
+Original CPU preparation and gameplay FPS are outside this comparison.
+The recorder drains the drawing queue to take snapshots, and the accelerated
+player works from commands that were already translated.
 
 ## What draws a pixel
 

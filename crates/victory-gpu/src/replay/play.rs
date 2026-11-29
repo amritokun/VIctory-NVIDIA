@@ -200,6 +200,14 @@ pub struct Report {
     pub pictures: Vec<(f64, String)>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
+    /// CPU wall time to prepare the replay's lists once, in milliseconds.
+    pub prepare_ms: f64,
+    /// Per loop: process user CPU, kernel CPU and elapsed milliseconds for restore through GPU completion.
+    pub cpu_ms: Vec<[f64; 3]>,
+    /// Original drawing-queue submission work in milliseconds, when comparable.
+    pub original_gpu_ms: Option<f64>,
+    /// Replay GPU measurements taken with the same submission markers as the original.
+    pub comparable_gpu_ms: Vec<f64>,
 }
 
 impl Report {
@@ -229,6 +237,38 @@ impl Report {
             t,
             "  submissions busy {busy:.2} ms, copies standing for CPU writes {delta:.2} ms, between submissions {idle:.2} ms"
         );
+        let _ = writeln!(t, "  replay CPU list preparation: {:.3} ms", self.prepare_ms);
+        if !self.cpu_ms.is_empty() {
+            let median_at = |i| median(&self.cpu_ms.iter().map(|sample| sample[i]).collect::<Vec<_>>());
+            let (user, kernel, wall) = (median_at(0), median_at(1), median_at(2));
+            let [total_user, total_kernel, total_wall] = self.cpu_ms.iter().fold(
+                [0.0; 3], |[u, k, w], &[user, kernel, wall]| [u + user, k + kernel, w + wall],
+            );
+            let _ = writeln!(
+                t,
+                "  replay process CPU per loop (median of {}): user {user:.3} ms, kernel {kernel:.3} ms; restore through completion wall {wall:.3} ms",
+                self.cpu_ms.len()
+            );
+            if total_wall > 0.0 {
+                let cores = (total_user + total_kernel) / total_wall;
+                let _ = writeln!(
+                    t,
+                    "  replay process CPU across measured loops: {:.3} ms user + {:.3} ms kernel, {cores:.2} logical cores on average",
+                    total_user, total_kernel
+                );
+            }
+        }
+        if let Some(original) = self.original_gpu_ms {
+            let busy = median(&self.comparable_gpu_ms);
+            let error = (busy - original).abs() / original * 100.0;
+            let verdict = if error <= 10.0 { "within 10%" } else { "outside 10%" };
+            let _ = writeln!(
+                t,
+                "  drawing queue: original {original:.3} ms, replay {busy:.3} ms, error {error:.1}% ({verdict})"
+            );
+        } else {
+            let _ = writeln!(t, "  drawing queue: comparable original GPU timing unavailable");
+        }
         let _ = writeln!(t, "  by submission (lists: ms): {}", {
             self.submits
                 .iter()
@@ -1998,10 +2038,7 @@ impl Player {
         let mut pc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: plain queries.
         unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-            let adapter: IDXGIAdapter3 = factory
-                .EnumAdapterByLuid(self.device.GetAdapterLuid())
-                .ok()?;
+            let adapter = self.adapter()?;
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
@@ -2014,6 +2051,14 @@ impl Player {
             own.CurrentUsage >> 20,
             pc.CurrentUsage >> 20,
         ])
+    }
+
+    fn adapter(&self) -> Option<IDXGIAdapter3> {
+        // SAFETY: a live device; the factory resolves the adapter LUID.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapterByLuid(self.device.GetAdapterLuid()).ok()
+        }
     }
 
     /// What is free of the card's memory budget.
@@ -2424,6 +2469,8 @@ impl Player {
         };
         Ok(Sends {
             steps,
+            reference: None,
+            initial_memory: None,
             joints,
             resolve,
             _heap: heap,
@@ -3120,7 +3167,7 @@ impl Player {
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
-        for (delta, lists) in &s.steps {
+        for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
             }
@@ -3129,6 +3176,9 @@ impl Player {
                 all.push(cast(&l.list)?);
             }
             if !all.is_empty() {
+                if let Some((_, markers)) = &s.reference {
+                    markers[i].bracket(&mut all)?;
+                }
                 submissions.push(all);
             }
         }
@@ -3186,6 +3236,10 @@ impl Player {
 
     /// The lists for a run as the options say.
     fn prepare(&mut self, o: &Options) -> Result<(Sends, Report)> {
+        let initial = super::usage::process_memory();
+        let adapter = self.adapter();
+        let loaded_memory = super::usage::memory_note("replay loaded", adapter.as_ref(), None);
+        let started = Instant::now();
         let mut report = Report {
             notes: self.notes.clone(),
             ..Default::default()
@@ -3197,14 +3251,58 @@ impl Player {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let mut built = self.build(&submits, o)?;
+        if !o.edited() && !o.detailed && o.pace == 0.0 && o.restore && o.merge
+            && o.until.is_none() && o.shaders.is_none() && !o.debug
+            && self.frame.presents.len() == 1 && o.buffers == Buffers::AsRecorded
+            && built.steps.len() == self.frame.submits.len()
+            && built.steps.iter().zip(&self.frame.submits).all(|((_, lists), recorded)| {
+                !lists.is_empty() && lists.len() == recorded.lists.len()
+                    && !recorded.lists.contains(&MISSING)
+            })
+            && let Some(original) = super::timing::reference(
+                &self.folder, super::timing::adapter(&self.device), self.frame.submits.len(),
+            )
+        {
+            let markers = (0..built.steps.len())
+                .map(|_| super::timing::Markers::new(&self.device, &self.worker.queue))
+                .collect::<windows::core::Result<Vec<_>>>();
+            match markers {
+                Ok(markers) => built.reference = Some((original, markers)),
+                Err(e) => report.notes.push(format!("could not set up comparable GPU timing: {e}")),
+            }
+        }
+        report.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+        built.initial_memory = initial;
+        report.notes.push(loaded_memory);
+        report.notes.push(super::usage::memory_note("replay prepared", adapter.as_ref(), initial.as_ref()));
+        Ok((built, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
+        let cpu_start = super::usage::cpu_ticks();
+        let started = Instant::now();
         self.restore(o.restore).context("restoring the recorded frame")?;
         self.fresh = false;
         let stamps = self.send(built, o).context("executing recorded command lists")?;
+        let wall = started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some([user_start, kernel_start]), Some([user, kernel])) =
+            (cpu_start, super::usage::cpu_ticks())
+        {
+            report.cpu_ms.push([
+                user.saturating_sub(user_start) as f64 / 10_000.0,
+                kernel.saturating_sub(kernel_start) as f64 / 10_000.0,
+                wall,
+            ]);
+        }
+        if let Some((_, markers)) = &built.reference
+            && let Some(total) = markers.iter().try_fold(0.0, |total, marker| {
+                marker.sample().map(|ms| total + ms)
+            })
+        {
+            report.comparable_gpu_ms.push(total);
+        }
         if let Some((db, _, hash, _)) = self.picture_now().context("reading the replayed picture")? {
             report.pictures.push((db, hash));
         }
@@ -3240,6 +3338,9 @@ impl Player {
 
     /// The report after the last run.
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+        report.notes.push(super::usage::memory_note(
+            "replay after loops", self.adapter().as_ref(), built.initial_memory.as_ref(),
+        ));
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
@@ -3248,6 +3349,13 @@ impl Player {
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
+        if let Some((original, _)) = &built.reference
+            && report.picture.is_some_and(|(_, same)| same)
+            && report.pictures.iter().all(|(db, _)| *db == f64::INFINITY)
+            && report.comparable_gpu_ms.len() == stamps.len()
+        {
+            report.original_gpu_ms = Some(*original);
+        }
         if let Some(q) = &self.info {
             report.notes.extend(debug_messages(q));
         }
@@ -3447,6 +3555,8 @@ impl Player {
 struct Sends {
     /// For each submission: the copies of what the CPU wrote, its lists.
     steps: Vec<(Option<Built>, Vec<Built>)>,
+    reference: Option<(f64, Vec<super::timing::Markers>)>,
+    initial_memory: Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX>,
     joints: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     resolve: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     _heap: ID3D12QueryHeap,
