@@ -293,11 +293,99 @@ fn log() {
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+    log_beside();
+}
+
+/// What the title asked of `XMemVirtualAlloc` since the start, in bytes:
+/// committed (at once, or into a reservation), placeholders (64 KiB page
+/// reservations its physical pages are mapped into later: no commit of
+/// their own) and other reservations. Its frees go to Windows without us,
+/// so these only grow. (Run 2026-11-29 11:08: 16,594 MB in 256 calls and
+/// 16,384 MB in one were placeholders; some 2.7 GB was committed at once.)
+static TITLE_VIRTUAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `XMemVirtualAlloc` gave the title `size` bytes: committed, or a
+/// placeholder reservation, or another reservation.
+pub fn title_virtual_asked(committed: bool, placeholder: bool, size: u64) {
+    let kind = if committed {
+        0
+    } else if placeholder {
+        1
+    } else {
+        2
+    };
+    TITLE_VIRTUAL[kind].fetch_add(size, Relaxed);
+}
+
+/// Page faults a second from two readings of the process's count
+/// (`(ms, count)`), 0 without an earlier one.
+fn faults_per_second(before: Option<(u64, u32)>, now: (u64, u32)) -> u64 {
+    match before {
+        Some((ms, count)) if now.0 > ms => u64::from(now.1.wrapping_sub(count)) * 1000 / (now.0 - ms),
+        _ => 0,
+    }
+}
+
+/// Beside the census: what the system says of the process and the PC, and
+/// the card's two memory groups. D3D12 resources count in the private bytes
+/// wherever they are (run 2026-11-29 11:08: 18 GB private with the card's
+/// memory and the PC's memory it uses in it), and the title's physical pages
+/// are sections, in the PC's commit but not in the private bytes.
+fn log_beside() {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static LAST: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None);
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure, which the call reads `cb` of.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) } == 0 {
+        return;
+    }
+    let mut p = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: a sized structure.
+    let pc = unsafe { K32GetPerformanceInfo(&mut p, p.cb) } != 0;
+    let pages = |n: usize| if pc { (n as u64 * p.PageSize as u64) >> 20 } else { 0 };
+    let now = (crate::host::now_ms(), c.PageFaultCount);
+    let faults = faults_per_second(LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now), now);
+    let card = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+    let asked = TITLE_VIRTUAL.each_ref().map(|v| v.load(Relaxed) >> 20);
+    // shortcut: `crate::shadow::live_bytes()` (host copies' RAM, of it what only compares, their
+    // card sides) goes here once the refresh port brings it; `live_copies` is in the line above.
+    tracing::info!(
+        "process memory beside the census: {} MB of sections shared (the title's physical pages among them), \
+         {} MB of the working set private, {faults} page faults a second (soft and hard); the PC: {} of {} MB \
+         committed, {} of {} MB of physical memory free; the card's memory in use {} MB and the PC's memory \
+         the card uses {} MB (both in the private bytes); the title asked since the start {} MB committed, {} MB \
+         of placeholders, {} MB reserved",
+        c.SharedCommitUsage >> 20,
+        c.PrivateWorkingSetSize >> 20,
+        pages(p.CommitTotal),
+        pages(p.CommitLimit),
+        pages(p.PhysicalAvailable),
+        pages(p.PhysicalTotal),
+        card[1] >> 20,
+        card[3] >> 20,
+        asked[0],
+        asked[1],
+        asked[2],
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_faults_a_second() {
+        assert_eq!(faults_per_second(None, (5_000, 900)), 0);
+        assert_eq!(faults_per_second(Some((0, 100)), (5_000, 600)), 100);
+        // The count wraps at 32 bits.
+        assert_eq!(faults_per_second(Some((0, u32::MAX - 99)), (1_000, 400)), 500);
+        // No time gone: nothing said.
+        assert_eq!(faults_per_second(Some((5_000, 100)), (5_000, 600)), 0);
+    }
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }
