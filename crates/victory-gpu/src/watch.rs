@@ -1001,6 +1001,63 @@ static PUBLISHED: Bits = Bits::new();
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// STAGE0 verify-only mirror of Guards.clean / Guards.absent (`VICTORY_GUARD_CLEAN_MIRROR_VERIFY`
+/// =1). The locked Blocks stay authoritative; these Bits are updated at every
+/// clean/absent mutation site and compared against the Blocks at defined sync
+/// points. Production decisions still read the Blocks. Never read by any path.
+#[cfg(feature = "diagnostics")]
+static CLEAN_M: Bits = Bits::new();
+#[cfg(feature = "diagnostics")]
+static ABSENT_M: Bits = Bits::new();
+/// Verify-only switch (Stage 0). Diag builds only.
+#[cfg(feature = "diagnostics")]
+fn guard_clean_mirror_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_CLEAN_MIRROR_VERIFY").is_some_and(|v| v == "1"))
+}
+/// Mirror mutations. Called right after the authoritative Blocks op at each
+/// of the 14 sites, under the GUARDS lock. No-op unless verifying.
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn mirror_clean_set(b: usize) { if guard_clean_mirror_verify() { CLEAN_M.set(b); } }
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn mirror_clean_clear(b: usize) { if guard_clean_mirror_verify() { CLEAN_M.clear(b); } }
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn mirror_absent_set(b: usize) { if guard_clean_mirror_verify() { ABSENT_M.set(b); } }
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn mirror_absent_clear(b: usize) { if guard_clean_mirror_verify() { ABSENT_M.clear(b); } }
+/// Mismatch counters: [0]=checks, [1]=clean mismatches, [2]=absent mismatches,
+/// [3]=first clean mismatch block, [4]=first absent mismatch block.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MIRROR_DIAG: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Verify a block's clean/absent mirror against the authoritative Blocks, under
+/// the GUARDS lock. Records mismatches. Called at sync points (e.g. guard scan).
+#[cfg(feature = "diagnostics")]
+fn mirror_check(g: &Guards, first: usize, last: usize) {
+    if !guard_clean_mirror_verify() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    MIRROR_DIAG[0].fetch_add(1, Relaxed);
+    let mut b = first;
+    while b < last {
+        let bc = g.clean.contains(b);
+        let mc = CLEAN_M.any(b, b + 1);
+        if bc != mc {
+            if MIRROR_DIAG[1].fetch_add(1, Relaxed) == 0 { MIRROR_DIAG[3].store(b as u64, Relaxed); }
+        }
+        let ba = g.absent.contains(b);
+        let ma = ABSENT_M.any(b, b + 1);
+        if ba != ma {
+            if MIRROR_DIAG[2].fetch_add(1, Relaxed) == 0 { MIRROR_DIAG[4].store(b as u64, Relaxed); }
+        }
+        b += 1;
+    }
+}
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -1208,10 +1265,12 @@ fn settle(g: &mut Guards) {
         }
         for &other in &others {
             g.clean.remove(other);
+            #[cfg(feature = "diagnostics")] mirror_clean_clear(other);
             PUBLISHED.clear(other);
         }
         if g.protected.remove(block) {
             g.clean.remove(block);
+            #[cfg(feature = "diagnostics")] mirror_clean_clear(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
         }
@@ -2158,6 +2217,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             HOLDER_RANGE[1].store(last as u64, Relaxed);
         }
         let g = guards_timed();
+        #[cfg(feature = "diagnostics")] mirror_check(&g, first, last);
         // GUARD_SUMMARY (VICTORY_GUARD_SUMMARY, on by default): test the range
         // whole with `clean.all` (O(words), early-out on the first clean block
         // missing) instead of `clean.range(..).count() == last - first` (which
@@ -2194,6 +2254,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     tally(4, 1);
     for &(block, view) in &came {
         if g.absent.remove(block) && !view {
+            #[cfg(feature = "diagnostics")] mirror_absent_clear(block);
             g.foreign.insert(block);
         }
     }
@@ -2242,6 +2303,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
+                #[cfg(feature = "diagnostics")] mirror_clean_set(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
@@ -2379,6 +2441,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            #[cfg(feature = "diagnostics")] mirror_clean_clear(block);
         }
     }
     all
@@ -2481,6 +2544,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
+        #[cfg(feature = "diagnostics")] for b in from..to { mirror_clean_set(b); }
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -2515,6 +2579,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
+            #[cfg(feature = "diagnostics")] mirror_absent_set(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
             }
@@ -2561,6 +2626,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
+                    #[cfg(feature = "diagnostics")] mirror_clean_clear(other);
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -2587,6 +2653,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        #[cfg(feature = "diagnostics")] mirror_clean_clear(block);
         PUBLISHED.clear(block);
     }
     for &block in blocks {
@@ -2652,6 +2719,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
                 g.absent.remove(block);
+                #[cfg(feature = "diagnostics")] mirror_absent_clear(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
                 }
@@ -2793,6 +2861,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
+        #[cfg(feature = "diagnostics")] mirror_clean_clear(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
@@ -3042,6 +3111,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        #[cfg(feature = "diagnostics")] mirror_clean_clear(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }
@@ -3070,6 +3140,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
+        #[cfg(feature = "diagnostics")] mirror_absent_clear(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -3122,6 +3193,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
+        #[cfg(feature = "diagnostics")] mirror_absent_clear(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }

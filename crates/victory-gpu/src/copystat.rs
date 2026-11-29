@@ -1296,6 +1296,14 @@ pub(crate) fn log(frames: f64) {
                 tr[0] as f64 / 1e6, tr[1], tr[2], tr[3], tr[4],
             );
         }
+        let md: [u64; 5] = std::array::from_fn(|i| crate::watch::MIRROR_DIAG[i].swap(0, Relaxed));
+        if md[0] > 0 {
+            tracing::info!(
+                "GUARD_CLEAN_MIRROR verify: {:.0} range checks, clean mismatches={:.0} (first blk {}), \
+                 absent mismatches={:.0} (first blk {}) [VICTORY_GUARD_CLEAN_MIRROR_VERIFY=1]",
+                md[0] as f64 / frames, md[1] as f64, md[3], md[2] as f64, md[4],
+            );
+        }
     }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
