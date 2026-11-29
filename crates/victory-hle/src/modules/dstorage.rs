@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -457,6 +458,8 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// PC DirectStorage file, opened only when a representable request needs it.
+    native: OnceLock<Option<victory_gpu::dstorage::NativeFile>>,
 }
 
 impl Files {
@@ -467,7 +470,12 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
+    }
+
+    /// Opens the native file once; `None` keeps this file on the Win32 path.
+    fn native(&self, path: &[u16]) -> Option<&victory_gpu::dstorage::NativeFile> {
+        self.native.get_or_init(|| victory_gpu::dstorage::NativeFile::open(path)).as_ref()
     }
 
     #[cfg(test)]
@@ -852,9 +860,8 @@ struct Lane {
     auto_submit: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: the title keeps its buffers valid until completion; queued file and
+// status array references are counted atomically.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
@@ -863,6 +870,7 @@ struct Job {
     seq: u64,
     request: Request,
     note: Note,
+    file: HeldFile,
     staging: u64,
 }
 
@@ -1101,8 +1109,9 @@ mod stuck {
                             )
                         });
                     }
-                    if let Some(&(seq, Read { request, note })) = lane.reads.front() {
-                        name((id, seq, Stage::Unstarted), ms(note.submitted), &|age| {
+                    if let Some((seq, read)) = lane.reads.front() {
+                        let seq = *seq;
+                        name((id, seq, Stage::Unstarted), ms(read.note.submitted), &|age| {
                             tracing::warn!(
                                 queue = id,
                                 seq,
@@ -1111,7 +1120,7 @@ mod stuck {
                                 class = lane.class,
                                 staged = lanes.staged,
                                 staging = lanes.staging,
-                                need = staging_bytes(&request),
+                                need = staging_bytes(&read.request),
                                 running = lanes.running_since.len(),
                                 "dstorage stuck: a read submitted and not started"
                             )
@@ -1268,8 +1277,8 @@ fn work(scheduler: &'static Scheduler) {
             traced.end(&job, &result);
         }
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
         lanes.count(&job, started);
+        lanes.finish(job, result);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -1293,12 +1302,16 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let native = victory_gpu::dstorage::stats();
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                native_attempts = native.attempts,
+                native_successes = native.successes,
+                native_fallbacks = native.fallbacks,
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -1322,14 +1335,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let (_, read) = lane.reads.front()?;
+        let staging = staging_bytes(&read.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1345,18 +1358,31 @@ impl Lanes {
             seq,
             request,
             note,
+            file,
             staging,
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.running_since.remove(&(job.lane, job.seq));
-        self.staged -= job.staging;
-        if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
-            if let Err(hr) = result {
-                lane.failures.insert(job.seq, hr);
-                lane.failed(job, hr);
+    fn finish(&mut self, job: Job, result: Result<(), HRESULT>) {
+        let Job {
+            lane: id,
+            seq,
+            request,
+            file,
+            staging,
+            ..
+        } = job;
+        let error = result.err().map(|hr| (hr, Box::new(ErrorRecord::of(&request, hr))));
+        // The error record may name the file; after it is copied, release the
+        // file before publishing completion or waking a queue close.
+        drop(file);
+        self.running_since.remove(&(id, seq));
+        self.staged -= staging;
+        if let Some(lane) = self.lanes.get_mut(&id) {
+            lane.running.remove(&seq);
+            if let Some((hr, record)) = error {
+                lane.failures.insert(seq, hr);
+                lane.failed(seq, record);
             }
             lane.flush();
         }
@@ -1423,11 +1449,11 @@ impl Lane {
     /// enqueued before the first one kept, and sets the error event.
     /// Nothing is cancelled here (`cancel_with_tag`), so no cancelled
     /// request is counted.
-    fn failed(&mut self, job: &Job, hresult: HRESULT) {
+    fn failed(&mut self, seq: u64, record: Box<ErrorRecord>) {
         let (count, first) = &mut self.errors;
         *count = count.saturating_add(1);
-        if first.as_ref().is_none_or(|(seq, _)| job.seq < *seq) {
-            *first = Some((job.seq, Box::new(ErrorRecord::of(&job.request, hresult))));
+        if first.as_ref().is_none_or(|(first_seq, _)| seq < *first_seq) {
+            *first = Some((seq, record));
         }
         if self.error_event != 0 {
             // SAFETY: the queue's event, open while its lane is.
@@ -1483,7 +1509,8 @@ impl Lane {
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+    let native_staging = native_route(request) == victory_gpu::dstorage::Route::Staging;
+    let buffered = native_staging || request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
     if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
@@ -1635,11 +1662,44 @@ impl Drop for Signal {
     }
 }
 
+/// Owns a reference to a file-backed request's object until the queued or
+/// running read is finished or discarded.
+struct HeldFile(Option<NonNull<Instance<File>>>);
+
+impl HeldFile {
+    fn new(request: &Request) -> Self {
+        let file = if request.options & MEMORY_SOURCE == 0 {
+            NonNull::new(request.source.cast_mut().cast::<Instance<File>>())
+        } else {
+            None
+        };
+        if let Some(file) = file {
+            add_ref_instance(file.as_ptr());
+        }
+        Self(file)
+    }
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.0 {
+            release(file.as_ptr());
+        }
+    }
+}
+
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    file: HeldFile,
+}
+
+impl Read {
+    fn new(request: Request, note: Note) -> Self {
+        let file = HeldFile::new(&request);
+        Self { request, note, file }
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1866,7 +1926,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read::new(request, note)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2099,6 +2159,33 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
     }
 }
 
+/// The native route for the representable part of a request. Compression is
+/// still decoded by the HLE; DirectStorage reads its source bytes.
+fn native_route(request: &Request) -> victory_gpu::dstorage::Route {
+    use victory_gpu::dstorage::RequestShape;
+    let options = request.options;
+    victory_gpu::dstorage::policy().route(RequestShape {
+        source_size: request.source_size as usize,
+        destination_size: request.destination_size as usize,
+        memory_source: options & MEMORY_SOURCE != 0,
+        page_destination: options & PAGE_DESTINATION != 0,
+        compressed: options & (ZLIB | BCPACK) != 0,
+        supported_options: options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) == 0,
+    })
+}
+
+/// Opens the native file lazily and queues one read. Any unavailable API,
+/// format or request representation returns `None` for the Win32 fallback.
+fn native_read(request: &Request, out: &mut [u8]) -> Option<()> {
+    use victory_gpu::dstorage::Route;
+    if request.source.is_null() || native_route(request) == Route::Fallback {
+        return None;
+    }
+    // SAFETY: the queued read holds a reference to this file object.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    victory_gpu::dstorage::read(file.files.native(&file.path)?, out, request.offset)
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -2130,6 +2217,27 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        let route = native_route(request);
+        if route == victory_gpu::dstorage::Route::Direct {
+            let writing = victory_gpu::kernel_writing(request.destination as usize, size);
+            // SAFETY: the title's destination holds `size` bytes until
+            // completion, and the guard is held until DirectStorage is done.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), size) };
+            if native_read(request, out).is_some() {
+                drop(writing);
+                note_destination(request, size);
+                return Ok(());
+            }
+        }
+        if route == victory_gpu::dstorage::Route::Staging {
+            let mut source = Scratch::zeroed(size);
+            if native_read(request, &mut source).is_some() {
+                return into_destination(request, size, |out| {
+                    out.copy_from_slice(&source);
+                    Ok(size)
+                });
+            }
+        }
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
@@ -2256,7 +2364,9 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         return Ok(Held::Borrowed(bytes));
     }
     let mut bytes = Scratch::zeroed(size);
-    read_into(request, &mut bytes)?;
+    if native_read(request, &mut bytes).is_none() {
+        read_into(request, &mut bytes)?;
+    }
     Ok(Held::Scratch(bytes))
 }
 
@@ -2440,6 +2550,9 @@ const READ_RETRIES: u32 = 8;
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    if request.source.is_null() {
+        return Err(E_INVALIDARG);
+    }
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -2486,6 +2599,17 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Tells the GPU side that a contiguous destination now holds its bytes.
+fn note_destination(request: &Request, len: usize) {
+    // Again now that the bytes are there: a texture looked at in between was
+    // uploaded without them (`xmem::pages_written`).
+    if super::xmem::stream_notice() {
+        victory_gpu::kernel_will_write(request.destination as usize, len);
+    } else {
+        victory_gpu::title_memory_written(request.destination as usize, len, false);
+    }
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -2506,13 +2630,7 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
-        // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
-        }
+        note_destination(request, len);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -3390,6 +3508,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn queued_reads_keep_the_file_open_until_completion() {
+        let contents = pattern(64);
+        let (dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut buffers = [[0u8; 16]; 2];
+        for (i, out) in buffers.iter_mut().enumerate() {
+            enqueue(queue, &request(0, out.as_mut_ptr().cast(), out.len(), file, (i * out.len()) as u64, out.len()));
+        }
+        enqueue_status(queue, array, 0);
+        // The title may release its file while both reads are still queued.
+        assert_eq!(release(file.cast::<Instance<File>>()), 2);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        std::fs::remove_file(dir.path().join("data.bin")).unwrap();
+        assert_eq!(buffers[0], contents[..16]);
+        assert_eq!(buffers[1], contents[16..32]);
+        void(queue, 0x40);
+        release(queue.cast::<Instance<Queue>>());
+        release(array.cast::<Instance<StatusArray>>());
+    }
+
+    #[test]
+    fn closing_a_queue_releases_unsubmitted_file_reads() {
+        let (dir, file) = file_with(&pattern(64));
+        let queue = new_queue(0);
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), out.len(), file, 0, out.len()));
+        assert_eq!(release(file.cast::<Instance<File>>()), 1);
+        void(queue, 0x40);
+        std::fs::remove_file(dir.path().join("data.bin")).unwrap();
+        assert_eq!(out, [0; 16]);
+        release(queue.cast::<Instance<Queue>>());
+    }
+
+    #[test]
+    fn read_into_rejects_a_null_source() {
+        let mut out = [0u8; 1];
+        for options in [0, MEMORY_SOURCE] {
+            let request = request(options, out.as_mut_ptr().cast(), 1, std::ptr::null(), 0, 1);
+            assert_eq!(read_into(&request, &mut out), Err(E_INVALIDARG));
+        }
+    }
+
     /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
@@ -3415,7 +3577,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read::new(r, note)));
     }
 
     #[test]
@@ -3434,7 +3596,7 @@ mod tests {
         for _ in 0..330 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
-            l.finish(&job, Ok(()));
+            l.finish(job, Ok(()));
         }
         // Normal gets about a tenth of what high and real-time get together.
         assert_eq!(started[1] + started[2], 300, "{started:?}");
@@ -3452,7 +3614,7 @@ mod tests {
         l.submit(0, false);
         let first = l.start().unwrap();
         assert!(l.start().is_none(), "60 + 60 > 100");
-        l.finish(&first, Ok(()));
+        l.finish(first, Ok(()));
         let second = l.start().unwrap();
         let raw = l.start().unwrap();
         assert_eq!((second.staging, raw.staging), (60, 0));
@@ -3460,7 +3622,7 @@ mod tests {
         read(&mut l, 0, ZLIB, 500);
         l.submit(0, false);
         assert!(l.start().is_none());
-        l.finish(&second, Ok(()));
+        l.finish(second, Ok(()));
         assert!(l.start().is_some());
     }
 
@@ -3483,13 +3645,13 @@ mod tests {
             entry.store(E_PENDING, Ordering::Release);
         }
         l.submit(0, false);
-        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        let [first, second, last] = std::array::from_fn(|_| l.start().unwrap());
         // The last read and the first finish; the second then fails.
-        l.finish(&jobs[2], Ok(()));
-        l.finish(&jobs[0], Ok(()));
+        l.finish(last, Ok(()));
+        l.finish(first, Ok(()));
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         assert_eq!(results(), (E_PENDING, E_PENDING));
-        l.finish(&jobs[1], Err(INVALID_DATA));
+        l.finish(second, Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
     }
 
