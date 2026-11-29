@@ -2005,7 +2005,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let guides = rr::gather(host, &camera);
     let recorded = match record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_ref()) {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(why) => {
+            // The pass that made the guides set its own pipeline and heap in the list: the
+            // title's are set again all the same (`crate::list::external`).
+            let pass_recorded = guides.as_ref().is_some_and(rr::Guides::recorded_work);
+            return fail(&why) || pass_recorded;
+        }
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
@@ -2234,7 +2239,13 @@ fn record_guided(
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // Ray Reconstruction and SR keep histories of their own: the one that takes over from the
+    // other starts from what it last saw, frames or minutes ago, unless told to start anew.
+    let by_rr_planned = guides.is_some();
+    if rr::switching(by_rr_planned) {
+        constants.reset = abi::TRUE;
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -2269,8 +2280,23 @@ fn record_guided(
         }
     });
     let over_budget = match by_rr {
-        Some(over_budget) => over_budget,
+        Some(over_budget) => {
+            rr::took(true);
+            over_budget
+        }
         None => {
+            // Ray Reconstruction was meant to take the frame and was refused: the constants
+            // said whether to start anew for it, SR needs its own answer (anew after Ray
+            // Reconstruction's frames, not after its own).
+            if by_rr_planned {
+                constants.reset = abi::boolean(camera.reset || rr::switching(false));
+                // SAFETY: constants for this frame and viewport, set again before the evaluation.
+                let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+                if code != 0 {
+                    return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
+                }
+            }
+            rr::took(false);
             // SAFETY: an open command list; inputs that live through the call.
             let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
             let Some(over_budget) = evaluated(code) else {

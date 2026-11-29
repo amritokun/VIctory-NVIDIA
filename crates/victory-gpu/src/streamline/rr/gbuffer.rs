@@ -50,6 +50,8 @@ pub(crate) struct Bound {
     pub frame: u64,
     /// The texture of each slot (0: a null view).
     pub slots: Vec<usize>,
+    /// The size of its targets (all the same: [`fits`]).
+    pub size: [u32; 2],
 }
 
 static LATEST: Mutex<Option<Bound>> = Mutex::new(None);
@@ -117,9 +119,13 @@ pub(crate) fn bound(handles: &[u64], depth: u64) {
     if rr
         && let Some(Ok(map)) = super::map()
         && matches(map, &slots)
+        && let Some((_, render, ..)) = *super::super::LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner())
     {
-        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Bound { frame, slots: slots.iter().map(|s| s.resource).collect() });
+        let depth = crate::descriptor::dsv_record(depth).map(|r| describe(r.resource, r.depth_desc().map_or(0, |d| d.Format.0 as u32)));
+        if fits(&slots, depth, render) {
+            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Bound { frame, slots: slots.iter().map(|s| s.resource).collect(), size: render });
+        }
     }
     if probe && !PROBE_DONE.load(Relaxed) {
         let depth = crate::descriptor::dsv_record(depth).map(|r| describe(r.resource, r.depth_desc().map_or(0, |d| d.Format.0 as u32)));
@@ -136,6 +142,15 @@ pub(crate) fn bound(handles: &[u64], depth: u64) {
 /// Whether `slots` is the pass `map` names: as many slots, of the same view formats.
 fn matches(map: &Map, slots: &[Slot]) -> bool {
     map.pass.len() == slots.len() && map.pass.iter().zip(slots).all(|(&f, s)| f == s.view_format)
+}
+
+/// Whether a binding of the G-buffer pass's formats is the frame's G-buffer: every target and
+/// the depth exactly the size DLSS renders at. The formats alone also matched the same pass
+/// drawn at 1024x1024 (the probe of 2026-11-29, a mirror or reflection view, bound after the
+/// main one in some frames), which then took the place of the frame's own G-buffer.
+fn fits(slots: &[Slot], depth: Option<Slot>, render: [u32; 2]) -> bool {
+    let sized = |s: &Slot| s.width == u64::from(render[0]) && s.height == render[1];
+    depth.is_some_and(|d| sized(&d)) && slots.iter().filter(|s| s.view_format != 0).all(sized)
 }
 
 fn slot_of(handle: u64) -> Slot {
@@ -404,6 +419,21 @@ mod tests {
         assert_eq!(probe.bound(13, &ui, None, 3, true), None);
         assert_eq!(probe.bound(14, &gbuffer, depth, 3, true), None);
         assert!(probe.seen.is_empty());
+    }
+
+    /// Only the pass at the render size, with its depth of that size, is the G-buffer: the same
+    /// formats at 1024x1024 (a reflection view) are not.
+    #[test]
+    fn only_the_pass_at_the_render_size_counts() {
+        let render = [1706, 960];
+        let gbuffer = [slot(1, 29, 1706, 960), slot(0, 0, 0, 0), slot(2, 28, 1706, 960)];
+        let depth = Some(slot(3, 19, 1706, 960));
+        assert!(fits(&gbuffer, depth, render));
+        let mirror = [slot(1, 29, 1024, 1024), slot(0, 0, 0, 0), slot(2, 28, 1024, 1024)];
+        assert!(!fits(&mirror, Some(slot(3, 19, 1024, 1024)), render));
+        assert!(!fits(&gbuffer, None, render), "no depth");
+        assert!(!fits(&gbuffer, Some(slot(3, 19, 1024, 1024)), render), "depth of another size");
+        assert!(!fits(&gbuffer, depth, [2560, 1440]), "not the render size");
     }
 
     #[test]
