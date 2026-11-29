@@ -55,6 +55,10 @@
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
+Or with a window that does it for you: the [launcher](launcher/README.md) gets
+`victory.exe` (the newest release, or a build of the newest `main`), keeps it up
+to date, picks settings for your PC and shows the shader preload's progress.
+
 Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
 by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
