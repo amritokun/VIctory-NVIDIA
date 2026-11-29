@@ -382,6 +382,53 @@ fn some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on() {
     }
 }
 
+/// The program of [`some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on`] on a host of
+/// 32-lane waves, where each half of the console's wave is a wave of its own: "some lane is
+/// left" has to come over from the other half, or the half without the waiting lane ends
+/// the loop alone. Every lane stores what it got at its own place (the original stores to
+/// one dword), so a half that did not hear of the other shows in its 32 dwords whichever
+/// half the waiting lane is in.
+#[test]
+fn some_lane_of_a_mask_is_a_number_both_host_waves_agree_on() {
+    let native = native(&[
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7D84_0200, // v_cmp_eq_u32 vcc, s0, v1
+        0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+        0x8592_80C1, // s_cselect_b64 s[18:19], -1, 0
+        0xBF09_8501, // s_cmp_ge_u32 s1, 5
+        0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+        0x8B92_1214, // s_orn2_b64 s[18:19], s[20:21], s[18:19]
+        0x8506_8081, // s_cselect_b32 s6, 1, 0
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000,
+        0x8002_0206, // buffer_store_dword v2, v6, s[8:11], 0 offen
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, Some(32), "two host waves a console wave");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // (lane s0 waits, if there is one; s1 rounds): a lane in the low half, in the high half,
+    // none (64), and the rounds that end the wait
+    let waits = [(0, 0, 0), (5, 4, 0), (31, 4, 0), (32, 4, 0), (37, 4, 0), (63, 4, 0)];
+    let ends = [(64, 0, 1), (5, 5, 1), (37, 5, 1), (64, 9, 1)];
+    for (wait, rounds, done) in waits.into_iter().chain(ends) {
+        let Some(out) = dispatched_words(&shader, &[wait, rounds], 64) else {
+            return;
+        };
+        for lane in 0..64 {
+            assert_eq!(out[lane], done, "lane {lane}: lane {wait} after {rounds} rounds");
+        }
+    }
+    eprintln!("ran on the hardware device: both host waves agree on \"some lane is left\"");
+}
+
 /// `native` for a host of 64-lane waves.
 fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let st = structure::structure(p).expect("structure");
