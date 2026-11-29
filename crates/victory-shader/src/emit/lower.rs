@@ -6644,8 +6644,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let src32 = |l: &mut Self, k: usize| -> Result<V, Why> {
-            // SOPK arithmetic reads its destination as the first source.
-            if k == 0 && matches!(name, "s_addk_i32" | "s_mulk_i32") {
+            // These SOPK instructions read the old destination as their first source.
+            if k == 0 && matches!(name, "s_addk_i32" | "s_mulk_i32" | "s_cmovk_i32") {
                 let d = dst.as_ref().ok_or("a missing operand")?;
                 return l.operand(inst, d);
             }
@@ -6943,6 +6943,13 @@ impl<'a> Lower<'a> {
         let (r, scc_value): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
+            "s_cmovk_i32" => {
+                // RDNA 2 ISA §12.2: keep the destination when SCC is clear.
+                let cond = self.scc_in(inst)?;
+                let old = src32(self, 0)?;
+                let imm = sext16(self);
+                (self.s.m.select(c, cond, imm, old), None)
+            }
             "s_quadmask_b32" => {
                 let pixels = src32(self, 0)?;
                 (self.quad_mask(pixels), None)
