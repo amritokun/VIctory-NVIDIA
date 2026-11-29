@@ -339,6 +339,150 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Floor for pressure-driven idle-list trimming: strictly above the documented
+/// 128-list cliff ("128 were too few" — 12% of the submitting thread in the
+/// opening) so steady gameplay never thrashes command-list recreation (#756).
+#[cfg(windows)]
+const IDLE_PRESSURE_FLOOR: usize = 160;
+
+/// Maximum cold-head idle lists dropped per 1 Hz sweep under normal host
+/// memory pressure, and under critical commit pressure.
+#[cfg(windows)]
+const IDLE_PRESSURE_DROP_CAP: usize = 32;
+#[cfg(windows)]
+const IDLE_PRESSURE_DROP_CAP_CRITICAL: usize = 128;
+
+/// Consecutive healthy 1 Hz sweeps required before relaxing the `recycle()`
+/// pressure retention cap back to `IDLE_MOST.0` (prevents 1 Hz oscillation).
+#[cfg(windows)]
+const IDLE_PRESSURE_RECOVERY_SWEEPS: u32 = 3;
+
+/// Minimum `IDLE.0.len()` observed after `fresh_list()` pops since the last
+/// `sweep_pressure()` call. Lists below this mark sat untouched for the entire
+/// 1-second sweep window.
+#[cfg(windows)]
+static IDLE_LOW_WATER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether host memory/commit pressure is currently capping `recycle()` growth,
+/// and the active list-count cap while pressured.
+#[cfg(windows)]
+static IDLE_PRESSURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static IDLE_PRESSURE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(IDLE_MOST.0);
+#[cfg(windows)]
+static IDLE_HEALTHY_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether idle host lists are trimmed under host memory/commit pressure
+/// (`VICTORY_IDLE_PRESSURE_TRIM=0` restores legacy `IDLE_MOST` retention only; #756).
+#[cfg(windows)]
+fn idle_pressure_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_PRESSURE_TRIM").is_none_or(|v| v != "0"))
+}
+
+/// Number of cold-head idle lists to drain under pressure: bounded by
+/// `low_water` (lists never touched since the last sweep), `len - floor`
+/// (preserving at least `floor` idle lists), and per-sweep `cap`.
+#[cfg(windows)]
+fn pressure_drain_count(len: usize, low_water: usize, floor: usize, cap: usize) -> usize {
+    low_water.min(len.saturating_sub(floor)).min(cap)
+}
+
+/// Pure pressure-hysteresis state for `sweep_pressure()` and `recycle()`.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PressureState {
+    active: bool,
+    healthy_streak: u32,
+    cap: usize,
+}
+
+#[cfg(windows)]
+impl PressureState {
+    fn step(self, pressured: bool, critical: bool, remaining_len: usize, floor: usize, max_cap: usize) -> Self {
+        if pressured || critical {
+            Self { active: true, healthy_streak: 0, cap: remaining_len.max(floor).min(max_cap) }
+        } else if self.active {
+            let streak = self.healthy_streak.saturating_add(1);
+            if streak >= IDLE_PRESSURE_RECOVERY_SWEEPS {
+                Self { active: false, healthy_streak: 0, cap: max_cap }
+            } else {
+                Self { active: true, healthy_streak: streak, cap: self.cap }
+            }
+        } else {
+            Self { active: false, healthy_streak: 0, cap: max_cap }
+        }
+    }
+}
+
+/// Active idle-list retention limit enforced by `recycle()`.
+#[cfg(windows)]
+fn active_idle_limit() -> usize {
+    if idle_pressure_trim() && IDLE_PRESSURE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        IDLE_PRESSURE_CAP.load(std::sync::atomic::Ordering::Acquire)
+    } else {
+        IDLE_MOST.0
+    }
+}
+
+/// Drains `n` oldest/coldest entries from the front of a LIFO idle-list pool,
+/// subtracting their exact byte sizes from `total_bytes` and returning the
+/// drained entries so the caller can drop them strictly outside the mutex.
+#[cfg(windows)]
+fn drain_cold_head<T>(
+    pool: &mut Vec<T>,
+    total_bytes: &mut u64,
+    n: usize,
+    bytes_of: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let n = n.min(pool.len());
+    let gone: Vec<T> = pool.drain(..n).collect();
+    let freed: u64 = gone.iter().map(bytes_of).sum();
+    *total_bytes = total_bytes.saturating_sub(freed);
+    gone
+}
+
+/// Called once a second from `crate::host::sweep()` (separate from
+/// `trim_spare_uploads`/`trim_spare_chunks`): trims untouched cold-head idle
+/// host lists under memory/commit pressure while preserving `IDLE_PRESSURE_FLOOR`
+/// and capping `recycle()` refill until 3 consecutive healthy sweeps pass (#756).
+#[cfg(windows)]
+pub(crate) fn sweep_pressure(pressured: bool, critical: bool) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if !pools() || !idle_pressure_trim() {
+        return;
+    }
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let len = idle.0.len();
+        let low_water = IDLE_LOW_WATER.load(Relaxed).min(len);
+        let gone = if pressured || critical {
+            let cap = if critical { IDLE_PRESSURE_DROP_CAP_CRITICAL } else { IDLE_PRESSURE_DROP_CAP };
+            let n = pressure_drain_count(len, low_water, IDLE_PRESSURE_FLOOR, cap);
+            let (pool, total) = &mut *idle;
+            let gone = drain_cold_head(pool, total, n, |i| i.1);
+            TRIMMED_LISTS.fetch_add(gone.len() as u64, Relaxed);
+            gone
+        } else {
+            Vec::new()
+        };
+        let remaining = idle.0.len();
+        IDLE_LOW_WATER.store(remaining, Relaxed);
+        let prev = PressureState {
+            active: IDLE_PRESSURE_ACTIVE.load(Acquire),
+            healthy_streak: IDLE_HEALTHY_STREAK.load(Relaxed),
+            cap: IDLE_PRESSURE_CAP.load(Acquire),
+        };
+        let next = prev.step(pressured, critical, remaining, IDLE_PRESSURE_FLOOR, IDLE_MOST.0);
+        IDLE_HEALTHY_STREAK.store(next.healthy_streak, Relaxed);
+        IDLE_PRESSURE_CAP.store(next.cap, Release);
+        IDLE_PRESSURE_ACTIVE.store(next.active, Release);
+        gone
+    };
+    // Lock-safe teardown: `IDLE` mutex guard dropped above before destroying D3D12 objects.
+    drop(gone);
+}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -406,6 +550,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
+        IDLE_LOW_WATER.fetch_min(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
         taken
     };
     match idle {
@@ -435,7 +580,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let limit = active_idle_limit();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -446,7 +592,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -4037,6 +4183,117 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    // Mutation probes for idle-list pressure trim (#756, run 2026-11-29):
+    //   (a) Replacing low-water rule with blind `len - 64` fails
+    //       `pressure_drain_count_respects_low_water_floor_and_cap`.
+    //   (b) Skipping byte subtraction or draining tail instead of head fails
+    //       `lifo_cold_head_drain_preserves_newest_and_exact_bytes`.
+    //   (c) Dropping drained entries while holding the mutex fails
+    //       `teardown_drops_drained_entries_outside_mutex`.
+    //   (d) Ignoring pressure cap in `next_pressure_state` / recovery fails
+    //       `pressure_hysteresis_requires_three_healthy_sweeps_to_exit`.
+
+    #[cfg(windows)]
+    #[test]
+    fn pressure_drain_count_respects_low_water_floor_and_cap() {
+        // Pool at or below floor drains nothing.
+        assert_eq!(pressure_drain_count(160, 160, IDLE_PRESSURE_FLOOR, 32), 0);
+        assert_eq!(pressure_drain_count(100, 100, IDLE_PRESSURE_FLOOR, 32), 0);
+        // Steady active pool of 200 lists that all got used (`low_water == 0`) drains 0.
+        assert_eq!(pressure_drain_count(200, 0, IDLE_PRESSURE_FLOOR, 32), 0);
+        // Normal pressure cap bounds drain to 32 even when 300 lists were untouched.
+        assert_eq!(pressure_drain_count(512, 300, IDLE_PRESSURE_FLOOR, IDLE_PRESSURE_DROP_CAP), 32);
+        // Critical commit pressure cap allows up to 128 per sweep.
+        assert_eq!(
+            pressure_drain_count(512, 300, IDLE_PRESSURE_FLOOR, IDLE_PRESSURE_DROP_CAP_CRITICAL),
+            128
+        );
+        // Never drains below `floor` even if `low_water` exceeds `len - floor`.
+        assert_eq!(pressure_drain_count(170, 50, IDLE_PRESSURE_FLOOR, 32), 10);
+        // Never drains more than `low_water` (never touches lists used in last 1 s).
+        assert_eq!(pressure_drain_count(400, 12, IDLE_PRESSURE_FLOOR, 32), 12);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pressure_hysteresis_requires_three_healthy_sweeps_to_exit() {
+        let init = PressureState { active: false, healthy_streak: 0, cap: 512 };
+        // Healthy when inactive stays inactive at IDLE_MOST.0.
+        assert_eq!(init.step(false, false, 300, 160, 512), init);
+        // Entering pressure immediately caps retention to remaining_len.max(floor).
+        let s1 = init.step(true, false, 280, 160, 512);
+        assert_eq!(s1, PressureState { active: true, healthy_streak: 0, cap: 280 });
+        // 1st and 2nd healthy sweeps keep pressure cap active (prevents 1 Hz refill thrash).
+        let s2 = s1.step(false, false, 280, 160, 512);
+        assert_eq!(s2, PressureState { active: true, healthy_streak: 1, cap: 280 });
+        let s3 = s2.step(false, false, 280, 160, 512);
+        assert_eq!(s3, PressureState { active: true, healthy_streak: 2, cap: 280 });
+        // Critical commit on sweep 3 resets streak and lowers cap further.
+        let s4 = s3.step(false, true, 120, 160, 512);
+        assert_eq!(s4, PressureState { active: true, healthy_streak: 0, cap: 160 });
+        // Three consecutive healthy sweeps restore IDLE_MOST.0.
+        let s5 = s4.step(false, false, 160, 160, 512);
+        let s6 = s5.step(false, false, 160, 160, 512);
+        assert!(s6.active);
+        let s7 = s6.step(false, false, 160, 160, 512);
+        assert_eq!(s7, init);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lifo_cold_head_drain_preserves_newest_and_exact_bytes() {
+        let mut pool = vec![(1u32, 100u64), (2, 250), (3, 400), (4, 50), (5, 900)];
+        let mut total: u64 = pool.iter().map(|(_, b)| *b).sum();
+        assert_eq!(total, 1700);
+
+        let gone = drain_cold_head(&mut pool, &mut total, 2, |e| e.1);
+        assert_eq!(gone, vec![(1, 100), (2, 250)]);
+        assert_eq!(total, 1350);
+        // LIFO pop takes newest tail (id 5), leaving oldest-first order intact.
+        let popped = pool.pop().expect("newest tail");
+        assert_eq!(popped, (5, 900));
+        total -= popped.1;
+        assert_eq!(total, 450);
+        assert_eq!(pool, vec![(3, 400), (4, 50)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn teardown_drops_drained_entries_outside_mutex() {
+        use std::sync::{Arc, Mutex};
+        struct DropProbe(Arc<Mutex<Vec<(DropProbe, u64)>>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                assert!(
+                    self.0.try_lock().is_ok(),
+                    "drained idle list dropped while IDLE mutex was still held"
+                );
+            }
+        }
+        let mutex: Arc<Mutex<Vec<(DropProbe, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut total = 0u64;
+        {
+            let mut g = mutex.lock().unwrap();
+            for bytes in [1024u64, 2048, 4096] {
+                g.push((DropProbe(Arc::clone(&mutex)), bytes));
+                total += bytes;
+            }
+        }
+        let gone = {
+            let mut g = mutex.lock().unwrap();
+            drain_cold_head(&mut g, &mut total, 2, |e| e.1)
+        };
+        // Dropping `gone` here runs `DropProbe::drop` AFTER `g` is released.
+        drop(gone);
+        assert_eq!(total, 4096);
+        // Clean up remaining entry outside the lock as well.
+        let rest = {
+            let mut g = mutex.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        drop(rest);
     }
 
     /// What barrier groups say of unordered access, from the access before

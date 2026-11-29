@@ -754,13 +754,16 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    if pressured {
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::trim_read_backs();
         send::trim();
     }
     uav_pool::sweep_uav_spare();
+    crate::list::sweep_pressure(pressured, critical);
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
