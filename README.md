@@ -471,6 +471,22 @@ repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
   build's code and data, not tried in the game yet; once a minute the log says
   the weather's season and list (`weather fix: the weather now`), on or off.
   Rockstar's own fix is in update 1.0.2.2.
+- **MANUAL WEATHER**, under it: "rain now, sun now" without the game's cheat
+  (its Cycle Weather comes only after the story and stops saving and
+  achievements). Left/Right picks GAME DECIDES (the default) or one of 20
+  weather types of the game's own weather data: cloudless, clear, sunny,
+  scattered clouds, mixed clouds, cloudy, overcast, hazy and hot, misty, fog,
+  dense fog, sea fog, drizzle, showers, rain, heavy rain, dry thunder,
+  thunderstorm, tropical storm, hurricane. Enter orders it through the
+  functions a mission's script uses, under the same lock, held until GAME
+  DECIDES lets it go the way the game's own "let go" does. While a mission
+  holds the weather nothing is done (the line says MISSION); a mission that
+  sets its own weather later wins (ENDED). WEATHER FIX keeps out while a weather
+  of yours is held. **WEATHER CHANGE** (`VICTORY_WEATHER_CHANGE`: 0, 10, 30,
+  60 seconds) says how it comes, at once or drawn in. The weather picked is
+  neither in the game's save (the save holds the date and season, no weather
+  ordered) nor in the settings file: after a restart the game decides. Found
+  in this build's code, not tried in the game yet.
 
 All of these change the running game in memory only; no game file is
 touched. Each checks the bytes it changes first and shows NOT ACTIVE instead

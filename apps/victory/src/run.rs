@@ -798,6 +798,9 @@ pub fn run(
     // "Weather fix"); the hook is put in now and does nothing while the switch is off.
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::weatherfix::install(image.base(), image.info().size_of_image as usize) };
+    // GAME SETTINGS' MANUAL WEATHER: the game's weather natives, done through that hook.
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::weatherpick::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

@@ -223,7 +223,7 @@ static LOGGED: AtomicU64 = AtomicU64::new(0);
 const LOG_EVERY_MS: u64 = 60_000;
 
 /// Whether `rva .. rva + len` lies inside an image of `size` bytes.
-fn inside(size: usize, rva: usize, len: usize) -> bool {
+pub(crate) fn inside(size: usize, rva: usize, len: usize) -> bool {
     rva.checked_add(len).is_some_and(|end| end <= size)
 }
 
@@ -231,7 +231,7 @@ fn inside(size: usize, rva: usize, len: usize) -> bool {
 ///
 /// # Safety
 /// `base .. base + size` is the mapped image.
-unsafe fn bytes<'a>(base: usize, size: usize, rva: usize, len: usize) -> Option<&'a [u8]> {
+pub(crate) unsafe fn bytes<'a>(base: usize, size: usize, rva: usize, len: usize) -> Option<&'a [u8]> {
     // SAFETY: inside the caller's image (checked first).
     inside(size, rva, len).then(|| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) })
 }
@@ -240,7 +240,7 @@ unsafe fn bytes<'a>(base: usize, size: usize, rva: usize, len: usize) -> Option<
 ///
 /// # Safety
 /// As [`bytes`].
-unsafe fn holds(base: usize, size: usize, rva: usize, want: &[u8]) -> bool {
+pub(crate) unsafe fn holds(base: usize, size: usize, rva: usize, want: &[u8]) -> bool {
     // SAFETY: the caller's image.
     unsafe { bytes(base, size, rva, want.len()) }.is_some_and(|b| b == want)
 }
@@ -249,7 +249,7 @@ unsafe fn holds(base: usize, size: usize, rva: usize, want: &[u8]) -> bool {
 ///
 /// # Safety
 /// As [`bytes`].
-unsafe fn names(base: usize, size: usize, rva: usize, opcode: &[u8], target: usize) -> bool {
+pub(crate) unsafe fn names(base: usize, size: usize, rva: usize, opcode: &[u8], target: usize) -> bool {
     // SAFETY: the caller's image.
     let Some(b) = (unsafe { bytes(base, size, rva, opcode.len() + 4) }) else { return false };
     let end = rva + b.len();
@@ -262,7 +262,7 @@ unsafe fn names(base: usize, size: usize, rva: usize, opcode: &[u8], target: usi
 ///
 /// # Safety
 /// As [`bytes`].
-unsafe fn names_with(base: usize, size: usize, rva: usize, opcode: &[u8], target: usize, imm: &[u8]) -> bool {
+pub(crate) unsafe fn names_with(base: usize, size: usize, rva: usize, opcode: &[u8], target: usize, imm: &[u8]) -> bool {
     let at = opcode.len() + 4;
     // SAFETY: the caller's image.
     let Some(b) = (unsafe { bytes(base, size, rva, at + imm.len()) }) else { return false };
@@ -311,7 +311,7 @@ unsafe fn code_found(base: usize, size: usize) -> bool {
 ///
 /// # Safety
 /// `base + rva` is mapped and aligned for `T` (the title's own globals, found in `install`).
-unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
+pub(crate) unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
     // SAFETY: the caller's promise.
     unsafe { std::ptr::read_volatile((base + rva) as *const T) }
 }
@@ -438,8 +438,17 @@ unsafe extern "C" fn updating(_regs: *mut Regs) {
     let on = view_fx::weather_fix_on();
     // SAFETY: the image the places were found in, on the update's thread.
     unsafe { log_now(base, on) };
+    // MANUAL WEATHER first (`crate::weatherpick`), on the same thread: while it holds a weather
+    // of the player's, or is changing to one, the story's season is not touched (held, the
+    // script's asked state keeps VI-Patch's conditions from holding anyway; changing, it does
+    // not, so it is asked here).
+    // SAFETY: the image the places were found in, on the update's thread.
+    let manual = unsafe { crate::weatherpick::before_update(base) };
     if !on {
         forget();
+        return;
+    }
+    if manual {
         return;
     }
     // SAFETY: as above; the game's own conditions for changing the weather, VI-Patch's.
@@ -477,6 +486,13 @@ unsafe extern "C" fn updating(_regs: *mut Regs) {
     }
 }
 
+/// Whether the hook is in the weather's update (MANUAL WEATHER works through it).
+static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
 /// Finds the places and puts the hook in (it does nothing while the switch is off).
 ///
 /// # Safety
@@ -493,6 +509,7 @@ pub unsafe fn install(base: usize, size: usize) {
     // SAFETY: the caller's promise: the update's entry, its prologue checked, no title thread yet.
     match unsafe { callhook::hook_entry(base + UPDATE, &UPDATE_PROLOGUE, updating) } {
         Ok(()) => {
+            HOOKED.store(true, Ordering::Release);
             view_fx::set_weather_state(State::Active);
             tracing::info!(on = view_fx::weather_fix_on(), at = format_args!("{:#x}", PREFERRED + UPDATE), "weather fix: in the weather's update");
         }

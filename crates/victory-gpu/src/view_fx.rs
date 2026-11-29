@@ -29,6 +29,10 @@
 //!   follows the story's progress, after VI-Patch's PS5 "Weather fix" (ZiZc3; findings by idarius
 //!   and TaPiOn-), so it no longer stays in winter, without rain or storms
 //!   (`victory_hle::weatherfix`). Live: read at each run of the weather's update.
+//! - MANUAL WEATHER (not saved: the game's weather is its world's state, and the game does not
+//!   save it either): a weather type of the game asked for from the menu and held, the way a
+//!   mission's script asks for one, until GAME DECIDES lets it go (`victory_hle::weatherpick`).
+//!   How it changes (`VICTORY_WEATHER_CHANGE`, seconds, 0 at once) is a preference, saved.
 //!
 //! Whether each hook is in (`State`) is said by the menu, so a line that cannot work says so
 //! instead of seeming to.
@@ -177,6 +181,151 @@ pub fn weather_state() -> State {
 
 pub fn set_weather_state(s: State) {
     live().weather_state.store(s as u8, Ordering::Relaxed);
+}
+
+/// MANUAL WEATHER's choices: weather types of the game, by their names in its weather data
+/// (`<WeatherTypes>` of the weather file in `data.rpf`; the game finds them by the joaat of the
+/// name). The base ones the game's own indirection list leads to (`RAIN` to `AM_Rain` and the
+/// like), plus a few it has besides, each named after what its data gives it (precipitation,
+/// atmosphere, clouds, thunder modifiers). The menu's names are in the same order
+/// (`host::menu::game`).
+pub const WEATHERS: [&str; 20] = [
+    "AM_HighPressure",
+    "AM_Clear",
+    "AM_Sunny",
+    "AM_Scattered_Clouds",
+    "AM_Mixed",
+    "AM_Clouds",
+    "AM_Overcast",
+    "AM_Haze",
+    "AM_Misty",
+    "AM_Fog",
+    "AM_VeryFoggy",
+    "AM_Seafog",
+    "AM_Drizzle",
+    "AM_Shower",
+    "AM_Rain",
+    "AM_HeavyRain",
+    "AM_Thunder_Lightning",
+    "AM_Thunder_Storm",
+    "AM_Tropical_Storm",
+    "AM_Hurricane",
+];
+
+/// The change to a weather picked, in seconds (0: at once), and its switch (saved: a preference,
+/// not the game's state).
+pub const WEATHER_CHANGE_VAR: &str = "VICTORY_WEATHER_CHANGE";
+pub const WEATHER_CHANGES: [u32; 4] = [0, 10, 30, 60];
+
+/// What became of the last weather asked for (said by the menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Manual {
+    /// Nothing asked, or let go again: the game decides.
+    Game = 0,
+    /// Asked, waiting for the game's next weather update (it does none while paused).
+    Waiting = 1,
+    /// Changing to it (the change asked over seconds).
+    Changing = 2,
+    /// Held by the game as asked, until GAME DECIDES.
+    Held = 3,
+    /// Not done: a mission or script holds the weather itself.
+    Mission = 4,
+    /// Not done: the game has no weather of that name loaded.
+    NotThere = 5,
+    /// The game set another weather since (a mission, a script): ours was let go.
+    Ended = 6,
+}
+
+impl Manual {
+    fn of(v: u8) -> Manual {
+        match v {
+            1 => Manual::Waiting,
+            2 => Manual::Changing,
+            3 => Manual::Held,
+            4 => Manual::Mission,
+            5 => Manual::NotThere,
+            6 => Manual::Ended,
+            _ => Manual::Game,
+        }
+    }
+}
+
+struct Picked {
+    /// Asked and not yet done: 0 nothing, 1 let go (GAME DECIDES), 2 + i: weather `i`.
+    asked: AtomicU32,
+    /// The weather held or being changed to (`1 + i`; 0: none of ours).
+    now: AtomicU32,
+    outcome: AtomicU8,
+    state: AtomicU8,
+    change: AtomicU32,
+}
+
+fn picked() -> &'static Picked {
+    static PICKED: OnceLock<Picked> = OnceLock::new();
+    PICKED.get_or_init(|| {
+        let change = std::env::var(WEATHER_CHANGE_VAR).ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|s| WEATHER_CHANGES.contains(s)).unwrap_or(0);
+        Picked { asked: AtomicU32::new(0), now: AtomicU32::new(0), outcome: AtomicU8::new(Manual::Game as u8), state: AtomicU8::new(State::NotInstalled as u8), change: AtomicU32::new(change) }
+    })
+}
+
+/// Asks for weather `i` of [`WEATHERS`] (None: GAME DECIDES), for the game's next weather update.
+pub fn ask_weather(i: Option<usize>) {
+    let p = picked();
+    let code = match i {
+        Some(i) if i < WEATHERS.len() => 2 + i as u32,
+        _ => 1,
+    };
+    p.asked.store(code, Ordering::Release);
+    p.outcome.store(Manual::Waiting as u8, Ordering::Relaxed);
+}
+
+/// What is asked and not done yet (taken: the hook does it now): None nothing, Some(None) let
+/// go, Some(Some(i)) weather `i`.
+pub fn take_asked() -> Option<Option<usize>> {
+    match picked().asked.swap(0, Ordering::AcqRel) {
+        0 => None,
+        1 => Some(None),
+        n => Some(Some((n - 2) as usize)),
+    }
+}
+
+/// The weather of ours held or being changed to (index in [`WEATHERS`]).
+pub fn weather_now() -> Option<usize> {
+    match picked().now.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n as usize - 1),
+    }
+}
+
+pub fn set_weather_now(i: Option<usize>) {
+    picked().now.store(i.map_or(0, |i| i as u32 + 1), Ordering::Release);
+}
+
+pub fn manual_outcome() -> Manual {
+    Manual::of(picked().outcome.load(Ordering::Relaxed))
+}
+
+pub fn set_manual_outcome(m: Manual) {
+    picked().outcome.store(m as u8, Ordering::Relaxed);
+}
+
+/// Whether MANUAL WEATHER's place in the game's code was found (`victory_hle::weatherpick`).
+pub fn manual_state() -> State {
+    State::of(picked().state.load(Ordering::Relaxed))
+}
+
+pub fn set_manual_state(s: State) {
+    picked().state.store(s as u8, Ordering::Relaxed);
+}
+
+/// The change asked, in seconds (0: at once).
+pub fn weather_change() -> u32 {
+    picked().change.load(Ordering::Relaxed)
+}
+
+pub fn set_weather_change(s: u32) {
+    let s = if WEATHER_CHANGES.contains(&s) { s } else { 0 };
+    picked().change.store(s, Ordering::Relaxed);
 }
 
 /// A factor typed or saved (empty: the game's own), checked as the GAME SETTINGS input checks a
@@ -378,5 +527,28 @@ mod tests {
         assert_eq!(joaat("photomode_lensflaresmin"), LENS_FLARES_MIN);
         // The seasons of the game's weather data, by the hashes it stores (and VI-Patch uses).
         assert_eq!([joaat("winter"), joaat("spring"), joaat("summer"), joaat("autumn")], [0x3eac_282a, 0x6a4f_dbc9, 0x91f6_d955, 0x6c51_f409]);
+    }
+
+    /// The weathers offered: each once; asking is taken once, and GAME DECIDES is a request too.
+    #[test]
+    fn a_weather_asked_is_taken_once() {
+        let names: std::collections::HashSet<u32> = WEATHERS.iter().map(|w| joaat(w)).collect();
+        assert_eq!(names.len(), WEATHERS.len());
+        let _ = take_asked();
+        assert_eq!(take_asked(), None);
+        ask_weather(Some(14));
+        assert_eq!(manual_outcome(), Manual::Waiting);
+        assert_eq!(take_asked(), Some(Some(14)));
+        assert_eq!(take_asked(), None);
+        ask_weather(None);
+        assert_eq!(take_asked(), Some(None));
+        ask_weather(Some(WEATHERS.len()));
+        assert_eq!(take_asked(), Some(None), "out of the list: GAME DECIDES");
+        set_weather_change(25);
+        assert_eq!(weather_change(), 0, "only the offered changes");
+        set_weather_change(30);
+        assert_eq!(weather_change(), 30);
+        set_weather_change(0);
+        set_manual_outcome(Manual::Game);
     }
 }

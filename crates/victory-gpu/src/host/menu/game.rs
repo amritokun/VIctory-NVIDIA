@@ -28,6 +28,9 @@
 //! only says so (a list of rows the game's menu does not have would mislead).
 //! WEATHER FIX (on or off, `VICTORY_WEATHER_FIX`), under them: the weather's season follows the
 //! story (`victory_hle::weatherfix`, after VI-Patch's PS5 "Weather fix"), live, saved at once.
+//! MANUAL WEATHER, under it: Left/Right pick one of the game's weathers (or GAME DECIDES), Enter
+//! asks for it (`victory_hle::weatherpick`, the way a mission's script asks), not saved; WEATHER
+//! CHANGE how it comes (at once, or over 10, 30, 60 seconds), saved as a preference.
 //! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
 use std::path::PathBuf;
@@ -49,7 +52,9 @@ const DOF: usize = 3;
 const HIDDEN: usize = 4;
 const NAMES: usize = 5;
 const WEATHER: usize = 6;
-pub(super) const OWN: usize = 7;
+const MANUAL: usize = 7;
+const CHANGE: usize = 8;
+pub(super) const OWN: usize = 9;
 const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
 const LENS_LABEL: &str = "LENS FLARES";
 const VIGNETTE_LABEL: &str = "VIGNETTE";
@@ -57,6 +62,22 @@ const DOF_LABEL: &str = "DEPTH OF FIELD (DOF)";
 const HIDDEN_LABEL: &str = "UNLOCK HIDDEN SETTINGS";
 const NAMES_LABEL: &str = "SHOW MENU NAMES";
 const WEATHER_LABEL: &str = "WEATHER FIX";
+const MANUAL_LABEL: &str = "MANUAL WEATHER";
+const CHANGE_LABEL: &str = "WEATHER CHANGE";
+/// MANUAL WEATHER's choices: GAME DECIDES, then `view_fx::WEATHERS` in its order, named after
+/// what the game's data gives each (see there).
+const WEATHER_NAMES: [&str; 21] = [
+    "GAME DECIDES", "CLOUDLESS", "CLEAR", "SUNNY", "SCATTERED CLOUDS", "MIXED CLOUDS", "CLOUDY",
+    "OVERCAST", "HAZY AND HOT", "MISTY", "FOG", "DENSE FOG", "SEA FOG", "DRIZZLE", "SHOWERS", "RAIN",
+    "HEAVY RAIN", "DRY THUNDER", "THUNDERSTORM", "TROPICAL STORM", "HURRICANE",
+];
+/// WEATHER CHANGE's choices, as `view_fx::WEATHER_CHANGES`.
+const CHANGE_NAMES: [&str; 4] = ["AT ONCE", "OVER 10 SECONDS", "OVER 30 SECONDS", "OVER 60 SECONDS"];
+/// Said after MANUAL WEATHER's Left/Right, and after its Enter.
+const MANUAL_PICKED: &str = "ENTER ASKS THE GAME FOR IT";
+const MANUAL_ASKED: &str = "ASKED: APPLIES WHEN THE GAME RUNS";
+const MANUAL_NOT_ACTIVE: &str = "NOT ACTIVE: NOTHING CHANGES IN THE GAME";
+const CHANGE_SAVED: &str = "SAVED, FOR THE NEXT WEATHER ASKED";
 /// Said after each change of them.
 const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
@@ -118,6 +139,24 @@ pub(super) const ABOUT_WEATHER: [&str; 3] = [
     "FOG COME BACK), AFTER VI-PATCH (PS5). OFF: THE GAME'S.",
     "APPLIES AT ONCE AND IS SAVED. NOT TRIED IN THE GAME.",
 ];
+#[rustfmt::skip]
+const HELP_MANUAL: [&str; 2] = [
+    "Links/Rechts wählt ein Wetter des Spiels, Enter bestellt es, wie eine Mission es tut, ohne Cheat: Speichern und Erfolge bleiben, wie sie sind. Es bleibt, bis SPIEL ENTSCHEIDET gewählt wird (Enter), dann wechselt das Spiel normal weiter. Hält eine Mission das Wetter, passiert nichts (MISSION); setzt eine später eigenes Wetter, gewinnt sie (BEENDET). Nicht im Spielstand, nicht in der Einstellungsdatei: nach Neustart entscheidet das Spiel. Nicht im Spiel getestet.",
+    "Left/Right picks one of the game's weathers, Enter orders it, the way a mission does, no cheat: saving and achievements stay as they are. It stays until GAME DECIDES is picked (Enter), then the game goes on as usual. While a mission holds the weather nothing happens (MISSION); if one sets its own later, it wins (ENDED). Not in the save, not in the settings file: after a restart the game decides. Not tested in the game."];
+#[rustfmt::skip]
+const HELP_CHANGE: [&str; 2] = [
+    "Wie das bestellte Wetter kommt: SOFORT, wie ein Schnitt im Film, oder über 10, 30, 60 Sekunden, wie aufziehende Wolken. Gilt für das nächste bestellte Wetter. Gespeichert.",
+    "How the weather ordered comes: AT ONCE, like a cut in a film, or over 10, 30, 60 seconds, like clouds drawing in. For the next weather ordered. Saved."];
+pub(super) const ABOUT_MANUAL: [&str; 3] = [
+    "LEFT/RIGHT PICKS A WEATHER OF THE GAME, ENTER ORDERS IT,",
+    "HELD UNTIL GAME DECIDES. A MISSION'S OWN WEATHER WINS.",
+    "NOT SAVED. NOT TRIED IN THE GAME.",
+];
+pub(super) const ABOUT_CHANGE: [&str; 3] = [
+    "HOW THE WEATHER ORDERED COMES: AT ONCE, OR OVER 10, 30",
+    "OR 60 SECONDS. FOR THE NEXT ONE ORDERED. SAVED.",
+    "",
+];
 pub(super) const ABOUT_HIDDEN: [&str; 3] = [
     "ON: THE GAME'S MENU SHOWS ITS HIDDEN FIRST PERSON ROWS",
     "(CAMERA, CONTROLLER). THE GAME SAVES THEIR VALUES ITSELF.",
@@ -157,6 +196,23 @@ fn weather_note(state: State, saved: &'static str) -> &'static str {
         (true, State::Active) => OWN_SAVED,
         (true, _) => HIDDEN_SAVED_NOT_ACTIVE,
         (false, _) => saved,
+    }
+}
+
+/// MANUAL WEATHER's mark: not in (NOT ACTIVE), else what became of the last weather asked.
+fn manual_mark() -> &'static str {
+    use vfx::Manual;
+    if vfx::manual_state() != State::Active {
+        return state_mark(vfx::manual_state());
+    }
+    match vfx::manual_outcome() {
+        Manual::Game => " LIVE",
+        Manual::Waiting => " WAITING",
+        Manual::Changing => " CHANGING",
+        Manual::Held => " HELD",
+        Manual::Mission => " MISSION",
+        Manual::NotThere => " MISSING",
+        Manual::Ended => " ENDED",
     }
 }
 
@@ -294,6 +350,10 @@ pub(super) struct Page {
     dof_off: bool,
     hidden_on: bool,
     weather_on: bool,
+    /// MANUAL WEATHER's pick (0: GAME DECIDES, else `view_fx::WEATHERS[pick - 1]`), and WEATHER
+    /// CHANGE's (index in `view_fx::WEATHER_CHANGES`).
+    pick: usize,
+    change: usize,
     /// Why the game's file is not there (the page shows only the VIEW lines' work then).
     no_file: Option<&'static str>,
 }
@@ -382,6 +442,8 @@ impl Page {
             dof_off: vfx::dof_off(),
             hidden_on: vfx::hidden_on(),
             weather_on: vfx::weather_fix_on(),
+            pick: vfx::weather_now().map_or(0, |i| i + 1),
+            change: vfx::WEATHER_CHANGES.iter().position(|s| *s == vfx::weather_change()).unwrap_or(0),
             no_file: None,
         }
     }
@@ -439,6 +501,29 @@ impl Page {
         vfx::set_weather_fix(self.weather_on);
         let saved = self.saved(vfx::WEATHER_VAR, if self.weather_on { "1" } else { "0" });
         Done::say(weather_note(vfx::weather_state(), saved))
+    }
+
+    /// MANUAL WEATHER: the pick asked of the game (GAME DECIDES lets ours go).
+    fn ask_weather(&self) -> Done {
+        if vfx::manual_state() != State::Active {
+            return Done::say(MANUAL_NOT_ACTIVE);
+        }
+        vfx::ask_weather(self.pick.checked_sub(1));
+        Done::say(MANUAL_ASKED)
+    }
+
+    /// The pick now in the game (0: GAME DECIDES).
+    fn applied(&self) -> usize {
+        vfx::weather_now().map_or(0, |i| i + 1)
+    }
+
+    /// WEATHER CHANGE a step on, and saved.
+    fn step_change(&mut self, step: isize) -> Done {
+        let n = vfx::WEATHER_CHANGES.len() as isize;
+        self.change = (self.change as isize + step).rem_euclid(n) as usize;
+        let s = vfx::WEATHER_CHANGES[self.change];
+        vfx::set_weather_change(s);
+        Done::say(if self.saved(vfx::WEATHER_CHANGE_VAR, &s.to_string()) == OWN_SAVED { CHANGE_SAVED } else { OWN_NOT_SAVED })
     }
 
     /// SHOW MENU NAMES: the list, if the game's menu has the rows; else why not (on, but not
@@ -587,6 +672,13 @@ impl Page {
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == HIDDEN => return self.toggle_hidden(),
             VK_RETURN if self.at == NAMES => return self.names(),
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == WEATHER => return self.toggle_weather(),
+            VK_LEFT | VK_RIGHT if self.at == MANUAL => {
+                let n = WEATHER_NAMES.len();
+                self.pick = (self.pick + if vk == VK_LEFT { n - 1 } else { 1 }) % n;
+                return Done::say(MANUAL_PICKED);
+            }
+            VK_RETURN if self.at == MANUAL => return self.ask_weather(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == CHANGE => return self.step_change(if vk == VK_LEFT { -1 } else { 1 }),
             VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
                 return Done::say(self.no_file.unwrap_or_default());
             }
@@ -740,6 +832,13 @@ impl Page {
             let mark = state_mark(vfx::weather_state());
             return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, WEATHER_LABEL), tr(lang, if self.weather_on { "ON" } else { "OFF" }), tr(lang, mark));
         }
+        if row == MANUAL {
+            let picked = if self.pick != self.applied() { " *" } else { "" };
+            return format!("{cursor} {:<LABEL$} < {} >{picked}{}", tr(lang, MANUAL_LABEL), tr(lang, WEATHER_NAMES[self.pick]), tr(lang, manual_mark()));
+        }
+        if row == CHANGE {
+            return format!("{cursor} {:<LABEL$} < {} >", tr(lang, CHANGE_LABEL), tr(lang, CHANGE_NAMES[self.change]));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -833,6 +932,8 @@ impl Page {
             None if self.at == HIDDEN => HELP_HIDDEN,
             None if self.at == NAMES => HELP_NAMES,
             None if self.at == WEATHER => HELP_WEATHER,
+            None if self.at == MANUAL => HELP_MANUAL,
+            None if self.at == CHANGE => HELP_CHANGE,
             None if self.at == self.header() => HELP_ADVANCED,
             None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
@@ -862,6 +963,8 @@ impl Page {
             None if self.at == HIDDEN => own(vfx::hidden_state(), ABOUT_HIDDEN),
             None if self.at == NAMES => fixed(ABOUT_NAMES),
             None if self.at == WEATHER => own(vfx::weather_state(), ABOUT_WEATHER),
+            None if self.at == MANUAL => own(vfx::manual_state(), ABOUT_MANUAL),
+            None if self.at == CHANGE => fixed(ABOUT_CHANGE),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let i = self.spec().unwrap_or_default();
@@ -908,6 +1011,8 @@ impl Page {
                 None if self.at == DOF => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.dof_off { "OFF" } else { "ON" })),
                 None if self.at == HIDDEN => Some(format!("DEFAULT: {}  NOW: {}", "OFF", if self.hidden_on { "ON" } else { "OFF" })),
                 None if self.at == WEATHER => Some(format!("DEFAULT: {}  NOW: {}", "OFF", if self.weather_on { "ON" } else { "OFF" })),
+                None if self.at == MANUAL => Some(format!("DEFAULT: {}  NOW: {}", WEATHER_NAMES[0], WEATHER_NAMES[self.applied()])),
+                None if self.at == CHANGE => Some(format!("DEFAULT: {}  NOW: {}", CHANGE_NAMES[0], CHANGE_NAMES[self.change])),
                 None => self.spec().map(|i| (self.specs[i], i)).map(|(spec, i)| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[i]))),
             }
             .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
@@ -1128,7 +1233,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = page(dir.path());
         assert_eq!(WEATHER, NAMES + 1, "right under SHOW MENU NAMES");
-        assert_eq!(OWN, WEATHER + 1, "the last of our lines");
+        assert_eq!((MANUAL, CHANGE, OWN), (WEATHER + 1, WEATHER + 2, WEATHER + 3), "then MANUAL WEATHER, WEATHER CHANGE: the last of our lines");
         vfx::set_weather_fix(false);
         p.weather_on = false;
         p.at = WEATHER;
@@ -1152,6 +1257,66 @@ pub(super) mod tests {
         assert!(p.changes().is_empty());
         vfx::set_weather_fix(false);
         vfx::set_weather_state(State::NotInstalled);
+    }
+
+    /// MANUAL WEATHER: Left/Right pick (round the ends), marked until asked; Enter asks the game
+    /// (only with its places found), GAME DECIDES too; the marks follow what became of it.
+    /// WEATHER CHANGE steps round and is kept.
+    #[test]
+    fn manual_weather_picks_asks_and_says_what_became_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        assert_eq!(WEATHER_NAMES.len(), vfx::WEATHERS.len() + 1);
+        let _ = vfx::take_asked();
+        vfx::set_weather_now(None);
+        vfx::set_manual_outcome(vfx::Manual::Game);
+        p.pick = 0;
+        p.at = MANUAL;
+        vfx::set_manual_state(State::Refused);
+        assert!(p.row(Lang::En, MANUAL).ends_with("< GAME DECIDES > NOT ACTIVE"), "{}", p.row(Lang::En, MANUAL));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(MANUAL_NOT_ACTIVE));
+        assert_eq!(vfx::take_asked(), None, "nothing asked without the places");
+        vfx::set_manual_state(State::Active);
+        assert!(p.row(Lang::De, MANUAL).starts_with("> WETTER MANUELL") && p.row(Lang::De, MANUAL).ends_with("< SPIEL ENTSCHEIDET > LIVE"), "{}", p.row(Lang::De, MANUAL));
+        p.key(VK_LEFT);
+        assert_eq!(WEATHER_NAMES[p.pick], "HURRICANE");
+        let rain = WEATHER_NAMES.iter().position(|n| *n == "RAIN").unwrap();
+        p.pick = rain;
+        assert_eq!(vfx::WEATHERS[rain - 1], "AM_Rain");
+        assert!(p.row(Lang::En, MANUAL).ends_with("< RAIN > * LIVE"), "{}", p.row(Lang::En, MANUAL));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(MANUAL_ASKED));
+        assert_eq!(vfx::take_asked(), Some(Some(rain - 1)));
+        assert!(p.row(Lang::En, MANUAL).ends_with(" WAITING"), "{}", p.row(Lang::En, MANUAL));
+        // What the hook says then.
+        vfx::set_weather_now(Some(rain - 1));
+        vfx::set_manual_outcome(vfx::Manual::Held);
+        assert!(p.row(Lang::En, MANUAL).ends_with("< RAIN > HELD"), "{}", p.row(Lang::En, MANUAL));
+        assert!(p.row(Lang::De, MANUAL).ends_with("< REGEN > FEST"), "{}", p.row(Lang::De, MANUAL));
+        assert!(p.lines(Lang::En, true, "", 20).iter().any(|l| l == "DEFAULT: GAME DECIDES  NOW: RAIN"));
+        assert!(p.lines(Lang::De, true, "", 20).iter().any(|l| l == "STANDARD: SPIEL ENTSCHEIDET  JETZT: REGEN"));
+        for m in [vfx::Manual::Changing, vfx::Manual::Mission, vfx::Manual::NotThere, vfx::Manual::Ended, vfx::Manual::Waiting] {
+            vfx::set_manual_outcome(m);
+            assert!(!p.row(Lang::De, MANUAL).is_empty());
+        }
+        // GAME DECIDES: asked as a letting go.
+        p.pick = 0;
+        p.key(VK_RETURN);
+        assert_eq!(vfx::take_asked(), Some(None));
+        // WEATHER CHANGE.
+        p.at = CHANGE;
+        p.change = 0;
+        assert!(p.row(Lang::De, CHANGE).starts_with("> WETTERWECHSEL") && p.row(Lang::De, CHANGE).ends_with("< SOFORT >"), "{}", p.row(Lang::De, CHANGE));
+        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(CHANGE_SAVED));
+        assert_eq!(vfx::weather_change(), 10);
+        p.key(VK_LEFT);
+        p.key(VK_LEFT);
+        assert_eq!(vfx::weather_change(), 60);
+        assert!(p.row(Lang::En, CHANGE).ends_with("< OVER 60 SECONDS >"));
+        assert!(p.changes().is_empty());
+        vfx::set_weather_change(0);
+        vfx::set_weather_now(None);
+        vfx::set_manual_outcome(vfx::Manual::Game);
+        vfx::set_manual_state(State::NotInstalled);
     }
 
     /// VIGNETTE switches live, as LENS FLARES; DEPTH OF FIELD is saved for the next start and says

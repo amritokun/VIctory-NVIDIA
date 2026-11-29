@@ -49,6 +49,8 @@ mod registry;
 pub mod viewhook;
 #[cfg(windows)]
 pub mod weatherfix;
+#[cfg(windows)]
+pub mod weatherpick;
 pub mod runtime;
 
 pub use host::HostPolicy;
