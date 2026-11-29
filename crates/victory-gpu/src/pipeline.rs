@@ -288,7 +288,18 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    // Constant buffers read only through root SRVs (`VICTORY_CBV_ROOT`) are
+    // not the tables': a table without them is the same from draw to draw.
+    let tabled: Vec<_> = used
+        .iter()
+        .filter(|u| {
+            !host.promoted_cbvs.iter().any(|p| {
+                p.exclusive && u.root == victory_shader::RootType::Table && p.table_slot == u.slot && p.table_offset_dwords == u.table_offset_dwords
+            })
+        })
+        .copied()
+        .collect();
+    let tables = crate::draw::TablePlan::new(&tabled, &host.root_indexed_views);
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;

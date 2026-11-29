@@ -2854,6 +2854,30 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && let Some(p) = t.host.promoted_cbvs.iter().find(|p| p.root_slot == slot)
+                    {
+                        // A table's constant buffer read through a root SRV
+                        // (`VICTORY_CBV_ROOT`): its bytes as they are now.
+                        let gpu = self.promoted_constants(list, p, compute);
+                        #[cfg(feature = "diagnostics")]
+                        table_stats(if gpu.is_some() { 8 } else { 9 }, 1, 0);
+                        let Some(gpu) = gpu else {
+                            once!("a promoted constant buffer whose table names none: the draw is dropped");
+                            return false;
+                        };
+                        {
+                            // SAFETY: an open list; the list holds the buffer.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && matches!(slot, victory_shader::emit::SLOT_TABLE_STRIDES | victory_shader::emit::SLOT_VIEW_ADDRESSES) {
                         // Reading descriptor metadata does not need the underlying buffers uploaded.
                         let offset = if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -5538,6 +5562,26 @@ impl State {
         }
     }
 
+    /// The GPU address of a snapshot of the constant buffer the table entry
+    /// `p` names, taken when the list is submitted (as a table's constant
+    /// buffer is, [`State::tables`]): for its root SRV.
+    fn promoted_constants(&self, list: &HostList, p: &victory_shader::emit::PromotedCbv, compute: bool) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(p.table_slot)) else {
+            return None;
+        };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(p.table_offset_dwords) * 4) else {
+            return None;
+        };
+        let (address, size) = (address as usize, size as usize);
+        if let Some((buffer, gpu)) = list.place_constant(address, size) {
+            list.keep(&buffer);
+            return Some(gpu);
+        }
+        let (buffer, gpu, to) = list.scratch_held(size as u64)?;
+        list.defer_fill_buffer(&buffer, to, address as *const u8, size);
+        Some(gpu)
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -7412,6 +7456,29 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+/// Diagnostics: per second, fresh tables found made (0) or made anew (1)
+/// with their slots, direct table entries (2), and [`make_listed`]'s
+/// outcomes (5 same recording, 6 an earlier one's view kept, 7 made).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table_stats(what: usize, count: u64, slots: u64) {
+    use std::sync::atomic::AtomicU64;
+    static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    STATS[what].fetch_add(count, Ordering::Relaxed);
+    if what < 2 {
+        STATS[3 + what].fetch_add(slots, Ordering::Relaxed);
+    }
+    let now = crate::host::now_ms();
+    let last = LOGGED.load(Ordering::Relaxed);
+    if now >= last + 1000 && LOGGED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && last != 0 {
+        let s = STATS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "descriptor tables per second: fresh found {} ({} slots), fresh made {} ({} slots), direct entries {}; listed views: same recording {}, kept from an earlier one {}, made {}; promoted constant buffers bound {}, without a constant buffer {} (VICTORY_CBV_ROOT)",
+            s[0], s[3], s[1], s[4], s[2], s[5], s[6], s[7], s[8], s[9]
+        );
     }
 }
 

@@ -74,6 +74,12 @@ pub const SLOT_SAMPLED: u8 = 251;
 /// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
 /// (the largest host view heap, raw twins included).
 pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// The first of [`PROMOTED_CBVS`] root SRVs `t<n>` in [`ROOT_CBV_SPACE`]
+/// through which a program reads constant buffers its descriptor tables hold
+/// (`VICTORY_CBV_ROOT=1`, [`super::PromotedCbv`]).
+pub const SLOT_PROMOTED_CBV: u8 = 240;
+/// See [`SLOT_PROMOTED_CBV`].
+pub const PROMOTED_CBVS: usize = 4;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;

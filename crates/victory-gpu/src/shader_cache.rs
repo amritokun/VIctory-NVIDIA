@@ -143,6 +143,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And table constant buffers through root SRVs (`VICTORY_CBV_ROOT=1`),
+        // only while it is on, as above.
+        if victory_shader::emit::cbv_root() {
+            tracing::info!("VICTORY_CBV_ROOT=1: constant buffers of descriptor tables are read through root SRVs");
+            bytes.extend_from_slice(b"VICTORY_CBV_ROOT=1");
+            bytes.push(0);
+        }
         // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
