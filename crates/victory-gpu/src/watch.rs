@@ -58,6 +58,9 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        if stamps_kept() {
+            self.stamps.note(page, now);
+        }
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -134,6 +137,173 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// `written` again, as a table by page ([`stamps_used`]).
+    stamps: Stamps,
+}
+
+/// Whether a copy's question "was anything of my range written since I took
+/// it?" is answered from [`Stamps`], a table by page number, and not by a
+/// search of the journal's tree (`VICTORY_PAGE_STAMPS=1`; off by default: the
+/// tree, as before). The answer is the same either way ([`Stamps::none_newer`]).
+///
+/// Most refreshes of a frame copy nothing: 4,600 of 5,500 a frame (the
+/// fork's log of 2026-11-29), most of them the heap's buffer views, one copy
+/// each, every frame. Each was told so by a walk of `written`, a tree of
+/// every page ever found written, which grows as the world streams in, down
+/// from its root for every copy and in no order of their addresses:
+/// `JournalView::nothing_new` was 3 % of the submitting thread's samples by
+/// itself (profile of 2026-11-29), and the same walks ran on the helpers.
+/// The table answers a range in one look per 1 MiB of it that nothing wrote
+/// since the copy took the range whole, and page by page where something
+/// did. Telling 4,400 such copies so took half as long in
+/// `host::refresh_tests::clean_copies_told_so` (153-264 ns a copy by the
+/// tree, 77-116 by the table, journals of 120,000 and 400,000 pages).
+pub(crate) fn stamps_used() -> bool {
+    #[cfg(test)]
+    if let Some(on) = test_stamps() {
+        return on;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab_pick!("VICTORY_PAGE_STAMPS") {
+        return on && stamps_kept();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| stamps_kept() && crate::switch::on("VICTORY_PAGE_STAMPS"))
+}
+
+/// Whether [`Stamps`] are kept: from the first note on, or never, so that
+/// they never lack a write the tree holds. Kept where they may be used, the
+/// A/B switch's phases included (`crate::ab`), and in the tests.
+fn stamps_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let ab = cfg!(feature = "diagnostics") && crate::ab::bit("VICTORY_PAGE_STAMPS").is_some();
+        cfg!(test) || ab || crate::switch::on("VICTORY_PAGE_STAMPS")
+    })
+}
+
+/// Tests: [`stamps_used`] as they say (`None`: as the environment says).
+#[cfg(test)]
+static TEST_STAMPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn test_stamps() -> Option<bool> {
+    match TEST_STAMPS.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Tests and benchmarks: [`stamps_used`] as one test says, for as long as it
+/// holds this (one such test at a time); as the environment says after.
+#[cfg(test)]
+pub(crate) struct StampsTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl StampsTest {
+    pub(crate) fn hold(on: bool) -> StampsTest {
+        static ONE: Mutex<()> = Mutex::new(());
+        let test = StampsTest(ONE.lock().unwrap_or_else(|e| e.into_inner()));
+        test.set(on);
+        test
+    }
+
+    pub(crate) fn set(&self, on: bool) {
+        TEST_STAMPS.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for StampsTest {
+    fn drop(&mut self) {
+        TEST_STAMPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`Journal::written`] as a table by page number: per page the asking that
+/// last found it written (0: none found it), and per [`Stamps::GROUP`] pages
+/// the latest of those. Kept beside the tree under the journal's lock
+/// ([`Journal::note`]), read under it ([`JournalView::nothing_new`]); made 4
+/// GiB of address space at a time where something is noted (544 KiB each).
+struct Stamps {
+    pieces: Vec<Option<Box<StampPiece>>>,
+}
+
+struct StampPiece {
+    page: Box<[u64]>,
+    group: Box<[u64]>,
+}
+
+impl Stamps {
+    /// Pages of a piece: 4 GiB.
+    const PIECE: usize = 1 << 16;
+    /// Pages of a group: 1 MiB.
+    const GROUP: usize = 16;
+    /// The most pieces: the 128 TiB of a process's own addresses.
+    const PIECES: usize = 1 << 15;
+
+    const fn new() -> Stamps {
+        Stamps { pieces: Vec::new() }
+    }
+
+    /// Page `page` was found written by asking `now` (as the tree has it,
+    /// whatever it held before).
+    fn note(&mut self, page: usize, now: u64) {
+        let n = page / Self::PIECE;
+        // (No address is there: `none_newer` says it does not know.)
+        if n >= Self::PIECES {
+            return;
+        }
+        if self.pieces.len() <= n {
+            self.pieces.resize_with(n + 1, || None);
+        }
+        let piece = self.pieces[n].get_or_insert_with(|| {
+            Box::new(StampPiece {
+                page: vec![0; Self::PIECE].into_boxed_slice(),
+                group: vec![0; Self::PIECE / Self::GROUP].into_boxed_slice(),
+            })
+        });
+        let at = page % Self::PIECE;
+        piece.page[at] = now;
+        let group = &mut piece.group[at / Self::GROUP];
+        *group = (*group).max(now);
+    }
+
+    /// Whether no page of `[first, last)` was found written by an asking
+    /// later than the one after which a copy took it: `taken` (from page
+    /// `first` on, one for each page) or `ranged`, whichever is later. What
+    /// a walk of the tree over the same pages says, page by page; a group
+    /// nothing wrote since `ranged` is passed in one look. `None` for pages
+    /// past the address space, which have no stamps.
+    fn none_newer(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> Option<bool> {
+        if last > Self::PIECES * Self::PIECE {
+            return None;
+        }
+        let mut page = first;
+        while page < last {
+            let n = page / Self::PIECE;
+            let end = ((n + 1) * Self::PIECE).min(last);
+            let Some(Some(piece)) = self.pieces.get(n) else {
+                // Nothing noted in these 4 GiB.
+                page = end;
+                continue;
+            };
+            while page < end {
+                let at = page % Self::PIECE;
+                let to = (page - at % Self::GROUP + Self::GROUP).min(end);
+                if piece.group[at / Self::GROUP] > ranged {
+                    for p in page..to {
+                        if piece.page[p % Self::PIECE] > taken[p - first].max(ranged) {
+                            return Some(false);
+                        }
+                    }
+                }
+                page = to;
+            }
+        }
+        Some(true)
+    }
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -148,6 +318,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    stamps: Stamps::new(),
 });
 
 /// Lock-free mirror of [`Journal::kept`], updated under [`JOURNAL`]'s write lock
@@ -1182,8 +1353,15 @@ impl JournalView<'_> {
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return false;
         };
-        (ranged != 0 || taken.iter().all(|&at| at != 0))
-            && self.0.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+            return false;
+        }
+        if stamps_used()
+            && let Some(none) = self.0.stamps.none_newer(first, last, taken, ranged)
+        {
+            return none;
+        }
+        self.0.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
     }
 }
 
@@ -4333,6 +4511,7 @@ mod parts_tests {
             ahead: Vec::new(),
             ahead_asked: 0,
             kept: false,
+            stamps: Stamps::new(),
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
@@ -4350,6 +4529,68 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+#[cfg(test)]
+mod stamps_tests {
+    use super::*;
+
+    fn random(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as usize
+    }
+
+    /// Whatever was noted on which pages, and whatever a copy took when: of
+    /// a range the table says what the tree, walked page by page, says. Near
+    /// the ends of groups and of pieces too, and at the end of the address
+    /// space, past which it does not know.
+    #[test]
+    fn the_table_answers_as_the_tree() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+            stamps: Stamps::new(),
+        };
+        let end = Stamps::PIECES * Stamps::PIECE;
+        let bases = [0, 5 * Stamps::GROUP - 3, Stamps::PIECE - 40, 7 * Stamps::PIECE + 100, end - 200];
+        let mut seed = 0x5EED_1234_ABCD_0001u64;
+        let (mut now, mut answers) = (0u64, [0usize; 2]);
+        for round in 0..40_000 {
+            // A few notes, the askings' numbers going up as they do.
+            for _ in 0..random(&mut seed) % 4 {
+                now += 1 + random(&mut seed) as u64 % 3;
+                let page = bases[random(&mut seed) % bases.len()] + random(&mut seed) % 160;
+                if page < end {
+                    j.note(page, WHOLE, now);
+                }
+            }
+            // A copy's range, and when it took its pages and the range: never,
+            // at any time, or lately.
+            let first = bases[random(&mut seed) % bases.len()] + random(&mut seed) % 150;
+            let last = (first + 1 + random(&mut seed) % if random(&mut seed).is_multiple_of(2) { 70 } else { 6 }).min(end);
+            let at = |seed: &mut u64| match random(seed) % 4 {
+                0 => 0,
+                1 => random(seed) as u64 % (now + 2),
+                _ => now.saturating_sub(random(seed) as u64 % 3),
+            };
+            let taken: Vec<u64> = (first..last).map(|_| at(&mut seed)).collect();
+            let ranged = if random(&mut seed).is_multiple_of(2) { 0 } else { at(&mut seed) };
+            let tree = j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged));
+            answers[usize::from(tree)] += 1;
+            assert_eq!(
+                j.stamps.none_newer(first, last, &taken, ranged),
+                Some(tree),
+                "round {round}: pages {first:#x}..{last:#x}, ranged {ranged}"
+            );
+        }
+        assert!(answers.iter().all(|&n| n > 4000), "both answers, often: {answers:?}");
+        assert_eq!(j.stamps.none_newer(end - 1, end + 1, &[0, 0], 5), None);
     }
 }
 

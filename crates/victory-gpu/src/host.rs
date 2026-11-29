@@ -13907,10 +13907,22 @@ mod refresh_tests {
     /// title memory holds.
     #[test]
     fn refreshed_ranges_hold_title_memory() {
+        refreshed_ranges_hold_title_memory_from(0x1234_5678_9ABC_DEF1);
+    }
+
+    /// The same with the journal's table of pages (`VICTORY_PAGE_STAMPS`),
+    /// which tells most of the refreshes that they copy nothing.
+    #[test]
+    fn refreshed_ranges_hold_title_memory_with_stamps() {
+        let _stamps = crate::watch::StampsTest::hold(true);
+        refreshed_ranges_hold_title_memory_from(0x0BAD_5EED_1234_5679);
+    }
+
+    fn refreshed_ranges_hold_title_memory_from(seed: u64) {
         // SAFETY (all blocks): title memory and copies of the test's own,
         // written by this thread and, in `Batch::flush`, by the threads that
         // refresh, which are done when it returns.
-        let mut random = Random(0x1234_5678_9ABC_DEF1);
+        let mut random = Random(seed);
         const LEN: usize = 24 * PAGE;
         let regions = [title(LEN, false), title(LEN, true)];
         let mut copies = Vec::new();
@@ -14349,6 +14361,17 @@ mod refresh_tests {
     /// is so no more once something wrote it.
     #[test]
     fn unchanged_ranges_are_known() {
+        unchanged_ranges_are_known_now();
+    }
+
+    /// The same, told by the journal's table of pages (`VICTORY_PAGE_STAMPS`).
+    #[test]
+    fn unchanged_ranges_are_known_by_stamps() {
+        let _stamps = crate::watch::StampsTest::hold(true);
+        unchanged_ranges_are_known_now();
+    }
+
+    fn unchanged_ranges_are_known_now() {
         for view in [false, true] {
             let region = title(8 * PAGE, view);
             // (A page read for the first time counts as written.)
@@ -14667,6 +14690,205 @@ mod refresh_tests {
         assert_eq!(got_guarded, 0xDEAD_BEEF, "flush_chunk_light did not update dirty guarded copy");
 
         crate::watch::ask_once_end();
+    }
+
+    /// With the journal's table of pages (`VICTORY_PAGE_STAMPS`) a copy is
+    /// told what the tree tells it, whatever was written and taken: round by
+    /// round the title and we write title memory, copies are refreshed (one
+    /// way or the other), and then every copy is asked about a few of its
+    /// ranges both ways at the same moment, under one asking.
+    #[test]
+    fn stamps_tell_what_the_tree_tells() {
+        let stamps = crate::watch::StampsTest::hold(true);
+        let mut random = Random(0x57A3_0F00_D15E_A5E1);
+        const LEN: usize = 40 * PAGE;
+        let regions = [title(LEN, false), title(LEN, true)];
+        // SAFETY (all blocks): title memory and copies of the test's own, as
+        // in the tests above.
+        unsafe {
+            for region in regions {
+                std::ptr::write_bytes(region as *mut u8, 1, LEN);
+            }
+        }
+        let mut copies = Vec::new();
+        for &region in &regions {
+            for (from, to) in [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (17 * PAGE, 33 * PAGE)] {
+                copies.push(Shadow::unbacked((region + from) as u64, memory(to - from), (to - from) as u64, false));
+            }
+        }
+        let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        // A range of a copy: often all of it from somewhere, as a list's is.
+        let range_of = |random: &mut Random, copy: &Shadow| {
+            let (start, len) = copy.span();
+            let (start, len) = (start as usize, len as usize);
+            let from = if random.below(2) == 0 { 0 } else { random.below(len) };
+            let n = if random.below(2) == 0 { len - from } else { 1 + random.below(len - from) };
+            (start + from, n)
+        };
+        let mut answers = [0usize; 2];
+        for round in 0..300 {
+            for _ in 0..random.below(5) {
+                let at = regions[random.below(2)] + random.below(LEN - 64);
+                let n = 1 + random.below(60);
+                if random.below(3) == 0 {
+                    // What shaders wrote, put in by us.
+                    let was: Vec<u8> = (0..n).map(|i| byte(at + i)).collect();
+                    let now: Vec<u8> = was.iter().map(|b| b ^ random.below(2) as u8).collect();
+                    Shadow::put(at, &was, &now);
+                } else {
+                    for i in 0..n {
+                        unsafe { ((at + i) as *mut u8).write_volatile(round as u8 ^ i as u8) };
+                    }
+                }
+            }
+            let mut ranges: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+            for copy in &copies {
+                if random.below(2) == 0 {
+                    let (at, n) = range_of(&mut random, copy);
+                    ranges.push((copy.clone(), at, n));
+                }
+            }
+            // (Refreshed one way or the other.)
+            stamps.set(random.below(2) == 0);
+            if !ranges.is_empty() {
+                submission(&ranges, 1 + random.below(3));
+            }
+            let _one = one_submission();
+            let asked: Vec<(usize, usize)> = copies
+                .iter()
+                .filter(|c| !c.unwatched())
+                .map(|c| {
+                    let (start, len) = c.span();
+                    (start as usize, (start + len) as usize)
+                })
+                .collect();
+            crate::watch::ask_once(&asked);
+            for copy in &copies {
+                for _ in 0..4 {
+                    let (at, n) = range_of(&mut random, copy);
+                    stamps.set(true);
+                    let by_table = copy.nothing_new(at, n);
+                    stamps.set(false);
+                    let by_tree = copy.nothing_new(at, n);
+                    assert_eq!(by_table, by_tree, "round {round}: {at:#x}+{n:#x} of a copy at {:#x}", copy.span().0);
+                    answers[usize::from(by_tree)] += 1;
+                }
+            }
+            crate::watch::ask_once_end();
+        }
+        assert!(answers.iter().all(|&n| n > 300), "both answers, often: {answers:?}");
+    }
+
+    /// What it costs to tell the heap's copies that nothing of theirs changed,
+    /// as a frame's flush of them does: `flush_chunk_light` over 4,400 copies,
+    /// all as they were, in no order of their addresses, on one thread (with
+    /// the caches warm, and after other work went through them), and the
+    /// batch's flush of them on the helpers. The journal holds as many pages
+    /// as a world's does (`VICTORY_BENCH_JOURNAL`, 120,000 by default); by the
+    /// tree and by the table (`VICTORY_PAGE_STAMPS`). Run with `--ignored
+    /// --nocapture`.
+    ///
+    /// Measured (Wine on a 2-core Xeon VM, release, 2026-11-29, three runs): a
+    /// copy 153-189 ns by the tree, 77-86 by the table, caches warm; 215-264
+    /// and 102-116 cold; with 400,000 pages 196 and 87, cold 248-286 and
+    /// 117-131. The flush on two threads 757-908 us and 373-418.
+    #[test]
+    #[ignore]
+    fn clean_copies_told_so() {
+        const EACH: usize = 224 << 10;
+        const COPIES: usize = 4400;
+        let stamps = crate::watch::StampsTest::hold(false);
+        let watched = title(COPIES * EACH, false);
+        // SAFETY (all blocks): the test's own memory.
+        unsafe { std::ptr::write_bytes(watched as *mut u8, 1, COPIES * EACH) };
+        let pages: usize = std::env::var("VICTORY_BENCH_JOURNAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120_000);
+        {
+            // The world's other pages found written, in runs as the title's
+            // memory is, far from the test's (noted as our own writes are,
+            // under a standing asking).
+            let _one = one_submission();
+            crate::watch::ask_once(&[(watched, watched + PAGE), (watched + 2 * PAGE, watched + 3 * PAGE)]);
+            let (mut noted, mut at) = (0, 1usize << 46);
+            while noted < pages {
+                let run = 1 + noted * 7919 % 64;
+                crate::watch::wrote(at, run * PAGE);
+                noted += run;
+                at += (run + 1 + noted % 5) * PAGE;
+            }
+            crate::watch::ask_once_end();
+        }
+        let mut copies: Vec<(Arc<Shadow>, usize, usize)> = (0..COPIES)
+            .map(|i| {
+                let start = watched + i * EACH;
+                (Shadow::unbacked(start as u64, memory(EACH), EACH as u64, false), start + 4000, start + EACH - 5000)
+            })
+            .collect();
+        // In no order of their addresses, as the pass's table gives them
+        // (`VICTORY_BENCH_SORTED=1`: by address).
+        if std::env::var_os("VICTORY_BENCH_SORTED").is_none_or(|v| v != "1") {
+            let mut random = Random(0x00DD_BA11_5EED_0001);
+            for i in (1..copies.len()).rev() {
+                copies.swap(i, random.below(i + 1));
+            }
+        }
+        // Taken once: from here on nothing of them changes.
+        submission(&copies.iter().map(|(s, from, to)| (s.clone(), *from, *to - *from)).collect::<Vec<_>>(), 1);
+        let asked: Vec<(usize, usize)> = copies.iter().map(|c| (c.1, c.2)).collect();
+        let mut other = vec![0u8; 64 << 20];
+        for on in [false, true, false, true] {
+            stamps.set(on);
+            for cold in [false, true] {
+                let mut took = Vec::new();
+                for round in 0..24u8 {
+                    if cold {
+                        other.iter_mut().for_each(|b| *b = b.wrapping_add(round));
+                        std::hint::black_box(&other);
+                    }
+                    let _one = one_submission();
+                    crate::watch::ask_once(&asked);
+                    let skipped = super::FLUSHES[2].load(std::sync::atomic::Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    super::flush_chunk_light(&copies, 0, copies.len());
+                    took.push(started.elapsed().as_secs_f64() * 1e6);
+                    let skipped = super::FLUSHES[2].load(std::sync::atomic::Ordering::Relaxed) - skipped;
+                    crate::watch::ask_once_end();
+                    assert_eq!(skipped, COPIES as u64, "all of them told they copy nothing");
+                }
+                took.sort_by(f64::total_cmp);
+                println!(
+                    "VICTORY_PAGE_STAMPS {}, caches {}: {COPIES} copies told in {:.0} us at the median ({:.0} best), {:.0} ns a copy",
+                    u8::from(on),
+                    if cold { "cold" } else { "warm" },
+                    took[took.len() / 2],
+                    took[0],
+                    took[took.len() / 2] * 1e3 / COPIES as f64,
+                );
+            }
+        }
+        // As a submission's last flush has them: on the helpers too.
+        for on in [false, true, false, true] {
+            stamps.set(on);
+            let mut took = Vec::new();
+            for _ in 0..24 {
+                let _one = one_submission();
+                crate::watch::ask_once(&asked);
+                let mut batch = Batch::default();
+                for (shadow, from, to) in &copies {
+                    batch.add(shadow, *from, *to - *from);
+                }
+                let started = std::time::Instant::now();
+                batch.flush();
+                took.push(started.elapsed().as_secs_f64() * 1e6);
+                crate::watch::ask_once_end();
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "VICTORY_PAGE_STAMPS {}: the flush of the {COPIES} on the helpers and this thread {:.0} us at the median ({:.0} best)",
+                u8::from(on),
+                took[took.len() / 2],
+                took[0],
+            );
+        }
     }
 }
 
