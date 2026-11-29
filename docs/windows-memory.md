@@ -38,9 +38,12 @@ F1 preferences can override launcher options.
 .\target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
 ```
 
-On a card with 4 GB or less, also set `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`:
-the 3,072 MiB default is never released on Series S, where the targets stay
-under 1.5 GiB (see *On a 4 GB card* below).
+The reserve of the targets' room sizes itself by what the targets have held
+at their peak (at least 256 MiB) and is released as the targets go; on a
+budget of eight GiB or less the default is 2,560 MiB (3,072 above that). An
+explicit `VICTORY_CARD_ROOM_FOR_TARGETS_MB` switches the reserve to the old
+flat rule, which never releases — on a 4 GB card `768` reads as it did before
+PR #76, but the sized default is what the card wants first.
 
 ## Reproduction on 32 GB RAM and an 8 GB RTX 3060 Ti
 
@@ -97,11 +100,11 @@ Series S, DLSS Performance, frame generation off, ray tracing off, and no
 setting changed but the two below.
 
 The targets hold 1,170 to 1,418 MB here, and the release test is
-`targets >= most / 2`. At the 3,072 MiB default half is 1,536 MiB, so the test
-never passes and the reserve stays at 1,654 to 1,902 MB of a 2,624 MB texture
-budget. With `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768` and
-`VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=8000` it reads 0 MB once the targets
-settle, and the line moves to the textures.
+`targets >= most / 4`. At the 2,560 MiB default a quarter is 640 MiB, so the
+test passes and the reserve reads once the targets settle, and the line moves
+to the textures (this section's numbers were taken before PR #76, which
+peaked-sized the reserve and tightened the release test to a quarter; the
+`768` flat switch below was that section's workaround for the old rule).
 
 That does not empty the queue on this card. About 19,500 slots waited either
 way, "in use" ran about 500 MB above the DXGI budget (3,516 MB against
