@@ -1129,6 +1129,67 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     ))
 }
 
+/// This process's integrity level, the last part of its token's mandatory
+/// label (0x1000 Low, 0x2000 Medium, 0x3000 High); `None` if it cannot be read.
+fn integrity_level() -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's own token, opened for queries only.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    // (A label and the SID it points to: aligned for the label, and far more
+    // room than they take.)
+    let mut buffer = [0u64; 16];
+    let mut written = 0u32;
+    // SAFETY: the buffer holds as many bytes as said, aligned for the label.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut written,
+        )
+    };
+    // SAFETY: opened above, and not used after.
+    unsafe { CloseHandle(token) };
+    if read == 0 {
+        return None;
+    }
+    // SAFETY: the call above wrote a label whose SID lies in the buffer.
+    unsafe {
+        let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let last = u32::from((*GetSidSubAuthorityCount(sid)).checked_sub(1)?);
+        Some(*GetSidSubAuthority(sid, last))
+    }
+}
+
+/// The warning before a start that runs below Medium integrity (`level` as
+/// [`integrity_level`] reads it). There the process cannot write
+/// `%LOCALAPPDATA%\victory`, a Medium folder, so the settings, logs and caches
+/// fail with "access denied". Windows starts a program at the lower of the
+/// user's level and its file's label, and a victory.exe extracted under a
+/// folder labelled Low carries that label: in #706, `icacls victory.exe` showed
+/// `Mandatory Label\Low Mandatory Level:(I)(NW)`, and `/setintegritylevel M` on
+/// the file let the logger write on the next start.
+fn integrity_warning(level: Option<u32>) -> Option<String> {
+    const MEDIUM: u32 = 0x2000;
+    let level = level.filter(|&l| l < MEDIUM)?;
+    let name = if level < 0x1000 { "Untrusted" } else { "Low" };
+    Some(format!(
+        "victory.exe runs at {name} integrity, below Windows' usual Medium: it cannot write its settings, logs or\n\
+         caches under %LOCALAPPDATA%\\victory (\"access denied\"). The level comes from victory.exe's own file, which\n\
+         is labelled {name} when it was extracted into a folder that is.\n\
+         Fix: in victory.exe's folder, run  icacls victory.exe /setintegritylevel M  and start it again."
+    ))
+}
+
 /// The file that says this victory.exe (its bytes) had its first start, where
 /// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
 /// `None`: the exe could not be read.
@@ -1197,6 +1258,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
+        println!("{warning}");
+    }
+    if let Some(warning) = integrity_warning(integrity_level()) {
         println!("{warning}");
     }
 
@@ -1924,5 +1988,20 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    /// The warning before a start below Medium integrity names the level and
+    /// the fix; Medium and above, or a level not read, say nothing (#706).
+    #[test]
+    fn a_start_below_medium_integrity_is_warned_with_the_fix() {
+        let low = integrity_warning(Some(0x1000)).expect("Low");
+        assert!(low.contains("runs at Low integrity"), "{low}");
+        assert!(low.contains("icacls victory.exe /setintegritylevel M"), "{low}");
+        assert!(integrity_warning(Some(0)).expect("Untrusted").contains("runs at Untrusted integrity"));
+        for level in [Some(0x2000), Some(0x2100), Some(0x3000), Some(0x4000), None] {
+            assert_eq!(integrity_warning(level), None, "{level:?}");
+        }
+        // This test process's own token can be read, at some level.
+        assert!(integrity_level().is_some());
     }
 }
