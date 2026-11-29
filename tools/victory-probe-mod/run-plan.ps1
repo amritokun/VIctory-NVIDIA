@@ -94,14 +94,17 @@ function Median($xs) {
     if ($s.Count % 2) { return $s[[int][math]::Floor($s.Count / 2)] }
     ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2
 }
-function Within($xs, $g) { @($xs | Where-Object { $_.At -ge $g.From.AddSeconds($SkipSeconds) -and $_.At -le $g.To }) }
+# A function's output is unrolled: one match comes back as the object itself, and a [pscustomobject]
+# has no Count in Windows PowerShell 5.1. So each call is wrapped in @() where it is used (found by
+# Yuanzer in a stretch with a single frame line, #2825).
+function Within($xs, $g) { $xs | Where-Object { $_.At -ge $g.From.AddSeconds($SkipSeconds) -and $_.At -le $g.To } }
 $rows = foreach ($g in $segments) {
-    $in = Within $frames $g
+    $in = @(Within $frames $g)
     [pscustomobject]@{
         Stretch = $g.N; Label = $g.Label; Samples = $in.Count
         Fps = Median ($in | ForEach-Object Fps); MsFrame = Median ($in | ForEach-Object Ms)
-        P95Ms = Median (Within $p95s $g | ForEach-Object P95)
-        CpuMs = Median ($in | ForEach-Object Cpu); GpuMs = Median (Within $cards $g | ForEach-Object Gpu)
+        P95Ms = Median (@(Within $p95s $g) | ForEach-Object P95)
+        CpuMs = Median ($in | ForEach-Object Cpu); GpuMs = Median (@(Within $cards $g) | ForEach-Object Gpu)
         Draws = Median ($in | ForEach-Object Draws); Dropped = Median ($in | ForEach-Object Dropped)
         View = $g.View; Shot = $g.Shot
     }

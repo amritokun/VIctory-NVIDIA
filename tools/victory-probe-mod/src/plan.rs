@@ -450,13 +450,18 @@ fn run(name: &str, steps: &[(usize, Step)], base: u64) {
             }
             Step::Nudge => nudge().map(|()| None),
         };
+        // What a step did is shown at once. Told after the `post` screenshot (5 s later), the
+        // previous step's message stayed over a scene the step had already changed: "Time frozen
+        // at 13:00" over the night of the `hour 12am` after it (2026-11-29).
+        if let Ok(Some(t)) = &outcome {
+            crate::say(t);
+        }
         if let (Some(n), Some(after), true) = (&shot_name, action_shots, outcome.is_ok()) {
             std::thread::sleep(Duration::from_secs(u64::from(after)));
             shoot(&n.replace("{}", "post"));
         }
         match outcome {
-            Ok(Some(t)) => crate::say(&t),
-            Ok(None) => {}
+            Ok(_) => {}
             Err(why) => {
                 let at = Msg::plain(format!("{} (line {line})", i + 1));
                 let m = Msg::fill(

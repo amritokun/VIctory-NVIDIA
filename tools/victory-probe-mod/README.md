@@ -33,6 +33,9 @@ The full guide, for people, scripts, developers and AI agents, is
 - **`run-plan.ps1`** turns a run into a report: medians of fps, frame time,
   95th percentile, CPU and GPU time, draws and dropped draws, per stretch,
   with the screenshots.
+- **`run-bench.ps1`** runs a plan on several variants (other exes, other
+  switches), starting and closing the game for each with nobody at the PC,
+  and writes a summary with the variants side by side.
 - **The menu**: English, Spanish or Portuguese (the game's language by
   default), eight positions, keys taken from the game only while it is
   shown.

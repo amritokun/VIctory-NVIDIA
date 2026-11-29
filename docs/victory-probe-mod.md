@@ -27,6 +27,7 @@ Contents:
   [The menu](#the-menu), [When an action runs](#when-an-action-runs).
 - For scripts: [Commands for scripts](#commands-for-scripts),
   [Test plans](#test-plans), [Running a plan](#running-a-plan-and-getting-a-report),
+  [Comparing builds or switches](#comparing-builds-or-switches-run-benchps1),
   [Files](#files).
 - For developers and AI agents: [the contract](#the-contract) (every input
   and output, line by line), [a run from start to end](#a-run-from-start-to-end),
@@ -396,6 +397,49 @@ Screenshots are 24-bit BMP files of the game window. They are taken from
 the screen, so keep the game window visible; the menu and messages are
 hidden for the moment of the copy.
 
+### Comparing builds or switches: run-bench.ps1
+
+`run-bench.ps1` runs one plan on several variants of the game, one after
+another, with nobody at the PC, and puts the reports side by side. For each
+variant and repeat it:
+
+1. starts the game (`victory play <title>`) with a keys file
+   (`VICTORY_KEYS_FILE`);
+2. presses Enter (the pad's A, Continue) every 3 seconds until `state.txt`
+   shows the player in the world, and walks them a step if they are on foot
+   (the game takes no teleport after a load until the player has moved), so
+   the plan's first `goto` needs no extra tries;
+3. runs the plan with `run-plan.ps1`;
+4. waits for the plan's `end` to close the game, and otherwise closes it
+   itself, as the window's close button does (`WM_SYSCOMMAND`/`SC_CLOSE`).
+
+```bat
+powershell -File tools\victory-probe-mod\run-bench.ps1 -Game D:\game -Plan tools\victory-probe-mod\plans\bench-example.txt -Variants base@victory-base.exe,fix@victory-fix.exe -Repeats 2
+powershell -File tools\victory-probe-mod\run-bench.ps1 -Game D:\game -Plan my-plan.txt -Variants on,off=VICTORY_RESIDENCY_PRIORITY=0
+```
+
+A variant is `name[@exe][=VAR=VALUE;VAR2=VALUE2]`: an exe in the game folder
+(or a full path) instead of `-Exe`, and switches given to it as `--set`.
+`-Set` gives switches to every variant; `-Options` replaces the usual
+`victory play` options. Repeats go round the variants (A B A B), so a drift
+over time does not land on one of them.
+
+The first start of a build ends and starts again by itself after its shader
+warm-up, without the switches; the script sees that, closes the warmed-up
+game and starts it again with them.
+
+Everything goes to `%LOCALAPPDATA%\victory\probe\runs\bench-<time>-<plan>\`:
+
+| File | What it is |
+|---|---|
+| `summary.md`, `summary.csv` | per stretch, each variant's median fps, ms a frame, p95, CPU, GPU and draws over its repeats; then each run's result |
+| `keys-<variant>-<run>.txt` | the keys file the run was given |
+
+Each plan run also keeps its own folder, with its screenshots and report.
+The script exits with 1 if any run did not finish its plan. The exe must be
+a VIctory build that loads the mods folder; if the DLL never writes to the
+log, the summary says so.
+
 ## Files
 
 All of these are in `%LOCALAPPDATA%\victory\probe\`, outside the
@@ -624,6 +668,7 @@ The tests need no game, no GPU and no files.
 | `src/text.rs` | the three languages |
 | `plans/bench-example.txt` | the example plan |
 | `run-plan.ps1` | runs a plan and makes the report |
+| `run-bench.ps1` | starts the game per variant, runs a plan on each, and makes the summary |
 
 Every module opens with why it is built the way it is, with what was
 measured; keep that when changing it.
@@ -640,8 +685,9 @@ measured; keep that when changing it.
 
 **To add a command:** add an arm to `run` in `lib.rs`. A result the user
 should see goes through `tell` (the log in English, the screen in the
-menu's language). A command that changes the game must say no while a
-plan runs, as `goto`, `hour` and `freeze` do.
+menu's language); from another thread, through `say`. A command that
+changes the game must say no while a plan runs, as `goto`, `hour` and
+`freeze` do.
 
 **To add text the user sees:** write it in the three languages, as
 `Msg::new(["English", "Español", "Português"])`, with `{0}`, `{1}` for
@@ -669,6 +715,7 @@ is and how it was told apart.
 |---|---|
 | No `victory-probe-mod:` line in `mod-log.txt` | The DLL did not load: the game's VIctory build does not load the mods folder (look for `mod victory_probe_mod (victory\mods): loaded` in the VIctory log), or the DLL is not in `%LOCALAPPDATA%\victory\mods`. |
 | `trainer: no offsets for build …` | Not the built-in build: add a `mod.cfg` section. |
+| `run-bench.ps1`: `victory-probe-mod did not start` | The variant's exe does not load the mods folder (an old build), or the DLL is not installed. |
 | F4 does nothing | The game window must be in front. Another program may hold F4: the log's `menu:` line names the key in use. |
 | `phase=need-move` stays | The player has not moved since a load or a respawn: walk a step (a plan does it itself). |
 | `phase=no-player` stays | Loading, a game menu, the phone, the death screen, or a cut-scene. |
