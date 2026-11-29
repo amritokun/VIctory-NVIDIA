@@ -4821,9 +4821,7 @@ impl HostHeap {
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Takes the resources the taken dynamic slots `at..at + n` keep into
@@ -4852,19 +4850,18 @@ impl HostHeap {
         {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
-                let ranges: Vec<(u32, u32)> = ranges.collect();
-                for &(at, n) in &ranges {
+                // The allocator lock holds across the whole batch, so a slot
+                // given back here cannot be reused before its old reference is taken.
+                for (at, n) in ranges {
                     self.take_kept(&slots, at, n, &mut retired);
+                    slots.release(at, n);
                 }
-                slots.release_batch(ranges);
             } else {
                 slots.release_batch(ranges);
             }
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Number of currently free dynamic slots (for tests).

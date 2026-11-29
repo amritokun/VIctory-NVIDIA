@@ -6281,45 +6281,14 @@ impl Shadow {
             return Err(false);
         }
         let (first, last, base) = (from / PAGE, to.div_ceil(PAGE), start / PAGE);
-        // The notes as the lock-free readers take them ([`Shadow::nothing_new_with`]).
+        // The notes as the lock-free readers take them ([`Shadow::nothing_new`]).
         let Some(taken) = first.checked_sub(base).and_then(|at| self.copied.get(at..last - base)) else {
             return Err(false);
         };
         Ok((from, to, taken.iter().map(|at| at.load(Ordering::Acquire)).collect(), self.ranged_lockfree(from, to)))
     }
 
-    /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
-    /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
-    /// common (no pending shader writes) path.
-    pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() {
-            return true;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return true;
-        }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
-        }
-        // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
-            return false;
-        }
-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
-        #[cfg(feature = "diagnostics")]
-        if same {
-            use crate::copystat::{C, add};
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from) as u64);
-        }
-        same
-    }
-
-    /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new_with`].
+    /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new`].
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);

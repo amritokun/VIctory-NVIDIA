@@ -223,13 +223,6 @@ pub(crate) fn is_kept() -> bool {
     KEPT.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Snapshot of the current `ahead` page ranges into a reusable buffer so
-/// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
-pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
-    out.clear();
-    out.extend_from_slice(&journal().ahead);
-}
-
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
@@ -1239,36 +1232,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied_at` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was taken
-/// whole, or 0) does not hold, using a pre-snapshotted `ahead` list and
-/// [`WRITTEN_EPOCHS`]. Acquires zero locks; `false` if something would have to
-/// be asked.
-pub(crate) fn nothing_new_with(
-    ahead: &[(usize, usize)],
-    start: usize,
-    end: usize,
-    base: usize,
-    copied_at: &[std::sync::atomic::AtomicU64],
-    ranged: u64,
-) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let known = known || owned(first, last);
-    if !known && !ahead_contains(ahead, first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
-        return false;
-    };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
-}
-
-/// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
-/// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
-/// without cloning.
+/// whole, or 0) does not hold. Uses [`WRITTEN_EPOCHS`] without a lock for
+/// known pages, otherwise borrows the journal's `ahead` coverage.
 pub(crate) fn nothing_new_single(
     start: usize,
     end: usize,

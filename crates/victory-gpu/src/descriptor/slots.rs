@@ -36,9 +36,6 @@ pub(crate) struct DynamicSlots {
 /// on the character could pick up another draw's descriptors (blocky,
 /// see-through patches while moving), so the plain scan is the default.
 fn plain() -> bool {
-    if cfg!(test) {
-        return false;
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOTS_BITMAP").is_none_or(|v| v != "1"))
 }
@@ -85,23 +82,31 @@ impl DynamicSlots {
         let end = (at as usize).saturating_add(n as usize).min(taken.len());
         let Some(slots) = taken.get_mut(at as usize..end) else { return 0 };
         let given = slots.iter().filter(|t| **t).count() as u32;
-        slots.fill(false);
-        self.free += given;
-        self.too_long = u32::MAX;
+        // No newly free slots means a fragmented heap still has the same
+        // largest possible run. Keep refusals cached across duplicate frees.
+        if given > 0 {
+            slots.fill(false);
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
         given
     }
 
     /// Creates an allocator managing `len` initially free slots (`0..len`).
     pub(crate) fn new(len: u32) -> Self {
-        if len == 0 {
+        Self::with_plain(len, plain())
+    }
+
+    fn with_plain(len: u32, plain: bool) -> Self {
+        if plain || len == 0 {
             return Self {
-                len: 0,
+                len,
                 cursor: 0,
-                free: 0,
+                free: len,
                 too_long: u32::MAX,
                 bits: Vec::new(),
                 full: Vec::new(),
-                plain: plain().then(Vec::new),
+                plain: plain.then(|| vec![false; len as usize]),
             };
         }
         let words = (len as usize).div_ceil(64);
@@ -123,7 +128,7 @@ impl DynamicSlots {
             too_long: u32::MAX,
             bits,
             full,
-            plain: plain().then(|| vec![false; len as usize]),
+            plain: None,
         }
     }
 
@@ -671,6 +676,9 @@ mod tests {
                 slots.len
             );
         }
+        if slots.plain.is_some() {
+            return;
+        }
         // Check padding bits in final Level 0 word.
         if slots.len > 0 {
             let rem = slots.len & 63;
@@ -762,14 +770,14 @@ mod tests {
             (1_000, 15_000, true),
             (4_096, 15_000, true),
             (4_097, 15_000, true),
-            (262_144, 30_000, false),
+            (393_216, 30_000, false),
         ];
 
         let mut total_ops = 0usize;
-        let mut rng = Rng::new(0xDEAD_BEEF_CAFE_BABE);
-
-        for &(cap, ops, check_every_slot) in configs {
-            let mut slots = DynamicSlots::new(cap);
+        let cases = configs.iter().copied().flat_map(|cfg| [(true, cfg), (false, cfg)]);
+        for (plain, (cap, ops, check_every_slot)) in cases {
+            let mut rng = Rng::new(0xDEAD_BEEF_CAFE_BABE);
+            let mut slots = DynamicSlots::with_plain(cap, plain);
             let mut oracle = ReferenceSlots::new(cap);
             let mut live: Vec<(u32, u32)> = Vec::new();
             assert_invariants_and_occupancy(&slots, &oracle, true);
@@ -970,7 +978,7 @@ mod tests {
                     })
                     .collect();
 
-                let mut new_alloc = DynamicSlots::new(cap);
+                let mut new_alloc = DynamicSlots::with_plain(cap, false);
                 let mut old_alloc = ReferenceSlots::new(cap);
 
                 match regime {

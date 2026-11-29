@@ -363,6 +363,7 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
+        scheduler.work.notify_all();
     }
     S_OK
 }
@@ -798,6 +799,14 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// After this many other starts, the blocked head gets the next staging space.
+const STAGING_BYPASSES: u8 = 4;
+
+struct BlockedRead {
+    lane: u64,
+    seq: u64,
+    bypasses_left: u8,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -809,6 +818,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// `VICTORY_DSTORAGE_STAGING_BYPASS=1`: fit work from other lanes while a
+    /// head waits. Keep its place across worker wakes and priority changes.
+    bypass_staging: bool,
+    blocked: Option<BlockedRead>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -819,6 +832,7 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    bypassed: u64,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -882,11 +896,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             staged: 0,
             staging: STAGING,
             starved: false,
+            bypass_staging: std::env::var_os("VICTORY_DSTORAGE_STAGING_BYPASS").is_some_and(|v| v == "1"),
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            bypassed: 0,
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
@@ -1299,6 +1316,7 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                staging_bypasses = std::mem::take(&mut self.bypassed),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -1311,34 +1329,59 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    fn fits(&self, bytes: u64) -> bool {
+        self.staged == 0 || self.staged + bytes <= self.staging
+    }
+
+    /// The best lane by class time, then lane time and submission order.
+    fn next_head(&self, fitting: bool) -> Option<(u64, u64, u64)> {
+        self.lanes.iter().filter_map(|(&id, lane)| {
+            let (seq, read) = lane.reads.front()?;
+            let bytes = staging_bytes(&read.request);
+            (!fitting || self.fits(bytes)).then_some((self.clock[lane.class], lane.class, lane.clock, *seq, id, bytes))
+        }).min().map(|(_, _, _, seq, id, bytes)| (id, seq, bytes))
+    }
+
+    /// Starts the head chosen by weight, or a fitting head from another
+    /// lane while the chosen one waits. After bounded bypasses the staging
+    /// drains for the blocked read, even when new reads keep arriving.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+        let blocked = self.blocked.as_ref().and_then(|wait| {
+            let (seq, read) = self.lanes.get(&wait.lane)?.reads.front()?;
+            (*seq == wait.seq).then(|| (wait.lane, *seq, staging_bytes(&read.request)))
+        });
+        if blocked.is_none() {
+            self.blocked = None;
         }
-        lane.reads.pop_front();
+        let (id, seq, staging) = blocked.or_else(|| self.next_head(false))?;
+        let (id, staging) = if self.fits(staging) {
+            self.blocked = None;
+            (id, staging)
+        } else {
+            self.starved = true;
+            let left = self.blocked.as_ref().map_or(STAGING_BYPASSES, |wait| wait.bypasses_left);
+            let Some((other, _, bytes)) = (self.bypass_staging && left > 0)
+                .then(|| self.next_head(true)).flatten()
+            else {
+                self.refused += 1;
+                return None;
+            };
+            self.blocked = Some(BlockedRead { lane: id, seq, bypasses_left: left - 1 });
+            self.bypassed += 1;
+            (other, bytes)
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let class = lane.class;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        self.now = self.now.max(self.clock[class]);
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = self.lane_now[class].max(lane.clock);
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -1505,6 +1548,7 @@ fn close_lane(id: u64) {
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays and fences
+    scheduler.work.notify_all();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -3399,11 +3443,14 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            bypass_staging: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            bypassed: 0,
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
@@ -3462,6 +3509,56 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn staging_bypass_is_bounded_and_preserves_lane_order() {
+        let mut l = lanes(100);
+        l.bypass_staging = true;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 50);
+        l.submit(0, false);
+        let first = l.start().unwrap();
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 0, 0, 1);
+        for _ in 0..=STAGING_BYPASSES {
+            read(&mut l, 1, ZLIB, 30);
+        }
+        l.submit(0, false);
+        l.submit(1, false);
+        // The high lane's virtual time makes its blocked head the first pick.
+        l.clock[1] = l.clock[2] + 1;
+        for _ in 0..STAGING_BYPASSES {
+            let bypass = l.start().unwrap();
+            assert_eq!((bypass.lane, l.staged), (1, 80));
+            l.finish(&bypass, Ok(()));
+        }
+        assert!(l.start().is_none(), "staging now drains for the blocked head");
+        l.finish(&first, Ok(()));
+        let head = l.start().unwrap();
+        assert_eq!((head.lane, head.staging), (0, 80));
+        l.finish(&head, Ok(()));
+        assert_eq!(l.start().unwrap().lane, 0, "the following read stayed behind the head");
+        assert_eq!(l.start().unwrap().lane, 1);
+    }
+
+    #[test]
+    fn a_closed_lane_releases_its_staging_reservation() {
+        let mut l = lanes(100);
+        l.bypass_staging = true;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.staged = 50;
+        read(&mut l, 0, ZLIB, 200);
+        read(&mut l, 1, ZLIB, 10);
+        l.submit(0, false);
+        l.submit(1, false);
+        let seq = l.lanes[&0].reads.front().unwrap().0;
+        l.blocked = Some(BlockedRead { lane: 0, seq, bypasses_left: 0 });
+        assert!(l.start().is_none());
+        l.lanes.get_mut(&0).unwrap().reads.clear();
+        assert_eq!(l.start().unwrap().lane, 1);
     }
 
     #[test]

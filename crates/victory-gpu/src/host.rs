@@ -837,18 +837,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    retire_resources(std::iter::once(object));
+}
+
+/// Enqueues resources taken from completed descriptor tables under one
+/// retirement lock. Sample after the entire batch was removed from its slots
+/// so the fence still accounts for work queued before the host began it.
+pub(crate) fn retire_resources(resources: impl IntoIterator<Item = ID3D12Resource, IntoIter: ExactSizeIterator>) {
+    let resources = resources.into_iter();
+    let count = resources.len() as u64;
+    if count == 0 {
+        return;
+    }
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
     retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Resource(object)));
+        .extend(resources.map(|resource| (started, Retired::Resource(resource))));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -3085,13 +3096,8 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
-                let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
-                spare.give(chunk, size, limit.saturating_sub(other))
+                let limit = scratch_spare_limit(&spare);
+                spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
             };
@@ -3133,18 +3139,26 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
     drop(freed);
 }
 
-/// [`give_chunks`] for a list whose submission has landed but which is reset only after the
-/// bury lag ([`HostList::release_scratch`]): the chunks the spare pool takes go there, and
-/// the others are handed back, to be freed at that reset as before (nothing is freed earlier
-/// than it was).
-fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
-    let mut kept = Vec::new();
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+/// The spare limit is shared by the upload and shared-memory pools.
+fn scratch_spare_limit(spare: &Spare<Chunk>) -> u64 {
     let limit = if keep_freed() && !crate::residency::limited_host_ram() {
         SPARE_KEPT
     } else {
         SPARE_MOST
     };
+    let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
+    limit.saturating_sub(other)
+}
+
+/// [`give_chunks_to`] for a list whose submission has landed but which is reset only after the
+/// bury lag ([`HostList::release_scratch`]): the chunks the spare pool takes go there, and
+/// the others are handed back, to be freed at that reset as before (nothing is freed earlier
+/// than it was).
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>, shared: bool) -> Vec<(Chunk, u64)> {
+    let mut kept = Vec::new();
+    let pool = if shared { &SPARE_SHARED } else { &SPARE };
+    let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = scratch_spare_limit(&spare);
     for (chunk, size) in chunks {
         match spare.give(chunk, size, limit) {
             None => {
@@ -7933,6 +7947,7 @@ impl Host {
         let landing = std::time::Instant::now();
         let trace = relay_timing();
         let mut fetch_fence_time = Duration::ZERO;
+        let mut early_tables_time = Duration::ZERO;
         let item_count = items.len();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -7958,10 +7973,14 @@ impl Host {
                 // relay_worker only hands over flights whose host fences
                 // completed. Copy-back uses buffers owned by the flight;
                 // its dynamic descriptor slots can already be reused.
+                let started = trace.then(Instant::now);
                 for flight in &mut flights {
                     for detached in &mut flight.lists {
                         detached.release_landed_slots();
                     }
+                }
+                if let Some(started) = started {
+                    early_tables_time = started.elapsed();
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
@@ -8010,22 +8029,35 @@ impl Host {
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         let copy_back_time = trace.then(|| telling.duration_since(landing));
+        let mut finish_times = [Duration::ZERO; 4];
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    let mut start = trace.then(Instant::now);
+                    let mut mark = |stage: usize| {
+                        if let Some(before) = &mut start {
+                            let now = Instant::now();
+                            finish_times[stage] += now - *before;
+                            *before = now;
+                        }
+                    };
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    mark(0);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    mark(1);
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        mark(2);
                         detached.release_scratch();
+                        mark(3);
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -8113,11 +8145,17 @@ impl Host {
             if total >= Duration::from_millis(5) {
                 tracing::info!(
                     items = item_count,
+                    frame = crate::frame::current(),
                     last_flight = last,
                     total_us = total.as_micros() as u64,
-                    copy_back_cpu_us = copy_back_time.saturating_sub(fetch_fence_time).as_micros() as u64,
+                    copy_back_cpu_us = copy_back_time.saturating_sub(fetch_fence_time + early_tables_time).as_micros() as u64,
                     fetch_fence_us = fetch_fence_time.as_micros() as u64,
+                    early_tables_us = early_tables_time.as_micros() as u64,
                     publish_us = total.saturating_sub(copy_back_time).as_micros() as u64,
+                    read_back_us = finish_times[0].as_micros() as u64,
+                    card_done_us = finish_times[1].as_micros() as u64,
+                    tables_us = finish_times[2].as_micros() as u64,
+                    scratch_us = finish_times[3].as_micros() as u64,
                     retire_us = retire_time.as_micros() as u64,
                     line_update_us = finished.duration_since(line_started).as_micros() as u64,
                     "slow relay landing"
@@ -8771,10 +8809,10 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut submission_trace = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
+            if let Some(timing) = &mut submission_trace {
                 timing.next(name);
             }
         };
@@ -9908,16 +9946,20 @@ impl HostList {
     /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset,
     /// after the bury lag (16 or 64 submissions, [`bury_lag`]; a list held its chunks all
     /// that time, 130 MB for 42 landed lists in the memory bench at only 8 lists a frame).
-    /// Only with shared chunks ([`scratch_pool`]); `VICTORY_SCRATCH_AT_LANDING=0`: at the
-    /// reset, as before.
+    /// Upload scratch and GPU-filled shared scratch keep separate pools.
+    /// `VICTORY_SCRATCH_AT_LANDING=0`: give both back at reset.
     pub(crate) fn release_scratch(&self) {
         if !scratch_pool() || !scratch_at_landing() {
             return;
         }
-        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        (scratch.current, scratch.used) = (0, 0);
-        let chunks = std::mem::take(&mut scratch.chunks);
-        scratch.chunks = spare_what_fits(chunks);
+        for scratch in [&self.scratch, &self.shared_scratch] {
+            let mut scratch = scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if !scratch.chunks.is_empty() {
+                (scratch.current, scratch.used) = (0, 0);
+                let chunks = std::mem::take(&mut scratch.chunks);
+                scratch.chunks = spare_what_fits(chunks, scratch.shared);
+            }
+        }
     }
 
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
@@ -12058,8 +12100,6 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
-    /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
-    ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12638,10 +12678,6 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12788,7 +12824,6 @@ impl Batch {
         let kept = crate::watch::is_kept();
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
@@ -12843,7 +12878,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { MANY_CHUNK } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
