@@ -4861,12 +4861,18 @@ impl State {
     /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// reflections hold earlier frames' bytes. An explicitly requested reflection estimate
+    /// also needs the miss output for the layers it can use.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !crate::ambient::keep_miss_for_specular(layer)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4891,10 +4897,7 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
+        if role == Role::Miss && !crate::ambient::specular_layer(layer) {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }

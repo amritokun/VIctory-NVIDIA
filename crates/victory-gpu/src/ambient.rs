@@ -271,6 +271,20 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+/// Whether the reflection estimate can use this layer's depth. The alpha
+/// layer uses the opaque depth behind glass and can be opted out of.
+pub(crate) fn specular_layer(layer: u32) -> bool {
+    static ALPHA: OnceLock<bool> = OnceLock::new();
+    layer == MISS_OPAQUE || (layer == MISS_ALPHA && *ALPHA.get_or_init(|| {
+        !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
+    }))
+}
+
+/// The estimate runs after the miss dispatch and needs its output.
+pub(crate) fn keep_miss_for_specular(layer: u32) -> bool {
+    specular().is_some() && specular_layer(layer) && on(Role::Miss)
+}
+
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///

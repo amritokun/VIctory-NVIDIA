@@ -1,5 +1,6 @@
-//! What holds the process's memory, said in the log every five seconds, in
-//! every build.
+//! What holds the process's memory, logged in every build. The system
+//! counters are sampled every five seconds. On small hosts under memory
+//! pressure, the full address-space walk runs at most every fifteen seconds.
 //!
 //! `copystat`'s memory lines (diagnostics builds) sort the process's memory
 //! by what the layer's own counters say. This looks at the address space
@@ -197,16 +198,28 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+fn census_due(last: Option<u64>, now: u64, memory_tight: bool) -> bool {
+    !memory_tight || last.is_none_or(|last| now.saturating_sub(last) >= 15_000)
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
+    static LAST_CENSUS: AtomicU64 = AtomicU64::new(u64::MAX);
     if !tracing::event_enabled!(tracing::Level::INFO) || !on() || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
-        log();
+        let last = LAST_CENSUS.load(Relaxed);
+        let now = crate::host::now_ms();
+        let memory_tight = crate::residency::small_host_ram() && crate::residency::pressured();
+        if census_due((last != u64::MAX).then_some(last), now, memory_tight) {
+            LAST_CENSUS.store(now, Relaxed);
+            log();
+        }
+        log_beside();
         WALKING.store(false, Relaxed);
     });
     if started.is_err() {
@@ -301,7 +314,6 @@ fn log() {
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
-    log_beside();
 }
 
 /// What the title asked of `XMemVirtualAlloc` since the start, in bytes:
@@ -384,6 +396,15 @@ fn log_beside() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_small_host_under_pressure_limits_the_memory_census() {
+        assert!(census_due(None, 5_000, true));
+        assert!(!census_due(Some(5_000), 10_000, true));
+        assert!(!census_due(Some(5_000), 19_999, true));
+        assert!(census_due(Some(5_000), 20_000, true));
+        assert!(census_due(Some(5_000), 10_000, false));
+    }
 
     #[test]
     fn page_faults_a_second() {

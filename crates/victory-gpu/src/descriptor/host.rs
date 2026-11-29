@@ -1959,7 +1959,7 @@ impl Due {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        let mut take_hot = |fresh: &mut Vec<(u32, u64)>| {
+        let take_hot = |fresh: &mut Vec<(u32, u64)>| {
             let mut out = Vec::new();
             fresh.retain(|&(index, write)| {
                 if hot(index) {
@@ -1994,11 +1994,10 @@ impl Due {
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
-            let hot = take_hot(&mut fresh);
-            if !hot.is_empty() {
-                for item in hot.into_iter().take(max - order.len()) {
-                    order.push(item);
-                }
+            // In hot-first mode all fresh entries were classified before
+            // the rechecks. A second scan would only revisit cold entries.
+            if !hot_first {
+                order.extend(take_hot(&mut fresh).into_iter().take(need));
             }
             let need = max - order.len();
             if need > 0 && !fresh.is_empty() {
@@ -9107,10 +9106,15 @@ void main() {
             fresh: vec![(3, 12), (4, 13), (5, 14)],
             checked: Vec::new(),
         };
-        let hot = |index: u32| index == 4;
+        let calls = std::cell::Cell::new(0);
+        let hot = |index: u32| {
+            calls.set(calls.get() + 1);
+            index == 4
+        };
         let (order, known) = due().ordered_by(4, true, hot);
         assert_eq!(order, [(4, 13), (2, 11), (1, 10), (5, 14)]);
         assert_eq!(known.len(), order.len());
+        assert_eq!(calls.get(), 3);
         let (order, _) = due().ordered_by(4, false, hot);
         assert_eq!(order, [(2, 11), (1, 10), (4, 13), (5, 14)]);
         // A hot burst bigger than `max` leaves no room for rechecks.

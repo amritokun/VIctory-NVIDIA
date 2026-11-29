@@ -6649,8 +6649,10 @@ impl Shadow {
                     // no refresh: the card, in place or through an undeclared
                     // view) or title memory (a write nothing told of).
                     let (same_copy, copy_moved, title_moved) = (seen.1 == self.id, seen.2 != copy_hash, seen.3 != title_hash);
-                    *seen = (seen.0 + 1, self.id, copy_hash, title_hash);
-                    let times = seen.0;
+                    // Copies can overlap at the same address. A new copy
+                    // starts its own sequence of mismatches.
+                    let times = if same_copy { seen.0.saturating_add(1) } else { 1 };
+                    *seen = (times, self.id, copy_hash, title_hash);
                     if times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
