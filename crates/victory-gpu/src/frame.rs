@@ -264,6 +264,7 @@ mod pace {
         max_ms: f64,
         n: u32,
         alternations: u32,
+        slow_frames: u32,
     }
 
     static STATS: Mutex<Option<Stats>> = Mutex::new(None);
@@ -288,6 +289,7 @@ mod pace {
             max_ms: 0.0,
             n: 0,
             alternations: 0,
+            slow_frames: 0,
         });
         if let Some(last) = s.last.replace(now) {
             let ms = (now - last).as_secs_f64() * 1e3;
@@ -300,12 +302,17 @@ mod pace {
             }
             s.last_ms = ms;
             s.n += 1;
+            if ms > 1000.0 / 30.0 {
+                s.slow_frames += 1;
+            }
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
             tracing::info!(
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),
+                mean_fps = format_args!("{:.2}", 1000.0 * f64::from(s.n) / s.sum_ms.max(f64::EPSILON)),
+                over_33ms = s.slow_frames,
                 bands = ?s.bands,
                 alternations = s.alternations,
                 "frame pacing: times between frame beginnings (bands <12, <20, <28, <38, <55, <70, more ms)"
@@ -315,6 +322,8 @@ mod pace {
             s.sum_ms = 0.0;
             s.max_ms = 0.0;
             s.n = 0;
+            s.alternations = 0;
+            s.slow_frames = 0;
             s.alternations = 0;
         }
     }
