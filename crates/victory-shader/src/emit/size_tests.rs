@@ -421,6 +421,73 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
     }
 }
 
+#[test]
+fn wide_changes_the_encoding_of_a_picked_scalar_load() {
+    let load = [
+        0xBE86_0301, 0xBE87_0380, // resource heap base in s[6:7]
+        0xF408_0203, 0xFA00_0020, // descriptor at slot 1 into s[8:11]
+        0xF428_0104, 0xFA00_0000, // s_buffer_load_dwordx4 s[4:7], s[8:11], 0
+    ];
+    let program = [TABLE, &load, STORE].concat();
+    let compile = |options| super::with_shader_opt(options, || build(&program, (4, 0)).expect("translate"));
+    let single = compile(0);
+    let wide = compile(super::bitcode::opt::WIDE);
+    assert_eq!(single.root_srvs, [super::SLOT_STRIDES]);
+    // This is the only multi-dword buffer access. WIDE changes its raw load
+    // masks even with all bitcode clean-up passes disabled.
+    assert!(single.dxil != wide.dxil, "WIDE left the picked scalar load unchanged");
+}
+
+/// A nonzero buffer in a host-private slot must produce zero even for the
+/// second dword of a halfword crossing a dword boundary.
+#[test]
+fn picked_subword_loads_respect_the_guest_descriptor_class() {
+    use super::host::{Dispatch, Host, Root};
+
+    let loads = [
+        0xF408_0201, 0xFA00_0000, // load the input table's SRV
+        0xE030_0000, 0x8002_0400, // buffer_load_dword v4 (heap index)
+        0x7E18_0504,             // v_readfirstlane_b32 s12, v4
+        0x8F0C_850C,             // s_lshl_b32 s12, s12, 5
+        0xBE86_0301, 0xBE87_0380, // resource heap base in s[6:7]
+        0xF408_0203, 0x1800_0000, // pick descriptor at byte s12
+        0xE020_0001, 0x8002_0400, // buffer_load_ubyte v4, offset:1
+        0xE02C_0003, 0x8002_0500, // buffer_load_sshort v5, offset:3
+        0x7E08_0504, 0x7E0A_0505, // return the byte and halfword via s4 and s5
+    ];
+    super::shader::VIEW_LIMIT_HERE.set(Some(5));
+    let shader = build(&[TABLE, &loads, STORE].concat(), (4, 0));
+    super::shader::VIEW_LIMIT_HERE.set(None);
+    let shader = shader.expect("capped heap loads translate");
+    assert_eq!(shader.root_srvs, [super::SLOT_STRIDES]);
+    let data = [0xfe00_8000, 0xab];
+    fn raw(data: &[u32]) -> View<'_> {
+        View::Buffer { data, stride: Stride::Raw }
+    }
+    let slot_words = [1, 1, 1 | super::VIEW_UNORDERED, 1 | super::VIEW_PRIVATE, super::VIEW_CONSTANT, 0];
+    let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("create compute pipeline");
+        for (index, expected) in [(1, [0x80, 0xffff_abfe]), (3, [0, 0]), (4, [0x80, 0xffff_abfe]), (5, [0, 0])] {
+            let input = [index];
+            let views = [raw(&input), raw(&data), View::RawUav(2), raw(&data), View::Cbv(&data), raw(&data)];
+            let dispatch = Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; shader.user_data_dwords() as usize])),
+                    (1, Root::View { srv: true, data: slot_words.to_vec() }),
+                ],
+                views: &views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            };
+            let result = host.dispatch(&root, &pso, &dispatch).expect("dispatch");
+            assert_eq!(result[0][..2], expected, "{label} slot {index}");
+        }
+        eprintln!("picked subword readback passed on {label}");
+    }
+}
+
 /// A table's buffer read as raw bytes is read at its raw twin too.
 #[test]
 fn a_tables_raw_buffer_is_read_at_its_raw_twin() {

@@ -1388,6 +1388,8 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
+        #[cfg(feature = "diagnostics")]
+        gbv::configure(&device)?;
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -6299,6 +6301,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod gbv;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
@@ -8771,11 +8775,15 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        // Named `timing_spans`, not `timing`: the switch below is `timing()`,
+        // and a local of that name hid it from the diagnostic-only groups
+        // (the diagnostics build has not compiled since the two met).
+        let mut timing_spans =
+            (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
-                timing.next(name);
+            if let Some(spans) = &mut timing_spans {
+                spans.next(name);
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());

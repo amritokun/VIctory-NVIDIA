@@ -876,6 +876,13 @@ fn format_biggest_groups(
     (total, biggest)
 }
 
+/// Whole megabytes of `v`, as the memory lines print them beside an `MB`.
+/// The counts here are byte totals over the whole process, where a fraction
+/// of a megabyte is noise, and the lines that want one carry their own.
+fn mb(v: u64) -> u64 {
+    v >> 20
+}
+
 /// Splits the title's heaps of [`log_memory_map`] (private memory at console
 /// addresses) by who made them. The title's allocations from
 /// `XMemVirtualAlloc` at an address of our choosing are write-watched, as are
@@ -889,7 +896,6 @@ fn format_biggest_groups(
 fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole: &HashMap<usize, usize>) {
     use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_PRIVATE};
     const HOST: usize = 1 << 40;
-    let mb = |v: u64| v >> 20;
     // Committed bytes and the first committed region's protection, by allocation.
     let mut allocations: HashMap<usize, (u64, u32, usize)> = HashMap::new();
     for r in regions.iter().filter(|r| r.3 && r.0 < HOST && r.4 == MEM_PRIVATE) {

@@ -1300,8 +1300,9 @@ fn translated_compute_matches_pc() {
         let view_strides: Vec<u32> = views
             .iter()
             .map(|v| match *v {
-                View::RawUav(_) => 1,
-                View::HalfUav(_) => 8,
+                View::RawUav(_) => 1 | super::VIEW_UNORDERED,
+                View::HalfUav(_) => 8 | super::VIEW_UNORDERED,
+                View::Cbv(_) => super::VIEW_CONSTANT,
                 View::Buffer { stride, .. } => match stride {
                     Stride::Raw => 1,
                     Stride::Typed => 16,

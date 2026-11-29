@@ -7279,8 +7279,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
+        let width = if Self::wide_loads() { 4 } else { 1 };
+        for first in (0..count).step_by(width as usize) {
+            let n = (count - first).min(width);
             let off = self.s.m.i32(4 * first);
             let a = self.s.m.bin(c, Bin::Add, addr, off);
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -7298,6 +7299,57 @@ impl<'a> Lower<'a> {
             }
         }
         out
+    }
+
+    /// Read through a guest-selected buffer descriptor. Invalid and
+    /// host-private slots have no guest bytes. Match the heap class on both
+    /// scalar and vector accesses before issuing a DXIL load.
+    fn picked_load(&mut self, site: Site, src: &Source, word: V, addr: V, count: u32, narrow: Option<(u32, bool)>) -> Result<Vec<V>, Why> {
+        let read_raw = |l: &mut Self, h| match narrow {
+            Some((bits, signed)) => vec![l.load_subword(addr, bits, signed, |l, at| l.raw_dwords(h, at, 1)[0])],
+            None => l.raw_dwords(h, addr, count),
+        };
+        let zero = self.s.m.i32(0);
+        let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+        let stride = self.s.m.bin(self.cur, Bin::And, word, bits);
+        let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+        // Console scalar loads can read either kind of buffer. A DXIL
+        // raw load must name the class actually stored in the heap.
+        let bit = self.s.m.i32(super::shader::VIEW_UNORDERED);
+        let unordered = self.s.m.bin(self.cur, Bin::And, word, bit);
+        let mut raw = vec![zero; count as usize];
+        for (test, props) in [(pred::EQ, 11), (pred::NE, 0x100b)] {
+            let class = self.s.m.cmp(self.cur, test, unordered, zero);
+            let matches = self.s.m.bin(self.cur, Bin::And, is_buffer, class);
+            let at = self.begin_guarded(Some(matches));
+            let h = self.handle(site, src, false, (props, 0))?;
+            let loads: Vec<_> = read_raw(self, h).into_iter().zip(raw).collect();
+            raw = self.end_guarded(at, &loads);
+        }
+        let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+        let is_constant = self.s.m.cmp(self.cur, pred::EQ, word, constant);
+        let at = self.begin_guarded(Some(is_constant));
+        // (Renderer port 5: the twin of a constant buffer's slot is a
+        // raw view of its bytes, read as one.)
+        let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+        let h = if as_raw {
+            self.handle(site, src, false, (11, 0))?
+        } else {
+            self.handle(site, src, false, (13, 0x1_0000))?
+        };
+        let constants = if as_raw {
+            read_raw(self, h)
+        } else if let Some((bits, signed)) = narrow {
+            vec![self.load_subword(addr, bits, signed, |l, at| l.cbuffer_dword(h, at))]
+        } else {
+            (0..count).map(|k| {
+                let offset = self.s.m.i32(4 * k);
+                let byte = self.s.m.bin(self.cur, Bin::Add, addr, offset);
+                self.cbuffer_dword(h, byte)
+            }).collect()
+        };
+        let both: Vec<_> = constants.into_iter().zip(raw).collect();
+        Ok(self.end_guarded(at, &both))
     }
 
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
@@ -7369,72 +7421,15 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // A zero stride also describes texture and empty slots. Reading
+        // either as a CBV reported GPU validation error 939 in the meshlet
+        // dispatch on the RTX 5060. Only a marked CBV takes that branch.
         let picked = match kind {
-            None => self.slot_stride(src)?,
+            None => self.slot_word(src, false)?,
             Some(_) => None,
         };
-        if let Some(stride) = picked {
-            let zero = self.s.m.i32(0);
-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
-            let at = self.begin_guarded(Some(is_buffer));
-            let h = self.handle(site, src, false, (11, 0))?;
-            let mut raw = Vec::new();
-            let wide = Self::wide_loads();
-            if wide {
-                let dwords = self.raw_dwords(h, addr, count);
-                raw.extend(dwords.into_iter().map(|x| (x, zero)));
-            }
-            for k in 0..if wide { 0 } else { count } {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
-            let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
-            // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
-            let h = if as_raw {
-                self.handle(site, src, false, (11, 0))?
-            } else {
-                self.handle(site, src, false, (13, 0x1_0000))?
-            };
-            let mut both = Vec::new();
-            let dwords = if as_raw {
-                self.raw_dwords(h, addr, raw.len() as u32)
-            } else {
-                Vec::new()
-            };
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let x = match dwords.get(k) {
-                    Some(&x) => x,
-                    None => {
-                        let off = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(b, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
-                    }
-                };
-                both.push((x, r));
-            }
-            let both = self.end_guarded(at, &both);
+        if let Some(word) = picked {
+            let both = self.picked_load(site, src, word, addr, count, None)?;
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
@@ -8562,7 +8557,16 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        let mut v = self.as_int(f);
+        if srv_slot == super::shader::SLOT_STRIDES {
+            // A guest-computed index can fall into the host's temporary
+            // tables. GBV found expired resources there during meshlet culling.
+            let bit = self.s.m.i32(super::shader::VIEW_PRIVATE);
+            let private = self.s.m.bin(c, Bin::And, v, bit);
+            let zero = self.s.m.i32(0);
+            let guest = self.s.m.cmp(c, pred::EQ, private, zero);
+            v = self.s.m.select(c, guest, v, zero);
+        }
         self.strides.insert(key, v);
         Ok(Some(v))
     }
@@ -12941,7 +12945,30 @@ impl<'a> Lower<'a> {
                 off = byte;
             }
         }
+        // On capped heaps without raw twins, guest indices can alias the
+        // host's temporary descriptor tables. A dedicated twin heap already
+        // bounds raw accesses to its own address space.
+        let picked = if super::shader::view_heap_limit() != 0 && super::shader::raw_views() == 0 {
+            self.slot_word(src, false)?
+        } else { None };
+        if !typed && !store && atomic.is_none() && index.is_none()
+            && let Some(word) = picked
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else { return Err("a buffer result") };
+            let words = self.picked_load(site, src, word, off, count, narrow)?;
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
+            }
+            return Ok(());
+        }
         let c = self.cur;
+        let guard = if (store || atomic.is_some()) && let Some(word) = picked {
+            let bit = self.s.m.i32(super::shader::VIEW_UNORDERED);
+            let unordered = self.s.m.bin(c, Bin::And, word, bit);
+            let zero = self.s.m.i32(0);
+            let writable = self.s.m.cmp(c, pred::NE, unordered, zero);
+            Some(guard.map_or(writable, |g| self.s.m.bin(c, Bin::And, g, writable)))
+        } else { guard };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {

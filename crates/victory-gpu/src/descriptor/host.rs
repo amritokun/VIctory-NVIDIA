@@ -2522,10 +2522,13 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element and typed integer format bits of a buffer view, decoded
-/// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
+/// Bytes per element and format flags for buffer views. Constant buffers have
+/// their own tag and no element stride. Other views use a zero word.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    if matches!(view, View::Constant(..)) {
+        return (None, victory_shader::emit::VIEW_CONSTANT);
+    }
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -2545,7 +2548,8 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     } else {
         0
     };
-    (Some(bytes), kind)
+    let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    (Some(bytes), kind | if unordered { victory_shader::emit::VIEW_UNORDERED } else { 0 })
 }
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
@@ -2561,7 +2565,7 @@ fn view_stride(view: &View) -> Option<u32> {
 
 #[cfg(test)]
 fn view_kind(view: &View) -> u32 {
-    view_stride_and_kind(view).1
+    view_stride_and_kind(view).1 & (victory_shader::emit::VIEW_INTEGER | victory_shader::emit::VIEW_SIGNED)
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -4745,6 +4749,7 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            let word = if index >= self.count && word != 0 { word | victory_shader::emit::VIEW_PRIVATE } else { word };
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -5124,7 +5129,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_stride(index, 1 | victory_shader::emit::VIEW_UNORDERED);
         self.keep_ref(index, Some(buffer));
     }
 
@@ -5210,7 +5215,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
         self.twin_made(index, twin.is_some());
-        self.write_stride(index, 0);
+        self.write_stride(index, victory_shader::emit::VIEW_CONSTANT);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
@@ -5239,7 +5244,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, true);
-        self.write_stride(index, 0);
+        self.write_stride(index, victory_shader::emit::VIEW_CONSTANT);
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -9634,7 +9639,10 @@ void main() {
         };
         let read_stride = |slot: u32| -> u32 {
             // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
-            unsafe { *(data as *const u32).add(slot as usize) }
+            let word = unsafe { *(data as *const u32).add(slot as usize) };
+            let private = victory_shader::emit::VIEW_PRIVATE;
+            assert_eq!(word & private != 0, word != 0 && slot >= heap.count);
+            word & !private
         };
         let memory = vec![0u64; 1 << 11];
         let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
@@ -9653,10 +9661,15 @@ void main() {
         };
 
         let s0 = heap.dynamic(4).unwrap();
-        // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
+        heap.make_at(s0, &View::Constant(addr, 256));
+        assert_eq!(read_stride(s0), victory_shader::emit::VIEW_CONSTANT);
+        heap.make_null(s0);
+        assert_eq!(read_stride(s0), 0);
+        // R16G16B16A16_UINT (12): 8 bytes, unsigned integer UAV.
         let u16x4 = placed_typed(true, 12, 64);
+        let uint_uav = 8 | VIEW_INTEGER | victory_shader::emit::VIEW_UNORDERED;
         heap.make_at(s0, &u16x4);
-        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0), uint_uav);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
@@ -9666,7 +9679,7 @@ void main() {
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
         heap.make_at(s0 + 2, &f16x4);
-        assert_eq!(read_stride(s0 + 2), 8);
+        assert_eq!(read_stride(s0 + 2), 8 | victory_shader::emit::VIEW_UNORDERED);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
         heap.make_null(s0);
@@ -9681,11 +9694,11 @@ void main() {
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
         assert!(heap.make_listed(0x1234, rec, s0).is_some());
-        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0), uint_uav);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
-        assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0 + 3), uint_uav);
     }
 
     /// Regression test for the `null < PORTABLE_VIEWS` off-by-one bug: on
