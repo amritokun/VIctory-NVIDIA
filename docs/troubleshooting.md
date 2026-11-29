@@ -210,3 +210,22 @@ you have, move that folder's contents there first.
 - **Linux** (Wine or Proton): not supported, and not planned for this fork
   right now.
 - **GTX 10 and 16 series cards**: see above.
+## Startup regression: compare the direct runner with `play`
+
+If `victory play` stops during System Init before the first frame, compare it
+with `victory run "path\to\game_scarlett_master.exe" --execute --console series-x`.
+`Play-Direct.cmd` provides this comparison from either a release directory or a
+source checkout with `target\release\victory.exe` built. Pass the full executable
+path, set `VICTORY_GAME_DIR`, or place it beside the title executable.
+
+This is a diagnostic workaround, not a fix for the underlying regression. The
+direct runner does not apply `play`'s saved menu configuration and performance
+preset; DLSS and frame generation are not enabled by this script. Inherited
+environment variables and `victory.toml` can still affect the direct runner.
+
+On one Windows 11 / RTX 4070 Ti machine, a local build of the November 29 source
+stopped in System Init with `play`, while the same executable reached rendering
+using the direct runner. Rebuilding the AppData directory did not resolve that
+failure. The precise responsible switch has not been isolated; retain both runs'
+logs when reporting this comparison. No universal performance improvement is
+claimed for the workaround.
