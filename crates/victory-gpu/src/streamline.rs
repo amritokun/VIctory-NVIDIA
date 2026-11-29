@@ -2426,6 +2426,44 @@ pub(crate) struct Planes<'a> {
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    /// The present waits for the screen's refresh ([`present_interval`]).
+    vsync: bool,
+}
+
+/// Whether presents with frame generation on wait for the screen's refresh
+/// (`VICTORY_FRAMEGEN_VSYNC=1`; off by default: as every present here, as
+/// soon as it is made, which is what most titles with frame generation do and
+/// leave G-SYNC or the driver's own v-sync to the player).
+///
+/// Why: through Streamline's proxy a sync interval of 0 is v-sync off for the
+/// generated frames too (NVIDIA's DLSS-G programming guide, 22.2), and with
+/// the swap chain's tearing allowed ([`crate::host`]'s `tearing`) they tear
+/// wherever the screen does not follow the frame rate (no G-SYNC, or past its
+/// range). With the switch, and where the driver says frame generation can
+/// keep to the refresh (`DLSSGState::bIsVsyncSupportAvailable`, guide 22.1),
+/// they are presented with an interval of 1 and without the tearing flag,
+/// which DXGI refuses with an interval. The guide's own caveats: it needs
+/// independent flip (borderless full screen in front; composed, the latency
+/// is high), and at high multipliers on a 60 Hz screen the latency rises (4x
+/// at most there). The control panel's v-sync, forced on or off, wins over it.
+fn framegen_vsync_asked() -> bool {
+    crate::asked_for!("VICTORY_FRAMEGEN_VSYNC")
+}
+
+/// What the driver said in its last state: frame generation can keep to the
+/// screen's refresh ([`framegen_vsync_asked`]).
+static FG_VSYNC_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// The sync interval of a present: 1 (the next refresh) when v-sync is asked
+/// for frame generation, it is on, and the driver can; 0 (at once) otherwise.
+fn vsync_interval(asked: bool, framegen_on: bool, available: bool) -> u32 {
+    u32::from(asked && framegen_on && available)
+}
+
+/// The sync interval for our swap chain's Present of the frame
+/// [`present_begins`] prepared (0 without frame generation).
+pub(crate) fn present_interval(presenting: &Option<Presenting>) -> u32 {
+    presenting.as_ref().map_or(0, |p| u32::from(p.vsync))
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2651,11 +2689,25 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     } else {
         FG_OFF.fetch_add(1, Relaxed);
     }
+    let asked = framegen_vsync_asked();
+    let available = FG_VSYNC_AVAILABLE.load(Relaxed);
+    let vsync = vsync_interval(asked, calls.framegen_on, available) == 1;
+    if asked && calls.framegen_on {
+        if vsync {
+            once!(info, frame, "DLSS Frame Generation: presents wait for the screen's refresh (VICTORY_FRAMEGEN_VSYNC=1)");
+        } else if FG_STATE_READ.load(Relaxed) {
+            // (Only once the driver has answered: the first present with it on comes before.)
+            once!(warn, "DLSS Frame Generation: VICTORY_FRAMEGEN_VSYNC=1, but this driver or card does not keep frame generation to the refresh; presented at once");
+        }
+    }
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame, vsync })
 }
+
+/// Whether the driver has answered with frame generation's state at least once.
+static FG_STATE_READ: AtomicBool = AtomicBool::new(false);
 
 // Since the last frame-rate line, microseconds: on the presenting thread
 // before the present (of them in the latency markers), in the present call
@@ -2802,7 +2854,7 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { token, frame, .. }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -2839,6 +2891,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
+            FG_VSYNC_AVAILABLE.store(state.is_vsync_support_available == abi::TRUE, Relaxed);
+            FG_STATE_READ.store(true, Relaxed);
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -3702,6 +3756,21 @@ mod framegen_tests {
             "DLSS-G options back buffer count must match host swap chain buffer count"
         );
         assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn frame_generation_waits_for_the_refresh_only_when_asked_on_and_able() {
+        // (asked, frame generation on, the driver can) -> the sync interval
+        assert_eq!(vsync_interval(true, true, true), 1);
+        // Not asked (the default): at once, as every other present.
+        assert_eq!(vsync_interval(false, true, true), 0);
+        // Asked, with frame generation off (a menu, a load): as without it.
+        assert_eq!(vsync_interval(true, false, true), 0);
+        // Asked, and the driver cannot: at once (logged once).
+        assert_eq!(vsync_interval(true, true, false), 0);
+        assert_eq!(vsync_interval(false, false, false), 0);
+        // Without frame generation there is nothing to present with an interval.
+        assert_eq!(present_interval(&None), 0);
     }
 
     #[test]

@@ -84,6 +84,7 @@ the logs and what to include.
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
+| `VICTORY_FRAMEGEN_VSYNC` | `1` | off | with frame generation on, presents wait for the screen's refresh (sync interval 1, no tearing flag) where the driver says frame generation can (`bIsVsyncSupportAvailable`); off, they are shown at once and tear where G-SYNC does not cover the frame rate. Needs borderless full screen in front (independent flip); the control panel's v-sync, forced on or off, wins |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
 ## How it works

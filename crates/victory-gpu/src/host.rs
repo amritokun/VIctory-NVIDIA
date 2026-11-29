@@ -14782,14 +14782,18 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            // 1 with frame generation's v-sync (`VICTORY_FRAMEGEN_VSYNC=1`): at the next
+            // refresh, where DXGI refuses the tearing flag.
+            let interval = crate::streamline::present_interval(&presenting);
+            let tears = interval == 0 && p.presents_tearing;
+            let shown = p.swap_chain.Present(interval, if tears { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
+            if shown.is_err() && tears {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
+                retry = Some(p.swap_chain.Present(interval, DXGI_PRESENT(0)).0);
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
