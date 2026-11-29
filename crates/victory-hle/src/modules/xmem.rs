@@ -3767,13 +3767,15 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    /// Tests that change all of title memory at once (`map_aliases` takes
-    /// `title_memory_remapping` for everything, whatever `VICTORY_RANGE_LOCK`
-    /// says) hold this shared; `a_read_by_range_waits_only_for_a_remapping_that_meets_it`
-    /// holds it alone. In one test process a copy of mappings on another
-    /// thread refused its read apart from the remapping thousands of times
-    /// (9 runs in 10 of `cargo test -p victory-hle --lib`), which is the lock
-    /// working, not the range lock failing.
+    /// Tests that take the batched copy of mappings (`map_aliases`, whose
+    /// preflight holds `title_memory_remapping`: the remap lock for all of
+    /// title memory, whatever `VICTORY_RANGE_LOCK` says) hold this shared;
+    /// `a_read_by_range_waits_only_for_a_remapping_that_meets_it` holds it
+    /// alone. In one test process such a copy on another thread refused its
+    /// read apart from the remapping thousands of times (9 runs in 10 of
+    /// `cargo test -p victory-hle --lib`), which is that lock working, not the
+    /// range lock failing. One-at-a-time copies (`alias_as`, `map_alias`)
+    /// lock only their own range and need no guard.
     static WHOLE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn changing_everything() -> std::sync::RwLockReadGuard<'static, ()> {
@@ -4495,7 +4497,6 @@ mod tests {
     /// a view as any other from then on.
     #[test]
     fn views_in_the_books_alone_are_read_from_their_pages() {
-        let _whole = changing_everything();
         use_soft_views();
         let counted = |what: Soft| SOFT_N[what as usize].load(Ordering::Relaxed);
         let before = [Soft::Noted, Soft::NotedPool, Soft::NotedCopies, Soft::Gone, Soft::Real, Soft::FaultOther, Soft::Reads].map(counted);
@@ -4633,7 +4634,6 @@ mod tests {
     /// page, and a single page of it unmapped later leaves the others.
     #[test]
     fn a_copy_of_consecutive_pages_shows_them_through_one_view() {
-        let _whole = changing_everything();
         let mut pages = [0usize; 4];
         let mut n = 4;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
