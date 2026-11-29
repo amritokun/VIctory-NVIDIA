@@ -703,6 +703,69 @@ fn root_constants(source: &str) -> u32 {
         .unwrap_or(13)
 }
 
+/// The parameters of [`root_signature`] before serialization: the ranges
+/// and, built over them where they lie (a parameter points into them), the
+/// parameters — as the passes' `RS` declares them: the screen passes
+/// constants, the `t0` SRV table, the `u0` UAV table, `u1`, `u2`; the
+/// neutral pass its constants and the UAV table (a table of the wrong kind
+/// is a silent no-op, never an error).
+struct Layout {
+    constants: u32,
+    screens: bool,
+    ranges: [D3D12_DESCRIPTOR_RANGE; 2],
+}
+
+impl Layout {
+    fn new(constants: u32, screens: bool) -> Layout {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV};
+        Layout {
+            constants,
+            screens,
+            ranges: [
+                // (A 1.0 range's descriptors are volatile, as `RS` has them.)
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() },
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, ..Default::default() },
+            ],
+        }
+    }
+
+    /// How many of [`Layout::parameters`] are the signature's.
+    fn count(&self) -> usize {
+        if self.screens { 5 } else { 2 }
+    }
+
+    /// The signature's parameters, the first [`Layout::count`] of them.
+    fn parameters(&self) -> [D3D12_ROOT_PARAMETER; 5] {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_0,
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_UAV,
+            D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { pDescriptorRanges: range, NumDescriptorRanges: 1 },
+        };
+        let uav = |register: u32| D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } };
+        let all = D3D12_SHADER_VISIBILITY_ALL;
+        [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: self.constants } },
+                ShaderVisibility: all,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                // The neutral pass's one table is its `u0` UAVs (`NEUTRAL_SOURCE`'s
+                // `RS`); the screen passes' first table is the `t0` SRV.
+                Anonymous: table(&self.ranges[usize::from(!self.screens)]),
+                ShaderVisibility: all,
+            },
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, Anonymous: table(&self.ranges[1]), ShaderVisibility: all },
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: uav(1), ShaderVisibility: all },
+            D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: uav(2), ShaderVisibility: all },
+        ]
+    }
+}
+
 /// The passes' root signature, made from its definition in `SOURCE` (`RS`):
 /// `RootConstants(num32BitConstants = constants, b0)`,
 /// `DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE))` and, with
@@ -712,55 +775,12 @@ fn root_constants(source: &str) -> u32 {
 /// extracts from the shader (E_INVALIDARG, 2026-11-29), and Wine's own
 /// compiler, which builds these passes' code, leaves `[RootSignature]` out.
 fn root_signature(device: &ID3D12Device, constants: u32, screens: bool) -> windows::core::Result<ID3D12RootSignature> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE,
-        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
-        D3D12SerializeRootSignature, D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_SHADER_VISIBILITY_ALL,
-    };
+    let layout = Layout::new(constants, screens);
+    let parameters = layout.parameters();
+    use windows::Win32::Graphics::Direct3D12::{D3D12_ROOT_SIGNATURE_DESC, D3D12SerializeRootSignature, D3D_ROOT_SIGNATURE_VERSION_1_0};
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let ranges = [
-        // (A 1.0 range's descriptors are volatile, as `RS` has them.)
-        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() },
-        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, ..Default::default() },
-    ];
-    let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER_0 {
-        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { pDescriptorRanges: range, NumDescriptorRanges: 1 },
-    };
-    let uav = |register: u32| D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } };
-    let parameters = [
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: constants },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: table(&ranges[0]),
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: table(&ranges[1]),
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
-            Anonymous: uav(1),
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
-            Anonymous: uav(2),
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-    ];
-    let count = if screens { 5 } else { 2 };
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: count,
+        NumParameters: layout.count() as u32,
         pParameters: parameters.as_ptr() as *mut _,
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null_mut(),
@@ -1603,6 +1623,44 @@ mod tests {
     }
 
     /// The passes compile with the system's compiler and the host takes them.
+    /// Each pass's signature is laid out as its `RS` declares it: the screen
+    /// passes constants, an SRV table, a UAV table, two root UAVs; the
+    /// neutral pass its constants and a UAV table. (A table of the wrong kind
+    /// is a silent no-op, not an error — #2160's review caught one here.)
+    #[test]
+    fn the_signatures_lay_out_as_the_passes_declare() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_ROOT_PARAMETER,
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_UAV,
+        };
+        assert_eq!(root_constants(SOURCE), 14);
+        assert_eq!(root_constants(NEUTRAL_SOURCE), 3);
+        let kind = |p: &D3D12_ROOT_PARAMETER| {
+            let range = if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                // SAFETY: a descriptor-table parameter points at its ranges.
+                unsafe { p.Anonymous.DescriptorTable.pDescriptorRanges.as_ref() }.map_or(0, |r| r.RangeType.0)
+            } else {
+                0
+            };
+            (p.ParameterType.0, range)
+        };
+        let screen = Layout::new(root_constants(SOURCE), true);
+        assert_eq!(screen.count(), 5);
+        let p = screen.parameters();
+        // SAFETY: the constants of a constants parameter.
+        assert_eq!(unsafe { p[0].Anonymous.Constants.Num32BitValues }, 14);
+        assert_eq!(kind(&p[1]), (D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE.0, D3D12_DESCRIPTOR_RANGE_TYPE_SRV.0));
+        assert_eq!(kind(&p[2]), (D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE.0, D3D12_DESCRIPTOR_RANGE_TYPE_UAV.0));
+        assert_eq!(kind(&p[3]), (D3D12_ROOT_PARAMETER_TYPE_UAV.0, 0));
+        assert_eq!(kind(&p[4]), (D3D12_ROOT_PARAMETER_TYPE_UAV.0, 0));
+        let neutral = Layout::new(root_constants(NEUTRAL_SOURCE), false);
+        assert_eq!(neutral.count(), 2);
+        let p = neutral.parameters();
+        // SAFETY: as above.
+        assert_eq!(unsafe { p[0].Anonymous.Constants.Num32BitValues }, 3);
+        assert_eq!(kind(&p[1]), (D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE.0, D3D12_DESCRIPTOR_RANGE_TYPE_UAV.0));
+    }
+
     #[test]
     fn the_passes_build() {
         let Some(host) = host() else {
