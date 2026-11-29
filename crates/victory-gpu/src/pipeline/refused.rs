@@ -160,6 +160,53 @@ fn flags(dxil: &[u8]) -> u64 {
     0
 }
 
+/// The `PSV0` part's runtime info of a DXIL container: the stage, the
+/// thread-group size and the wave sizes it may run with (validator 1.6's
+/// layout, `victory_shader`'s `container::psv`).
+fn psv_info(dxil: &[u8]) -> Option<(u8, [u32; 3], [u32; 2])> {
+    let u32_at = |at: usize| dxil.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if dxil.get(..4) != Some(b"DXBC") {
+        return None;
+    }
+    for i in 0..u32_at(28)? as usize {
+        let part = u32_at(32 + 4 * i)? as usize;
+        if dxil.get(part..part + 4) == Some(b"PSV0") {
+            // Part header (name, size), then the runtime info's size and the info.
+            let info = part + 12;
+            if u32_at(part + 8)? < 48 {
+                return None;
+            }
+            let stage = *dxil.get(info + 24)?;
+            let threads = [u32_at(info + 36)?, u32_at(info + 40)?, u32_at(info + 44)?];
+            return Some((stage, threads, [u32_at(info + 16)?, u32_at(info + 20)?]));
+        }
+    }
+    None
+}
+
+/// What a refused pipeline's shaders are, for its line: each one's DXIL
+/// bytes, and of a compute one its group size and wave sizes. The compute
+/// pipeline `7f61193d2c0e5f22` was refused with `E_OUTOFMEMORY` at every
+/// start on an RTX 5070 (2026-11-29), with the card's memory nearly empty,
+/// and its line said nothing that told the shader's demands apart; save it
+/// with `VICTORY_SHADER_SAVE=<dir>` to look at it.
+fn shapes(code: &[&[u8]]) -> String {
+    code.iter()
+        .map(|dxil| match psv_info(dxil) {
+            Some((5, [x, y, z], [min, max])) => {
+                let wave = match (min, max) {
+                    (0, u32::MAX) => "any".to_owned(),
+                    (a, b) if a == b => a.to_string(),
+                    (a, b) => format!("{a}-{b}"),
+                };
+                format!("compute {} bytes, numthreads({x}, {y}, {z}), wave {wave}", dxil.len())
+            }
+            _ => format!("{} bytes", dxil.len()),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// What the shaders' feature flags ask for that the device lacks.
 fn lacks(code: &[&[u8]]) -> Vec<&'static str> {
     let Some(caps) = CAPS.get() else {
@@ -259,6 +306,7 @@ pub(crate) fn failed(
             lacks = lacks.join(", "),
             reason,
             error = %error,
+            shaders = shapes(code),
             "host pipeline failed (logged once per key)"
         );
     }
@@ -322,5 +370,46 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A container of one `PSV0` part with a compute shader's runtime info.
+    fn container(threads: [u32; 3], wave: Option<u32>) -> Vec<u8> {
+        let mut info = [0u8; 48];
+        let (min, max) = wave.map_or((0, u32::MAX), |n| (n, n));
+        info[16..20].copy_from_slice(&min.to_le_bytes());
+        info[20..24].copy_from_slice(&max.to_le_bytes());
+        info[24] = 5;
+        for (k, n) in threads.into_iter().enumerate() {
+            info[36 + 4 * k..40 + 4 * k].copy_from_slice(&n.to_le_bytes());
+        }
+        let mut part = b"PSV0".to_vec();
+        part.extend(52u32.to_le_bytes());
+        part.extend(48u32.to_le_bytes());
+        part.extend(info);
+        let mut out = b"DXBC".to_vec();
+        out.extend([0u8; 16]);
+        out.extend(1u32.to_le_bytes());
+        out.extend(((36 + part.len()) as u32).to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(36u32.to_le_bytes());
+        out.extend(part);
+        out
+    }
+
+    #[test]
+    fn a_refused_compute_shader_says_its_group_and_wave() {
+        let one = container([64, 1, 1], Some(32));
+        assert_eq!(psv_info(&one), Some((5, [64, 1, 1], [32, 32])));
+        assert_eq!(shapes(&[&one]), format!("compute {} bytes, numthreads(64, 1, 1), wave 32", one.len()));
+        let any = container([8, 8, 1], None);
+        assert!(shapes(&[&any]).ends_with("numthreads(8, 8, 1), wave any"));
+        // Not a container, or one cut short: its size alone.
+        assert_eq!(shapes(&[b"nothing".as_slice()]), "7 bytes");
+        assert_eq!(psv_info(&one[..60]), None);
     }
 }
