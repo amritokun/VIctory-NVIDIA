@@ -8407,9 +8407,9 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // Published: the helper thread does it, poked by every landing
-        // ([`late_helper`]), and this one goes on to the next submission.
-        if !apart {
+        // Published or relayed: the helper thread does it, poked by every
+        // landing ([`late_helper`]), and this one goes on to the next submission.
+        if !apart && !relay() {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
@@ -8529,6 +8529,7 @@ impl Host {
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
+                before_send(&self.queue);
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
