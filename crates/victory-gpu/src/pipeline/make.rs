@@ -76,6 +76,8 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// How many times it was put off ([`retry_after_ms`]).
+    put_offs: AtomicU32,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -375,6 +377,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            put_offs: AtomicU32::new(0),
         }
     }
 
@@ -426,6 +429,16 @@ impl Pending {
 /// How long a pipeline whose compile the memory guard put off waits before it
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
+/// The longest pause between tries of a pipeline put off again and again.
+const RETRY_MOST_MS: u64 = 8000;
+
+/// The pause before a pipeline put off `before` times already is tried
+/// again: [`RETRY_AFTER_MS`], doubled for each earlier put-off up to
+/// [`RETRY_MOST_MS`], so a PC short of memory for minutes is not asked a
+/// thousand compiles a second, and is never given up on.
+fn retry_after_ms(before: u32) -> u64 {
+    RETRY_AFTER_MS.saturating_mul(1 << before.min(3)).min(RETRY_MOST_MS)
+}
 
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
@@ -455,10 +468,11 @@ impl Pending {
             tracing::warn!(
                 shaders = ?self.shaders,
                 so_far = n,
-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+                "host pipeline not made: the PC is short of memory (memory guard); it is tried again 1 to 8 s later (longer each time it is put off), its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        let after = retry_after_ms(self.put_offs.fetch_add(1, Ordering::Relaxed));
+        self.retry_at.store(crate::host::now_ms() + after, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
@@ -991,13 +1005,50 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// How often a waiting draw looks again whether its wait is cut
+/// ([`wait_cut`]), besides being woken when a pipeline is made.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// How long a pass over the screen waits for its pipeline while compiles
+/// are being put off for want of memory (`VICTORY_SCREEN_WAIT_SHORT_MS`,
+/// 50). Then every frame waited the whole 10 s for pipelines no compile was
+/// let make (0.1 to 0.7 fps, a black screen); now the pass is left out of
+/// the frame until its pipeline is made, which goes on meanwhile.
+fn starved_screen_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        Duration::from_millis(
+            std::env::var("VICTORY_SCREEN_WAIT_SHORT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50),
+        )
+    })
+}
+
+/// Whether a draw stops waiting for its pipeline after `waited`: at once if
+/// the pipeline was put off for memory (`put_off`: nothing makes it until
+/// its pause is over); a pass over the screen (`screen`) also once it has
+/// waited `short` while compiles are put off (`starved`).
+fn wait_cut(screen: bool, waited: Duration, put_off: bool, starved: bool, short: Duration) -> bool {
+    put_off || (screen && starved && waited >= short)
+}
+
+/// A frame's budget for waits of its kind: the screen's, held to
+/// [`starved_screen_wait`] in all while compiles are put off (`starved`), or
+/// the others'.
+fn screen_or_wait_budget(screen: bool, starved: bool) -> Duration {
+    match (screen, starved) {
+        (true, true) => screen_budget().min(starved_screen_wait()),
+        (true, false) => screen_budget(),
+        (false, _) => wait_budget(),
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = screen_or_wait_budget(screen, crate::compilemem::starved());
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
@@ -1040,11 +1091,13 @@ fn wait(p: &Pending, frame: u64) {
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
+        if rest.is_zero()
+            || wait_cut(screen, started.elapsed(), p.retry_waits(), crate::compilemem::starved(), starved_screen_wait())
+        {
             break;
         }
         let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done.wait_timeout(held, rest.min(WAIT_SLICE)).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
@@ -1765,6 +1818,71 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline put off again and again waits longer each time, up to 8 s,
+    /// and is never given up on.
+    #[test]
+    fn a_pipeline_put_off_again_waits_longer_up_to_a_limit() {
+        let pauses: Vec<u64> = (0..6).map(retry_after_ms).collect();
+        assert_eq!(pauses, vec![1000, 2000, 4000, 8000, 8000, 8000]);
+        assert_eq!(retry_after_ms(u32::MAX), RETRY_MOST_MS);
+        // Through `defer`: the pause grows with each put-off.
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        for (i, want) in [1000u64, 2000, 4000].into_iter().enumerate() {
+            let now = crate::host::now_ms();
+            p.defer();
+            let at = p.retry_at.load(Ordering::Relaxed);
+            assert!(at >= now + want && at <= crate::host::now_ms() + want, "put-off {i}: {at} for {want} after {now}");
+            assert!(p.retry_waits());
+        }
+        assert!(p.made.get().is_none(), "never recorded as refused");
+    }
+
+    /// A draw stops waiting at once for a pipeline that was put off; a pass
+    /// over the screen stops after the short wait while compiles are put off,
+    /// and otherwise waits its whole budget as before.
+    #[test]
+    fn waits_are_cut_for_pipelines_put_off_for_memory() {
+        let short = Duration::from_millis(50);
+        let ms = Duration::from_millis;
+        assert!(wait_cut(false, ms(0), true, false, short), "put off: nothing makes it now");
+        assert!(wait_cut(true, ms(0), true, false, short));
+        assert!(!wait_cut(true, ms(49), false, true, short), "the short wait first");
+        assert!(wait_cut(true, ms(50), false, true, short));
+        assert!(!wait_cut(true, ms(9_000), false, false, short), "not starved: the screen's budget, as before");
+        assert!(!wait_cut(false, ms(400), false, true, short), "other draws keep their own budget");
+        // The frame's budget for passes over the screen while starved.
+        assert_eq!(screen_or_wait_budget(true, true), screen_budget().min(starved_screen_wait()));
+        assert_eq!(screen_or_wait_budget(true, false), screen_budget());
+        assert_eq!(screen_or_wait_budget(false, true), wait_budget());
+        assert!(screen_or_wait_budget(true, true) <= ms(50) || std::env::var_os("VICTORY_SCREEN_WAIT_SHORT_MS").is_some());
+    }
+
+    /// A draw waiting for a pipeline that is put off meanwhile (here the
+    /// driver refused it for memory) stops waiting then, not at the end of
+    /// its budget; the pipeline is not recorded as refused.
+    #[test]
+    fn a_wait_ends_when_its_pipeline_is_put_off() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let waiter = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                // A frame of its own: its whole budget is there to wait.
+                wait(&p, u64::MAX - 7);
+                began.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        p.make_with(|| {
+            crate::memguard::put_off_for_driver("a test");
+            None
+        });
+        let waited = waiter.join().unwrap();
+        assert!(p.made.get().is_none() && p.retry_waits(), "put off, not refused");
+        assert!(waited < wait_budget().saturating_sub(Duration::from_millis(50)), "ended with the put-off: {waited:?}");
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).

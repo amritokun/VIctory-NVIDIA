@@ -151,8 +151,30 @@ static LAST_PUT_OFF: AtomicU64 = AtomicU64::new(0);
 /// PC is short of commit, and a draw that waits for a pipeline not made
 /// yet may wait for nothing (`pipeline::make`'s screen waits).
 pub(crate) fn starved() -> bool {
-    let at = LAST_PUT_OFF.load(Ordering::Relaxed);
+    let at = put_off_at().load(Ordering::Relaxed);
     at != 0 && crate::host::now_ms().saturating_sub(at) < 2_000
+}
+
+/// A compile was put off for memory, by the gate or because the driver
+/// refused it (`memguard::put_off_for_driver`): see [`starved`].
+pub(crate) fn note_put_off() {
+    put_off_at().store(crate::host::now_ms().max(1), Ordering::Relaxed);
+}
+
+/// [`LAST_PUT_OFF`]; in tests one of each thread's own, so a test that puts
+/// a compile off does not shorten the waits of the tests beside it.
+#[cfg(not(test))]
+fn put_off_at() -> &'static AtomicU64 {
+    &LAST_PUT_OFF
+}
+
+#[cfg(test)]
+fn put_off_at() -> &'static AtomicU64 {
+    thread_local! {
+        static AT: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    }
+    let _ = &LAST_PUT_OFF;
+    AT.with(|a| *a)
 }
 
 /// The gate's counts, for `procmem`'s line.
@@ -343,7 +365,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             state.deferred += 1;
             drop(state);
-            LAST_PUT_OFF.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            note_put_off();
             crate::memguard::refuse_compile(name, verdict, figures);
             return None;
         }

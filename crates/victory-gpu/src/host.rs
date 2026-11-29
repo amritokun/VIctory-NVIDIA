@@ -3332,6 +3332,16 @@ fn free_all_spares() -> u64 {
     bytes
 }
 
+/// For a pipeline the driver refused for want of memory: every spare upload,
+/// shared and scratch buffer no list holds, the idle card scratch buffers and
+/// the pooled read-backs are let go (as for a refused upload buffer). The
+/// bytes of the spare buffers freed.
+pub(crate) fn let_go_spares_for_pipeline() -> u64 {
+    let freed = free_all_spares() + trim_spare_chunks();
+    crate::texback::trim_read_backs();
+    freed
+}
+
 /// What `make` gives, and when it failed for want of memory (`E_OUTOFMEMORY`)
 /// what it gives once more after `free` gave memory back; with the bytes
 /// `free` gave back (0: not asked again).

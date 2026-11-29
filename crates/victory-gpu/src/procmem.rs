@@ -276,7 +276,7 @@ fn log() {
         " | of the host private, the card's own memory in use {} MB and the PC's shared with the card {} MB (WDDM backs \
          both by commit), the rest {} MB; {} regions at host addresses, {} private ones under 1 MiB ({} MB) | driver \
          compiles {} running (most at once {}), {} put off for memory, {} let through one at a time under the commit \
-         floor",
+         floor, {} refused by the driver for memory and made again later",
         mb(card_used),
         mb(card_shared),
         mb(host_rest),
@@ -287,6 +287,7 @@ fn log() {
         gate.most_at_once,
         gate.deferred,
         gate.single,
+        crate::memguard::driver_refusals(),
     );
     tracing::info!(
         n = N.fetch_add(1, Relaxed) + 1,
