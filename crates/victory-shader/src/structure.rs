@@ -2040,9 +2040,31 @@ thread_local! {
 /// lane runs. Only the translation's retry after that refusal ([`crate::emit::translate`]) uses
 /// it, so no program that translated before changes (CS_TraceShadowRays_FullAdaptive,
 /// `dbdbf36298727135`: "a lane mask holding lanes elsewhere read as data" at 0xae80).
+///
+/// The switch is put back by a guard, also when `f` panics: a translator panic caught further up (#2917) would
+/// otherwise leave it on for every later program on that thread.
 pub fn with_loaded_joins_data<T>(f: impl FnOnce() -> T) -> T {
-    let was = LOADED_JOINS_DATA.replace(true);
-    let r = f();
-    LOADED_JOINS_DATA.set(was);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOADED_JOINS_DATA.set(self.0);
+        }
+    }
+    let _restore = Restore(LOADED_JOINS_DATA.replace(true));
+    f()
+}
+
+#[cfg(test)]
+mod loaded_joins_tests {
+    use super::{LOADED_JOINS_DATA, with_loaded_joins_data};
+
+    #[test]
+    fn the_switch_is_put_back_after_a_panic() {
+        assert!(!LOADED_JOINS_DATA.get());
+        let caught = std::panic::catch_unwind(|| with_loaded_joins_data(|| panic!("a translator panic")));
+        assert!(caught.is_err());
+        assert!(!LOADED_JOINS_DATA.get(), "the switch stayed on after the panic");
+        assert!(with_loaded_joins_data(|| LOADED_JOINS_DATA.get()));
+        assert!(!LOADED_JOINS_DATA.get());
+    }
 }

@@ -1141,3 +1141,35 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+/// A value that is a saved EXEC on one path and a scalar load on the other, joined, cut to a bit field
+/// and read as a number where not every lane runs. That is `CS_TraceShadowRays_FullAdaptive`'s `s35`
+/// (#2993) in a few instructions. Plain, the join is a lane mask and its numeric read is refused; on
+/// the retry ([`crate::structure::with_loaded_joins_data`]) the loaded side makes it data.
+#[test]
+fn a_join_fed_by_a_scalar_load_is_data_on_the_retry() {
+    let body = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0002, // s_cbranch_scc1 load
+        0xBE9B_037E, // s_mov_b32 s27, exec_lo          (a saved EXEC)
+        0xBF82_0003, // s_branch join
+        0xF420_06C4, // load: s_buffer_load_dword s27, s[8:11], 0   (a loaded number)
+        0xFA00_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D84_0081, // join: v_cmp_eq_u32 vcc_lo, 1, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0003, // s_cbranch_execz end
+        0x871F_FF1B, // s_and_b32 s31, s27, 0x001fffff  (a bit field of the joined value)
+        0x001F_FFFF,
+        0x7E00_021F, // v_mov_b32 v0, s31                (read as a number, not every lane runs)
+        0xBEFE_0306, // end: s_mov_b32 exec_lo, s6
+    ];
+    let plain = lower_valu(&body).map(|_| ());
+    assert!(
+        matches!(&plain, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
+        "control: without the retry this is refused as a mask read elsewhere, got {:?}",
+        plain.err().map(|e| e.to_string())
+    );
+    let retried = crate::structure::with_loaded_joins_data(|| lower_valu(&body).map(|_| ()));
+    assert!(retried.is_ok(), "the retry still refuses: {}", retried.err().map(|e| e.to_string()).unwrap_or_default());
+}
