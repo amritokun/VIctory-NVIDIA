@@ -493,13 +493,21 @@ impl<'a> Tracer<'a> {
             rpo,
             at: Default::default(),
         };
-        t.origin = t.propagate_copies(n)?;
+        t.origin = match t.propagate_copies(n, false) {
+            Err(_) => t.propagate_copies(n, true)?,
+            settled => settled?,
+        };
         Ok(t)
     }
 
     /// Optimistic copy propagation: a move's result is its source's
     /// origin, a phi's the one origin its arguments agree on.
-    fn propagate_copies(&self, n: usize) -> Result<Vec<Term>, ShaderError> {
+    ///
+    /// `monotone`: a phi once its own origin stays so. Where the optimistic rounds do not
+    /// settle (a phi taking its own origin and then its arguments' again, round after round:
+    /// the copies of EXEC's high dword that a program of two slots keeps around its loops,
+    /// `crate::two_slots`), this settles, with no more copies found than are certain.
+    fn propagate_copies(&self, n: usize, monotone: bool) -> Result<Vec<Term>, ShaderError> {
         let mut o: Vec<Option<Term>> = vec![None; n];
         for &(_, v) in &self.p.inputs {
             o[v.0 as usize] = Some(Term::Value(v));
@@ -511,6 +519,9 @@ impl<'a> Tracer<'a> {
                 let block = &self.p.blocks[b];
                 for phi in &block.phis {
                     let own = Term::Value(phi.value);
+                    if monotone && o[phi.value.0 as usize] == Some(own) {
+                        continue;
+                    }
                     let mut args = phi
                         .args
                         .iter()
@@ -1390,10 +1401,11 @@ impl<'a> Tracer<'a> {
                 Term::Const(_) => None,
             })
             .collect();
-        let Some(scc) = picks.iter().flatten().map(|p| p.0).next() else {
+        let Some(scc) = picks.iter().flatten().map(|p| self.kept_scc(p.0)).next() else {
             return Ok(None);
         };
-        if picks.iter().flatten().any(|p| p.0 != scc) {
+        let same = self.condition(scc);
+        if picks.iter().flatten().any(|p| self.condition(self.kept_scc(p.0)) != same) {
             return Err("a descriptor chosen by several conditions");
         }
         // Each level doubles the sources; selects count like joins (a
@@ -1424,6 +1436,52 @@ impl<'a> Tracer<'a> {
             .collect::<Result<_, _>>();
         joins.pop();
         Ok(Some(Source::Select { scc, args: args? }))
+    }
+
+    /// The SCC value `scc` is a copy of: SCC kept in an SGPR across code that sets it
+    /// (`s_cselect_b32 k, 1, 0` ... `s_cmp_lg_u32 k, 0`, as `crate::two_slots` keeps it
+    /// around a lane read) is the SCC it kept.
+    fn kept_scc(&self, mut scc: Value) -> Value {
+        while let Some(cmp) = self.def(scc)
+            && cmp.name() == "s_cmp_lg_u32"
+            && let Fields::Sop { src, .. } = &cmp.fields
+            && let [Operand::Scalar { code, .. }, Operand::Const(128)] = src[..]
+            && let Some(kept) = cmp.read(Reg::S(code)).and_then(|k| self.def(k))
+            && kept.name() == "s_cselect_b32"
+            && let Fields::Sop { src, .. } = &kept.fields
+            && src[..] == [Operand::Const(129), Operand::Const(128)]
+            && let Some(before) = kept.read(Reg::Scc)
+        {
+            scc = before;
+        }
+        scc
+    }
+
+    /// What decides the SCC value `scc`, for telling conditions apart: a compare of the
+    /// same values is one condition however often it is made (`crate::two_slots` asks
+    /// "has the low half of EXEC a lane" once for each dword of a descriptor it reads from
+    /// the first lane).
+    fn condition(&self, scc: Value) -> (Value, Option<(&'static str, Term, Term)>) {
+        match self.def(scc) {
+            Some(cmp) if cmp.name().starts_with("s_cmp_") => {
+                let term = |o: Option<&Operand>| match o.copied() {
+                    Some(Operand::Scalar { code, .. }) => {
+                        cmp.read(Reg::S(code)).map(|v| self.origin(v))
+                    }
+                    Some(Operand::Const(c)) => inline(c).map(Term::Const),
+                    Some(Operand::Literal(x)) => Some(Term::Const(x)),
+                    _ => None,
+                };
+                match &cmp.fields {
+                    Fields::Sop { src, .. } => match (term(src.first()), term(src.get(1))) {
+                        (Some(a), Some(b)) => (Value(u32::MAX), Some((cmp.name(), a, b))),
+                        _ => (scc, None),
+                    },
+                    _ => (scc, None),
+                }
+            }
+            _ => (scc, None),
+        }
     }
 
     /// For `v` written by `s_cselect_b32`/`_b64` or `s_cmov_b32`/`_b64`:
