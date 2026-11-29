@@ -3825,10 +3825,52 @@ fn ro_bar() -> bool {
 /// room.
 static RO_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Whether what goes up to the card's sides of copies is counted by whether
+/// it lies in memory read-only to the card (`VICTORY_RO_CENSUS=1`; off: it
+/// asks for each range sent). The frame-rate line then says what part of a
+/// frame's bytes it is: what [`ro_bar`] takes off the way up for buffers that
+/// lie whole in such memory, and what there is beyond it in buffers that lie
+/// in it in part, which [`ro_bar`] leaves as they were.
+pub(crate) fn ro_census() -> bool {
+    crate::asked_for!("VICTORY_RO_CENSUS")
+}
+
+/// Since the last frame-rate line, with [`ro_census`]: bytes taken to go up
+/// to the card's sides of copies, and those of them in memory read-only to
+/// the card.
+static RO_SENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`ro_census`]: title ranges (start, bytes) are taken to go up.
+pub(crate) fn ro_sent(ranges: impl Iterator<Item = (u64, u64)>) {
+    let (mut all, mut read_only) = (0, 0);
+    for (start, len) in ranges {
+        all += len;
+        read_only += gpu_readonly_bytes(start, len);
+    }
+    RO_SENT[0].fetch_add(all, Ordering::Relaxed);
+    RO_SENT[1].fetch_add(read_only, Ordering::Relaxed);
+}
+
+/// The bytes of `[start, start + len)` that lie in memory read-only to the
+/// card.
+fn gpu_readonly_bytes(start: u64, len: u64) -> u64 {
+    match writable_subranges(start, len) {
+        Some(writable) => len - writable.iter().map(|&(a, b)| b - a).sum::<u64>(),
+        None => 0,
+    }
+}
+
 /// With the frame-rate line, when [`RO_STATS`] changed: what `VICTORY_RO_BAR`
 /// does in this run, or would. A run without the switch says so how much
-/// there is for it.
-pub(crate) fn ro_line() {
+/// there is for it. And [`ro_census`]'s count for the frames since the last.
+pub(crate) fn ro_line(frames: f64) {
+    let [sent, read_only] = [0, 1].map(|i| RO_SENT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    if sent > 0.0 {
+        tracing::info!(
+            "of {sent:.2} MB a frame taken to go up to the card's sides of copies, {read_only:.2} MB lay in memory read-only to the \
+             card (VICTORY_RO_CENSUS=1)"
+        );
+    }
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n: [u64; 5] = std::array::from_fn(|i| RO_STATS[i].load(Ordering::Relaxed));
     let all = n[0] + n[2] + n[4];
@@ -9324,7 +9366,7 @@ mod write_combined_tests {
 #[cfg(test)]
 mod gpu_readonly_tests {
     use super::{
-        Shadow, buffers, buffers_read, gpu_readonly_freed, is_gpu_readonly, overlaps_gpu_readonly, register, title_memory_gpu_readonly,
+        Shadow, buffers, buffers_read, gpu_readonly_bytes, gpu_readonly_freed, is_gpu_readonly, overlaps_gpu_readonly, register, title_memory_gpu_readonly,
         title_memory_gpu_writable, unregister, writable_subranges,
     };
 
@@ -9342,6 +9384,11 @@ mod gpu_readonly_tests {
         assert!(!is_gpu_readonly(base + 0x10_0000, 0x10_0001), "a byte past its end");
         assert!(!is_gpu_readonly(base - 1, 0x1000), "a byte before its start");
         assert!(!is_gpu_readonly(base, 0), "nothing is no range");
+        // What the census counts: the bytes of a range that lie in it.
+        assert_eq!(gpu_readonly_bytes(base - 0x1000, 0x3000), 0x2000);
+        assert_eq!(gpu_readonly_bytes(base + 0x1f_f000, 0x3000), 0x1000);
+        assert_eq!(gpu_readonly_bytes(base + 0x4_0000, 0x1234), 0x1234);
+        assert_eq!(gpu_readonly_bytes(base - 0x4000, 0x4000), 0);
         // A page of it made writable to the card: what holds the page is not
         // read-only whole, what lies beside it is.
         title_memory_gpu_writable(base as usize + 0xf_0000, 0x1_0000);

@@ -13963,7 +13963,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        crate::shadow::ro_line();
+        crate::shadow::ro_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);

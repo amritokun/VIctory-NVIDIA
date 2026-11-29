@@ -340,7 +340,13 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
-    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
+    let census = crate::shadow::ro_census();
+    for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
+        if census {
+            // (Asked for: a lock and a search for each range.)
+            let start = shadow.span().0;
+            crate::shadow::ro_sent(ranges.iter().map(|&(a, b)| (start + a as u64, (b - a) as u64)));
+        }
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
