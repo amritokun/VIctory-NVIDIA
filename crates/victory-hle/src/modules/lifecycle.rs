@@ -210,6 +210,11 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
 
 fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if !enabled("VICTORY_FULLSCREEN") {
+        // The Window Mode row of the game's Settings > DISPLAY (the PC
+        // settings, retail build): a borderless or fullscreen row is taken
+        // now when the game's settings are there already; nothing is done
+        // with the feature off.
+        victory_gpu::window_mode::created(hwnd as usize);
         return;
     }
     ensure_dpi_aware();
@@ -656,6 +661,11 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // A window-mode change the layer posted to this window's thread
+    // (the game's Settings > DISPLAY Window Mode row): ours, consumed.
+    if victory_gpu::window_mode::handle(hwnd as usize, message, wparam) {
+        return 0;
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {

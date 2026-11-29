@@ -331,8 +331,9 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
-fn home() -> Result<PathBuf> {
+/// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names. (`run`
+/// keeps the game's Settings rows' file there, `pc_settings::FILE`.)
+pub(crate) fn home() -> Result<PathBuf> {
     if let Some(home) = victory_core::config::home_override() {
         return Ok(home);
     }

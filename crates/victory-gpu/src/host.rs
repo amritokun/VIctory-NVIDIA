@@ -13652,6 +13652,11 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
+    /// When the game's committed display settings are read next ([`coarse_ms`]).
+    settings_due: u64,
+    /// The game's VSync row, once it is followed ([`crate::display_settings::poll`]); None:
+    /// the stock presents.
+    vsync: Option<u32>,
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -13680,6 +13685,25 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 /// The swap chain's flags for [`tearing`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// How often the game's committed display settings (its PC Settings > DISPLAY rows) are read on
+/// the present path, in [`coarse_ms`] milliseconds: a few loads once the settings collection is
+/// found, its chain walked again until then. Between two reads, a present adds a clock read and a
+/// compare.
+const SETTINGS_POLL_MS: u64 = 250;
+
+/// The `Present` sync interval and flags for this frame: the stock present (at once, tearing
+/// where the swap chain allows it: `presents_tearing`, off once such a present was refused and
+/// always with `VICTORY_TEARING=0`) unless the game's VSync row is followed
+/// ([`crate::display_settings::poll`]). Its 0 is the stock present, 1 every refresh, 2 every
+/// second refresh, without the tearing flag (DXGI refuses it with a sync interval).
+fn present_sync(p: &Presenter) -> (u32, DXGI_PRESENT) {
+    match p.vsync {
+        Some(sync @ 1..) => (sync.min(2), DXGI_PRESENT(0)),
+        _ if p.presents_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
+        _ => (0, DXGI_PRESENT(0)),
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -14531,6 +14555,20 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The game's own Settings > DISPLAY rows (the PC settings feature), read a few times a
+        // second: a window-mode change is posted to the window's thread, the VSync row kept for
+        // the presents.
+        let now = coarse_ms();
+        if now >= p.settings_due {
+            p.settings_due = now + SETTINGS_POLL_MS;
+            if let Some(applied) = crate::display_settings::poll() {
+                if let Some(mode) = applied.window_mode {
+                    crate::window_mode::set(mode);
+                }
+                p.vsync = applied.vsync;
+            }
+        }
+        crate::window_mode::set_presented_size(width, height);
         if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
@@ -14899,9 +14937,10 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            let (sync, flags) = present_sync(p);
+            let shown = p.swap_chain.Present(sync, flags);
             let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
+            if shown.is_err() && flags == DXGI_PRESENT_ALLOW_TEARING {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
@@ -15011,6 +15050,8 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // Window-mode changes (the game's Window Mode row) are posted to this window's thread.
+        crate::window_mode::set_target(hwnd.0 as usize);
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -15079,6 +15120,8 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                settings_due: 0,
+                vsync: None,
             })
         }
     }
@@ -16266,6 +16309,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A window-mode change the layer posted to this window's thread.
+    if crate::window_mode::handle(hwnd.0 as usize, message, wparam.0) {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

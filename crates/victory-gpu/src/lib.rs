@@ -44,6 +44,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod display_settings;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 pub mod dxr;
@@ -102,6 +104,10 @@ mod port_cbv;
 mod land;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+pub mod pc_rows;
+#[cfg(windows)]
+pub mod pc_text;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
@@ -168,6 +174,8 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+pub mod window_mode;
 
 #[cfg(windows)]
 pub use host::on_failure;

@@ -6162,12 +6162,13 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
-    /// it patches the image for it): the frontend's last triangle is drawn
+    /// With a native output (`VICTORY_NATIVE_1440P=1`, set by the runner when
+    /// it patches the image for one): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
+    /// the projection lands on the output target, the one the triangle is
+    /// drawn into, whatever size the output is. The scissor and target stay
+    /// the output's. From DexNom's fork (`State::native_frontend_viewport`,
     /// GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6179,13 +6180,21 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if (viewport.TopLeftX, viewport.TopLeftY) != (0.0, 0.0) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
             || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
         {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        // SAFETY: a live resource, the bound target's host copy.
+        let target = unsafe { crate::resource::made_copy(target as This)?.texture.GetDesc() };
+        if (viewport.Width, viewport.Height) != (target.Width as f32, target.Height as f32) {
             return None;
         }
         let Root::Table(table) = self.roots_ref(false).first()? else {
@@ -6210,7 +6219,7 @@ impl State {
             return None;
         }
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
+        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the output target"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 

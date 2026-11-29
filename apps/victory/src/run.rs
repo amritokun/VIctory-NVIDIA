@@ -365,9 +365,28 @@ pub fn run(
     if asked.fit_console() {
         println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
     }
+    // The game's own Settings > DISPLAY rows (`pc_settings`: Resolution,
+    // Refresh Rate, Window Mode, VSync, the Graphics tab and their text) and
+    // VIctory's file for them (`<VIctory home>/pc-settings.txt`), unless
+    // VICTORY_PC_SETTINGS=0 turns them off; they run only for the retail
+    // build they were verified against (below). The resolution last chosen
+    // in them is the Series X output, read first: the room for a full-size
+    // scene depends on it.
+    let pc_settings_file = (!std::env::var("VICTORY_PC_SETTINGS").is_ok_and(|v| v.trim() == "0"))
+        .then(|| crate::play::home().ok().map(|home| home.join(crate::pc_settings::FILE)))
+        .flatten();
+    let saved_resolution = pc_settings_file
+        .as_deref()
+        .filter(|_| matches!(console, Console::SeriesX))
+        .and_then(crate::pc_settings::saved_resolution);
     // A full-size scene fits only where it is no larger than the title's own:
     // Series X with the 1440p output (below), not its 2160p one nor Series S.
-    let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
+    // A resolution chosen in the Settings rows is the output in the
+    // switches' place: it fits if it has no more pixels than 2560x1440.
+    let output_1440p = match saved_resolution {
+        Some((w, h)) => u64::from(w) * u64::from(h) <= 2560 * 1440,
+        None => ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1")),
+    };
     let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
@@ -462,41 +481,72 @@ pub fn run(
     // upscaler, which the known build's patches turn off.)
     apply_title_patches(&mut prepared, build, upscaler.is_none())?;
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // The Settings rows run only for the retail build they were verified
+    // against; the resolution last chosen in them becomes the output size
+    // the native path bakes in. Series X only, as that path is (Series S
+    // keeps its preset's sizes).
+    let pc_settings = pc_settings_file.filter(|_| hash.as_str() == native_1440p::RETAIL_BUILD);
+    let saved_resolution = saved_resolution.filter(|_| pc_settings.is_some());
+
+    // A non-stock SDR output instead of the Series X's 4K one
+    // (`native_1440p`): the patched image goes to a folder of its own,
+    // beside the stock one. The output is the resolution last chosen in
+    // the game's own Settings rows, or with VICTORY_NATIVE_1440P=1
+    // (VICTORY_RENDER_1080P=1 for a 1080-line scene) `native_1440p::size`'s:
+    // VICTORY_NATIVE_SIZE, else 2560x1440 on a 16:9 monitor and the
+    // monitor's shape on another; 3840x2160 is the stock output — no patch
+    // at all then, whatever the flags say.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+    let native_output = match saved_resolution {
+        Some((3840, 2160)) => None,
+        Some(size) => Some(size),
+        None => native_1440p.then(native_1440p::size),
+    };
+    let images = if let Some((out_w, out_h)) = native_output {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "a non-stock display output needs the Series X profile");
+        if saved_resolution.is_some() {
+            println!("display        {out_w}x{out_h}, the resolution last chosen in the game's Settings rows");
+        }
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        // VICTORY_RENDER_1080P asks for a 1080-line scene only when the
+        // output has more lines (`native_1440p::scene_size` decides).
+        let scene_1080p = render_1080p && upscaler.is_none();
+        let (w, h) = native_1440p::prepare(&mut prepared, out_w, out_h, scene_1080p)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
-        // SAFETY: nothing else runs yet; the title reads this later.
+        // With the rows on, the display mode reported to the title
+        // (`dxgi::display_size`) is the output itself, the size the title
+        // starts its settings at — unless the user named one. With them
+        // off it stays the 3840x2160 default, as on Series S: the output
+        // comes from the settings store's stub (`pc_settings::apply`).
+        // SAFETY: nothing else runs yet; the title reads these later.
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            if pc_settings.is_some() && std::env::var_os("VICTORY_DISPLAY_MODE").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_DISPLAY_MODE", format!("{out_w}x{out_h}"));
+            }
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                let [rw, rh] = mode.render_size([out_w, out_h]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::width(),
-                    native_1440p::height(),
+                    "display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{out_w}x{out_h}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
-                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
+                println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+                cfg.cache_subdir(&if (w, h) == (out_w, out_h) {
+                    format!("images/native-{out_w}x{out_h}-sdr")
+                } else {
+                    format!("images/{w}x{h}-to-{out_w}x{out_h}-sdr")
+                })?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -770,6 +820,22 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
+    }
+    // The game-side patches, written into the mapped image before any of
+    // it runs (`pc_settings`): the Settings > DISPLAY rows, every site
+    // checked against the retail stock bytes first (a mismatch skips them
+    // with one log line), and on the native output path the settings-store
+    // stub its pre-map patch needs — that one cannot be skipped, the
+    // title's UI setup would assert without it. The stock output path's
+    // settings copy is left as it is.
+    let size = image.info().size_of_image as usize;
+    let parts = crate::pc_settings::Parts { rows: pc_settings.is_some(), native_output };
+    let rows = crate::pc_settings::apply(image.base(), size, parts)?;
+    // The layer reads what the rows commit (Window Mode, VSync) and keeps
+    // its vsync choice in the same file: only once the rows — and the
+    // game's adapterIndex consumers they neutralise — are in.
+    if rows && let Some(file) = pc_settings {
+        victory_gpu::display_settings::bind_image_base(image.base(), file);
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
