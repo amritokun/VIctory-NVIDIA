@@ -99,7 +99,12 @@ pub(crate) fn frame() {
         if LEFT.fetch_sub(1, Relaxed) > 1 {
             return;
         }
-        ON.store(false, Relaxed);
+        // The window's one writer: its last frame and a frame past it
+        // both come through here (the count's last two), and the swap
+        // gives the write to the first and sends the other back.
+        if !ON.swap(false, Relaxed) {
+            return;
+        }
         let records = std::mem::take(&mut *BOOK.lock().unwrap_or_else(|e| e.into_inner()));
         let file = format!("{file}.{}.bin", MADE.fetch_add(1, Relaxed));
         std::thread::spawn(move || {
@@ -113,5 +118,62 @@ pub(crate) fn frame() {
     } else if times.get(MADE.load(Relaxed) as usize).is_some_and(|&t| began.elapsed().as_secs() >= t) {
         LEFT.store(FRAMES, Relaxed);
         ON.store(true, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The window's end writes the book once. The frame that takes the
+    /// count to its last and a frame past it both come through the end's
+    /// gate, and without the swap both write: two files for one window,
+    /// and the next scheduled time (300 s here) skipped by the count.
+    #[test]
+    fn the_window_end_writes_the_book_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: a test before its own first frame(); no other thread reads these.
+        unsafe {
+            std::env::set_var("VICTORY_FAULT_BOOK", dir.path().join("book.bin").to_str().unwrap());
+            std::env::set_var("VICTORY_FAULT_BOOK_AT", "0,300");
+        }
+        // One window: the first call arms it, thirty-nine of its frames go
+        // by, and its last two come through the end's gate together — two
+        // threads a barrier lets go at once.
+        frame();
+        for _ in 0..39 {
+            frame();
+        }
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let frames: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    frame();
+                })
+            })
+            .collect();
+        for f in frames {
+            f.join().unwrap();
+        }
+        // The book is written on a thread of its own: wait for it to land.
+        let book = dir.path().join("book.bin.0.bin");
+        let mut landed = false;
+        for _ in 0..40 {
+            if book.exists() {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(landed, "the book did not land");
+        // And no second one comes for the same window.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !dir.path().join("book.bin.1.bin").exists(),
+            "the window's end wrote the book twice"
+        );
     }
 }
