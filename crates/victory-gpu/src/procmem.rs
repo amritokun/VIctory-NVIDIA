@@ -351,8 +351,8 @@ fn log_beside() {
     let faults = faults_per_second(LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now), now);
     let card = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
     let asked = TITLE_VIRTUAL.each_ref().map(|v| v.load(Relaxed) >> 20);
-    // shortcut: `crate::shadow::live_bytes()` (host copies' RAM, of it what only compares, their
-    // card sides) goes here once the refresh port brings it; `live_copies` is in the line above.
+    // `crate::shadow::live_bytes()` (host copies' RAM, of it what only compares, their card sides)
+    // has its own line, "host copies of title memory now"; `live_copies` is in the line above.
     tracing::info!(
         "process memory beside the census: {} MB of sections shared (the title's physical pages among them), \
          {} MB of the working set private, {faults} page faults a second (soft and hard); the PC: {} of {} MB \
