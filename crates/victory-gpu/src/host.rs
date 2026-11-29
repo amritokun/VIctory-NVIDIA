@@ -4962,6 +4962,19 @@ fn blamed(why: usize, us: u64) {
             ((kind, "", 0, 0, 0), 0)
         }
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::backreads::waited(
+        match why {
+            WHY_READ | WHY_STALE => if at != 0 { at } else { key.3 },
+            _ => 0,
+        },
+        match why {
+            WHY_READ => 0,
+            WHY_STALE => 1,
+            _ => 2,
+        },
+        us,
+    );
     let mut all = BLAME.lock().unwrap_or_else(|e| e.into_inner());
     let e = all.get_or_insert_with(Default::default).entry(key).or_default();
     *e = (e.0 + 1, e.1 + us, at);
@@ -8754,6 +8767,8 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _back_reads_submit = crate::backreads::in_submission();
         // With `VICTORY_COMING_AT_SUBMIT=1`, what the heap pass beside the
         // recording finds is waited for here, ahead of the submission lock,
         // and not at the list's close, where a recording thread waited for

@@ -34,6 +34,20 @@
 //!   without `VICTORY_BACK_READS`.
 //! - `VICTORY_BACK_READS_SCENE`: the interval's frame rate and draws a frame
 //!   in each summary, so a heavy street and a quiet room are told apart.
+//! - `VICTORY_BACK_READS_WAITS`: the submissions' waits for the card (for
+//!   flights to land), per buffer: the waits `crate::host` already blames on
+//!   a range of title memory (read while shaders write it, changed under
+//!   shader writes) go to the copy that holds it, others (a synchronous
+//!   submission, a present, lists in the air) to no buffer; so a row tells
+//!   copying from waiting.
+//! - `VICTORY_BACK_READS_SPLIT_MB=<n>`: copies of more than `n` MB are counted
+//!   by region of `n` MB, not as one (a title's big pool of GPU memory is one
+//!   buffer, and which part of it costs is what is worth knowing).
+//!
+//! With `VICTORY_BACK_READS_TIME` the time spent preparing submissions
+//! (`Host::submit`, the frame line's "the submitting thread", the one frames
+//! wait for: `victory-submit` with `VICTORY_ASYNC_SUBMIT=1`, the title's
+//! thread without) is also told apart from the helpers'.
 //!
 //! What shaders wrote is fetched from the card and merged into title
 //! memory after every submission (`Shadow::card_merge_relay`,
@@ -124,6 +138,9 @@ fn time_on() -> bool {
 fn writes_on() -> bool {
     crate::asked_for!("VICTORY_BACK_READS_WRITES")
 }
+fn waits_on() -> bool {
+    crate::asked_for!("VICTORY_BACK_READS_WAITS")
+}
 fn scene_on() -> bool {
     crate::asked_for!("VICTORY_BACK_READS_SCENE")
 }
@@ -131,6 +148,56 @@ fn scene_on() -> bool {
 pub(crate) fn refresh_on() -> bool {
     crate::asked_for!("VICTORY_REFRESH_WATCH")
 }
+/// `VICTORY_BACK_READS_SPLIT_MB`: copies longer than this many bytes are
+/// counted by region of that many bytes (0: not).
+fn split_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_BACK_READS_SPLIT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20)
+}
+
+/// The key a copy's counts go under: the copy, or with
+/// `VICTORY_BACK_READS_SPLIT_MB` the region of it that `at` lies in.
+fn key_for(copy: (u64, u64), at: Option<usize>) -> (u64, u64) {
+    let split = split_bytes();
+    match at {
+        Some(at) if split > 0 && copy.1 > split && (at as u64) >= copy.0 => {
+            let region = copy.0 + (at as u64 - copy.0) / split * split;
+            (region, split.min(copy.0 + copy.1 - region))
+        }
+        _ => copy,
+    }
+}
+
+thread_local! {
+    /// Inside a submission's preparation ([`in_submission`]).
+    static IN_SUBMIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is preparing a submission now: the work the frame
+/// line's "the submitting thread" counts (`Host::submit`), on whichever
+/// thread runs it (ours with `VICTORY_ASYNC_SUBMIT=1`, the title's without).
+fn on_submit_thread() -> bool {
+    IN_SUBMIT.with(|s| s.get())
+}
+
+/// Puts back what [`in_submission`] found.
+pub(crate) struct SubmitScope(bool);
+
+impl Drop for SubmitScope {
+    fn drop(&mut self) {
+        IN_SUBMIT.with(|s| s.set(self.0));
+    }
+}
+
+/// Until what it returns is dropped, this thread's work counts as the
+/// submitting thread's (`Host::submit`; `VICTORY_BACK_READS_TIME`).
+pub(crate) fn in_submission() -> Option<SubmitScope> {
+    if !time_on() {
+        return None;
+    }
+    Some(SubmitScope(IN_SUBMIT.with(|s| s.replace(true))))
+}
+
 /// `VICTORY_BACK_READS_CSV`: the file the summaries also go to.
 fn csv_path() -> Option<&'static std::path::Path> {
     static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -138,7 +205,7 @@ fn csv_path() -> Option<&'static std::path::Path> {
 }
 /// Whether a summary is made at all.
 fn any_on() -> bool {
-    on() || refresh_on()
+    on() || refresh_on() || waits_on()
 }
 
 /// Kinds of copy, as bits ([`kind_words`]; `Shadow::back_reads_kind`).
@@ -233,6 +300,15 @@ struct Tally {
     /// CPU time (ns) of readers of ours working for this copy, by reader
     /// ([`MERGE`]..; `VICTORY_BACK_READS_TIME`).
     ns: [u64; WHO],
+    /// Of it, on the thread that sends submissions (`victory-submit`).
+    ns_submit: [u64; WHO],
+    /// Waits for the card blamed on this copy (`VICTORY_BACK_READS_WAITS`):
+    /// how many, their time by reason (title memory read while shaders
+    /// write it, changed under shader writes, another reason), and of it the
+    /// submitting thread's.
+    waits: u64,
+    wait_ns: [u64; 3],
+    wait_ns_submit: u64,
     /// Refreshes that ran, those that copied nothing, bytes copied
     /// (`VICTORY_REFRESH_WATCH`).
     refreshes: u64,
@@ -293,6 +369,8 @@ struct State {
     interval: HashMap<(u64, u64), Tally>,
     /// What each copy is ([`KIND_WINDOW`]..).
     kinds: HashMap<(u64, u64), u8>,
+    /// The copies seen (start: bytes), to find the one a wait's address lies in.
+    ranges: std::collections::BTreeMap<u64, u64>,
     /// Summed frame lines of the interval: frames a second, draws a frame,
     /// lines (`VICTORY_BACK_READS_SCENE`).
     scene: (f64, f64, f64),
@@ -364,12 +442,20 @@ pub(crate) struct CopyScope {
     started: Option<std::time::Instant>,
     /// Bytes a refresh copied ([`CopyScope::refreshed`]).
     refreshed: Cell<Option<usize>>,
+    /// Where in the copy the work is ([`CopyScope::at`]), for
+    /// `VICTORY_BACK_READS_SPLIT_MB`.
+    at: Cell<Option<usize>>,
 }
 
 impl CopyScope {
     /// The refresh this scope stands for copied `bytes` (`Shadow::update`).
     pub(crate) fn refreshed(&self, bytes: usize) {
         self.refreshed.set(Some(bytes));
+    }
+
+    /// The work is at title address `at` (`VICTORY_BACK_READS_SPLIT_MB`).
+    pub(crate) fn at(&self, at: usize) {
+        self.at.set(Some(at));
     }
 }
 
@@ -381,11 +467,21 @@ impl Drop for CopyScope {
             return;
         }
         let ns = self.started.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        let submit = on_submit_thread();
         let who = usize::from(self.who).min(WHO - 1);
+        let key = key_for(self.copy, self.at.get());
         let mut guard = state();
         let s = guard.get_or_insert_with(State::default);
-        each(s, self.copy, |t| {
+        if key != self.copy
+            && let Some(&kind) = s.kinds.get(&self.copy)
+        {
+            s.kinds.insert(key, kind);
+        }
+        each(s, key, |t| {
             t.ns[who] += ns;
+            if submit {
+                t.ns_submit[who] += ns;
+            }
             if let Some(bytes) = refreshed {
                 t.refreshes += 1;
                 t.refreshed_bytes += bytes as u64;
@@ -402,9 +498,15 @@ impl Drop for CopyScope {
 /// stores through `shadow::put_changed` counts as that copy's.
 pub(crate) fn copy_scope(who: u8, id: u64, start: u64, bytes: u64, kind: u8) -> Option<CopyScope> {
     let scope = reading_as(who, id)?;
-    if kind_on() {
+    if kind_on() || waits_on() {
         let mut guard = state();
-        guard.get_or_insert_with(State::default).kinds.insert((start, bytes), kind);
+        let s = guard.get_or_insert_with(State::default);
+        if kind_on() {
+            s.kinds.insert((start, bytes), kind);
+        }
+        if waits_on() {
+            s.ranges.insert(start, bytes);
+        }
     }
     Some(CopyScope {
         _as: scope,
@@ -413,7 +515,39 @@ pub(crate) fn copy_scope(who: u8, id: u64, start: u64, bytes: u64, kind: u8) -> 
         copy: (start, bytes),
         started: time_on().then(std::time::Instant::now),
         refreshed: Cell::new(None),
+        at: Cell::new(None),
     })
+}
+
+/// A submission waited `us` for the card, for `reason` (0: title memory read
+/// while shaders write it, 1: changed under shader writes, 2: another),
+/// blamed on title address `at` (0: on no range): `crate::host`'s blame of
+/// the wait, given to the copy seen that holds it
+/// (`VICTORY_BACK_READS_WAITS`).
+pub(crate) fn waited(at: usize, reason: usize, us: u64) {
+    if !waits_on() {
+        return;
+    }
+    let submit = on_submit_thread();
+    let ns = us * 1000;
+    let mut guard = state();
+    let s = guard.get_or_insert_with(State::default);
+    let key = match s.ranges.range(..=at as u64).next_back() {
+        Some((&start, &bytes)) if at != 0 && (at as u64) < start + bytes => key_for((start, bytes), Some(at)),
+        _ => (0, 0),
+    };
+    if key.1 != 0
+        && let Some(&kind) = s.ranges.range(..=at as u64).next_back().and_then(|(&st, &b)| s.kinds.get(&(st, b)))
+    {
+        s.kinds.insert(key, kind);
+    }
+    each(s, key, |t| {
+        t.waits += 1;
+        t.wait_ns[reason.min(2)] += ns;
+        if submit {
+            t.wait_ns_submit += ns;
+        }
+    });
 }
 
 /// Pages' notes since their last store, by the low bits of the page number
@@ -744,8 +878,15 @@ pub(crate) fn stored(id: u64, copy: (u64, u64), at: usize, n: usize, own: bool) 
     // memory whatever happens to the title's addresses (our view holds
     // them), and the guard tells the title's writes there.
     let trimmed = own && !many && looking() && sampled(page, frame) && trim(&shown, from, to);
+    let whole = copy;
+    let copy = key_for(copy, Some(at));
     let mut guard = state();
     let s = guard.get_or_insert_with(State::default);
+    if copy != whole
+        && let Some(&kind) = s.kinds.get(&whole)
+    {
+        s.kinds.insert(copy, kind);
+    }
     let key = s.names.get(&page).copied().unwrap_or(page);
     let old = s.seen.remove(&key);
     let (again, first) = match &old {
@@ -926,10 +1067,26 @@ fn words(t: &Tally, per: f64) -> String {
     if time_on() {
         let ms = |v: u64| v as f64 / per / 1e6;
         out += &format!(
-            "; CPU time (VICTORY_BACK_READS_TIME): merges {:.2} ms, refreshes {:.2} ms, title bytes under flights {:.2} ms",
+            "; CPU time (VICTORY_BACK_READS_TIME): merges {:.2} ms, refreshes {:.2} ms, title bytes under flights {:.2} ms; \
+             of it on the thread that sends submissions: merges {:.2} ms, refreshes {:.2} ms, under flights {:.2} ms",
             ms(t.ns[MERGE as usize]),
             ms(t.ns[REFRESH as usize]),
-            ms(t.ns[UNDER as usize])
+            ms(t.ns[UNDER as usize]),
+            ms(t.ns_submit[MERGE as usize]),
+            ms(t.ns_submit[REFRESH as usize]),
+            ms(t.ns_submit[UNDER as usize])
+        );
+    }
+    if waits_on() {
+        let ms = |v: u64| v as f64 / per / 1e6;
+        out += &format!(
+            "; waits for the card (VICTORY_BACK_READS_WAITS): {:.2} waits, {:.2} ms for title memory read while shaders write it, \
+             {:.2} ms for title memory changed under shader writes, {:.2} ms another reason; {:.2} ms of it on the submitting thread",
+            n(t.waits),
+            ms(t.wait_ns[0]),
+            ms(t.wait_ns[1]),
+            ms(t.wait_ns[2]),
+            ms(t.wait_ns_submit)
         );
     }
     if refresh_on() {
@@ -948,7 +1105,9 @@ fn words(t: &Tally, per: f64) -> String {
 fn table(s: &State) {
     let mut rows: Vec<(&(u64, u64), &Tally)> = s.buffers.iter().collect();
     if time_on() {
-        rows.sort_by_key(|(_, t)| std::cmp::Reverse(t.ns.iter().sum::<u64>()));
+        rows.sort_by_key(|(_, t)| {
+            std::cmp::Reverse((t.ns_submit.iter().sum::<u64>() + t.wait_ns_submit, t.ns.iter().sum::<u64>() + t.wait_ns.iter().sum::<u64>()))
+        });
     } else {
         rows.sort_by_key(|(_, t)| std::cmp::Reverse(t.bytes + t.refreshed_bytes));
     }
@@ -963,6 +1122,10 @@ fn table(s: &State) {
             Some(&k) if kind_on() => format!(" [{}]", kind_words(k)),
             _ => String::new(),
         };
+        if (*start, *len) == (0, 0) {
+            tracing::info!("  no one copy (waits blamed on no range): {}", words(t, 1.0));
+            continue;
+        }
         tracing::info!("  copy of {start:#x}+{len:#x}{kind}: {}", words(t, 1.0));
     }
 }
@@ -981,14 +1144,15 @@ fn csv(s: &mut State, path: &std::path::Path, interval: &HashMap<(u64, u64), Tal
             "interval,frame,frames,fps,draws_per_frame,copy_start,copy_bytes,kind,stores,stored_bytes,stores_ended,\
              taken_by_refresh,taken_by_other_refresh,taken_by_merge,taken_by_under,taken_by_other_reader,looked,untouched,\
              untouched_bytes,title_wrote,ours_only,other,other_bytes,wrote_journal,wrote_fault,merge_ms,refresh_ms,under_ms,\
-             refreshes,refreshed_nothing,refreshed_bytes"
+             refreshes,refreshed_nothing,refreshed_bytes,merge_submit_ms,refresh_submit_ms,under_submit_ms,\
+             waits,wait_read_ms,wait_stale_ms,wait_other_ms,wait_submit_ms"
         );
     }
     s.csv_rows += 1;
     let (interval_no, frame) = (s.csv_rows, crate::frame::current());
     let row = |copy: String, kind: String, t: &Tally| {
         format!(
-            "{interval_no},{frame},{frames:.0},{fps:.2},{draws:.0},{copy},{kind},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{}",
+            "{interval_no},{frame},{frames:.0},{fps:.2},{draws:.0},{copy},{kind},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3}",
             t.stores,
             t.bytes,
             t.ended,
@@ -1012,6 +1176,14 @@ fn csv(s: &mut State, path: &std::path::Path, interval: &HashMap<(u64, u64), Tal
             t.refreshes,
             t.refreshed_nothing,
             t.refreshed_bytes,
+            t.ns_submit[MERGE as usize] as f64 / 1e6,
+            t.ns_submit[REFRESH as usize] as f64 / 1e6,
+            t.ns_submit[UNDER as usize] as f64 / 1e6,
+            t.waits,
+            t.wait_ns[0] as f64 / 1e6,
+            t.wait_ns[1] as f64 / 1e6,
+            t.wait_ns[2] as f64 / 1e6,
+            t.wait_ns_submit as f64 / 1e6,
         )
     };
     let mut all = Tally::default();
@@ -1041,12 +1213,18 @@ fn add(into: &mut Tally, t: &Tally) {
         (&mut into.refreshes, t.refreshes),
         (&mut into.refreshed_nothing, t.refreshed_nothing),
         (&mut into.refreshed_bytes, t.refreshed_bytes),
+        (&mut into.waits, t.waits),
+        (&mut into.wait_ns_submit, t.wait_ns_submit),
     ] {
         *a += b;
     }
     for i in 0..WHO {
         into.who[i] += t.who[i];
         into.ns[i] += t.ns[i];
+        into.ns_submit[i] += t.ns_submit[i];
+    }
+    for i in 0..3 {
+        into.wait_ns[i] += t.wait_ns[i];
     }
 }
 

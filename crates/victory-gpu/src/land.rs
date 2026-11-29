@@ -613,6 +613,10 @@ unsafe fn piece_at(
     #[cfg(all(windows, feature = "diagnostics"))]
     let _reads_as = crate::backreads::landing_scope(copy);
     #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(scope) = &_reads_as {
+        scope.at(title);
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
     let mut back_runs: Vec<(usize, usize)> = Vec::new();
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if

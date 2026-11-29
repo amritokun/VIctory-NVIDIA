@@ -5585,6 +5585,10 @@ impl Shadow {
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(address);
+        }
         if self.place.is_some() {
             return 0;
         }
@@ -5692,6 +5696,10 @@ impl Shadow {
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(self.start as usize + at);
+        }
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -5895,6 +5903,10 @@ impl Shadow {
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::UNDER, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(address);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5941,6 +5953,10 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::UNDER, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(address);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6238,6 +6254,7 @@ impl Shadow {
         #[cfg(all(windows, feature = "diagnostics"))]
         if let Some(scope) = &_reads_as {
             scope.refreshed(n);
+            scope.at(address);
         }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
@@ -7059,6 +7076,10 @@ impl Shadow {
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(self.start as usize + at);
+        }
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -7128,6 +7149,10 @@ impl Shadow {
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
         #[cfg(all(windows, feature = "diagnostics"))]
         let _reads_as = crate::backreads::copy_scope(crate::backreads::MERGE, self.id, self.start, self.len, self.back_reads_kind());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(scope) = &_reads_as {
+            scope.at(self.start as usize + at);
+        }
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
