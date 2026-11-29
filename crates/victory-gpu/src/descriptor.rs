@@ -205,7 +205,20 @@ fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    mirror_slots(heap, [(index, handle)]);
+    let host = match heap.host.get() {
+        Some(host) => host,
+        None => {
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = heap.host.get() else {
+                pending.push(index);
+                return;
+            };
+            host
+        }
+    };
+    if let Some(host) = host {
+        host.mirror(index, handle, false);
+    }
 }
 
 #[cfg(windows)]
