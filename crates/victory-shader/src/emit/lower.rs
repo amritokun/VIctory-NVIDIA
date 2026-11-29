@@ -385,6 +385,8 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Typed UAV buffer loads keep their handle written ([`group_coherent_on`]).
+    group_coherent: bool,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -745,6 +747,23 @@ fn f16_nearest_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_GROUP_COHERENT=1`: in a program with group barriers and more than one
+/// wave a group, every typed UAV buffer handle that is loaded through is stored through
+/// too, by a store that never runs for a buffer view ([`Lower::keep_written`]). Without
+/// it vkd3d-proton (dxil-spirv) declares such a handle never written though the same
+/// buffer is written through another one, RADV (Mesa 26.3.1) then takes the load for
+/// reorderable and leaves it served by the compute unit's own cache: after a barrier a
+/// wave read what another had since overwritten (VIctory 0aa7934094794dbf, the face
+/// network's formula program, on an RX 6900 XT). By itself this is not enough there:
+/// `nir_lower_memory_model` passes over loads from a descriptor heap, so vkd3d-proton
+/// needs `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_heap` too. With both, 2 of the
+/// 488 halves a recorded frame had wrong are left (+0 for -0) and the cutscene faces
+/// are right in a game run (#1320). Off by default.
+fn group_coherent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GROUP_COHERENT").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -1607,6 +1626,9 @@ impl<'a> Lower<'a> {
             pair_safe: true,
             flat: None,
             no_barrier,
+            group_coherent: group_coherent_on()
+                && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32)
+                && insts().any(|i| i.name() == "s_barrier"),
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -5272,6 +5294,24 @@ impl<'a> Lower<'a> {
         let head = self.cur;
         self.cur = then;
         Some((head, join))
+    }
+
+    /// A store through handle `h`, just loaded from at `index`, of what it read, run
+    /// only at index `0xFFFF_FFFF`: past any buffer view, where a store is dropped.
+    /// It is there for the host's compiler to see ([`group_coherent_on`]).
+    fn keep_written(&mut self, h: V, index: V, loaded: V) {
+        let c = self.cur;
+        let past = self.s.m.i32(u32::MAX);
+        let never = self.s.m.cmp(c, pred::EQ, index, past);
+        let at = self.begin_guarded(Some(never));
+        let mut args = vec![h, index, self.s.m.undef(self.s.t.i32)];
+        for k in 0..4 {
+            args.push(self.s.m.extract(self.cur, loaded, k));
+        }
+        args.push(self.s.m.i8(0xF));
+        let void = self.s.t.void;
+        self.s.op(self.cur, "bufferStore.f32", Attr::NoUnwind, void, 69, &args);
+        self.end_guarded(at, &[]);
     }
 
     /// Ends guarded code; each (value inside, value outside) becomes a phi.
@@ -13191,14 +13231,18 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
+            let r = self.s.op(
                 c,
                 "bufferLoad.f32",
                 Attr::ReadOnly,
                 self.s.t.res_ret,
                 68,
                 &[h, index, iu],
-            )
+            );
+            if uav && self.group_coherent {
+                self.keep_written(h, index, r);
+            }
+            r
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -13247,6 +13291,8 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
+        // ([`Self::keep_written`] ends its block)
+        let c = self.cur;
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); the low
             // 16 bits of an integer view's (see the stores above).

@@ -216,6 +216,37 @@ So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
 generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
 under Proton was not found.
 
+## Wrong cutscene faces on AMD (RADV)
+
+In some cutscenes faces pull wrong expressions: stretched lips, bared teeth
+(#1320). On an RX 6900 XT (Mesa 26.3.1, GE-Proton11-15, CachyOS) they are right
+with **both** of these, set before `umu-run` and after `play` respectively:
+
+```sh
+VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_heap
+--set VICTORY_GROUP_COHERENT=1
+```
+
+In the face network's formula program (`0aa7934094794dbf`) a wave reads what
+another wrote before a group barrier and gets the old value from its compute
+unit's cache. Two things lead there:
+
+- vkd3d-proton (dxil-spirv) declares a typed buffer that a handle only reads as
+  never written, though another handle writes it. RADV then takes the load for
+  reorderable. `VICTORY_GROUP_COHERENT=1` stores through those handles too, where
+  the store never runs.
+- With descriptor heaps, Mesa's `nir_lower_memory_model` does not make these loads
+  coherent (it handles `image_deref_load`, not `image_heap_load`).
+
+On a recorded frame, against a processor calculation of the console's
+instructions, 488 of the formula program's 2446 stored 16-bit values were wrong
+with neither setting or either one, and 2 with both (+0 where the console has -0).
+
+Not tested: other cards (the reports in #1320 are of an RX 7800 XT), other Mesa
+versions, Windows, and the effect on frame rate. `VKD3D_CONFIG=no_descriptor_heap`
+(below, for NVIDIA) should turn the heaps off the same way but was not the one
+tried here.
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and
