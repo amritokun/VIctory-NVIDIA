@@ -77,3 +77,9 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+# R40: give the profiling/diag build the optimizer work the plain release build
+# leaves on the table (whole-program LTO, one codegen unit). Behaviour-identical,
+# only faster CPU prepare. Kept on `diag` so the stable `release` build is
+# untouched.
+lto = "fat"
+codegen-units = 1
