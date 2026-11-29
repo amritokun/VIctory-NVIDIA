@@ -218,6 +218,19 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+    track_io(p, layout, stage, lanes, None)
+}
+
+/// Geometry uses an internal table for its output ring. Only instructions
+/// proved to construct that address are exempt from root resource tracking.
+pub fn track_io(
+    p: &Program,
+    layout: &[RootParam],
+    stage: HwStage,
+    lanes: Option<&Structured>,
+    io: Option<&crate::io::Io>,
+) -> Result<Resources, ShaderError> {
+    let skipped = io.and_then(|io| io.geometry.as_deref()).map_or(&[][..], |g| g.address_steps.as_slice());
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -239,6 +252,9 @@ pub fn track(
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
+            if skipped.contains(&inst.machine.offset) {
+                continue;
+            }
             let site = (b, i);
             t.at.set(Some(site));
             if let Some(value) = t.restored(inst, Some(b)) {
