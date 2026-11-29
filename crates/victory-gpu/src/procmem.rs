@@ -232,7 +232,13 @@ fn log() {
     let mapped_other = census.mapped[1].saturating_sub(library);
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
-    let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
+    // Lazy CPU mirrors (`VICTORY_CARD_CPU_LAZY`) are counted whole with the
+    // copies: only their committed part is commit.
+    let lazy = [
+        crate::shadow::lazy_mirror::RESERVED.load(Relaxed),
+        crate::shadow::lazy_mirror::COMMITTED.load(Relaxed),
+    ];
+    let ours = shader_bytes + translated_bytes + copies[1].saturating_sub(lazy[0].saturating_sub(lazy[1])) + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
@@ -258,7 +264,7 @@ fn log() {
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
+         heap blocks {} ({} MB), lazy CPU mirrors {} MB reserved and {} MB committed; the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
         mb(private),
@@ -283,6 +289,8 @@ fn log() {
         mb(copies[1]),
         heap[0],
         mb(heap[1]),
+        mb(lazy[0]),
+        mb(lazy[1]),
         mb(library),
         mb(saved),
         mb(trimmed),
