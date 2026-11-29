@@ -13607,6 +13607,13 @@ mod present_aside {
     /// the frames on the screen for exactly 7. Frames of fewer than 200 draws (menus,
     /// loading) are not paced.
     fn pace_asked() -> i32 {
+        // (Changed while the title runs by the file of `VICTORY_HOT_AB`.)
+        if let Some(now) = crate::hot::over("VICTORY_PACE") {
+            return match now.trim() {
+                "auto" => -1,
+                n => n.parse().ok().filter(|n| (0..=64).contains(n)).unwrap_or(0),
+            };
+        }
         static PACE: OnceLock<i32> = OnceLock::new();
         *PACE.get_or_init(|| match std::env::var("VICTORY_PACE").as_deref().map(str::trim) {
             Ok("auto") => -1,
