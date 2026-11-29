@@ -126,6 +126,13 @@ const ABOUT_MFG: [&str; 3] = [
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
+/// DLSS without frame generation: let Streamline's swap-chain proxy see every present.
+const PRESENT: &str = "VICTORY_STREAMLINE_PRESENT";
+const ABOUT_PRESENT: [&str; 3] = [
+    "DLSS WITHOUT FRAME GENERATION: ON LETS STREAMLINE SEE",
+    "EVERY PRESENT. STOPS THE PRESENTCOMMON() ERROR AND FREES",
+    "RETIRED MEMORY. OFF: AS BEFORE. NEEDS A RESTART.",
+];
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
@@ -281,6 +288,7 @@ const ITEMS: &[Item] = &[
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: PRESENT, label: "STREAMLINE PRESENTS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -332,6 +340,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
             "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
         ],
+        PRESENT => ABOUT_PRESENT,
         FRAMEGEN => [
             "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
             "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
@@ -2295,6 +2304,19 @@ mod tests {
         });
     }
 
+    #[test]
+    fn streamline_present_hook_is_an_off_on_menu_switch() {
+        let item = ITEMS
+            .iter()
+            .find(|item| item.var == PRESENT)
+            .expect("Streamline presents row");
+        assert_eq!(item.values, UNSET_ON);
+        assert!(
+            about_item(PRESENT)
+                .iter()
+                .any(|line| line.contains("PRESENTCOMMON()"))
+        );
+    }
 
     #[test]
     fn values_cycle_both_ways() {
