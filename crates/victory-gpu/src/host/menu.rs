@@ -250,6 +250,7 @@ const ITEMS: &[Item] = &[
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: crate::MOUSE_RMB_RADIAL_SETTING, label: "MOUSE STICK ON RMB", values: &[("", "STANDARD"), ("1", "RADIAL")], live: true },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
@@ -363,6 +364,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
+        ],
+        crate::MOUSE_RMB_RADIAL_SETTING => [
+            "RADIAL PRESERVES DIRECTION WHILE RIGHT MOUSE IS HELD.",
+            "RADIAL RESPONDS FASTER AND CAN MISS BRIEF MOTION.",
+            "STANDARD USES THE NAVIGATION CURVE. SAVES LIVE.",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
@@ -929,7 +935,7 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                if matches!(i.var, "VICTORY_VEHICLE_AUTO_CENTER" | crate::MOUSE_RMB_RADIAL_SETTING) && v != "1" {
                     String::new()
                 } else {
                     v
@@ -1166,6 +1172,10 @@ impl Menu {
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
+        if var == crate::MOUSE_RMB_RADIAL_SETTING {
+            crate::MOUSE_RMB_RADIAL.store(value == "1", Ordering::Relaxed);
+            return;
+        }
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.

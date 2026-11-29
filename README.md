@@ -222,6 +222,15 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
     `bindings.ini`.
 
+- **F1 > MOUSE STICK ON RMB > RADIAL** uses a direction-preserving curve
+  for the virtual right stick while the right mouse button is held.
+  Enable **CONTROLS > KEYBOARD** and **MOUSE CAPTURE**, with **MOUSE AND
+  KEYBOARD** off, to use the captured-mouse gamepad route.
+  Radial reaches its target on the first motion poll and has a shorter tail,
+  so infrequent input reads can miss brief movement. **STANDARD** is the
+  default. Use `--set VICTORY_MOUSE_RMB_RADIAL=1` or `=0` to override the
+  saved choice for a launch.
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the
