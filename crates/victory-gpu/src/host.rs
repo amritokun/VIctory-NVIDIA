@@ -8686,19 +8686,20 @@ impl Host {
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
-        // present tags the latest (frame generation).
-        for run in runs {
-            let id = run.take_upscale();
-            if crate::streamline::fsr::ml_active() {
-                let camera = std::mem::take(&mut run.deferred().framegen_camera);
-                crate::streamline::submitted(id, Some(camera));
-            } else if id != 0 {
-                crate::streamline::submitted(id, None);
-            }
-            let id = run.take_hudless();
-            if id != 0 {
-                crate::streamline::hudless_submitted(id);
-            }
+        // present tags the latest (frame generation). With the present on a
+        // thread of its own ([`present_thread`]) they are told when the lists
+        // are sent, after that present: told now, it could tag this frame's.
+        let mut upscales = Some(
+            runs.iter()
+                .map(|run| {
+                    let camera = crate::streamline::fsr::ml_active()
+                        .then(|| std::mem::take(&mut run.deferred().framegen_camera));
+                    (run.take_upscale(), camera, run.take_hudless())
+                })
+                .collect::<Vec<_>>(),
+        );
+        if !present_thread() {
+            tell_upscales(upscales.take());
         }
         let was_working = working(true);
         submitting(1, runs.len());
@@ -9060,6 +9061,12 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        // With the present on a thread of its own ([`present_thread`]): these
+        // lists go to the card behind the present before them, which frame
+        // generation reads the last frame's depth and motion for; only then
+        // is the present after them told of their upscalings.
+        present_wait();
+        tell_upscales(upscales.take());
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -13531,10 +13538,169 @@ struct Presenter {
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
-    /// Presents ask for that; off for the rest of the run once one such present is refused.
+    /// Presents ask for that; off for the rest of the run once one such present is refused
+    /// ([`TEARING_REFUSED`]).
     presents_tearing: bool,
-    /// A refused present was logged.
-    present_refused: bool,
+}
+
+/// `VICTORY_PRESENT_THREAD=1` (off by default): with presents sent ahead
+/// ([`late_free_present`]), the swap chain's Present, and frame generation's
+/// markers, tags and state around it, run on a thread of their own. Not with
+/// [`split_send`], whose sender orders its sends on its own.
+///
+/// Why: on the submitting thread, the thread the frame waits for, a present
+/// with DLSS frame generation took 13 % of its time (a profile of the
+/// opening's cutscene, Ryzen 5 7600X and RTX 4060 Ti 8 GB: 3,642 of 27,607
+/// samples), 5.5 % of it asleep in the driver, which paces the generated
+/// frame. Meanwhile this thread prepares the next submission (the write
+/// watch, refreshes, the title's bytes under flights' writes). Measured
+/// there, frame generation 2X, medians of the cutscene: 22.0 -> 23.6 fps,
+/// the submitting thread 24.1 -> 22.8 ms a frame.
+///
+/// What stays in order: the next submission's lists go to the card, and the
+/// upscalings they recorded are told to frame generation, only once that
+/// present has been called ([`present_wait`]); the next present waits for it
+/// too, so back buffers go round as before. The F1 menu, the panel and the
+/// frame meter stay on this thread; the meter is told the result of the
+/// present before (the one in the air has not returned yet).
+fn present_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_PRESENT_THREAD").is_some_and(|v| v == "1");
+        let on = asked && !split_send();
+        if on {
+            tracing::info!("presents and frame generation run on a thread of their own (VICTORY_PRESENT_THREAD=1)");
+        } else if asked {
+            tracing::info!("VICTORY_PRESENT_THREAD=1 left off: VICTORY_SUBMIT_SPLIT sends the submissions");
+        }
+        on
+    })
+}
+
+/// A present once refused with tearing asked for: the rest present at the next refresh.
+static TEARING_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Presents handed to their thread and not done yet, and told when one is.
+static PRESENTS_OUT: Mutex<u32> = Mutex::new(0);
+static PRESENTS_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// What the last present on its thread returned, and its retry's (`i64::MIN`:
+/// none), for the frame meter.
+static LAST_SHOWN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static LAST_RETRY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Waits until every present handed to its thread ([`present_thread`]) has
+/// been called and has returned. At once without that thread.
+fn present_wait() {
+    if !present_thread() {
+        return;
+    }
+    let mut out = PRESENTS_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    while *out > 0 {
+        out = PRESENTS_DONE.wait(out).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// A submission's upscalings (with frame generation's camera when FSR's
+/// learned frame generation runs) and interface-free copies, told to frame
+/// generation (`None`: told already).
+fn tell_upscales(upscales: Option<Vec<(u64, Option<crate::streamline::fsr::camera::Recording>, u64)>>) {
+    for (upscale, camera, hudless) in upscales.into_iter().flatten() {
+        if camera.is_some() {
+            crate::streamline::submitted(upscale, camera);
+        } else if upscale != 0 {
+            crate::streamline::submitted(upscale, None);
+        }
+        if hudless != 0 {
+            crate::streamline::hudless_submitted(hudless);
+        }
+    }
+}
+
+/// One present of title frame `frame`: our swap chain, whether it may tear,
+/// the planes it shows, the back buffer's size and whether it is a video's.
+struct PresentJob {
+    frame: u64,
+    swap_chain: IDXGISwapChain3,
+    tearing: bool,
+    base: (ID3D12Resource, u32),
+    overlay: Option<(ID3D12Resource, u32)>,
+    size: [u32; 2],
+    video: bool,
+}
+
+// SAFETY: D3D12 resources and DXGI swap chains are free-threaded; the swap
+// chain is used by one thread at a time ([`present_wait`]).
+unsafe impl Send for PresentJob {}
+
+impl PresentJob {
+    /// Frame generation's markers, constants and tags, the Present, and what
+    /// frame generation reports after it. What Present returned, and its
+    /// retry's.
+    fn show(self) -> (i32, Option<i32>) {
+        let presenting = crate::streamline::present_begins(
+            self.frame,
+            crate::streamline::Planes {
+                base: (&self.base.0, self.base.1),
+                overlay: self.overlay.as_ref().map(|(over, state)| (over, *state)),
+                size: self.size,
+            },
+            self.video,
+        );
+        let called = crate::streamline::present_called(&presenting);
+        let tearing = self.tearing && !TEARING_REFUSED.load(Ordering::Relaxed);
+        // SAFETY: our swap chain, not in use on another thread now.
+        let shown = unsafe { self.swap_chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        let mut retry = None;
+        if shown.is_err() && tearing {
+            // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+            // were not shown. The rest of the run presents at the next refresh.
+            tracing::warn!(code = %shown, frame = self.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            TEARING_REFUSED.store(true, Ordering::Relaxed);
+            // SAFETY: as above.
+            retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
+        } else if shown.is_err() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(code = %shown, frame = self.frame, "a present was refused (logged once)"));
+        }
+        crate::streamline::present_returned(called);
+        crate::streamline::present_ends(presenting);
+        crate::streamline::fsr::presented(&self.swap_chain, self.frame);
+        (shown.0, retry)
+    }
+}
+
+/// Gives `job` to the presenting thread ([`present_thread`]); back if that
+/// thread could not be started or is gone.
+fn hand_present(job: PresentJob) -> Result<(), PresentJob> {
+    static LINE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<PresentJob>>>> = OnceLock::new();
+    let line = LINE.get_or_init(|| {
+        let (sender, jobs) = std::sync::mpsc::channel::<PresentJob>();
+        std::thread::Builder::new()
+            .name("victory-present".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-present");
+                while let Ok(job) = jobs.recv() {
+                    let (shown, retry) = job.show();
+                    LAST_SHOWN.store(shown, Ordering::Relaxed);
+                    LAST_RETRY.store(retry.map_or(i64::MIN, i64::from), Ordering::Relaxed);
+                    let mut out = PRESENTS_OUT.lock().unwrap_or_else(|e| e.into_inner());
+                    *out = out.saturating_sub(1);
+                    PRESENTS_DONE.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(sender))
+    });
+    let Some(line) = line else { return Err(job) };
+    *PRESENTS_OUT.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    match line.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+        Ok(()) => Ok(()),
+        Err(gone) => {
+            let mut out = PRESENTS_OUT.lock().unwrap_or_else(|e| e.into_inner());
+            *out = out.saturating_sub(1);
+            PRESENTS_DONE.notify_all();
+            Err(gone.0)
+        }
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -14401,6 +14567,9 @@ impl Host {
             return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        // The present before this one, on its thread ([`present_thread`]),
+        // has given its back buffer up: the index read below is the next one.
+        present_wait();
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
@@ -14771,37 +14940,37 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // Frame generation: the frame's markers, constants and tags.
-            let presenting = crate::streamline::present_begins(
-                frame,
-                crate::streamline::Planes {
-                    base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
-                    size: [width, height],
-                },
-                video,
-            );
-            let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-            let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
-                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-                // were not shown. The rest of the run presents at the next refresh.
-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            if TEARING_REFUSED.load(Ordering::Relaxed) {
                 p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
-            } else if shown.is_err() && !p.present_refused {
-                p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
             }
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
-            crate::streamline::fsr::presented(&p.swap_chain, frame);
+            let job = PresentJob {
+                frame,
+                swap_chain: p.swap_chain.clone(),
+                tearing: p.presents_tearing,
+                base: (texture.clone(), state_u32),
+                overlay: overlay.filter(|_| composed).map(|(over, over_state)| (over.clone(), over_state)),
+                size: [width, height],
+                video,
+            };
+            // Sent ahead (the copy is a flight of its own): the present goes to
+            // its thread and this one goes on preparing ([`present_thread`]);
+            // the meter is told the present before this one's result.
+            let job = if slot.is_some() && present_thread() { hand_present(job).err() } else { Some(job) };
+            let (shown, retry) = match job {
+                Some(job) => job.show(),
+                None => {
+                    let retry = LAST_RETRY.load(Ordering::Relaxed);
+                    (LAST_SHOWN.load(Ordering::Relaxed), (retry != i64::MIN).then_some(retry as i32))
+                }
+            };
+            if TEARING_REFUSED.load(Ordering::Relaxed) {
+                p.presents_tearing = false;
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
             p.menu.frame();
-            p.meter.frame(p.hwnd, shown.0, retry);
+            p.meter.frame(p.hwnd, shown, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
@@ -14817,6 +14986,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        present_wait();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
     }
@@ -14961,7 +15131,6 @@ impl Host {
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
-                present_refused: false,
             })
         }
     }
