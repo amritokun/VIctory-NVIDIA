@@ -1388,6 +1388,8 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
+        #[cfg(feature = "diagnostics")]
+        gbv::configure(&device)?;
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -6299,6 +6301,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod gbv;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
