@@ -2110,17 +2110,85 @@ struct PreludeJob {
 unsafe impl Send for PreludeJob {}
 unsafe impl Sync for PreludeJob {}
 
-struct PreludeSlots(Vec<std::cell::UnsafeCell<Option<ID3D12CommandList>>>);
+struct PreludeSlot {
+    spare: Option<(Prelude, u64)>,
+    cmd: Option<ID3D12CommandList>,
+}
 
-// SAFETY: each worker writes exclusively to its own index `i`.
+struct PreludeSlots(Vec<std::cell::UnsafeCell<PreludeSlot>>);
+
+// SAFETY: each worker accesses exclusively its own index `i`.
 unsafe impl Sync for PreludeSlots {}
 
+fn return_preludes(spares: impl IntoIterator<Item = (Prelude, u64)>) {
+    let mut spares = spares.into_iter().peekable();
+    if spares.peek().is_none() {
+        return;
+    }
+    let mut excess = Vec::new();
+    {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        for spare in spares {
+            if kept.len() < PRELUDES_KEPT {
+                kept.push(spare);
+            } else {
+                excess.push(spare);
+            }
+        }
+    }
+    if !excess.is_empty() {
+        let dropped = excess.len() as u64;
+        drop(excess);
+        PRELUDES_ALIVE.fetch_sub(dropped, Ordering::Relaxed);
+    }
+}
+
 impl PreludeSlots {
+    fn new(spares: Vec<Option<(Prelude, u64)>>) -> Self {
+        Self(
+            spares
+                .into_iter()
+                .map(|spare| std::cell::UnsafeCell::new(PreludeSlot { spare, cmd: None }))
+                .collect(),
+        )
+    }
+
     /// # Safety
     /// Caller must ensure `index` is in bounds and not accessed concurrently.
-    unsafe fn write(&self, index: usize, value: Option<ID3D12CommandList>) {
+    unsafe fn take_spare(&self, index: usize) -> Option<(Prelude, u64)> {
         // SAFETY: caller guarantees exclusive access to `index`.
-        unsafe { *self.0[index].get() = value };
+        unsafe { (*self.0[index].get()).spare.take() }
+    }
+
+    /// # Safety
+    /// Caller must ensure `index` is in bounds and not accessed concurrently.
+    unsafe fn finish(&self, index: usize, cmd: Option<ID3D12CommandList>, leftover: Option<(Prelude, u64)>) {
+        // SAFETY: caller guarantees exclusive access to `index`.
+        let slot = unsafe { &mut *self.0[index].get() };
+        slot.cmd = cmd;
+        slot.spare = leftover;
+    }
+
+    fn into_results(mut self) -> Vec<Option<ID3D12CommandList>> {
+        let mut cmds = Vec::with_capacity(self.0.len());
+        let mut unused = Vec::new();
+        for cell in self.0.drain(..) {
+            let slot = cell.into_inner();
+            cmds.push(slot.cmd);
+            if let Some(spare) = slot.spare {
+                unused.push(spare);
+            }
+        }
+        return_preludes(unused);
+        cmds
+    }
+}
+
+impl Drop for PreludeSlots {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            return_preludes(self.0.drain(..).filter_map(|cell| cell.into_inner().spare));
+        }
     }
 }
 
@@ -2128,53 +2196,116 @@ fn all_unique_ptrs(ptrs: &[usize]) -> bool {
     if ptrs.len() < 2 {
         return true;
     }
+    if ptrs.len() == 2 {
+        return ptrs[0] != ptrs[1];
+    }
     let mut sorted = ptrs.to_vec();
     sorted.sort_unstable();
     sorted.windows(2).all(|w| w[0] != w[1])
 }
 
+fn should_parallelize_preludes(count: usize, unique: bool, detiles_serial: bool) -> bool {
+    count >= 2 && unique && !detiles_serial
+}
+
 /// Records all non-empty prelude plans of a submission, in parallel across
-/// `each_under` when there are at least 4 distinct `HostList`s.
+/// `wide_each_scoped` when there are at least 2 distinct `HostList`s and no
+/// GPU detiling requires submission-order serialization.
 fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList>> {
     if jobs.is_empty() {
         return Vec::new();
     }
-    let detiles_serial = crate::gpudetile::detiler().is_some()
-        && jobs.iter().any(|(_, j)| !j.plan.detiles.is_empty() || !j.plan.uploads.is_empty());
-    let parallel = jobs.len() >= 4 && !detiles_serial && {
+    // Gate on `gpudetile::enabled()` first so `gpudetile::detiler()` never
+    // compiles the HLSL shader when `VICTORY_GPU_DETILE=0`. Using `enabled()`
+    // instead of `on()` also keeps `VICTORY_GPU_DETILE=alt` safe during off
+    // windows when earlier GPU-detiled textures remain in use.
+    let detiles_serial = crate::gpudetile::enabled()
+        && jobs.iter().any(|(_, j)| {
+            !j.plan.detiles.is_empty() || j.plan.uploads.iter().any(|(u, _)| u.is_gpu())
+        })
+        && crate::gpudetile::detiler().is_some();
+    let unique = if jobs.len() == 2 && !detiles_serial {
+        all_unique_ptrs(&[jobs[0].1.list as usize, jobs[1].1.list as usize])
+    } else if jobs.len() > 2 && !detiles_serial {
         let ptrs: Vec<usize> = jobs.iter().map(|(_, j)| j.list as usize).collect();
         all_unique_ptrs(&ptrs)
+    } else {
+        false
     };
+    let parallel = should_parallelize_preludes(jobs.len(), unique, detiles_serial);
     if !parallel {
         return jobs
             .iter()
             .map(|(_, job)| {
                 // SAFETY: `job.list` borrows a live `HostList` from `runs`.
-                unsafe { (*job.list).record_prelude(&job.plan) }
+                unsafe { (*job.list).record_prelude(&job.plan, None).0 }
             })
             .collect();
     }
-    let slots = PreludeSlots((0..jobs.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
-    crate::land::each_under(jobs.len(), &|i| {
-        let job = &jobs[i].1;
-        // SAFETY: every `job.list` pointer is unique and alive across `each_under`.
-        let cmd = unsafe { (*job.list).record_prelude(&job.plan) };
-        // SAFETY: index `i` is written exclusively by this worker.
-        unsafe { slots.write(i, cmd) };
+    let mut spares: Vec<Option<(Prelude, u64)>> = (0..jobs.len()).map(|_| None).collect();
+    if prelude_pool() {
+        let need: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, job))| {
+                // SAFETY: every `job.list` borrows a live `HostList` from `runs`.
+                unsafe { (*job.list).prelude.lock().unwrap_or_else(|e| e.into_inner()).is_none() }
+                    .then_some(i)
+            })
+            .collect();
+        if !need.is_empty() {
+            let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in need {
+                match kept.pop() {
+                    Some(spare) => spares[idx] = Some(spare),
+                    None => break,
+                }
+            }
+        }
+    }
+    let slots = PreludeSlots::new(spares);
+    crate::shadow::wide_each_scoped(jobs.len(), 1, &|lo, hi| {
+        for i in lo..hi {
+            let job = &jobs[i].1;
+            // SAFETY: `wide_each_scoped` assigns each index `i` to one worker.
+            let spare = unsafe { slots.take_spare(i) };
+            // SAFETY: every `job.list` pointer is unique and alive across `wide_each_scoped`.
+            let (cmd, leftover) = unsafe { (*job.list).record_prelude(&job.plan, spare) };
+            // SAFETY: index `i` is exclusively owned by this worker.
+            unsafe { slots.finish(i, cmd, leftover) };
+        }
     });
-    slots.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect()
+    slots.into_results()
 }
 
 #[cfg(test)]
 mod prelude_tests {
-    use super::all_unique_ptrs;
+    use super::{all_unique_ptrs, should_parallelize_preludes};
 
     #[test]
     fn unique_ptr_check_guards_parallel_prelude_recording() {
         assert!(all_unique_ptrs(&[]));
         assert!(all_unique_ptrs(&[1]));
+        assert!(all_unique_ptrs(&[10, 20]));
+        assert!(!all_unique_ptrs(&[10, 10]));
         assert!(all_unique_ptrs(&[30, 10, 20, 40]));
         assert!(!all_unique_ptrs(&[10, 20, 10, 30]));
+    }
+
+    #[test]
+    fn parallel_prelude_gating_respects_count_uniqueness_and_detiles() {
+        assert!(!should_parallelize_preludes(0, true, false));
+        assert!(!should_parallelize_preludes(1, true, false));
+        assert!(should_parallelize_preludes(2, true, false));
+        assert!(should_parallelize_preludes(4, true, false));
+        assert!(!should_parallelize_preludes(2, false, false));
+        assert!(!should_parallelize_preludes(4, false, false));
+        assert!(!should_parallelize_preludes(2, true, true));
+        assert!(!should_parallelize_preludes(4, true, true));
+        assert!(!should_parallelize_preludes(2, all_unique_ptrs(&[10, 10]), false));
+        assert!(should_parallelize_preludes(2, all_unique_ptrs(&[10, 20]), false));
+        assert!(!should_parallelize_preludes(4, all_unique_ptrs(&[10, 20, 10, 30]), false));
+        assert!(should_parallelize_preludes(4, all_unique_ptrs(&[10, 20, 30, 40]), false));
     }
 }
 
@@ -10605,11 +10736,22 @@ impl HostList {
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's
-    /// prelude command allocator and list.
-    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
+    /// prelude command allocator and list, using `spare` if this list does not
+    /// already hold a prelude and returning it unused otherwise.
+    fn record_prelude(
+        &self,
+        plan: &PreludePlan,
+        mut spare: Option<(Prelude, u64)>,
+    ) -> (Option<ID3D12CommandList>, Option<(Prelude, u64)>) {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let kept = spare.take().or_else(|| {
+                if prelude_pool() {
+                    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                } else {
+                    None
+                }
+            });
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
@@ -10636,7 +10778,9 @@ impl HostList {
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
                 for (upload, _) in &plan.uploads {
-                    upload.staging().record_detile(list, plan.submission);
+                    if upload.is_gpu() {
+                        upload.staging().record_detile(list, plan.submission);
+                    }
                 }
                 for (upload, _) in &plan.uploads {
                     upload.record(list);
@@ -10654,7 +10798,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        (list.cast().ok(), spare)
     }
 
     /// Notes what the command about to be recorded does, as a marker

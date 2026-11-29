@@ -32,17 +32,28 @@ use std::sync::OnceLock;
 use victory_formats::texture::Layout;
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// 0 off, 1 on, 2 in turn (`VICTORY_GPU_DETILE=alt`).
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_DETILE").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether `VICTORY_GPU_DETILE` can produce GPU-detiled staging buffers (`1`
+/// or `alt`). False when off, with no shader compilation or logging side
+/// effects.
+pub(crate) fn enabled() -> bool {
+    mode() != 0
+}
+
 /// `VICTORY_GPU_DETILE`: 0 (unset) off; 1 on; `alt` twenty seconds with,
 /// twenty without, in turn, each change said in the log. Asked when a
 /// texture's staging is made: a texture keeps the way it was made with.
 pub(crate) fn on() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_DETILE").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
+    match mode() {
         0 => false,
         1 => true,
         _ => {
