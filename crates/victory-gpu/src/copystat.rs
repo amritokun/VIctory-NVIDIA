@@ -171,6 +171,18 @@ pub(crate) enum C {
     /// (`VICTORY_SAME_TABLES`).
     FreshSameUsed,
     FreshSameUsedSlots,
+    /// Full waits of the title left out for following one with only
+    /// bindings since (`VICTORY_WAIT_SHARE`).
+    WaitsLeftOut,
+    /// The title's own unordered access barriers (in `list::barrier`), on
+    /// every resource and on one; of them, and of the waits for buffers
+    /// with them, those a wait for every resource in the same call covers,
+    /// and those after nothing that writes since our last full wait
+    /// (`VICTORY_UAV_FOLD`).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -1868,12 +1880,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; barrier experiment {}",
+         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; \
+         {:.0} title waits left out after one with only bindings since; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         c[C::BatchArgsWritten as usize],
         c[C::WaitsQuiet as usize],
+        c[C::WaitsLeftOut as usize],
         barrier_test()
     );
     tracing::info!(
@@ -1903,6 +1917,15 @@ pub(crate) fn log(frames: f64) {
          slots",
         c[C::FreshSameUsed as usize],
         c[C::FreshSameUsedSlots as usize]
+    );
+    tracing::info!(
+        "  the title's own unordered access barriers, per frame: {:.0} on every resource, {:.0} on one; \
+         {:.0} covered by another in the same call, {:.0} after nothing that writes (VICTORY_UAV_FOLD {})",
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
+        if crate::list::uav_fold() { "on" } else { "off" }
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
