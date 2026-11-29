@@ -18,8 +18,11 @@
   `VICTORY_CARD_CPU_HEAP` is on by default there too (`0` off): 942 MiB of mirrors went to the
   process's own memory, the most came to 6,151 MB, no crash in 11 minutes, the same frame rate.
   The guard alone held a run at 6,915 MB. Bigger hosts are as before. Also
-  `VICTORY_CARD_SWEEP_WINS=1` (off): the card's sweep takes mapped copies under host pressure
-  as `idle_sweep_policy` meant; better textures there, but twice the uploads and ~3 fps.
+  `VICTORY_CARD_SWEEP_WINS` (on by default under 24 GiB of RAM; `0` off): the card's sweep
+  takes mapped copies under host pressure as `idle_sweep_policy` meant, once idle 15 s
+  (`VICTORY_CARD_SWEEP_IDLE_MS`). Taken at the card's 1.5 s it gave better textures but twice
+  the uploads and ~3 fps; at 15 s, 11.8 fps against 11.0, the longest wait for memory 270 ms
+  against 1,005, and the card at most 5,558 MB (6,281 without it).
 
 ## 2026-11-28, local time
 
