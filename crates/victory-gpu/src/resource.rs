@@ -4224,6 +4224,8 @@ fn host_texture_as(
         });
         if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
+        } else if !reserved && crate::host::vram::arbiter() {
+            crate::host::set_priority(&host.device, t, D3D12_RESIDENCY_PRIORITY_NORMAL);
         }
     }
     texture.map(|t| (t, None))

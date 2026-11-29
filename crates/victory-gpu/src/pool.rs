@@ -1232,6 +1232,9 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        if crate::host::vram::arbiter() && let Some(heap) = &heap {
+            crate::host::set_priority(device, heap, D3D12_RESIDENCY_PRIORITY_NORMAL);
+        }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;

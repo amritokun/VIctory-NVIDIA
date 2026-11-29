@@ -356,6 +356,11 @@ fn resolve_card_limits(
 /// `<= 12 GiB` budgets, 1 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
+    let (min, max) = default_card_limits();
+    (min, crate::host::vram::cap(false, max))
+}
+
+pub(crate) fn default_card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -638,6 +643,10 @@ fn window_card_most() -> u64 {
     if let Some(mb) = crate::hot::over("VICTORY_CARD_WINDOWS_MB").and_then(|v| v.trim().parse::<u64>().ok()) {
         return mb << 20;
     }
+    crate::host::vram::cap(true, default_window_card_most())
+}
+
+pub(crate) fn default_window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -6878,6 +6887,10 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: where its CPU side is.
+    pub(crate) fn spilled_read_class(&self) -> Option<bool> {
+        (self.card.is_none() && !self.mapped && self.place.is_none()).then_some(self.window)
+    }
+
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
     }

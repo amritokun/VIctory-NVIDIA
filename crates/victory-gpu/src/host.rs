@@ -508,17 +508,28 @@ fn residency_high() -> bool {
 /// Gives new card memory shaders use every frame the highest residency
 /// priority, with [`residency_high`].
 pub(crate) fn hot(device: &ID3D12Device, object: &impl Interface) {
-    if !residency_high() {
+    let priority = if vram::arbiter() {
+        D3D12_RESIDENCY_PRIORITY_HIGH
+    } else if residency_high() {
+        D3D12_RESIDENCY_PRIORITY_MAXIMUM
+    } else {
         return;
-    }
+    };
+    set_priority(device, object, priority);
+}
+
+pub(crate) fn set_priority(device: &ID3D12Device, object: &impl Interface, priority: D3D12_RESIDENCY_PRIORITY) {
     let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
         return;
     };
     // SAFETY: a live heap or resource of the device's, one object and one priority.
-    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_MAXIMUM) };
+    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &priority) };
     let n = HOT[0].fetch_add(1, Ordering::Relaxed) + 1;
     if set.is_err() {
-        HOT[1].fetch_add(1, Ordering::Relaxed);
+        let failed = HOT[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if vram::arbiter() && (failed == 1 || failed.is_multiple_of(1000)) {
+            tracing::warn!(failed, "D3D12 residency priority requests refused");
+        }
     }
     if n == 1 || n.is_multiple_of(1000) {
         tracing::info!(
@@ -12367,6 +12378,9 @@ impl Batch {
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
+        if vram::arbiter() && let Some(window) = shadow.spilled_read_class() {
+            vram::note_read(window, len);
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
@@ -14379,6 +14393,7 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        vram::presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);

@@ -16,6 +16,146 @@ pub(crate) fn arbiter() -> bool {
     crate::asked_for!("VICTORY_VRAM_ARBITER")
 }
 
+const MIB: u64 = 1 << 20;
+const UNSET: u64 = u64::MAX;
+static CAPS: [AtomicU64; 2] = [const { AtomicU64::new(UNSET) }; 2];
+static READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HEAT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn note_read(window: bool, bytes: usize) {
+    READS[usize::from(window)].fetch_add(bytes as u64, Relaxed);
+}
+
+fn ewma(old: u64, sample: u64) -> u64 {
+    old - old.div_ceil(8) + sample.div_ceil(8)
+}
+
+pub(super) fn presented() {
+    if !arbiter() {
+        return;
+    }
+    for (heat, reads) in HEAT.iter().zip(&READS) {
+        heat.store(ewma(heat.load(Relaxed), reads.swap(0, Relaxed)), Relaxed);
+    }
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        if let Err(error) = std::thread::Builder::new().name("victory-vram".into()).spawn(admission) {
+            tracing::warn!(%error, "could not start VRAM admission worker");
+        }
+    });
+}
+
+pub(crate) fn cap(window: bool, fallback: u64) -> u64 {
+    if arbiter() {
+        let cap = CAPS[usize::from(window)].load(Relaxed);
+        if cap != UNSET {
+            return cap;
+        }
+    }
+    fallback
+}
+
+type Caps = [u64; 2];
+
+struct Inputs {
+    caps: Caps,
+    heat: [u64; 2],
+    budget: u64,
+    usage: u64,
+    fixed: u64,
+    reserve: u64,
+    hysteresis: u64,
+    over_for: Duration,
+    can_raise: bool,
+}
+
+// shortcut: live copies keep their GPU VA. Caps apply to new admissions;
+// spill heat is summed by class, without scanning or migrating live copies.
+fn decide(i: &Inputs) -> Caps {
+    let available = i.budget.saturating_sub(i.reserve);
+    let ceiling = available.saturating_sub(i.fixed);
+    let mut caps = i.caps;
+    let hottest = usize::from(i.heat[1] > i.heat[0]);
+    let coolest = 1 - hottest;
+    let sum = |caps: Caps| caps[0].saturating_add(caps[1]);
+    let mut cut = sum(caps).saturating_sub(ceiling);
+    if i.over_for >= Duration::from_secs(2) {
+        cut = cut.max(i.usage.saturating_sub(available));
+    }
+    if cut != 0 {
+        let cold_cut = cut.min(caps[coolest]);
+        caps[coolest] -= cold_cut;
+        caps[hottest] = caps[hottest].saturating_sub(cut - cold_cut);
+    } else if i.can_raise && i.heat[hottest] != 0 {
+        let room = available.saturating_sub(i.usage).saturating_sub(i.hysteresis);
+        let raise = room.min(ceiling.saturating_sub(sum(caps))).min(256 * MIB);
+        caps[hottest] += raise;
+    }
+    caps
+}
+
+fn admission() {
+    use std::time::Instant;
+    let setting = |name, default| {
+        std::env::var(name).ok().and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(default).saturating_mul(MIB)
+    };
+    let reserve = setting("VICTORY_VRAM_RESERVE_MB", 768);
+    let hysteresis = setting("VICTORY_VRAM_HYSTERESIS_MB", 256);
+    let Some(host) = super::made_host() else { return };
+    let mut caps = [shadow::default_card_limits().1, shadow::default_window_card_most()];
+    let mut over_since = None;
+    let mut raise_after = Instant::now();
+    let mut delay = Duration::from_secs(1);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let Some([[budget, usage, ..], _]) = host.video_memory_groups() else {
+            for cap in &CAPS {
+                cap.store(UNSET, Relaxed);
+            }
+            tracing::warn!("DXGI memory query failed; using default VRAM limits");
+            return;
+        };
+        let now = Instant::now();
+        if usage > budget.saturating_sub(reserve) {
+            over_since.get_or_insert(now);
+        } else {
+            over_since = None;
+        }
+        let [texture_blocks, ..] = crate::pool::retained_bytes();
+        let [_, _, _, _, twins] = shadow::ledger_bytes();
+        let (arenas, _, _) = shadow::arena_bytes();
+        let fixed = resource::HOST_TEXTURES[1].load(Relaxed)
+            .max(texture_blocks)
+            .saturating_add(crate::alias_rt::allocated_bytes())
+            .saturating_add(tiles::STATS[3].load(Relaxed))
+            .saturating_add(ahead::stock_bytes()[1])
+            .saturating_add(arenas)
+            .saturating_add(twins);
+        let next = decide(&Inputs {
+            caps,
+            heat: HEAT.each_ref().map(|heat| heat.load(Relaxed)),
+            budget,
+            usage,
+            fixed,
+            reserve,
+            hysteresis,
+            over_for: over_since.map_or(Duration::ZERO, |start| now - start),
+            can_raise: now >= raise_after,
+        });
+        if next.iter().zip(caps).any(|(&next, old)| next < old) {
+            raise_after = now + delay;
+            delay = (delay * 2).min(Duration::from_secs(30));
+            // Reducing admissions does not evict resources already alive.
+            over_since = Some(now);
+        }
+        caps = next;
+        for (cap, next) in CAPS.iter().zip(next) {
+            cap.store(next, Relaxed);
+        }
+    }
+}
+
 pub(crate) fn line_on() -> bool {
     crate::toggled!("VICTORY_MEMORY_LINE")
 }
@@ -213,6 +353,61 @@ pub(crate) fn log(census: &procmem::Census) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inputs() -> Inputs {
+        Inputs {
+            caps: [512 * MIB, 512 * MIB],
+            heat: [0, 0],
+            budget: 4096 * MIB,
+            usage: 3072 * MIB,
+            fixed: 1024 * MIB,
+            reserve: 512 * MIB,
+            hysteresis: 256 * MIB,
+            over_for: Duration::ZERO,
+            can_raise: true,
+        }
+    }
+
+    #[test]
+    fn admission_requires_heat_room_and_expired_cooldown() {
+        let mut i = inputs();
+        assert_eq!(decide(&i), i.caps);
+        i.heat = [1, 2];
+        i.usage += 256 * MIB;
+        assert_eq!(decide(&i), i.caps);
+        i.usage -= 256 * MIB;
+        i.can_raise = false;
+        assert_eq!(decide(&i), i.caps);
+        i.can_raise = true;
+        assert_eq!(decide(&i), [512 * MIB, 768 * MIB]);
+    }
+
+    #[test]
+    fn sustained_pressure_cuts_the_cooler_cap_first() {
+        let mut i = inputs();
+        i.heat = [0, 1];
+        i.usage = 3840 * MIB;
+        assert_eq!(decide(&i), i.caps);
+        i.over_for = Duration::from_secs(2);
+        assert_eq!(decide(&i), [256 * MIB, 512 * MIB]);
+    }
+
+    #[test]
+    fn the_ceiling_tracks_budget_and_fixed_memory() {
+        let mut i = inputs();
+        i.fixed = 3000 * MIB;
+        let capped = decide(&i).iter().sum::<u64>();
+        assert_eq!(capped, 584 * MIB);
+        i.budget += 128 * MIB;
+        assert_eq!(decide(&i).iter().sum::<u64>(), capped + 128 * MIB);
+    }
+
+    #[test]
+    fn heat_converges_and_decays_when_reads_stop() {
+        let hot = (0..100).fold(0, |heat, _| ewma(heat, 1024));
+        assert!(hot.abs_diff(1024) <= 8);
+        assert_eq!((0..100).fold(hot, |heat, _| ewma(heat, 0)), 0);
+    }
 
     #[test]
     fn the_ledger_attributes_private_bytes_once() {
