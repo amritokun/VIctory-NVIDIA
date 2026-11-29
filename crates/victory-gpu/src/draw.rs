@@ -2097,6 +2097,8 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        // Ray Reconstruction's G-buffer pass and VICTORY_RR_PROBE (`streamline::rr::gbuffer`).
+        crate::streamline::rr::gbuffer::bound(handles, depth);
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();

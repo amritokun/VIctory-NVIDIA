@@ -54,6 +54,10 @@ pub const DLSS_OPTIMAL_SETTINGS: StructType =
 pub const DLSSG_OPTIONS: StructType = guid(0xfac5_f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]);
 pub const DLSSG_STATE: StructType = guid(0xcc8a_c8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]);
 pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]);
+/// `sl_dlss_d.h` (DLSS Ray Reconstruction, `super::rr`).
+pub const DLSSD_OPTIONS: StructType = guid(0x0ad8_7504, 0x774e, 0x4bf3, [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8]);
+pub const DLSSD_OPTIMAL_SETTINGS: StructType =
+    guid(0xfbd0_c637, 0xa28f, 0x41f2, [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e]);
 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
@@ -63,6 +67,9 @@ pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+/// `sl::kFeatureDLSS_RR` (`sl.dlss_d.dll`, NGX's `nvngx_dlssd.dll`). Not 1: that id is
+/// `kFeatureNRD_INVALID` in `sl_core_types.h` of 2.14.16.
+pub const FEATURE_DLSS_RR: u32 = 1001;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -73,6 +80,13 @@ pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+/// The guides DLSS Ray Reconstruction reads (`ProgrammingGuideDLSS_RR.md`, 4.1).
+pub const BUFFER_NORMALS: u32 = 5;
+pub const BUFFER_ROUGHNESS: u32 = 6;
+pub const BUFFER_ALBEDO: u32 = 7;
+pub const BUFFER_SPECULAR_ALBEDO: u32 = 8;
+pub const BUFFER_SPECULAR_MOTION_VECTORS: u32 = 10;
+pub const BUFFER_NORMAL_ROUGHNESS: u32 = 14;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
@@ -435,6 +449,67 @@ impl Default for DlssOptimalSettings {
     }
 }
 
+/// `sl::DLSSDNormalRoughnessMode`: normals and roughness in two textures, or
+/// roughness in the normals' alpha.
+pub const DLSSD_NORMAL_ROUGHNESS_UNPACKED: u32 = 0;
+pub const DLSSD_NORMAL_ROUGHNESS_PACKED: u32 = 1;
+
+/// `sl::DLSSDOptions` (version 3, `sl_dlss_d.h` of 2.14.16).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssdOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub sharpness: f32,
+    pub pre_exposure: f32,
+    pub exposure_scale: f32,
+    pub color_buffers_hdr: u8,
+    pub indicator_invert_axis_x: u8,
+    pub indicator_invert_axis_y: u8,
+    pub normal_roughness_mode: u32,
+    pub world_to_camera_view: Float4x4,
+    pub camera_view_to_world: Float4x4,
+    pub alpha_upscaling_enabled: u8,
+    pub dlaa_preset: u32,
+    pub quality_preset: u32,
+    pub balanced_preset: u32,
+    pub performance_preset: u32,
+    pub ultra_performance_preset: u32,
+    pub ultra_quality_preset: u32,
+}
+
+impl DlssdOptions {
+    /// The header's defaults (matrices of `INVALID_FLOAT`, as `sl::float4`'s
+    /// constructor leaves them: they are read only with a specular hit
+    /// distance, which is not tagged), with `mode` for an output of `output`.
+    pub fn new(mode: u32, output: [u32; 2], normal_roughness_mode: u32) -> Self {
+        DlssdOptions {
+            base: BaseStructure::new(DLSSD_OPTIONS, 3),
+            mode,
+            output_width: output[0],
+            output_height: output[1],
+            sharpness: 0.0,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: TRUE,
+            indicator_invert_axis_x: FALSE,
+            indicator_invert_axis_y: FALSE,
+            normal_roughness_mode,
+            world_to_camera_view: [[INVALID_FLOAT; 4]; 4],
+            camera_view_to_world: [[INVALID_FLOAT; 4]; 4],
+            alpha_upscaling_enabled: FALSE,
+            dlaa_preset: 0,
+            quality_preset: 0,
+            balanced_preset: 0,
+            performance_preset: 0,
+            ultra_performance_preset: 0,
+            ultra_quality_preset: 0,
+        }
+    }
+}
+
 /// `sl::DLSSGOptions` (version 5).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -581,7 +656,11 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 // Per-feature functions (`slGetFeatureFunction`).
 pub type SlDlssGetOptimalSettings = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
-pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
+/// `slDLSSDGetOptimalSettings` takes `DLSSDOptions` and fills a structure laid out as
+/// `DLSSOptimalSettings` with its own type id ([`DLSSD_OPTIMAL_SETTINGS`]).
+pub type SlDlssdGetOptimalSettings = unsafe extern "C" fn(*const DlssdOptions, *mut DlssOptimalSettings) -> i32;
+pub type SlDlssdSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssdOptions) -> i32;
+pub type SlDlssgSetOptions =unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
@@ -720,6 +799,36 @@ mod tests {
         };
         assert_eq!(options.base.version, 1);
         assert!(options.base.next.is_null());
+    }
+
+    /// `sl_dlss_d.h` and `sl_core_types.h` of 2.14.16: `DLSSDOptions` as the C++ lays it out
+    /// (the enum and the `Boolean`s, then 4-byte-aligned matrices), its GUIDs, the feature id and
+    /// the guide buffer types.
+    #[test]
+    fn ray_reconstruction_matches_the_2_14_16_headers() {
+        assert_eq!(offset_of!(DlssdOptions, mode), 32);
+        assert_eq!(offset_of!(DlssdOptions, color_buffers_hdr), 56);
+        assert_eq!(offset_of!(DlssdOptions, normal_roughness_mode), 60);
+        assert_eq!(offset_of!(DlssdOptions, world_to_camera_view), 64);
+        assert_eq!(offset_of!(DlssdOptions, camera_view_to_world), 128);
+        assert_eq!(offset_of!(DlssdOptions, alpha_upscaling_enabled), 192);
+        assert_eq!(offset_of!(DlssdOptions, dlaa_preset), 196);
+        assert_eq!(offset_of!(DlssdOptions, ultra_quality_preset), 216);
+        assert_eq!(size_of::<DlssdOptions>(), 224);
+        let options = DlssdOptions::new(DLSS_MAX_QUALITY, [3840, 2160], DLSSD_NORMAL_ROUGHNESS_PACKED);
+        assert_eq!(options.base.version, 3);
+        assert_eq!(options.color_buffers_hdr, TRUE);
+        assert_eq!((options.output_width, options.output_height), (3840, 2160));
+        let g = DLSSD_OPTIONS;
+        assert_eq!((g.data1, g.data2, g.data3, g.data4), (0x0ad8_7504, 0x774e, 0x4bf3, [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8]));
+        let g = DLSSD_OPTIMAL_SETTINGS;
+        assert_eq!((g.data1, g.data2, g.data3, g.data4), (0xfbd0_c637, 0xa28f, 0x41f2, [0xbc, 0x91, 0xb4, 0x21, 0xfa, 0xee, 0x8e, 0x1e]));
+        assert_eq!(FEATURE_DLSS_RR, 1001);
+        assert_eq!(
+            [BUFFER_NORMALS, BUFFER_ROUGHNESS, BUFFER_ALBEDO, BUFFER_SPECULAR_ALBEDO, BUFFER_SPECULAR_MOTION_VECTORS, BUFFER_NORMAL_ROUGHNESS],
+            [5, 6, 7, 8, 10, 14]
+        );
+        assert_eq!((DLSSD_NORMAL_ROUGHNESS_UNPACKED, DLSSD_NORMAL_ROUGHNESS_PACKED), (0, 1));
     }
 
     #[test]
