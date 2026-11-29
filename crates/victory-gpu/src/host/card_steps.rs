@@ -1677,15 +1677,33 @@ impl Host {
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
-        for op in &ops {
-            let to = match &op.to {
-                To::Copy(to, dst) => Some((to, *dst)),
-                _ => None,
-            };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+        let mut last_span: Option<(usize, Arc<Shadow>, usize, usize)> = None;
+        let mut note_span = |shadow: &Arc<Shadow>, at: usize, len: usize| {
+            let key = Arc::as_ptr(shadow) as usize;
+            let hi = at + len;
+            match &mut last_span {
+                Some((lk, _, lf, lt)) if *lk == key => {
+                    *lf = (*lf).min(at);
+                    *lt = (*lt).max(hi);
+                }
+                slot => {
+                    if let Some((lk, ls, lf, lt)) = slot.take() {
+                        let span = spans.entry(lk).or_insert_with(|| (ls, lf, lt));
+                        (span.1, span.2) = (span.1.min(lf), span.2.max(lt));
+                    }
+                    *slot = Some((key, shadow.clone(), at, hi));
+                }
             }
+        };
+        for op in &ops {
+            note_span(&op.from.0, op.from.1, op.len);
+            if let To::Copy(to, dst) = &op.to {
+                note_span(to, *dst, op.len);
+            }
+        }
+        if let Some((lk, ls, lf, lt)) = last_span {
+            let span = spans.entry(lk).or_insert_with(|| (ls, lf, lt));
+            (span.1, span.2) = (span.1.min(lf), span.2.max(lt));
         }
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);

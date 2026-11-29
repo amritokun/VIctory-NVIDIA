@@ -2415,10 +2415,11 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let still_ms = now.saturating_sub(since);
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+        return targets_kept(most, targets, still_ms, settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak(most, targets, peak, still_ms, settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2474,10 +2475,22 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
 /// targets of a 1440p world (peak 2.9 GB) still get what they had.
 #[cfg(any(windows, test))]
-fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+    const SETTLED_LARGE_CAP: u64 = 128 << 20;
+    const LARGE_TARGETS: u64 = 1024 << 20;
+    let raw = peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets);
+    // Once render targets stop growing by 64 MiB for `settle` ms, cap the
+    // reserve so 1440p+ worlds do not permanently lock ~700-970 MiB of VRAM
+    // away from textures ("no room, new textures wait"). Growth of 64 MiB
+    // resets `since` (`targets_seen`), restoring the full reserve at once.
+    if settle > 0 && still_ms >= settle && targets >= LEAST {
+        let cap = if targets >= LARGE_TARGETS { SETTLED_LARGE_CAP } else { LEAST };
+        raw.min(cap)
+    } else {
+        raw
+    }
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -6749,17 +6762,25 @@ float4 lit() : SV_Target { return 1.0; }
     fn room_for_targets_follows_their_peak() {
         const MIB: u64 = 1 << 20;
         let most = 3072 * MIB;
+        let settle = 20_000;
+        // While still growing (still_ms < settle):
         // The SeriesS profile on an 8 GB card: the targets stay at 390 MB,
         // and 195 MB is kept where the flat reserve kept 2,682 MB.
-        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 0, settle), 195 * MIB);
         // A world's first frames: half as much again as their peak so far.
-        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB, 5_000, settle), 325 * MIB);
         // 1440p: the peak passes what the switch allows; never more than it.
-        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB, 0, settle), 172 * MIB);
         // A scene's targets given back: the peak still holds what they may want.
-        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB, 0, settle), most);
         // Nothing made yet: at least 256 MiB.
-        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 0, 0, settle), 256 * MIB);
+        // Once settled at 1440p (~1720 MiB targets, still_ms >= settle): reserve drops
+        // from 860 MiB to 128 MiB, freeing ~732 MiB for textures.
+        assert_eq!(targets_kept_from_peak(most, 1720 * MIB, 1720 * MIB, 19_999, settle), 860 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 1720 * MIB, 1720 * MIB, 20_000, settle), 128 * MIB);
+        // With settle == 0: always kept.
+        assert_eq!(targets_kept_from_peak(most, 1720 * MIB, 1720 * MIB, 60_000, 0), 860 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

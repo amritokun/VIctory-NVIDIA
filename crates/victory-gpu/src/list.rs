@@ -1075,6 +1075,29 @@ fn title_wait(this: This, global: bool) {
     }
 }
 
+/// Translates title barriers into host barriers, mirroring explicit UAV
+/// barriers onto a depth texture's separate depth-plane twin when present.
+#[cfg(windows)]
+fn collect_host_barriers(list: &crate::host::HostList, barriers: &[Barrier]) -> Vec<Barrier> {
+    let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+    for b in barriers {
+        if let Some(hb) = host_barrier(list, b) {
+            host.push(hb);
+        }
+        if b.kind == 2
+            && !b.first.is_null()
+            && let Some(plane) = crate::resource::twin_plane_resource(b.first)
+        {
+            use windows::core::Interface;
+            host.push(Barrier {
+                first: plane.as_raw().cast_const().cast(),
+                ..*b
+            });
+        }
+    }
+    host
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1113,10 +1136,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // transitions and split-barrier begins, and scope write-involving
         // buffer barriers to all overlapping host buffer copies.
         if crate::host::place::narrow_legacy() {
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+            let mut host = collect_host_barriers(list, barriers);
             use std::sync::atomic::Ordering::Relaxed;
             use windows::Win32::Graphics::Direct3D12::*;
             use windows::core::Interface;
@@ -1213,10 +1233,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
             // vanish. Seen in play, not yet understood.
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+            let mut host = collect_host_barriers(list, barriers);
             if needs_uav {
                 host.push(UAV_BARRIER);
                 #[cfg(feature = "diagnostics")]

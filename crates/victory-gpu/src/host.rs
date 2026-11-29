@@ -12078,6 +12078,9 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+    /// 1-entry hot caches for consecutive `Batch::add` calls on the same copy.
+    last_add: (usize, usize),
+    last_ahead: (usize, usize, usize),
 }
 
 thread_local! {
@@ -12406,6 +12409,8 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
+        self.last_add = (0, 0);
+        self.last_ahead = (0, 0, 0);
         SPARE_BATCH.set(Some(self));
     }
 
@@ -12475,19 +12480,37 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if !self.ahead.is_empty() {
+            if self.last_ahead.0 == key && key != 0 {
+                if self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                    return;
+                }
+            } else if let Some(&(from, to)) = self.ahead.get(&key) {
+                self.last_ahead = (key, from, to);
+                if from <= address && end <= to {
+                    return;
+                }
+            }
+        }
+        if self.last_add.0 == key && key != 0 {
+            let r = &mut self.refreshes[self.last_add.1];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
             return;
         }
-        match self.index.get(&key) {
+        let at = match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                at
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push((shadow.clone(), address, end));
+                at
             }
-        }
+        };
+        self.last_add = (key, at);
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
@@ -12495,15 +12518,20 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
         if self.refreshes.is_empty() {
             return;
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_add = (0, 0);
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -12543,6 +12571,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -12587,6 +12616,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
         self.front = true;
+        self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -12692,6 +12722,7 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -12765,6 +12796,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_add = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }
