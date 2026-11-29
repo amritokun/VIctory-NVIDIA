@@ -707,7 +707,9 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     if !gameinput::native_mouse_enabled() {
-        tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
+        tracing::info!(
+            "native mouse aiming disabled (MOUSE AND KEYBOARD off, controller-only mode, or VICTORY_NATIVE_MOUSE=0)"
+        );
         return;
     }
     let stub = match callhook::after_stub(look_returned) {

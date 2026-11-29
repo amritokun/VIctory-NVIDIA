@@ -422,7 +422,7 @@ trait Source: Send {
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
-    if !native_mouse_enabled() && let Some(state) = mnk::sample() {
+    if !native_mouse_enabled() && mnk::enabled() && let Some(state) = mnk::sample() {
         return state;
     }
     let on_key = |vk: u8| -> f32 {
@@ -880,18 +880,18 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, overlay) = {
+        let snapshot = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
             let keys = source.keys();
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);
-            (pads, keys, mouse, overlay)
+            PollSnapshot { pads, keys, mouse, overlay }
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, overlay);
+            .poll(&self.devices, self.one_pad, pads_only(), snapshot);
         self.deliver(events);
     }
 
@@ -930,21 +930,27 @@ impl Hub {
     }
 }
 
+struct PollSnapshot {
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+    mouse: Option<MouseState>,
+    overlay: PadOverlay,
+}
+
 impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
-        pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-        mouse: Option<MouseState>,
-        overlay: PadOverlay,
+        pads_only: bool,
+        snapshot: PollSnapshot,
     ) -> Vec<Event> {
+        let PollSnapshot { pads, keys, mouse, overlay } = snapshot;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
-        // shows its controller prompts (a keyboard with no keys down still turned them to keys).
-        let pads_only = pads_only();
+        // CONTROLS GAMEPAD/DUALSENSE (or AUTO with MOUSE AND KEYBOARD off): no keyboard
+        // nor mouse device at all, so the title shows its controller prompts (a keyboard
+        // with no keys down still turned them to keys).
         let mouse = mouse.filter(|_| !pads_only);
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
@@ -1054,7 +1060,7 @@ impl State {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Controls {
     Auto,
     Keyboard,
@@ -1071,6 +1077,43 @@ pub(super) fn controls() -> Controls {
         _ => Controls::Auto,
     });
     *MODE
+}
+
+/// Whether mouse-and-keyboard (`VICTORY_MNK` / `VICTORY_MNK_BINDINGS`) is allowed under
+/// `controls`. Controller-only modes (`GAMEPAD` and `DUALSENSE`) always disable M&K so
+/// gamepads (including XInput) are never suppressed or hijacked by leftover M&K settings.
+#[cfg(windows)]
+pub(super) fn mnk_allowed_for(controls: Controls) -> bool {
+    !matches!(controls, Controls::Gamepad | Controls::DualSense)
+}
+
+/// Whether the native mouse camera hook and raw-input capture are enabled for a given
+/// `VICTORY_CONTROLS` mode, `VICTORY_MNK` toggle, and `VICTORY_NATIVE_MOUSE` setting.
+#[cfg(windows)]
+fn native_mouse_enabled_for(
+    controls: Controls,
+    mnk: bool,
+    native_mouse_env: Option<&str>,
+) -> bool {
+    mnk_allowed_for(controls) && mnk && native_mouse_env != Some("0")
+}
+
+/// Whether XInput gamepads should be suppressed for a given `VICTORY_CONTROLS` mode and
+/// loaded M&K bindings state. `GAMEPAD` never suppresses XInput; `DUALSENSE` always does;
+/// `AUTO` suppresses XInput only when M&K is active.
+#[cfg(windows)]
+fn xinput_suppressed_for(controls: Controls, mnk_bindings_loaded: bool) -> bool {
+    controls == Controls::DualSense || (mnk_allowed_for(controls) && mnk_bindings_loaded)
+}
+
+/// Whether live keyboard polling (`GetAsyncKeyState`) is enabled for a given
+/// `VICTORY_CONTROLS` mode and `VICTORY_MNK` toggle. Enabled in `AUTO` (so
+/// keyboard fallback such as `Enter` -> A keeps working when no pad is connected)
+/// and `KEYBOARD`; suppressed only in explicit controller-only modes
+/// (`GAMEPAD`, `DUALSENSE`).
+#[cfg(windows)]
+fn live_keyboard_enabled_for(controls: Controls, _mnk: bool) -> bool {
+    !matches!(controls, Controls::Gamepad | Controls::DualSense)
 }
 
 /// Whether the title sees pads only, with no keyboard nor mouse device, so it shows its
@@ -1817,11 +1860,20 @@ const WHEEL_MIN_DEFLECTION: f32 = 0.90;
 const WHEEL_MIN_PHASE_US: u64 = 45_000;
 const WHEEL_STALL_CAP_US: u64 = 500_000;
 
-/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
-/// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
+/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`) and
+/// not in a controller-only CONTROLS mode (`GAMEPAD` / `DUALSENSE`);
+/// `VICTORY_NATIVE_MOUSE=0` turns it off even then.
 static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
-        && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
+    #[cfg(windows)]
+    {
+        let native_env = std::env::var("VICTORY_NATIVE_MOUSE").ok();
+        native_mouse_enabled_for(controls(), mnk_on(), native_env.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
+    }
 });
 static MOUSE_INVERT_Y: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
@@ -2812,7 +2864,11 @@ mod host {
                 // Mouse and keyboard owns the gameplay slot: no XInput pad there.
                 let mnk = super::mnk::enabled();
                 let dualsense_only = controls() == Controls::DualSense;
-                let xinput = if dualsense_only || mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                let xinput = if super::xinput_suppressed_for(controls(), mnk) {
+                    [None; PADS]
+                } else {
+                    std::array::from_fn(|slot| self.xinput(slot))
+                };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
@@ -2876,7 +2932,7 @@ mod host {
             }
             let mut down = scripted();
             let scripted_keys = down.len();
-            if focused() {
+            if live_keyboard_enabled_for(controls(), mnk_on()) && focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -3647,6 +3703,125 @@ mod tests {
             assert!(pads_only_for(Controls::Gamepad, mnk));
             assert!(pads_only_for(Controls::DualSense, mnk));
             assert!(!pads_only_for(Controls::Keyboard, mnk));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn controller_only_modes_disable_mnk_native_mouse_and_keep_xinput_in_gamepad_mode() {
+        use super::{
+            Controls, mnk_allowed_for, native_mouse_enabled_for, xinput_suppressed_for,
+        };
+        assert!(!mnk_allowed_for(Controls::Gamepad));
+        assert!(!mnk_allowed_for(Controls::DualSense));
+        assert!(mnk_allowed_for(Controls::Auto));
+        assert!(mnk_allowed_for(Controls::Keyboard));
+
+        for controls in [Controls::Gamepad, Controls::DualSense] {
+            for mnk in [false, true] {
+                for env in [None, Some("1"), Some("0")] {
+                    assert!(
+                        !native_mouse_enabled_for(controls, mnk, env),
+                        "native mouse must be off for {controls:?}, mnk={mnk}, env={env:?}"
+                    );
+                }
+            }
+        }
+        for controls in [Controls::Auto, Controls::Keyboard] {
+            assert!(!native_mouse_enabled_for(controls, false, None));
+            assert!(!native_mouse_enabled_for(controls, false, Some("1")));
+            assert!(native_mouse_enabled_for(controls, true, None));
+            assert!(native_mouse_enabled_for(controls, true, Some("1")));
+            assert!(!native_mouse_enabled_for(controls, true, Some("0")));
+        }
+
+        // GAMEPAD never suppresses XInput, even if stale M&K bindings were loaded.
+        assert!(!xinput_suppressed_for(Controls::Gamepad, false));
+        assert!(!xinput_suppressed_for(Controls::Gamepad, true));
+        // DUALSENSE always suppresses XInput in favor of native DualSense HID.
+        assert!(xinput_suppressed_for(Controls::DualSense, false));
+        assert!(xinput_suppressed_for(Controls::DualSense, true));
+        // AUTO suppresses XInput only when M&K bindings are active.
+        assert!(!xinput_suppressed_for(Controls::Auto, false));
+        assert!(xinput_suppressed_for(Controls::Auto, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_keyboard_polling_disabled_only_in_controller_only_modes() {
+        use super::{Controls, live_keyboard_enabled_for};
+        assert!(live_keyboard_enabled_for(Controls::Auto, false));
+        assert!(live_keyboard_enabled_for(Controls::Auto, true));
+        for mnk in [false, true] {
+            assert!(!live_keyboard_enabled_for(Controls::Gamepad, mnk));
+            assert!(!live_keyboard_enabled_for(Controls::DualSense, mnk));
+            assert!(live_keyboard_enabled_for(Controls::Keyboard, mnk));
+        }
+    }
+
+    #[test]
+    fn pads_only_poll_preserves_keyboard_fallback_without_exposing_keyboard_device() {
+        for one_pad in [false, true] {
+            let (hub, _host) = fake_with(one_pad);
+            let mut state = hub.state();
+            let _ = state.poll(
+                &hub.devices,
+                one_pad,
+                true,
+                PollSnapshot {
+                    pads: [None; PADS],
+                    keys: vec![key(0x0D)],
+                    mouse: None,
+                    overlay: PadOverlay::default(),
+                },
+            );
+            assert!(!state.slots[KEYBOARD].connected, "one_pad={one_pad}");
+            assert!(!state.slots[MOUSE].connected, "one_pad={one_pad}");
+            assert!(state.slots[FALLBACK].connected, "one_pad={one_pad}");
+            let got = match state.slots[FALLBACK].history.back().unwrap().value {
+                Value::Pad(p) => p,
+                _ => unreachable!(),
+            };
+            assert_eq!(got.buttons & A, A, "one_pad={one_pad}: Enter must map to A on fallback pad");
+        }
+    }
+
+    #[test]
+    fn pads_only_poll_hides_keyboard_and_mouse_devices_and_drops_mouse_look() {
+        for one_pad in [false, true] {
+            let (hub, _host) = fake_with(one_pad);
+            let mut state = hub.state();
+            let mouse = Some(MouseState {
+                buttons: 1,
+                position_x: 120,
+                position_y: -80,
+                ..Default::default()
+            });
+            let pad = PadState {
+                buttons: A,
+                left_x: 0.75,
+                ..Default::default()
+            };
+            let _ = state.poll(
+                &hub.devices,
+                one_pad,
+                true,
+                PollSnapshot {
+                    pads: [Some(pad), None, None, None],
+                    keys: Vec::new(),
+                    mouse,
+                    overlay: PadOverlay::default(),
+                },
+            );
+            assert!(!state.slots[KEYBOARD].connected, "one_pad={one_pad}");
+            assert!(!state.slots[MOUSE].connected, "one_pad={one_pad}");
+            let slot = if one_pad { FALLBACK } else { 0 };
+            assert!(state.slots[slot].connected, "one_pad={one_pad}");
+            let got = match state.slots[slot].history.back().unwrap().value {
+                Value::Pad(p) => p,
+                _ => unreachable!(),
+            };
+            assert_eq!(got, pad, "one_pad={one_pad}: mouse look must not leak into pad");
         }
     }
 
