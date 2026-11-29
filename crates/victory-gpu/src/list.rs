@@ -1956,6 +1956,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.render_target_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -4274,6 +4275,48 @@ mod tests {
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
         assert_eq!(release(tex), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cleared_photo_render_target_reaches_title_memory() {
+        use crate::object::guid;
+        use crate::resource::{create_committed, photo_readback_test_descriptions};
+        let Some(device) = crate::host::host() else {
+            return;
+        };
+        let (heap, desc) = photo_readback_test_descriptions();
+        let null = std::ptr::null();
+        let iid = guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let mut tex = null;
+        assert_eq!(create_committed(null, &heap, 0, &desc, 0, null.cast(), &iid, &mut tex), S_OK);
+        let (layout, at, size) = crate::resource::title_texture(tex).expect("synthetic photo target");
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let host = host_list(list).expect("a host list");
+        let mut descriptor = [0u64; 14];
+        let handle = descriptor.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(null, tex, null.cast(), handle);
+
+        let old_kinds = crate::texback::TEST_KINDS.replace(Some(&[(960, 536, 28)]));
+        clear_rtv(list, handle, &[1.0, 0.0, 0.0, 1.0], 0, null.cast());
+        crate::texback::TEST_KINDS.set(old_kinds);
+        host.close();
+        assert_eq!(host.texture_back_count(), 1);
+        device.execute(&[host]);
+
+        let pitch = 960 * 4;
+        let mut pixels = vec![0; pitch * 536];
+        // SAFETY: the texture is alive and its readback has landed.
+        let tiled = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        layout.detile(tiled, 0, 0, &mut pixels, pitch, pitch * 536).expect("linear photo pixels");
+        assert!(pixels.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        eprintln!("photo target readback exercised on host device");
+        for object in [list, allocator, tex] {
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(object, 0x10)(object), 0);
+        }
     }
 
     #[test]

@@ -131,6 +131,12 @@ pub(crate) fn readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn photo_readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
+    let (heap, desc) = readback_test_descriptions();
+    (heap, ResourceDesc { width: 960, height: 536, format: 28, layout: 0x100, flags: 1, ..desc })
+}
+
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 // normal_placed (descriptor.rs) clears the padding words on either side of these spans.
@@ -4688,6 +4694,17 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1)
         .then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// The kind of a linear 2D resource with one subresource and no MSAA.
+#[cfg(windows)]
+pub(crate) fn linear_render_target_kind(this: This) -> Option<(u64, u32, u32)> {
+    let (_, desc) = texture_memory(this)?;
+    const TEXTURE_2D: u32 = 3;
+    const LINEAR_SWIZZLE: u32 = 0x100;
+    (desc.dimension == TEXTURE_2D && desc.layout == LINEAR_SWIZZLE && desc.sample_count == 1
+        && desc.depth_or_array_size == 1 && desc.mip_levels == 1)
+        .then_some((desc.width, desc.height, desc.format))
 }
 
 /// Texture `this`'s console layout (one plane), where it lies in title

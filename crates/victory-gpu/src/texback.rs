@@ -1,4 +1,4 @@
-//! Textures shaders write that the title's own code then reads on the CPU,
+//! Textures the GPU writes that the title's own code then reads on the CPU,
 //! and the persistently mapped pool of `D3D12_HEAP_TYPE_READBACK` buffers
 //! shared with `VICTORY_READ_BACK`.
 //!
@@ -11,8 +11,8 @@
 //! the title read those two kinds), and boats sank.
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
+//! `<width>x<height>f<format>`; unset or `1`: the four water formats and the
+//! phone photo target; `0`: none), a list in which the GPU writes one copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -259,7 +259,7 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28";
         let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
@@ -273,7 +273,7 @@ fn kinds() -> &'static [(u64, u32, u32)] {
             })
             .collect();
         if !kinds.is_empty() {
-            tracing::info!(?kinds, "textures of these kinds that shaders write are copied back into title memory (VICTORY_TEXTURE_BACK)");
+            tracing::info!(?kinds, "textures of these kinds are copied back into title memory (VICTORY_TEXTURE_BACK)");
         }
         kinds
     })
@@ -284,6 +284,14 @@ pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+}
+
+/// The phone photo pass uses a single-sample linear RGBA8 render target. In
+/// the #1388 reproduction, a 960x536 target was bound just before the game
+/// saved a black JPEG of the same dimensions, without a texture-to-buffer copy.
+pub(crate) fn render_target_wanted(resource: This) -> bool {
+    const PHOTO: (u64, u32, u32) = (960, 536, 28);
+    crate::resource::linear_render_target_kind(resource) == Some(PHOTO) && kinds().contains(&PHOTO)
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
