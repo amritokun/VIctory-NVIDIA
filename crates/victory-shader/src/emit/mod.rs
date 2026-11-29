@@ -586,11 +586,8 @@ mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
+    let mut native = crate::container_programs(&c)
+        .ok_or(ShaderError::Malformed("no DXIL part"))??
         .into_iter()
         .find(|p| {
             matches!(
