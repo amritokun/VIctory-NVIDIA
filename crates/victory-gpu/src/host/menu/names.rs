@@ -61,7 +61,8 @@ const CONTROLLER_ROW: &str = "FIRST PERSON AIM/LOOK {}";
 const CONTROLLER_ROWS: usize = 12;
 /// The Controller row (of the twelve, from 0) with its twin's setting: the same value.
 const SAME_VALUE: usize = 1;
-const FOOT: [&str; 4] = ["ORDER AS IN THE GAME'S DATA, NOT", "CHECKED IN ITS MENU. WHERE THEY", "STAND ON THE PAGE: NOT KNOWN.", "* CHANGES THE THIRD PERSON ONE TOO"];
+/// The order was checked in the game's menu on 2026-11-29: the rows stand there as listed.
+const FOOT: [&str; 2] = ["ORDER AS IN THE GAME'S MENU", "* CHANGES THE THIRD PERSON ONE TOO"];
 
 /// The list's lines in `lang` (none wider than [`COLUMNS`]: the tests hold them to it).
 pub(super) fn lines(lang: Lang) -> Vec<String> {
