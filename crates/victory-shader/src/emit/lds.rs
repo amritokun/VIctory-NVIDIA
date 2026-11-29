@@ -12,7 +12,12 @@
 //!   proper alignment and non-overlapping footprints across clusters;
 //! - **Refinement C (Commutative Non-Returning Integer Atomics)**: every access in the region is
 //!   a non-returning commutative/associative 32-bit integer LDS atomic, and pairs from distinct
-//!   algebraic families target provably disjoint byte ranges on a shared group-uniform base.
+//!   algebraic families target provably disjoint byte ranges on a shared group-uniform base;
+//! - **Refinement D (One Thread)**: at most one thread of the group runs the region's LDS
+//!   instructions (`if (tid == 0)`), whatever they read or write ([`AddrCtx::one_thread`]);
+//! - **Refinement E (Per-Thread Footprints)**: over the threads that may run each access, no two
+//!   threads touch one byte where one of them writes ([`AddrCtx::thread_footprints`]).
+//!
 //!   Pure write-only regions also require Refinement A or B by default; the legacy write-only
 //!   shortcut stays behind the opt-in 32-lane `VICTORY_LDS_WRITE_ONLY_OK=1` switch.
 
@@ -24,7 +29,7 @@ use crate::io::{Input, Io};
 use crate::ir::{Block, EXEC, Inst, PARKED, Program, Reg, Value, idoms, reverse_postorder};
 use crate::native::ComputeIo;
 use crate::resource::{Address, CODE, MEMORY, Resources, inline};
-use crate::structure::{Atom, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
 
 /// Upper bound (1 MiB) on symbolic byte offsets and per-group lane footprints so 32-bit
 /// address addition cannot wrap modulo 2^32.
@@ -323,6 +328,8 @@ pub(super) fn analyze(
     let mut has_rmw = vec![false; n];
     let mut has_unknown = vec![false; n];
     let mut has_barrier = vec![false; n];
+    let mut region_sites: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut access_sites: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -341,6 +348,9 @@ pub(super) fn analyze(
             }
             ctx.use_lanes
                 .set(Some(st.guards[b][k].unwrap_or(st.reach[b])));
+            if !matches!(classify_ds(inst), DsClass::Skip) {
+                region_sites[r].push((b, k));
+            }
             match classify_ds(inst) {
                 DsClass::Skip => continue,
                 DsClass::Unknown => {
@@ -368,6 +378,7 @@ pub(super) fn analyze(
                     } else {
                         None
                     };
+                    access_sites[r].push((b, k));
                     region_accesses[r].push(Access {
                         kind,
                         width,
@@ -404,6 +415,7 @@ pub(super) fn analyze(
                     } else {
                         (None, None)
                     };
+                    access_sites[r].push((b, k));
                     region_accesses[r].push(Access {
                         kind,
                         width,
@@ -414,6 +426,7 @@ pub(super) fn analyze(
                         strided: ctx.strided_addr(inst, b),
                         ds_off: off0,
                     });
+                    access_sites[r].push((b, k));
                     region_accesses[r].push(Access {
                         kind,
                         width,
@@ -449,7 +462,9 @@ pub(super) fn analyze(
             let safe = disjoint_ok
                 || region_lane_private(&region_accesses[r], cs.threads)
                 || region_commutative_atomics(&region_accesses[r])
-                || region_strided_private(&region_accesses[r], cs.threads);
+                || region_strided_private(&region_accesses[r], cs.threads)
+                || ctx.one_thread(&region_sites[r])
+                || ctx.thread_footprints(&region_accesses[r], &access_sites[r]);
             if !safe {
                 if !has_plain_read[r]
                     && (write_only_ok || known_retry && !has_provable_shared_waw(&region_accesses[r]))
@@ -469,7 +484,9 @@ pub(super) fn analyze(
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
             let safe = disjoint_ok
                 || region_lane_private(&region_accesses[r], cs.threads)
-                || region_strided_private(&region_accesses[r], cs.threads);
+                || region_strided_private(&region_accesses[r], cs.threads)
+                || ctx.one_thread(&region_sites[r])
+                || ctx.thread_footprints(&region_accesses[r], &access_sites[r]);
             if !safe && region_same_constants(&region_accesses[r]) {
                 continue;
             }
@@ -1686,6 +1703,199 @@ impl<'a> AddrCtx<'a> {
             .is_some_and(|u| !self.st.bools.meet(&[(u, true), (g, false)]))
     }
 
+    /// For each LDS instruction at `sites` (block, index), the threads of the group (by linear
+    /// index) that may run it; `None` for a group of more than 1024 threads.
+    ///
+    /// For each thread, the lane compares in the site's lane conditions (its block's reach and
+    /// its guard, [`Structured`]) whose operands are known per thread (constants and thread
+    /// ids, no uniform part, [`Self::lane_compare`]) and the constant masks take that thread's
+    /// outcome; any other atom stays free. A thread may run the site when its conditions can
+    /// still hold then. Free atoms only add threads.
+    fn site_threads(&self, sites: &[(usize, usize)]) -> Option<Vec<Vec<u64>>> {
+        const MAX_THREADS: u64 = 1024;
+        let [nx, ny, nz] = self.cs.threads.map(u64::from);
+        let n = nx * ny * nz;
+        if n == 0 || n > MAX_THREADS {
+            return None;
+        }
+        // (operands known for every lane that runs the compare, not only for the sites' lanes)
+        let saved = self.use_lanes.replace(None);
+        let mut compares: HashMap<Atom, Option<LaneCompare>> = HashMap::new();
+        let mut out = vec![Vec::new(); sites.len()];
+        for t in 0..n {
+            let id = [t % nx, t / nx % ny, t / (nx * ny)];
+            let mut value = |atom: Atom| -> Option<bool> {
+                if let Atom::Constant(mask) = atom {
+                    return Some(mask >> (t % 64) & 1 == 1);
+                }
+                compares
+                    .entry(atom)
+                    .or_insert_with(|| self.lane_compare(atom))
+                    .as_ref()
+                    .map(|c| c.at(id, t % 64))
+            };
+            for (s, &(b, k)) in sites.iter().enumerate() {
+                let mut conds = vec![self.st.reach[b]];
+                conds.extend(self.st.guards[b][k]);
+                if conds
+                    .iter()
+                    .all(|&c| may_hold(&self.st.bools, c, &mut value))
+                {
+                    out[s].push(t);
+                }
+            }
+        }
+        self.use_lanes.set(saved);
+        Some(out)
+    }
+
+    /// Refinement D: whether at most one thread of the group runs the LDS instructions at
+    /// `sites`, the same thread for all of them: `if (tid == 0) { ... }`. One thread is in one
+    /// host wave and makes its accesses in program order, so the two halves of its console
+    /// wave cannot meet in the region, whatever it reads or writes.
+    fn one_thread(&self, sites: &[(usize, usize)]) -> bool {
+        let Some(threads) = self.site_threads(sites) else {
+            return false;
+        };
+        let mut all: Vec<u64> = threads.into_iter().flatten().collect();
+        all.sort_unstable();
+        all.dedup();
+        !sites.is_empty() && all.len() <= 1
+    }
+
+    /// Refinement E: whether no two threads touch the same LDS byte in the region where one
+    /// of them writes, over the threads that may run each access ([`Self::site_threads`]).
+    /// Each access is at `base + tid . stride + console_lane * lane + off` with one base (the
+    /// same uniform values, a multiple of 4 when there are any) for the whole region; its
+    /// footprint for a thread is then known up to that base, the same in every pass of a
+    /// loop. Threads that never meet in LDS cannot see the order of the host halves; a thread
+    /// meeting itself does so in program order, in one host wave.
+    ///
+    /// `if (tid < 16) { lds[28 + 12 * tid] = ...; lds[220 + 12 * tid] = ...; }`: for the whole
+    /// group the two arrays overlap (thread 16's first slot is thread 0's second), for the 16
+    /// threads that run them they do not.
+    fn thread_footprints(&self, accesses: &[Access], sites: &[(usize, usize)]) -> bool {
+        const MAX_SPANS: usize = 1 << 16;
+        if accesses.is_empty() || accesses.len() != sites.len() {
+            return false;
+        }
+        let Some(threads) = self.site_threads(sites) else {
+            return false;
+        };
+        let Some(base) = accesses
+            .first()
+            .and_then(|a| a.expr.as_ref())
+            .map(|e| &e.uniforms)
+        else {
+            return false;
+        };
+        let [nx, ny, _] = self.cs.threads.map(u64::from);
+        // (start, end, thread, writes) per access and thread that may run it
+        let mut spans: Vec<(u64, u64, u64, bool)> = Vec::new();
+        for (a, ts) in accesses.iter().zip(&threads) {
+            let Some(e) = &a.expr else {
+                return false;
+            };
+            if &e.uniforms != base || !e.uniforms.is_empty() && e.uniform_tz < 2 {
+                return false;
+            }
+            if spans.len() + ts.len() > MAX_SPANS {
+                return false;
+            }
+            for &t in ts {
+                let id = [t % nx, t / nx % ny, t / (nx * ny)];
+                let span = || -> Option<(u64, u64)> {
+                    let mut at = e.off;
+                    for (k, i) in e.tid.iter().zip(id) {
+                        at = at.checked_add(k.checked_mul(i)?)?;
+                    }
+                    at = at.checked_add(e.console_lane.checked_mul(t % 64)?)?;
+                    Some((at, at.checked_add(a.width)?))
+                };
+                let Some((at, end)) = span().filter(|&(_, end)| end <= MAX_OFFSET) else {
+                    return false;
+                };
+                // a dword access takes its whole dwords (an unaligned one included)
+                let (lo, hi) = if a.width >= 4 {
+                    (at & !3, (end + 3) & !3)
+                } else {
+                    (at, end)
+                };
+                spans.push((lo, hi, t, a.kind != Kind::Read));
+            }
+        }
+        spans.sort_unstable();
+        // Sweep: every span against the spans still open (sorted by start).
+        let mut open: Vec<(u64, u64, bool)> = Vec::new();
+        for &(lo, hi, t, w) in &spans {
+            open.retain(|&(end, _, _)| end > lo);
+            // (a pile of one thread's overlapping spans is not worth the time)
+            if open.len() > 1 << 10 || open.iter().any(|&(_, u, x)| u != t && (w || x)) {
+                return false;
+            }
+            open.push((hi, t, w));
+        }
+        true
+    }
+
+    /// The 32-bit integer compare behind a lane atom, when both its operands are known per
+    /// thread ([`PerThread`]).
+    fn lane_compare(&self, atom: Atom) -> Option<LaneCompare> {
+        let Atom::Lane(v) = atom else {
+            return None;
+        };
+        let &(db, di) = self.def_inst.get(&v)?;
+        let inst = &self.p.blocks[db].insts[di];
+        let Fields::Valu(x) = &inst.fields else {
+            return None;
+        };
+        if has_valu_modifiers(x) {
+            return None;
+        }
+        let name = inst.name();
+        let rest = name
+            .strip_prefix("v_cmpx_")
+            .or_else(|| name.strip_prefix("v_cmp_"))?;
+        let (op, ty) = rest.split_once('_')?;
+        let signed = match ty {
+            "u32" => false,
+            "i32" => true,
+            _ => return None,
+        };
+        let op = match op {
+            "eq" => CmpOp::Eq,
+            "ne" => CmpOp::Ne,
+            "lt" => CmpOp::Lt,
+            "le" => CmpOp::Le,
+            "gt" => CmpOp::Gt,
+            "ge" => CmpOp::Ge,
+            _ => return None,
+        };
+        let side = |k: usize| -> Option<PerThread> {
+            let mut visiting = HashSet::new();
+            let mut hit_cycle = false;
+            match self.eval_operand(inst, x.src.get(k)?, db, &mut visiting, &mut hit_cycle)? {
+                SymVal::Const(c) => Some(PerThread {
+                    offset: u64::from(c),
+                    tid: [0; 3],
+                    console_lane: 0,
+                }),
+                SymVal::Linear(e) if e.uniforms.is_empty() => Some(PerThread {
+                    offset: e.offset,
+                    tid: e.tid,
+                    console_lane: e.console_lane,
+                }),
+                _ => None,
+            }
+        };
+        Some(LaneCompare {
+            op,
+            signed,
+            a: side(0)?,
+            b: side(1)?,
+        })
+    }
+
     fn uniform_block(&self, b: usize) -> bool {
         self.all.get(b).copied().unwrap_or(false)
             && self.uniform_cfg.get(b).copied().unwrap_or(false)
@@ -2510,6 +2720,99 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// A value known for each thread: `offset + tid . id + console_lane * lane`, mod 2^32.
+#[derive(Debug, Clone, Copy)]
+struct PerThread {
+    offset: u64,
+    tid: [u64; 3],
+    console_lane: u64,
+}
+
+impl PerThread {
+    fn at(&self, id: [u64; 3], lane: u64) -> u32 {
+        let mut v = self.offset;
+        for (k, i) in self.tid.iter().zip(id) {
+            v = v.wrapping_add(k.wrapping_mul(i));
+        }
+        v.wrapping_add(self.console_lane.wrapping_mul(lane)) as u32
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A 32-bit integer lane compare `a op b` with both sides known per thread.
+#[derive(Debug, Clone, Copy)]
+struct LaneCompare {
+    op: CmpOp,
+    signed: bool,
+    a: PerThread,
+    b: PerThread,
+}
+
+impl LaneCompare {
+    fn at(&self, id: [u64; 3], lane: u64) -> bool {
+        let (a, b) = (self.a.at(id, lane), self.b.at(id, lane));
+        let ord = if self.signed {
+            (a as i32).cmp(&(b as i32))
+        } else {
+            a.cmp(&b)
+        };
+        match self.op {
+            CmpOp::Eq => ord.is_eq(),
+            CmpOp::Ne => ord.is_ne(),
+            CmpOp::Lt => ord.is_lt(),
+            CmpOp::Le => ord.is_le(),
+            CmpOp::Gt => ord.is_gt(),
+            CmpOp::Ge => ord.is_ge(),
+        }
+    }
+}
+
+/// Whether `b` can hold when the atoms `value` answers for take those answers and the others
+/// are free: a walk of the decision diagram. Past a budget of nodes: yes.
+fn may_hold(bools: &Bools, b: Bool, value: &mut impl FnMut(Atom) -> Option<bool>) -> bool {
+    fn walk(
+        bools: &Bools,
+        b: Bool,
+        value: &mut impl FnMut(Atom) -> Option<bool>,
+        memo: &mut HashMap<Bool, bool>,
+        left: &mut usize,
+    ) -> bool {
+        if b == Bool::TRUE {
+            return true;
+        }
+        if b == Bool::FALSE {
+            return false;
+        }
+        if let Some(&m) = memo.get(&b) {
+            return m;
+        }
+        if *left == 0 {
+            return true;
+        }
+        *left -= 1;
+        let Some((atom, lo, hi)) = bools.node(b) else {
+            return true;
+        };
+        let r = match value(atom) {
+            Some(true) => walk(bools, hi, value, memo, left),
+            Some(false) => walk(bools, lo, value, memo, left),
+            None => walk(bools, lo, value, memo, left) || walk(bools, hi, value, memo, left),
+        };
+        memo.insert(b, r);
+        r
+    }
+    walk(bools, b, value, &mut HashMap::new(), &mut (1 << 12))
 }
 
 #[cfg(test)]
@@ -4094,6 +4397,184 @@ mod tests {
             "32-step shared add3 DAG should evaluate in O(N) time, took {:?}",
             t1.elapsed()
         );
+    }
+
+    /// `if (<compare of v0 with k>) { inner }`: `cmp` is a VOPC compare of v0 against an inline
+    /// constant (`v_cmp_eq_u32 vcc, k, v0` is `0x7D84_0000 | (128 + k)`).
+    fn if_v0_cmp(cmp: u32, inner: &[u32]) -> Vec<u32> {
+        let mut out = vec![
+            cmp,
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0000 | inner.len() as u32,
+        ];
+        out.extend_from_slice(inner);
+        out.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        out
+    }
+    fn v0_eq(k: u8) -> u32 {
+        0x7D84_0000 | u32::from(128 + k)
+    }
+    fn v0_below(k: u8) -> u32 {
+        0x7D88_0000 | u32::from(128 + k) // v_cmp_gt_u32 vcc, k, v0
+    }
+
+    /// LDS[0] = tid, then LDS[4] = LDS[0] + 1: a lane-varying value written, read back and
+    /// written again, at constant addresses.
+    fn one_thread_body() -> Vec<u32> {
+        let mut inner = vec![v_mov_k(2, 0)];
+        inner.extend(ds_write_b32(2, 0, 0));
+        inner.extend(ds_read_b32(4, 2, 0));
+        inner.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        inner.push(v_add_nc_sv(4, 129, 4)); // v4 += 1
+        inner.extend(ds_write_b32(2, 4, 4));
+        inner
+    }
+
+    #[test]
+    fn a_region_one_thread_runs_may_read_and_write_anything() {
+        // `if (tid == 0)` and `if (tid == 40)` (the upper host half): one thread, one host
+        // wave, program order (32).
+        for k in [0u8, 40, 63] {
+            let mut body = if_v0_cmp(v0_eq(k), &one_thread_body());
+            body.extend(store_uav(4));
+            assert!(run_analyze(&body, [64, 1, 1], 1).is_ok(), "tid == {k}");
+            assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 32, "tid == {k}");
+        }
+        // A thread past the group runs it nowhere: still one thread at most (32).
+        let mut none = if_v0_cmp(v0_eq(64), &one_thread_body());
+        none.extend(store_uav(4));
+        assert!(run_analyze(&none, [64, 1, 1], 1).is_ok());
+
+        // `if (tid < 2)`: threads 0 and 1 write different values at LDS[0] and read it (64).
+        let mut two = if_v0_cmp(v0_below(2), &one_thread_body());
+        two.extend(store_uav(4));
+        assert_eq!(
+            run_analyze(&two, [64, 1, 1], 1),
+            Err(super::Refusal::ReadWriteOverlap)
+        );
+        assert_eq!(lowered_wave(&two, [64, 1, 1], 1), 64);
+    }
+
+    #[test]
+    fn one_thread_needs_the_same_thread_at_every_access_of_the_region() {
+        // `if (tid == 0) { LDS[0] = tid }` and, in the same region, `if (tid == 33)` (a lane
+        // mask taken with v_cmpx) writing LDS[0]: two threads, one per host half, write one
+        // dword in an order the halves decide (64).
+        let mut inner = vec![v_mov_k(2, 0)];
+        inner.extend(ds_write_b32(2, 0, 0));
+        let mut body = if_v0_cmp(v0_below(34), &{
+            let mut x = vec![SAVE_EXEC, 0x7DA4_0080]; // v_cmpx_eq_u32 0, v0
+            x.extend(inner.clone());
+            x.push(RESTORE_EXEC);
+            x.extend([SAVE_EXEC, 0x7DA4_00A1]); // v_cmpx_eq_u32 33, v0
+            x.extend(inner.clone());
+            x.push(RESTORE_EXEC);
+            x
+        });
+        body.extend(store_uav(0));
+        assert!(run_analyze(&body, [64, 1, 1], 1).is_err());
+        assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 64);
+
+        // The same with thread 0 both times (32).
+        let mut same = if_v0_cmp(v0_below(34), &{
+            let mut x = vec![SAVE_EXEC, 0x7DA4_0080];
+            x.extend(inner.clone());
+            x.push(RESTORE_EXEC);
+            x.extend([SAVE_EXEC, 0x7DA4_0080]);
+            x.extend(ds_write_b32(2, 2, 0));
+            x.push(RESTORE_EXEC);
+            x
+        });
+        same.extend(store_uav(0));
+        assert!(run_analyze(&same, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&same, [64, 1, 1], 1), 32);
+    }
+
+    #[test]
+    fn one_thread_counts_threads_of_two_dimensional_groups() {
+        // A group of 8 x 8: `v0 == 0` holds for the 8 threads of column x = 0 (64).
+        let mut column = if_v0_cmp(v0_eq(0), &one_thread_body());
+        column.extend(store_uav(4));
+        assert!(run_analyze(&column, [8, 8, 1], 1).is_err());
+    }
+
+    /// v2 = 12 * tid (8 tid + 4 tid).
+    fn v2_twelve_tid() -> [u32; 3] {
+        [
+            v_lshlrev_k(2, 3, 0),
+            v_lshlrev_k(3, 2, 0),
+            v_add_nc_vv(2, 2, 3),
+        ]
+    }
+
+    #[test]
+    fn per_thread_footprints_are_taken_over_the_threads_that_run_them() {
+        // `if (tid < 16) { lds[28 + 12 t] = t; lds[220 + 12 t] = t; x = lds[28 + 12 t]; }`:
+        // over the group the arrays overlap (thread 16's first slot is thread 0's second),
+        // over threads 0..15 every byte has one thread (32).
+        let mut inner = v2_twelve_tid().to_vec();
+        inner.extend(ds_write_b32(2, 0, 28));
+        inner.extend(ds_write_b32(2, 0, 220));
+        inner.extend(ds_read_b32(4, 2, 28));
+        let mut body = if_v0_cmp(v0_below(16), &inner);
+        body.extend(store_uav(4));
+        assert!(run_analyze(&body, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 32);
+
+        // Threads 0..16: thread 16 writes lds[220], thread 0's second slot (64).
+        let mut over = if_v0_cmp(v0_below(17), &inner);
+        over.extend(store_uav(4));
+        assert!(run_analyze(&over, [64, 1, 1], 1).is_err());
+        assert_eq!(lowered_wave(&over, [64, 1, 1], 1), 64);
+    }
+
+    #[test]
+    fn per_thread_footprints_refuse_a_read_of_another_threads_slot() {
+        // `if (tid < 40) { lds[4 t] = t; x = lds[4 t + 4]; }`: thread t reads thread t + 1's
+        // slot, which thread 31 and thread 32 do across the host halves (64).
+        let mut inner = vec![v_lshlrev_k(2, 2, 0)];
+        inner.extend(ds_write_b32(2, 0, 0));
+        inner.extend(ds_read_b32(4, 2, 4));
+        let mut body = if_v0_cmp(v0_below(40), &inner);
+        body.extend(store_uav(4));
+        assert_eq!(
+            run_analyze(&body, [64, 1, 1], 1),
+            Err(super::Refusal::ReadWriteOverlap)
+        );
+        assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 64);
+
+        // Within one host half too (`tid < 32`): the console wave saw thread t + 1's write,
+        // the host has no order between its lanes there (64).
+        let mut half = if_v0_cmp(v0_below(32), &inner);
+        half.extend(store_uav(4));
+        assert!(run_analyze(&half, [64, 1, 1], 1).is_err());
+
+        // Each thread reading its own slot back (32).
+        let mut own = vec![v_lshlrev_k(2, 2, 0)];
+        own.extend(ds_write_b32(2, 0, 0));
+        own.extend(ds_read_b32(4, 2, 0));
+        let mut own = if_v0_cmp(v0_below(40), &own);
+        own.extend(store_uav(4));
+        assert!(run_analyze(&own, [64, 1, 1], 1).is_ok());
+    }
+
+    #[test]
+    fn atomics_of_one_or_two_families_in_a_lane_loop() {
+        // One family on the loop's counter v5 (+4 a pass): every order gives the same sums (32).
+        let mut same = ds_add_u32(5, 3, 0).to_vec();
+        same.extend(ds_add_u32(5, 3, 4));
+        let mut same = in_lane_loop(&[v_mov_k(3, 1)], &same);
+        same.extend(store_uav(3));
+        assert!(run_analyze(&same, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&same, [64, 1, 1], 1), 32);
+
+        // Two families at constant addresses in the loop: no pass moves them (32).
+        let mut fixed = ds_add_u32(2, 3, 0).to_vec();
+        fixed.extend(ds_or_b32(2, 3, 4));
+        let mut fixed = in_lane_loop(&[v_mov_k(2, 0), v_mov_k(3, 1)], &fixed);
+        fixed.extend(store_uav(3));
+        assert!(run_analyze(&fixed, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&fixed, [64, 1, 1], 1), 32);
     }
 
     #[test]
