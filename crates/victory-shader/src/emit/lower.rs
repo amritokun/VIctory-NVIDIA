@@ -591,6 +591,7 @@ mod analysis;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
+#[allow(unused_imports)]
 pub(in crate::emit) use analysis::lane_regions;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
