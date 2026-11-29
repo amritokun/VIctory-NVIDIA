@@ -249,6 +249,9 @@ struct Rig<'a> {
     wrong: Vec<String>,
     cases: u32,
     refused: u32,
+    /// Stand-in resources of the replays, and commands replayed.
+    made: replay::Made,
+    replayed: u32,
 }
 
 impl Rig<'_> {
@@ -265,8 +268,18 @@ impl Rig<'_> {
         if closed.is_ok() != verdict.is_none() {
             self.wrong.push(format!(
                 "{name}: Close {}, judged {verdict:?}: {cmds:?}",
-                closed.map_or_else(|e| format!("failed ({:#010x})", e.code().0), |()| "passed".into())
+                closed.as_ref().map_or_else(|e| format!("failed ({:#010x})", e.code().0), |()| "passed".into())
             ));
+        }
+        // What names the command after a failed `Close` (`replay::alone`):
+        // each command alone, on resources made from its description, gets
+        // the answer the case got.
+        let alone: Vec<Option<bool>> = cmds.iter().map(|c| replay::alone(self.dev, &mut self.made, c)).collect();
+        if alone.iter().all(Option::is_some) {
+            self.replayed += alone.len() as u32;
+            if closed.is_ok() != alone.iter().all(|a| *a == Some(true)) {
+                self.wrong.push(format!("{name}: Close {}, replayed alone {alone:?}: {cmds:?}", if closed.is_ok() { "passed" } else { "failed" }));
+            }
         }
     }
 }
@@ -348,7 +361,7 @@ fn the_runtime_agrees_with_every_verdict() {
         mark_placed(&r);
         r
     };
-    let mut rig = Rig { dev, wrong: Vec::new(), cases: 0, refused: 0 };
+    let mut rig = Rig { dev, wrong: Vec::new(), cases: 0, refused: 0, made: replay::Made::default(), replayed: 0 };
     let run = &mut rig;
 
     run.run("empty list", |_| {});
@@ -693,7 +706,8 @@ fn the_runtime_agrees_with_every_verdict() {
     run.run("x-transition read-back buffer to COPY_SOURCE", |l| l.ResourceBarrier(&[tr(&back, u32::MAX, 0x400, 0x800)]));
 
     assert!(rig.wrong.is_empty(), "{} of {} cases judged wrongly:\n{}", rig.wrong.len(), rig.cases, rig.wrong.join("\n"));
-    println!("{} cases, {} refused by Close", rig.cases, rig.refused);
+    println!("{} cases, {} refused by Close, {} commands replayed alone", rig.cases, rig.refused, rig.replayed);
+    assert!(rig.replayed > rig.cases * 9 / 10, "{} of {} replayed", rig.replayed, rig.cases);
     // The measurement itself: enough cases, and both answers among them.
     assert!(rig.cases > 300 && rig.refused > 100 && rig.refused < rig.cases - 100, "{} cases, {} refused", rig.cases, rig.refused);
 }
@@ -930,6 +944,77 @@ fn aliasing_is_allowed_where_close_takes_it() {
     }
 }
 
+/// A list's commands are found again in the ring, in order, and not those
+/// of another list or of an earlier recording.
+#[test]
+fn the_ring_gives_a_list_its_commands_back() {
+    let Some(gpu) = WarpHarness::new() else { return };
+    let dev = &gpu.device;
+    let (big, small) = (buf(dev, 1 << 20, 0), buf(dev, 4096, 0));
+    let rgba8 = t2(dev, 256, 256, 1, 28, RT);
+    let ((_a, list), (_b, other)) = (fresh(dev), fresh(dev));
+    let address = |l: &ID3D12GraphicsCommandList| l.as_raw() as usize;
+    // SAFETY: open lists and live resources.
+    unsafe {
+        copy_buffer(&list, &small, 0, &big, 0, 64);
+        let since = ring::now();
+        copy_buffer(&list, &small, 0, &big, 0, 128);
+        copy_buffer(&other, &small, 0, &big, 0, 256);
+        barriers(&list, &[tr(&rgba8, u32::MAX, 0, 0x400), tr(&rgba8, u32::MAX, 0x400, 0x400)]);
+        assert!(!copy_buffer(&list, &small, 4000, &big, 0, 512));
+        let (found, lost) = ring::of(address(&list), since);
+        let seen: Vec<(bool, Option<Why>)> = found.iter().map(|e| (e.recorded, e.refused)).collect();
+        assert_eq!(seen, [(true, None), (true, None), (false, Some(Why::SameState)), (false, Some(Why::BufferEnd))]);
+        assert!(matches!(found[0].cmd, Cmd::CopyBuffer { len: 128, .. }) && matches!(found[1].cmd, Cmd::Transition { after: 0x400, .. }));
+        assert!(found.windows(2).all(|w| w[0].seq < w[1].seq) && lost == [false; 3]);
+        assert_eq!(ring::of(address(&other), since).0.len(), 1);
+        // More than a ring holds: the last ones stay, and it is said.
+        for i in 0..ring::SLOTS[2] as u64 + 8 {
+            copy_buffer(&list, &small, 0, &big, i, 16);
+        }
+        let (found, lost) = ring::of(address(&list), since);
+        assert_eq!(found.iter().filter(|e| matches!(e.cmd, Cmd::CopyBuffer { .. })).count(), ring::SLOTS[2]);
+        assert_eq!(lost, [false, false, true]);
+        list.Close().unwrap();
+    }
+}
+
+/// A list that does not close: the command that did it is named. Here one
+/// the guard takes for good (as a rule it does not know would be) among
+/// commands that are good.
+#[test]
+fn the_command_that_fails_close_is_named() {
+    let Some(gpu) = WarpHarness::new() else { return };
+    let dev = &gpu.device;
+    let (bc3, bc7, rgba8) = (t2(dev, 256, 256, 9, 77, 0), t2(dev, 256, 256, 9, 97, 0), t2(dev, 256, 256, 1, 28, RT));
+    let (big, small) = (buf(dev, 1 << 20, 0), buf(dev, 4096, 0));
+    let (_alloc, list) = fresh(dev);
+    let since = ring::now();
+    // SAFETY: an open list and live resources.
+    let bad = unsafe {
+        barriers(&list, &[tr(&rgba8, u32::MAX, 0, 0x400)]);
+        copy_buffer(&list, &small, 0, &big, 0, 4096);
+        copy_texture(&list, &sub(&bc3, 1), 0, 0, 0, &sub(&bc3, 0), Some(&bx(0, 0, 128, 128)));
+        // Recorded past the guard, noted as if it had let it through.
+        let bad = describe_copy_texture(&sub(&bc7, 0), 0, 0, 0, &sub(&bc3, 0), None);
+        list.CopyTextureRegion(&sub(&bc7, 0), 0, 0, 0, &sub(&bc3, 0), None);
+        ring::note(&list, &bad, None, true);
+        barriers(&list, &[tr(&rgba8, u32::MAX, 0x400, 0x80)]);
+        assert!(list.Close().is_err());
+        bad
+    };
+    let named = replay::name(dev, list.as_raw() as usize, since);
+    assert_eq!((named.held, named.recorded, named.unasked), (5, 5, 0));
+    assert_eq!(named.culprits.iter().map(|e| e.cmd).collect::<Vec<_>>(), [bad]);
+    // And nothing is named in a list of good commands.
+    let (_alloc, good) = fresh(dev);
+    let since = ring::now();
+    // SAFETY: as above.
+    unsafe { copy_buffer(&good, &small, 0, &big, 0, 4096) };
+    let named = replay::name(dev, good.as_raw() as usize, since);
+    assert!(named.culprits.is_empty() && named.recorded == 1);
+}
+
 /// What the guard adds to a recorded command (describe and judge, no
 /// recording). `cargo test --release -p victory-gpu the_guard_costs_little -- --ignored --nocapture`
 #[test]
@@ -956,6 +1041,12 @@ fn the_guard_costs_little() {
         time("transition", &|_| judge(&describe_barrier(&barrier)).is_ok());
         time("texture copy", &|i| {
             judge(&describe_copy_texture(&sub(&b, i % 9), 0, 0, 0, &sub(&a, i % 9), None)).is_ok()
+        });
+        let (_alloc, list) = fresh(dev);
+        let noted = describe_barrier(&barrier);
+        time("ring note", &|_| {
+            ring::note(&list, &noted, None, true);
+            true
         });
         time("buffer copy", &|i| {
             judge(&Cmd::CopyBuffer { dst: Res::of(&small), at: u64::from(i % 64), src: Res::of(&big), from: 0, len: 4000 }).is_ok()

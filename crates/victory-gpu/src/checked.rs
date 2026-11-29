@@ -24,13 +24,18 @@
 //! `VICTORY_CLOSE_GUARD=0` records everything as before; `=log` judges and
 //! logs but still records (to see what a run would lose).
 //!
+//! Whatever the guard is set to, what goes through the recorders is kept in
+//! a small ring ([`ring`], `VICTORY_CLOSE_RING`), and when a list does not
+//! close after all, [`replay`] asks the runtime about each of its commands
+//! there and names the ones it refuses.
+//!
 //! Cost: one `GetDesc` per named resource (15 ns: a 56-byte copy out of the
 //! runtime's object) and a few dozen integer compares, no allocation and no
 //! lock. `the_guard_costs_little` measures describing and judging without
 //! recording: 22 ns a transition, 34 ns a buffer copy, 56 ns a texture copy
-//! (release build, Ryzen 7 9800X3D, RTX 5070 Ti), so 5,000 barriers and
-//! 5,000 buffer copies in a frame are 0.3 ms spread over the recording
-//! threads. `CopyResource` is not judged: no mismatch of size, format or
+//! (release build, Ryzen 7 9800X3D, RTX 5070 Ti), and 16 ns more to keep
+//! the command in the ring, so 5,000 barriers and 5,000 buffer copies in a
+//! frame are about 0.45 ms spread over the recording threads. `CopyResource` is not judged: no mismatch of size, format or
 //! kind made `Close` fail.
 //!
 //! Not judged either: enhanced barriers (`Barrier`), clears, draws and
@@ -543,31 +548,37 @@ static JUDGED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 
 /// Commands the guard refused since the start (all reasons).
-#[cfg(test)]
 pub(crate) fn refused() -> u64 {
     REFUSED.iter().map(|n| n.load(Relaxed)).sum()
 }
 
-/// Judges `cmd` as the guard is set: whether to record it. A refused one is
-/// counted and logged.
+/// Whether the recorders have anything to do with a command before it is
+/// recorded: the guard is on, or the ring keeps what is recorded.
 #[inline]
-pub(crate) fn admit(cmd: &Cmd) -> bool {
-    admit_as(mode(), cmd)
+fn watching() -> bool {
+    mode() != Mode::Off || ring::on()
 }
 
+/// Judges `cmd` as the guard is set, and notes it in the ring: whether to
+/// record it into `list`. A refused one is counted and logged.
 #[inline]
-fn admit_as(mode: Mode, cmd: &Cmd) -> bool {
-    if mode == Mode::Off {
-        return true;
-    }
-    JUDGED.fetch_add(1, Relaxed);
-    match judge(cmd) {
+fn admit(list: &ID3D12GraphicsCommandList, cmd: &Cmd) -> bool {
+    let mode = mode();
+    let verdict = if mode == Mode::Off {
+        Ok(())
+    } else {
+        JUDGED.fetch_add(1, Relaxed);
+        judge(cmd)
+    };
+    let record = match verdict {
         Ok(()) => true,
         Err(why) => {
             refuse(mode, cmd, why);
             mode != Mode::Drop
         }
-    }
+    };
+    ring::note(list, cmd, verdict.err(), record);
+    record
 }
 
 #[cold]
@@ -660,7 +671,7 @@ pub(crate) unsafe fn copy_texture(
 ) -> bool {
     // SAFETY: the caller's.
     unsafe {
-        if mode() != Mode::Off && !admit(&describe_copy_texture(dst, x, y, z, src, src_box)) {
+        if watching() && !admit(list, &describe_copy_texture(dst, x, y, z, src, src_box)) {
             return false;
         }
         list.CopyTextureRegion(dst, x, y, z, src, src_box);
@@ -681,7 +692,7 @@ pub(crate) unsafe fn copy_buffer(
     from: u64,
     len: u64,
 ) -> bool {
-    if mode() != Mode::Off && !admit(&Cmd::CopyBuffer { dst: Res::of(dst), at, src: Res::of(src), from, len }) {
+    if watching() && !admit(list, &Cmd::CopyBuffer { dst: Res::of(dst), at, src: Res::of(src), from, len }) {
         return false;
     }
     // SAFETY: the caller's.
@@ -709,7 +720,7 @@ pub(crate) unsafe fn resolve(
         format: format.0 as u32,
         region: None,
     };
-    if mode() != Mode::Off && !admit(&cmd()) {
+    if watching() && !admit(list, &cmd()) {
         return false;
     }
     // SAFETY: the caller's.
@@ -742,7 +753,7 @@ pub(crate) unsafe fn resolve_region(
         format: format.0 as u32,
         region: Some(([x, y], rect.map(|r| [r.left, r.top, r.right, r.bottom]))),
     };
-    if mode() != Mode::Off && !admit(&cmd()) {
+    if watching() && !admit(list, &cmd()) {
         return false;
     }
     // SAFETY: the caller's.
@@ -834,21 +845,39 @@ pub(crate) unsafe fn describe_barrier(b: &D3D12_RESOURCE_BARRIER) -> Cmd {
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
 #[inline]
 pub(crate) unsafe fn barriers(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
-    let mode = mode();
     // SAFETY: the caller's.
     unsafe {
-        if mode == Mode::Off || barriers.iter().all(|b| judge(&describe_barrier(b)).is_ok()) {
-            JUDGED.fetch_add(barriers.len() as u64, Relaxed);
+        if !watching() {
             list.ResourceBarrier(barriers);
             return;
         }
-        for b in barriers {
-            if admit_as(mode, &describe_barrier(b)) {
+        // All of them in one call, as asked, unless one is refused: the
+        // rest then go one by one. (In a call that keeps all, a refused one
+        // was judged with the guard set to log only.)
+        let mut kept = [true; 16];
+        let mut all = true;
+        for (i, b) in barriers.iter().enumerate() {
+            let keep = admit(list, &describe_barrier(b));
+            all &= keep;
+            if let Some(slot) = kept.get_mut(i) {
+                *slot = keep;
+            }
+        }
+        if all {
+            list.ResourceBarrier(barriers);
+            return;
+        }
+        for (i, b) in barriers.iter().enumerate() {
+            // (Past the sixteenth of a call with a refused one: judged again.)
+            if kept.get(i).copied().unwrap_or_else(|| mode() != Mode::Drop || judge(&describe_barrier(b)).is_ok()) {
                 list.ResourceBarrier(std::slice::from_ref(b));
             }
         }
     }
 }
+
+pub(crate) mod replay;
+pub(crate) mod ring;
 
 #[cfg(test)]
 mod tests;
