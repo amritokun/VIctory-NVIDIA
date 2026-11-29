@@ -9,7 +9,7 @@ if "%MODE%"=="" set "MODE=1"
 if exist "C:\Program Files\PowerShell\7\pwsh.exe" set "PSH=C:\Program Files\PowerShell\7\pwsh.exe"
 
 if not exist "%PS1%" (
-  echo Not found: %PS1%
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\victory-message.ps1" launcher-file-missing "%PS1%"
   pause
   exit /b 1
 )

@@ -10,6 +10,7 @@ param(
     [string]$Version = '1.614.1',
     [string]$To = ''
 )
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -23,40 +24,40 @@ $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version
 
 $target = Join-Path $dir 'D3D12Core.dll'
 if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $core) {
-    Write-Host "Microsoft's Direct3D 12 runtime $Version is already in $dir"
+    Write-Host (Get-VictoryMessage sdk-d3d12-present @{version = $Version; path = $dir})
     exit 0
 }
-Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 22 MB):"
+Write-Host (Get-VictoryMessage sdk-d3d12-download @{version = $Version})
 New-Item -ItemType Directory -Force $dir | Out-Null
 $part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
 try {
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
-        if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
+        if ($LASTEXITCODE -ne 0) { throw (Get-VictoryMessage sdk-download-error @{url = $url}) }
     } else {
         Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
     }
     $hash = (Get-FileHash $part -Algorithm SHA256).Hash
-    if ($hash -ne $package) { throw "the package is not the one this build was tested with (SHA-256 $hash); not kept" }
+    if ($hash -ne $package) { throw (Get-VictoryMessage sdk-d3d12-package-hash @{hash = $hash}) }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($part)
     try {
         $entry = $zip.Entries | Where-Object FullName -eq 'build/native/bin/x64/D3D12Core.dll'
-        if (-not $entry) { throw 'the package has no build/native/bin/x64/D3D12Core.dll' }
+        if (-not $entry) { throw (Get-VictoryMessage sdk-d3d12-library-missing) }
         $dll = "$target.part"
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
         $lic = $zip.Entries | Where-Object FullName -eq 'LICENSE.txt'
         if ($lic) { [IO.Compression.ZipFileExtensions]::ExtractToFile($lic, (Join-Path $dir 'microsoft-d3d12-license.txt'), $true) }
     } finally { $zip.Dispose() }
     $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
-    if ($hash -ne $core) { Remove-Item $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
+    if ($hash -ne $core) { Remove-Item $dll -Force; throw (Get-VictoryMessage sdk-d3d12-library-hash @{hash = $hash}) }
     $sig = Get-AuthenticodeSignature $dll
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
-        Remove-Item $dll -Force; throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status)); not kept"
+        Remove-Item $dll -Force; throw (Get-VictoryMessage sdk-d3d12-signature-error @{status = $sig.Status})
     }
     Move-Item $dll $target -Force
 } finally {
     Remove-Item $part -Force -ErrorAction SilentlyContinue
 }
-Write-Host ('  D3D12Core.dll  {0:N1} MB, signed by Microsoft' -f ((Get-Item $target).Length / 1MB))
-Write-Host "  in $dir (licence: microsoft-d3d12-license.txt beside it)"
+Write-Host (Get-VictoryMessage sdk-d3d12-signature-ok @{mb = ('{0:N1}' -f ((Get-Item $target).Length / 1MB))})
+Write-Host (Get-VictoryMessage sdk-d3d12-installed @{path = $dir})

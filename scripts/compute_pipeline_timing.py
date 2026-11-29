@@ -14,11 +14,14 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
+from runpy import run_path
+
+message = run_path(str(Path(__file__).with_name("victory_i18n.py")))["message"]
 
 
 def compute_hash(value):
     if not re.fullmatch(r"[0-9a-fA-F]{16}", value):
-        raise argparse.ArgumentTypeError("expected a 16-digit hexadecimal shader hash")
+        raise argparse.ArgumentTypeError(message("python-compute-hash-error"))
     return value.lower()
 
 
@@ -49,7 +52,7 @@ def timing(lines, shader):
 
 def main():
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=message("python-compute-help"), formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("hash", type=compute_hash)
     parser.add_argument("logs", type=Path, nargs="+")

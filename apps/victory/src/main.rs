@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod cli_locale;
 mod inspect;
 #[cfg(windows)]
 mod play;
@@ -11,6 +12,7 @@ mod play;
 mod replay;
 mod run;
 mod shader;
+mod status;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -20,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use victory_core::i18n::tr;
+use serde_json::json;
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
@@ -174,13 +178,13 @@ pub(crate) fn match_d3d12_core() {
     match agility_version(&bytes) {
         Some(v) => {
             if v != 614 {
-                println!("{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.", core.display());
+                println!("{}", tr!("cli-agility-version", "path" => core.display().to_string(), "version" => v));
             }
             D3D12SDKVersion.store(v, Relaxed);
         }
         None => {
             D3D12SDKVersion.store(os_runtime(), Relaxed);
-            println!("{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.", core.display());
+            println!("{}", tr!("cli-agility-unusable", "path" => core.display().to_string()));
         }
     }
 }
@@ -315,16 +319,8 @@ fn check_d3d12_beside() {
         return;
     };
     WINDOWS_COPY_BESIDE.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!(
-        "{} is a copy of Windows' own Direct3D 12 ({}.{}.{}.{}): not used, Windows' own from System32 is. \
-         Loaded from there, an older one held the shader model at 6.5, and even this PC's own failed; \
-         it can be deleted.",
-        beside.display(),
-        v[0],
-        v[1],
-        v[2],
-        v[3]
-    );
+    let version = format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
+    println!("{}", tr!("cli-d3d12-system-copy", "path" => beside.to_string_lossy(), "version" => version));
 }
 
 #[derive(Parser)]
@@ -536,7 +532,11 @@ enum Command {
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
-    Config,
+    Config {
+        /// Emit a versioned JSON object instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -591,11 +591,20 @@ enum Console {
     SeriesS,
 }
 
-fn main() -> Result<()> {
-    #[cfg(windows)]
-    match_d3d12_core();
-    #[cfg(windows)]
-    check_d3d12_beside();
+fn main() -> std::process::ExitCode {
+    let bare = std::env::args_os().len() == 1;
+    if let Err(error) = run_main(bare) {
+        eprintln!("{}", tr!("cli-failure", "error" => format!("{error:#}")));
+        #[cfg(windows)]
+        if bare {
+            play::hold_window();
+        }
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn run_main(bare: bool) -> Result<()> {
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
@@ -610,19 +619,55 @@ fn main() -> Result<()> {
         }
     }
     // Started with nothing after its name (a double click): play.
-    let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if bare && cfg!(windows) {
+        args.push("play".into());
+    }
+    let cli: Cli = cli_locale::parse(args);
+    if let Command::Config { json: true } = cli.command {
+        return show_config(true);
+    }
+    #[cfg(windows)]
+    {
+        match_d3d12_core();
+        check_d3d12_beside();
+    }
+    let task = match &cli.command {
+        #[cfg(windows)]
+        Command::Play(_) => Some("play"),
+        #[cfg(windows)]
+        Command::Preload { .. } => Some("preload"),
+        #[cfg(windows)]
+        Command::Warm { these: None, .. } => Some("warm"),
+        Command::Shaders { .. } => Some("shaders"),
+        Command::Run { execute: true, .. } => Some("run"),
+        _ => None,
+    };
+    if let Some(task) = task {
+        status::send("start", || json!({ "command": task }));
+        if task == "run" && let Some(path) = std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty()) {
+            status::log_path(Path::new(&path));
+        }
+    }
+    let done = run_command(cli.command);
+    if let Some(task) = task {
+        status::send("result", || json!({ "command": task, "ok": done.is_ok() }));
+    }
+    done
+}
+
+fn run_command(command: Command) -> Result<()> {
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
-    if let Command::Play(options) = &cli.command {
+    if let Command::Play(options) = &command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
-                println!("The shader cache was not cleared: {e:#}. Starting the game.");
+                println!("{}", tr!("cli-shaders-not-cleared", "error" => format!("{e:#}")));
             }
             // `preload` is the one asked for by a start that already named it (`--preload`, the F1
             // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
@@ -639,16 +684,10 @@ fn main() -> Result<()> {
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
-        if let Err(e) = &done
-            && bare
-        {
-            eprintln!("Error: {e:#}");
-            play::hold_window();
-        }
         return done;
     }
     victory_core::logging::init("info");
-    match cli.command {
+    match command {
         Command::Inspect {
             file,
             imports,
@@ -699,22 +738,20 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
                 .filter(|&n| n > 0);
             if let Some(n) = jobs {
-                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+                println!("{}", tr!("cli-preload-worker-count", "count" => n));
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
-            println!(
-                "Pipeline warm-up: {}",
-                if used {
-                    "only pipelines used by earlier runs (--all warms every known pipeline)"
-                } else if recorded {
-                    "every known pipeline (--all)"
-                } else {
-                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
-                }
-            );
+            let scope = if used {
+                "cli-preload-scope-used"
+            } else if recorded {
+                "cli-preload-scope-all"
+            } else {
+                "cli-preload-scope-first-run"
+            };
+            println!("{}", tr!(scope));
             warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)
         }
@@ -785,7 +822,7 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
-        Command::Config => show_config(),
+        Command::Config { json } => show_config(json),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
@@ -809,42 +846,55 @@ fn main() -> Result<()> {
     }
 }
 
-fn show_config() -> Result<()> {
+fn show_config(json: bool) -> Result<()> {
     let cfg = victory_core::Config::load()?;
+    let paths = cfg.game_dir.iter().chain(&cfg.test_titles).chain([&cfg.cache_dir, &cfg.data_dir]);
+    if json {
+        let mut violations = Vec::new();
+        let outcome = check_policy(paths, |error| violations.push(error.to_owned()));
+        println!("{}", json!({
+            "version": 1,
+            "source": cfg.source.as_deref().map(Path::to_string_lossy),
+            "game_dir": cfg.game_dir.as_deref().map(Path::to_string_lossy),
+            "cache_dir": cfg.cache_dir.to_string_lossy(),
+            "data_dir": cfg.data_dir.to_string_lossy(),
+            "physical_pages_dir": cfg.physical_pages_dir.as_deref().map(Path::to_string_lossy),
+            "test_titles": cfg.test_titles.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
+            "policy_violations": violations,
+        }));
+        return outcome;
+    }
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
+        Some(p) => tr!("config-missing-path", "path" => p.display().to_string()),
+        None => tr!("config-not-set"),
     };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
+    let source = cfg.source.as_ref().map_or_else(|| tr!("config-none"), |p| p.display().to_string());
+    println!("{}", tr!("config-file", "value" => source));
+    println!("{}", tr!("config-game-dir", "value" => status(&cfg.game_dir)));
+    println!("{}", tr!("config-cache-dir", "value" => cfg.cache_dir.to_string_lossy()));
+    println!("{}", tr!("config-data-dir", "value" => cfg.data_dir.to_string_lossy()));
     for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
+        println!("{}", tr!("config-test-title", "value" => status(&Some(t.clone()))));
     }
-    report_policy_violations(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-        |line| println!("{line}"),
-    )
+    report_policy_violations(paths, |line| println!("{line}"))
 }
 
 fn report_policy_violations<P: AsRef<Path>>(
     paths: impl IntoIterator<Item = P>,
     mut report: impl FnMut(&str),
 ) -> Result<()> {
+    check_policy(paths, |error| report(&tr!("config-policy-violation", "error" => error)))
+}
+
+fn check_policy<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+    mut report: impl FnMut(&str),
+) -> Result<()> {
     let mut violations = 0;
     for path in paths {
         if let Err(e) = victory_core::ensure_outside_repo(path.as_ref()) {
-            report(&format!("POLICY VIOLATION: {e}"));
+            report(&e.to_string());
             violations += 1;
         }
     }
@@ -955,9 +1005,10 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(lines.len(), 2);
-        assert!(lines
-            .iter()
-            .all(|line| line.starts_with("POLICY VIOLATION: ")));
+        for (line, path) in lines.iter().zip(paths) {
+            let detail = victory_core::ensure_outside_repo(&path).unwrap_err().to_string();
+            assert_eq!(*line, victory_core::i18n::tr!("config-policy-violation", "error" => detail));
+        }
         assert!(error.to_string().contains('2'));
     }
 

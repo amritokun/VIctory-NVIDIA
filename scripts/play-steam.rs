@@ -21,11 +21,12 @@
 //! code: Steam counts the game as running, and keeps Steam Input on it, for as long as this
 //! program lives.
 //!
-//! Built by `scripts\build-steam-launcher.cmd` (rustc, no crates, no cargo).
+//! Built by `scripts\build-steam-launcher.cmd`.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use victory_i18n::tr;
 
 /// The launcher this program stands in for, looked for beside the program.
 const SCRIPT: &str = "play-foxhound.ps1";
@@ -38,14 +39,13 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|program| program.parent().map(Path::to_path_buf))
     else {
-        return fail("Cannot tell which folder this program is in.");
+        return fail(&tr!("steam-directory-error"));
     };
+    let saved = saved_language(&here);
+    victory_i18n::init(None, saved.as_deref());
     let script = here.join(SCRIPT);
     if !script.is_file() {
-        return fail(&format!(
-            "No {SCRIPT} beside this program ({}).",
-            here.display()
-        ));
+        return fail(&tr!("steam-script-missing", "script" => SCRIPT, "path" => here.to_string_lossy()));
     }
     let args = match given_args() {
         Ok(args) => args,
@@ -57,8 +57,8 @@ fn main() -> ExitCode {
     }
 
     let powershell = powershell();
-    println!("Starting {SCRIPT} with {}", powershell.display());
-    println!("  arguments: {}", args.join(" "));
+    println!("{}", tr!("steam-starting", "script" => SCRIPT, "shell" => powershell.to_string_lossy()));
+    println!("  {}", tr!("steam-arguments", "arguments" => args.join(" ")));
     let status = Command::new(&powershell)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
@@ -70,8 +70,16 @@ fn main() -> ExitCode {
     match status {
         // The script's own code: a failed start stays a failed start for Steam.
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
-        Err(e) => fail(&format!("Windows PowerShell could not be started: {e}")),
+        Err(e) => fail(&tr!("steam-powershell-error", "error" => e.to_string())),
     }
+}
+
+fn saved_language(here: &Path) -> Option<String> {
+    let menu = std::env::var_os("VICTORY_HOME").filter(|value| !value.is_empty())
+        .map(PathBuf::from).or_else(|| here.parent().map(Path::to_path_buf))?
+        .join("victory-settings.txt");
+    std::fs::read_to_string(menu).ok()?.lines().rev().filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key.trim() == victory_i18n::LANGUAGE_SETTING).then(|| value.trim().to_owned()))
 }
 
 /// The arguments from the command line, else from `play-args.txt` beside this program.
@@ -86,7 +94,7 @@ fn given_args() -> Result<Vec<String>, String> {
     let file = std::env::current_exe()
         .ok()
         .and_then(|program| program.parent().map(|here| here.join(ARGS_FILE)))
-        .ok_or("Cannot tell which folder this program is in.")?;
+        .ok_or_else(|| tr!("steam-directory-error"))?;
     read_args_file(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -136,23 +144,15 @@ fn powershell() -> PathBuf {
 /// What to put into Steam's launch options for this game, or into `play-args.txt`.
 fn usage(here: &Path) -> String {
     [
-        "No arguments: the script needs the title's executable.".to_owned(),
+        tr!("steam-arguments-required"),
         String::new(),
-        "Put this line into Steam's launch options for this game (right-click the game,".to_owned(),
-        "Properties, Launch Options):".to_owned(),
+        tr!("steam-launch-options"),
         String::new(),
         r#"    "D:\Games\MyDump\game_scarlett_master.exe""#.to_owned(),
         String::new(),
-        format!(
-            "or write it into {} beside this program.",
-            here.join(ARGS_FILE).display()
-        ),
-        "The script's own options work too (-FrameGen, -SeriesS, -Dlss balanced, -Fps 60, ...);"
-            .to_owned(),
-        format!(
-            "what each is for is at the top of {}.",
-            here.join(SCRIPT).display()
-        ),
+        tr!("steam-argument-file", "path" => here.join(ARGS_FILE).to_string_lossy().into_owned()),
+        tr!("steam-script-options"),
+        tr!("steam-script-documentation", "path" => here.join(SCRIPT).to_string_lossy().into_owned()),
     ]
     .join("\n")
 }
@@ -169,7 +169,7 @@ fn fail(message: &str) -> ExitCode {
 /// pressed. Steam starts the game without a terminal, so nothing waits there.
 fn hold_window() {
     if std::io::stdin().is_terminal() {
-        print!("Press Enter to close this window.");
+        print!("{}", tr!("play-press-enter-close-window"));
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
     }

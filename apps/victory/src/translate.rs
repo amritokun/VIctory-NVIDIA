@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+use victory_core::i18n::tr;
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -172,7 +173,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                 }
             }
         }
-        anyhow::ensure!(!wanted.is_empty(), "no 16-digit shader hash in {}", file.display());
+        anyhow::ensure!(!wanted.is_empty(), "{}", tr!("translate-no-hashes", "path" => file.display().to_string()));
     }
     // `VICTORY_WARM_SECONDS=<n>`: stop taking new shaders after n seconds
     // (what is done stays in the cache; the next warm-up goes on from there).
@@ -228,7 +229,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                                println!("{}", tr!("translate-warm-progress", "done" => n.to_string(), "seconds" => format!("{:.0}", began.elapsed().as_secs_f64())));
                             }
                             let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
                                 Ok(true) => 0,
@@ -243,13 +244,12 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         }
     }
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
-    let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
-    let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
-    println!(
-        "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
-        translated + there + failed,
-        began.elapsed().as_secs_f64()
-    );
+    let asked = if all { tr!("translate-warm-all") } else { wanted.len().to_string() };
+    let stopped = if counts[3].load(Ordering::Relaxed) > 0 { tr!("translate-warm-time-limit") } else { String::new() };
+    println!("{}", tr!("translate-warm-summary", "asked" => asked,
+        "found" => (translated + there + failed).to_string(), "translated" => translated.to_string(),
+        "cached" => there.to_string(), "failed" => failed.to_string(), "threads" => threads.to_string(),
+        "seconds" => format!("{:.1}", began.elapsed().as_secs_f64()), "stopped" => stopped));
     Ok(())
 }
 
@@ -338,54 +338,27 @@ pub fn run(
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "containers   {} ({} duplicates skipped)",
-        t.containers, t.duplicates
-    );
-    println!(
-        "programs     {} translated of {} ({} IR instructions)",
-        t.translated, t.programs, t.instructions
-    );
-    println!(
-        "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
-         branches {} per lane, {} uniform)",
-        t.structured,
-        t.translated,
-        t.vector,
-        t.guarded,
-        t.opaque,
-        t.lane_branches,
-        t.uniform_branches
-    );
-    println!(
-        "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
-         {} scalar accesses; {} with a computed term)",
-        t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
-    );
-    println!(
-        "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
-        t.used,
-        t.untraced_used.values().sum::<usize>(),
-        t.untraced_used,
-        t.unlisted
-    );
-    println!(
-        "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
-         {} vertex values; exports {:?}, {} still f16 pairs)",
-        t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
-    );
-    println!(
-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
-        t.emitted, t.emit_programs, t.validated, t.pipelines
-    );
-    println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
-    );
-    println!(
-        "             {} emitted of {} mesh programs; {} validated, {} pipelines",
-        t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
-    );
+    println!("{}", tr!("translate-containers", "count" => t.containers.to_string(), "duplicates" => t.duplicates.to_string()));
+    println!("{}", tr!("translate-programs", "translated" => t.translated.to_string(), "count" => t.programs.to_string(),
+        "instructions" => t.instructions.to_string()));
+    println!("{}", tr!("translate-structured", "done" => t.structured.to_string(), "total" => t.translated.to_string(),
+        "vector" => t.vector.to_string(), "guarded" => t.guarded.to_string(), "opaque" => t.opaque.to_string(),
+        "lanes" => t.lane_branches.to_string(), "uniform" => t.uniform_branches.to_string()));
+    println!("{}", tr!("translate-resources", "done" => t.tracked.to_string(), "total" => t.translated.to_string(), "loaded" => t.loaded.to_string(),
+        "built" => t.built.to_string(), "constant" => t.constant.to_string(), "scalar" => t.scalar.to_string(),
+        "dynamic" => t.dynamic.to_string()));
+    println!("{}", tr!("translate-used-resources", "used" => t.used.to_string(), "untraced" => t.untraced_used.values().sum::<usize>().to_string(),
+        "untraced_resources" => format!("{:?}", t.untraced_used),
+        "unlisted" => t.unlisted.to_string()));
+    println!("{}", tr!("translate-io", "done" => t.io_raised.to_string(), "total" => t.io_programs.to_string(),
+        "interpolated" => t.interpolated.to_string(), "vertex" => t.vertex_values.to_string(),
+        "exports" => format!("{:?}", t.exports), "f16" => t.compressed.to_string()));
+    println!("{}", tr!("translate-dxil-graphics", "emitted" => t.emitted.to_string(), "total" => t.emit_programs.to_string(),
+        "validated" => t.validated.to_string(), "pipelines" => t.pipelines.to_string()));
+    println!("{}", tr!("translate-dxil-compute", "emitted" => t.cs_emitted.to_string(), "total" => t.cs_programs.to_string(),
+        "validated" => t.cs_validated.to_string(), "pipelines" => t.cs_pipelines.to_string()));
+    println!("{}", tr!("translate-dxil-mesh", "emitted" => t.ms_emitted.to_string(), "total" => t.ms_programs.to_string(),
+        "validated" => t.ms_validated.to_string(), "pipelines" => t.ms_pipelines.to_string()));
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -410,11 +383,11 @@ pub fn run(
                 } else {
                     host.pipeline(vs, ps)
                 }
-                .map(|_| "pipeline created".to_owned())
+                .map(|_| tr!("translate-pipeline-created"))
                 .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
+                _ => tr!("translate-not-emitted"),
             };
-            println!("pair {v} + {p}: {made}");
+            println!("{}", tr!("translate-pair", "vertex" => v.as_str(), "pixel" => p.as_str(), "result" => made));
         }
     }
     let mut lines = t.lines;
@@ -425,7 +398,7 @@ pub fn run(
     let mut failed: Vec<_> = t.failed.into_iter().collect();
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
-        println!("  {n:>7}  {reason}  (e.g. {example})");
+        println!("  {}", tr!("translate-precompile-error", "count" => format!("{n:>7}"), "reason" => reason, "hash" => example));
     }
     Ok(())
 }
@@ -543,10 +516,10 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
 /// the files before it out of all their bytes.
 fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
     let (file, files, bytes_before, total_bytes) = at;
-    format!(
-        "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
-        file * 100 / files.max(1),
-        bytes_before * 100 / total_bytes.max(1),
+    tr!("translate-precompile-progress", "shaders" => shaders.to_string(),
+        "file" => file.to_string(), "files" => files.to_string(), "seconds" => format!("{secs:.0}"),
+        "file_percent" => (file * 100 / files.max(1)).to_string(),
+        "byte_percent" => (bytes_before * 100 / total_bytes.max(1)).to_string(),
     )
 }
 
@@ -575,6 +548,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+    crate::status::send("phase", || serde_json::json!({
+        "phase": "shaders", "files_total": files.len(), "bytes_total": total_bytes,
+    }));
     let mut bytes_before = 0;
     for (index, (path, len)) in files.iter().enumerate() {
         let at = (index + 1, files.len(), bytes_before, total_bytes);
@@ -593,7 +569,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 Ok(_) => {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(1000) {
-                        println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+                        let elapsed = started.elapsed().as_secs_f64();
+                        crate::status::send("progress", || serde_json::json!({
+                            "phase": "shaders", "done": n, "file": at.0, "files_total": at.1,
+                            "bytes_done": at.2, "bytes_total": at.3, "elapsed_seconds": elapsed,
+                        }));
+                        println!("{}", progress_line(n, at, elapsed));
                     }
                 }
                 Err(why) => {
@@ -604,14 +585,17 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
+    let done = done.load(Ordering::Relaxed);
+    let failures = failed.values().map(|f| f.0).sum::<usize>();
+    crate::status::send("stage_result", || serde_json::json!({
+        "phase": "shaders", "done": done, "total": done, "failed": failures,
+        "elapsed_seconds": started.elapsed().as_secs_f64(),
+    }));
+    println!("{}", tr!("translate-precompile-summary", "done" => done.to_string(),
+        "failed" => failures.to_string(), "seconds" => format!("{:.0}", started.elapsed().as_secs_f64())));
     for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
+        println!("  {}", tr!("translate-precompile-error", "count" => format!("{n:>5}"),
+            "reason" => why, "hash" => hash));
     }
     Ok(())
 }

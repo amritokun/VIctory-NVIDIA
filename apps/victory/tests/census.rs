@@ -27,6 +27,7 @@ fn census_accepts_a_valid_path_with_no_pe_images() {
     let output = Command::new(env!("CARGO_BIN_EXE_victory"))
         .arg("census")
         .arg(valid)
+        .env("VICTORY_MENU_LANGUAGE", "en")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

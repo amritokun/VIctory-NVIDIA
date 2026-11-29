@@ -196,11 +196,7 @@ fn check_package_files(
             .to_string()
     };
     for (file, size) in &check.other_size {
-        println!(
-            "package files  {} is {size} bytes, not {} as in a copy that runs: if the title stops while loading, check this file",
-            shown(file.path),
-            file.size
-        );
+        println!("{}", victory_core::i18n::tr!("run-run-package-files-is-size-bytes-not-as", "value1" => (shown(file.path)).to_string(), "size" => (size).to_string(), "value2" => (file.size).to_string()));
     }
     if check.missing.is_empty() {
         return Ok(());
@@ -215,7 +211,7 @@ fn check_package_files(
          Verify the game's files, or copy them again",
         list.join("; ")
     );
-    println!("missing files  {message}");
+    println!("{}", victory_core::i18n::tr!("run-run-missing-files-message", "message" => (message).to_string()));
     if execute && skip != Some("1") {
         anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 runs it anyway)");
     }
@@ -363,7 +359,7 @@ pub fn run(
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
     if asked.fit_console() {
-        println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-no-dlaa-on-series-s-its"));
     }
     // A full-size scene fits only where it is no larger than the title's own:
     // Series X with the 1440p output (below), not its 2160p one nor Series S.
@@ -371,11 +367,7 @@ pub fn run(
     let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
-        println!(
-            "upscaling      {} needs a scene the size of the output, which the title has no room for here (only Series X with the 1440p output): {} instead",
-            asked.mode.name(),
-            mode.name()
-        );
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-needs-a-scene-the-size-of", "value1" => (asked.mode.name()).to_string(), "value2" => (mode.name()).to_string()));
         asked.mode = mode;
     }
     let available = victory_hle::streamline::init(&asked);
@@ -401,10 +393,10 @@ pub fn run(
         asked.mode,
     );
     if pc_fsr {
-        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-pc-fidelityfx-experimental-fsr-4-frame", "value1" => (if pc_fg4 { "requested" } else { "off" }).to_string()));
     }
     if let Some(why) = changed {
-        println!("upscaling      {why}");
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-why", "why" => (why).to_string()));
     }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
@@ -412,22 +404,18 @@ pub fn run(
     }
     // Without a playback device the title freezes at the story's loading screen (issue #305).
     if victory_hle::modules::audio::output::has_playback_device() == Some(false) {
-        use victory_hle::modules::audio::output::NO_OUTPUT_NOTICE;
-        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+        const NOTICE: &[&str] = &["hud-start-no-output-1", "hud-start-no-output-2", "hud-start-no-output-3"];
+        for (i, id) in NOTICE.iter().enumerate() {
+            let line = victory_core::i18n::tr!(id);
             println!("{}{line}", if i == 0 { "audio          " } else { "               " });
         }
-        victory_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+        victory_hle::start_notice::add(NOTICE);
     }
     if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
-        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", mode.name());
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-the-title-s-own-fidelityfx-at", "value1" => (mode.name()).to_string()));
     }
     if asked.any() {
-        println!(
-            "upscaling      DLSS {}, frame generation {}{}",
-            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
-            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
-        );
+        println!("{}", victory_core::i18n::tr!("run-run-upscaling-dlss-frame-generation", "value1" => (if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" }).to_string(), "value2" => (if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" }).to_string(), "value3" => (upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()).to_string()));
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
     // as a file fails with "Access is denied", which says nothing of the mistake).
@@ -439,7 +427,7 @@ pub fn run(
     let build = victory_game::identify(&hash);
     match build {
         Some(build) => {
-            println!("build          {} ({hash})", build.label);
+            println!("{}", victory_core::i18n::tr!("run-run-build-hash", "value1" => (build.label).to_string(), "hash" => (hash).to_string()));
             // The archive the title opens first: without it, or with another file in its
             // place, the title stops in its package mounts at a breakpoint (+0x2237178)
             // before any window, which names nothing (Marvisak/VIctory#8 and #12).
@@ -451,7 +439,7 @@ pub fn run(
                 check_startup_archive(&title_dir.join(build.startup_archive))?;
             }
         }
-        None => println!("build          unknown ({hash})"),
+        None => println!("{}", victory_core::i18n::tr!("run-run-build-unknown-hash", "hash" => (hash).to_string())),
     }
     if let Some(build) = build {
         let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
@@ -469,7 +457,7 @@ pub fn run(
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
-            println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
+            println!("{}", victory_core::i18n::tr!("run-run-display-victory-render-1080p-is-left-out"));
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
@@ -483,41 +471,36 @@ pub fn run(
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
-                println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::width(),
-                    native_1440p::height(),
-                    mode.name()
-                );
+                println!("{}", victory_core::i18n::tr!("run-run-display-x-sdr-scene-rw-x-rh", "value1" => (native_1440p::width()).to_string(), "value2" => (native_1440p::height()).to_string(), "rw" => (rw).to_string(), "rh" => (rh).to_string(), "value3" => (mode.name()).to_string()));
                 cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
-                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                    println!("{}", victory_core::i18n::tr!("run-run-upscaling-the-title-s-fidelityfx-path-was", "e" => format!("{:#}", e)));
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
+                println!("{}", victory_core::i18n::tr!("run-run-display-x-sdr-scene-w-x-h", "value1" => (native_1440p::width()).to_string(), "value2" => (native_1440p::height()).to_string(), "w" => (w).to_string(), "h" => (h).to_string()));
                 cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
             }
         }
     } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
-                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-title-s-output-scene-at", "value1" => (mode.scale()).to_string(), "value2" => (mode.name()).to_string()));
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
-                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                println!("{}", victory_core::i18n::tr!("run-run-upscaling-the-title-s-fidelityfx-path-was", "e" => format!("{:#}", e)));
                 cfg.cache_subdir("images")?
             }
         }
     } else if std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1") {
         match native_1440p::prepare_temporal(&mut prepared) {
             Ok(()) => {
-                println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-title-s-own-temporal-pass"));
                 cfg.cache_subdir("images/renderer-temporal")?
             }
             Err(e) => {
-                println!("display        the renderer was not patched: {e:#}");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-renderer-was-not-patched-e", "e" => format!("{:#}", e)));
                 cfg.cache_subdir("images")?
             }
         }
@@ -527,11 +510,11 @@ pub fn run(
         // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
         match native_1440p::prepare_native_scene(&mut prepared) {
             Ok(()) => {
-                println!("display        the title's output, scene at its full size through the title's own temporal pass (no upscaler)");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-title-s-output-scene-at-2"));
                 cfg.cache_subdir("images/native-scene")?
             }
             Err(e) => {
-                println!("display        the full-size scene was not patched in: {e:#}");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-full-size-scene-was-not", "e" => format!("{:#}", e)));
                 cfg.cache_subdir("images")?
             }
         }
@@ -545,11 +528,11 @@ pub fn run(
     let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                println!("{}", victory_core::i18n::tr!("run-run-memory-render-target-heap-mb-stock-2199", "value1" => (bytes >> 20).to_string()));
                 image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
             }
             Err(e) => {
-                println!("memory         the render-target heap was not made bigger: {e:#}");
+                println!("{}", victory_core::i18n::tr!("run-run-memory-the-render-target-heap-was-not", "e" => format!("{:#}", e)));
                 images
             }
         },
@@ -558,11 +541,11 @@ pub fn run(
     let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
-                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
+                println!("{}", victory_core::i18n::tr!("run-run-memory-scene-pool-mb-stock-710-mb", "value1" => (units / 16).to_string(), "array" => format!("{:#x}", array)));
                 image_folder_with(&images, &format!("scenepool{}", units / 16))?
             }
             Err(e) => {
-                println!("memory         the scene pool was not made bigger: {e:#}");
+                println!("{}", victory_core::i18n::tr!("run-run-memory-the-scene-pool-was-not-made", "e" => format!("{:#}", e)));
                 images
             }
         },
@@ -579,11 +562,7 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
-    println!(
-        "mapped at      {:#x} (preferred {:#x})",
-        image.base(),
-        image.info().image_base
-    );
+    println!("{}", victory_core::i18n::tr!("run-run-mapped-at-x-preferred-x", "value1" => format!("{:#x}", image.base()), "value2" => format!("{:#x}", image.info().image_base)));
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -596,12 +575,7 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
-        storage.display(),
-        title.storage_bytes >> 20
-    );
+    println!("{}", victory_core::i18n::tr!("run-run-title-08x-storage-mb", "value1" => format!("{:08X}", title.id), "value2" => (storage.display()).to_string(), "value3" => (title.storage_bytes >> 20).to_string()));
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
@@ -617,10 +591,10 @@ pub fn run(
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
-    println!("console        {}", victory_hle::console::current().name());
+    println!("{}", victory_core::i18n::tr!("run-run-console", "value1" => (victory_hle::console::current().name()).to_string()));
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
+        println!("{}", victory_core::i18n::tr!("run-run-title-dll-name-at-x", "name" => (name).to_string(), "value1" => format!("{:#x}", dll.base())));
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
     let imported: Vec<&str> = image
@@ -639,7 +613,7 @@ pub fn run(
             title_dir.display(),
             if absent.len() == 1 { "it" } else { "them" },
         );
-        println!("missing dlls   {message}");
+        println!("{}", victory_core::i18n::tr!("run-run-missing-dlls-message", "message" => (message).to_string()));
         // None of their imports can be bound, so the title stops at its first
         // call into one (the game, build 1.0.2.1, at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
@@ -667,15 +641,9 @@ pub fn run(
     #[cfg(windows)]
     let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
-        println!(
-            "bound          {name}: {} hle, {} host, {} title, {} missing",
-            report.hle,
-            report.host,
-            report.title,
-            report.missing.len()
-        );
+        println!("{}", victory_core::i18n::tr!("run-run-bound-name-hle-host-title-missing", "name" => (name).to_string(), "value1" => (report.hle).to_string(), "value2" => (report.host).to_string(), "value3" => (report.title).to_string(), "value4" => (report.missing.len()).to_string()));
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            println!("{}", victory_core::i18n::tr!("run-run-missing", "value1" => (m.dll).to_string(), "value2" => (m.symbol).to_string()));
         }
     };
     for (name, dll) in &dlls {
@@ -714,13 +682,13 @@ pub fn run(
         // cells and the call are statics of `victory-gpu`.
         match unsafe { apply(image.base(), size, victory_hle::heap_hooks::cells_address(), victory_hle::heap_hooks::resolve_address(), &sites) } {
             Ok((hooked, mirror)) => {
-                println!("heap hooks: {} places of the title's stores into its view heap hooked", hooked.len());
+                println!("{}", victory_core::i18n::tr!("run-run-heap-hooks-places-of-the-title-s", "value1" => (hooked.len()).to_string()));
                 victory_hle::heap_hooks::hooked(image.base(), size, hooked.iter().map(|h| (h.span, h.stub, h.len)).collect(), mirror);
                 // The trace of the writers no hook took, beside the crash log.
                 victory_hle::heap_hooks::trace_to(temp.with_file_name("heap-writers.tsv"));
             }
             Err(why) => {
-                println!("heap hooks: off for this executable: {why}");
+                println!("{}", victory_core::i18n::tr!("run-run-heap-hooks-off-for-this-executable-why", "why" => (why).to_string()));
                 victory_hle::heap_hooks::refused(&why);
             }
         }
@@ -750,25 +718,25 @@ pub fn run(
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
                 if done.iter().all(|&status| status == Patched::Done) {
-                    println!("frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({} reads patched; it asks for {} us at 60 Hz)", done.len(), title_interval_us(rate, false));
+                    println!("{}", victory_core::i18n::tr!("run-run-frame-rate-our-clock-ms-ms-from", "ms" => (ms).to_string(), "from" => (from).to_string(), "rate" => (rate).to_string(), "value1" => (done.len()).to_string(), "value2" => (title_interval_us(rate, false)).to_string()));
                 } else {
                     if coupled.is_some() {
                         victory_hle::decline_coupled_interval();
                     }
-                    eprintln!("frame rate: could not patch all title-rate sites for {from}={ms} ms");
+                    eprintln!("{}", victory_core::i18n::tr!("run-run-frame-rate-could-not-patch-all-title", "from" => (from).to_string(), "ms" => (ms).to_string()));
                 }
             } else if asked.as_deref().is_some_and(|spec| spec.trim() == "off") {
-                println!("frame rate: our clock {ms} ms ({from}); the title's own rate left as it is");
+                println!("{}", victory_core::i18n::tr!("run-run-frame-rate-our-clock-ms-ms-from-2", "ms" => (ms).to_string(), "from" => (from).to_string()));
             } else {
                 if coupled.is_some() {
                     victory_hle::decline_coupled_interval();
                 }
-                eprintln!("frame rate: invalid VICTORY_TITLE_FPS with {from}={ms} ms");
+                eprintln!("{}", victory_core::i18n::tr!("run-run-frame-rate-invalid-victory-title-fps-with", "from" => (from).to_string(), "ms" => (ms).to_string()));
             }
         }
     }
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        println!("{}", victory_core::i18n::tr!("run-run-not-executing-pass-execute-to-start-the"));
         return Ok(());
     }
     victory_loader::report_crashes();
@@ -784,7 +752,7 @@ pub fn run(
     // would otherwise save no picture and say nothing.
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("VICTORY_CAPTURE").is_some() {
-        eprintln!("VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+        eprintln!("{}", victory_core::i18n::tr!("run-run-victory-victory-capture-is-set-but-this"));
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
@@ -806,16 +774,16 @@ pub fn run(
     let _awake = if victory_hle::awake::asked() {
         match victory_hle::awake::hold() {
             Some(held) => {
-                println!("display        the screen stays on while the title runs");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-screen-stays-on-while-the"));
                 Some(held)
             }
             None => {
-                println!("display        the screen could not be held on: the power plan's timeouts apply");
+                println!("{}", victory_core::i18n::tr!("run-run-display-the-screen-could-not-be-held"));
                 None
             }
         }
     } else {
-        println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
+        println!("{}", victory_core::i18n::tr!("run-run-display-the-power-plan-s-own-screen"));
         None
     };
     // SAFETY: imports are bound; from here on we run title code.
@@ -823,7 +791,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+    println!("{}", victory_core::i18n::tr!("run-run-title-exited-with-code", "code" => (code).to_string()));
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
@@ -861,18 +829,18 @@ fn show_keys_in_prompts(
     build: Option<&victory_game::KnownBuild>,
 ) {
     let Some(build) = build else {
-        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        println!("{}", victory_core::i18n::tr!("run-run-prompts-gamepad-pictures-keyboard-prompts-require-a"));
         return;
     };
     if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
-        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+        println!("{}", victory_core::i18n::tr!("run-run-prompts-gamepad-pictures-keyboard-prompts-use-the"));
         return;
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
     match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
-        Ok(()) => println!("prompts        keyboard keys: hook placed"),
-        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+        Ok(()) => println!("{}", victory_core::i18n::tr!("run-run-prompts-keyboard-keys-hook-placed")),
+        Err(refused) => println!("{}", victory_core::i18n::tr!("run-run-prompts-gamepad-pictures-refused", "refused" => (refused).to_string())),
     }
 }
 
@@ -1514,7 +1482,7 @@ fn apply_title_patches(
     let mut patches = Vec::new();
     let mut names = Vec::new();
     if !own_upscaler && build.is_some_and(|b| !b.patches.is_empty()) {
-        println!("title patch    none: the title's FidelityFX path is asked for, its choice of upscaler is left to it");
+        println!("{}", victory_core::i18n::tr!("run-run-title-patch-none-the-title-s-fidelityfx"));
     } else if std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0") {
         for p in build.map_or(&[][..], |b| b.patches) {
             patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
@@ -1543,11 +1511,7 @@ fn apply_title_patches(
     }
     prepared.patch(&patches)?;
     for ((rva, old, new), name) in patches.iter().zip(names) {
-        println!(
-            "title patch    +{rva:#x} {name}: {} -> {}",
-            hex_str(old),
-            hex_str(new)
-        );
+        println!("{}", victory_core::i18n::tr!("run-run-title-patch-rva-x-name", "rva" => format!("{:#x}", rva), "name" => (name).to_string(), "value1" => (hex_str(old)).to_string(), "value2" => (hex_str(new)).to_string()));
     }
     Ok(())
 }

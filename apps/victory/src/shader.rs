@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use victory_core::i18n::tr;
 use victory_game::sgd5;
 use victory_shader::gfx10::{self, Instruction};
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
@@ -115,7 +116,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             }
             let path = entry.path();
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
-                eprintln!("skipping large file {}", path.display());
+                eprintln!("{}", tr!("shader-info-skipping-large", "path" => path.display().to_string()));
                 continue;
             }
             let Ok(data) = std::fs::read(path) else {
@@ -124,7 +125,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             let mut found_here = 0;
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
-                    eprintln!("corrupt record {}{}", path.display(), source.label());
+                    eprintln!("{}", tr!("shader-info-corrupt-record", "record" => format!("{}{}", path.display(), source.label())));
                     continue;
                 };
                 if let Some(only) = &only {
@@ -155,7 +156,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
-                                listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
+                                let stage = tr!("shader-info-stage-io",
+                                    "stage" => format!("{:?}", n.stage), "io" => format!("{:?}", n.io));
+                                listing.push(format!("    {stage}"));
                                 listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                 listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
                             }
@@ -183,11 +186,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                 }
                             }
                         }
-                        format!(", native {}", list.join(" "))
+                        format!(", {}", tr!("shader-info-native", "stages" => list.join(" ")))
                     }
                     Some(Err(e)) => {
                         *t.native_errors.entry(e.to_string()).or_default() += 1;
-                        format!(", native: {e}")
+                        format!(", {}", tr!("shader-info-native-error", "error" => e.to_string()))
                     }
                     _ => String::new(),
                 };
@@ -199,17 +202,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         t.xdat += usize::from(x.xdat);
                         t.xbop += usize::from(x.xbop);
                         *t.kinds.entry(format!("{:?}", p.kind)).or_default() += 1;
-                        format!(
-                            "{:?} sm{}.{} bitcode {} B, xdat {}, xbop {}",
-                            p.kind,
-                            p.shader_model.0,
-                            p.shader_model.1,
-                            p.bitcode.len(),
-                            x.xdat,
-                            x.xbop
-                        )
+                        tr!("shader-info-program",
+                            "kind" => format!("{:?}", p.kind),
+                            "model" => format!("sm{}.{}", p.shader_model.0, p.shader_model.1),
+                            "bytes" => p.bitcode.len(), "xdat" => x.xdat.to_string(), "xbop" => x.xbop.to_string())
                     }
-                    None => "no parsable DXIL program".to_owned(),
+                    None => tr!("shader-info-no-dxil"),
                 } + &native;
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
@@ -223,41 +221,37 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             t.files_with_shaders += usize::from(found_here > 0);
         }
     }
-    println!(
-        "containers found       {} (in {} files)",
-        t.containers, t.files_with_shaders
-    );
-    println!("  with DXIL part       {}", t.with_dxil_part);
-    println!("  with LLVM bitcode    {}", t.with_bitcode);
-    println!("  PC-standard layout   {}", t.standard_layout);
-    println!("  XDAT prefix          {}", t.xdat);
-    println!("  xbop trailer         {}", t.xbop);
+    println!("{}", tr!("shader-info-summary",
+        "count" => t.containers, "files" => t.files_with_shaders));
+    println!("  {}", tr!("shader-info-with-dxil", "count" => t.with_dxil_part));
+    println!("  {}", tr!("shader-info-with-bitcode", "count" => t.with_bitcode));
+    println!("  {}", tr!("shader-info-standard-layout", "count" => t.standard_layout));
+    println!("  {}", tr!("shader-info-xdat-prefix", "count" => t.xdat));
+    println!("  {}", tr!("shader-info-xbop-trailer", "count" => t.xbop));
     for (k, n) in &t.kinds {
         println!("  {k:<20} {n}");
     }
-    println!("  with native code     {}", t.with_native);
+    println!("  {}", tr!("shader-info-with-native", "count" => t.with_native));
     for (stage, n) in &t.native_stages {
         println!("    {:<18} {n}", format!("{stage:?}"));
     }
     for (e, n) in &t.native_errors {
-        println!("  native unreadable    {n}: {e}");
+        println!("  {}", tr!("shader-info-native-unreadable", "count" => *n, "error" => e));
     }
     if t.with_native > 0 {
-        println!(
-            "  decoded programs     {} ({} instructions)",
-            t.decoded, t.instructions
-        );
+        println!("  {}", tr!("shader-info-decoded",
+            "count" => t.decoded, "instructions" => t.instructions));
         for (e, n) in &t.decode_errors {
-            println!("  decode failed        {n}: {e}");
+            println!("  {}", tr!("shader-info-decode-failed", "count" => *n, "error" => *e));
         }
         let mut unnamed: Vec<_> = t.unnamed.iter().collect();
         unnamed.sort_by_key(|&(_, n)| std::cmp::Reverse(*n));
         for (op, n) in unnamed.iter().take(10) {
-            println!("  opcode not in table  {op} x{n}");
+            println!("  {}", tr!("shader-info-unknown-opcode", "opcode" => *op, "count" => **n));
         }
     }
     if t.containers == 0 {
-        println!("(none found: shaders may sit in compressed or encrypted archives)");
+        println!("{}", tr!("shader-info-none-found"));
     }
     Ok(())
 }

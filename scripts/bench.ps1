@@ -136,6 +136,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'victory-protocol.ps1')
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $victory = Join-Path $root 'target\diag\victory.exe'
 $invariant = [Globalization.CultureInfo]::InvariantCulture
@@ -146,7 +148,7 @@ if ($Switches -isnot [hashtable]) {
         $name, $value = $pair -split '=', 2
         if ($null -eq $value) {
             # No '=' in it: a comma inside the previous value ('A=1,2,3'), put back.
-            if ($null -eq $last) { throw "a switch is NAME=VALUE, not '$pair'" }
+            if ($null -eq $last) { throw (Get-VictoryMessage bench-switch-invalid @{pair = $pair}) }
             $table[$last] += ',' + $pair.Trim()
             continue
         }
@@ -196,7 +198,7 @@ function Format-Number($value) {
 function Show-Compare([string[]]$dirs) {
     $runs = foreach ($d in $dirs) {
         $path = Join-Path $d 'summary.json'
-        if (-not (Test-Path -LiteralPath $path)) { throw "no summary.json in $d" }
+        if (-not (Test-Path -LiteralPath $path)) { throw (Get-VictoryMessage bench-summary-not-found @{path = $d}) }
         Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
     }
     $heads = ($metrics | ForEach-Object { $_.head }) -join ' | '
@@ -442,8 +444,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md = New-Object System.Collections.Generic.List[string]
     $md.Add('## ' + $facts.label)
     $md.Add('')
-    $md.Add('- commit ' + $facts.commit + ', GPU ' + $facts.gpu + ', driver ' + $facts.driver)
-    $md.Add('- switches: ' + $switchText)
+    $md.Add((Get-VictoryMessage bench-report-hardware @{commit = $facts.commit; gpu = $facts.gpu; driver = $facts.driver}))
+    $md.Add((Get-VictoryMessage bench-report-switches @{values = $switchText}))
     if ($facts.config) {
         $c = $facts.config
         $md.Add('- setup: ray tracing ' + $c.ray_tracing + ', DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
@@ -455,8 +457,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('')
     $md.Add('| | ' + $heads + ' |')
     $md.Add('|---|' + ('---|' * $metrics.Count))
-    $md.Add('| median | ' + (($metrics | ForEach-Object { Format-Number $median[$_.key] }) -join ' | ') + ' |')
-    $md.Add('| mean | ' + (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ') + ' |')
+    $md.Add((Get-VictoryMessage bench-report-median @{cells = (($metrics | ForEach-Object { Format-Number $median[$_.key] }) -join ' | ')}))
+    $md.Add((Get-VictoryMessage bench-report-mean @{cells = (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ')}))
     $md.Add('')
     if ($frameTimes.Count) {
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
@@ -467,7 +469,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
         }
     } else {
-        $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+        $md.Add((Get-VictoryMessage bench-report-no-frames))
     }
     $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
         (($bandRows | Where-Object { $_.lines } | ForEach-Object {
@@ -481,7 +483,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     if ($notes.Count) {
         $md.Add('')
-        $md.Add('Notes:')
+        $md.Add((Get-VictoryMessage bench-report-notes))
         $md.Add('')
         foreach ($n in $notes) { $md.Add('- ' + $n) }
     }
@@ -511,33 +513,23 @@ if ($Build) {
     Push-Location $root
     try {
         cargo build --profile diag -p victory --features diagnostics
-        if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+        if ($LASTEXITCODE -ne 0) { throw (Get-VictoryMessage bench-build-failed) }
     } finally { Pop-Location }
 }
 if (-not (Test-Path $victory)) {
-    throw "no diagnostics build at $victory (cargo build --profile diag -p victory --features diagnostics, or -Build)"
+    throw (Get-VictoryMessage bench-diag-required @{path = $victory})
 }
 
 # The configuration as `victory config` resolves it (victory.toml and the
 # VICTORY_*_DIR variables).
-Push-Location $root
-try { $config = & $victory config } finally { Pop-Location }
-# A configured folder inside the repository (docs/asset-policy.md): stop.
-$violation = @($config | Where-Object { "$_" -match 'POLICY VIOLATION' })
-if ($violation.Count) { throw ('victory config: ' + ($violation -join '; ')) }
-function Get-ConfigPath([string]$name) {
-    foreach ($line in $config) {
-        if ($line -match "^$name\s*:\s*(.+?)(\s+\(does not exist\))?$") { return $Matches[1] }
-    }
-    return $null
-}
-$gameDir = Get-ConfigPath 'game_dir'
-$cacheDir = Get-ConfigPath 'cache_dir'
-$dataDir = Get-ConfigPath 'data_dir'
+$resolved = Get-VictoryConfig $victory $root
+$gameDir = $resolved.game_dir
+$cacheDir = $resolved.cache_dir
+$dataDir = $resolved.data_dir
 if (-not $Exe) {
-    if (-not $gameDir -or $gameDir -eq '(not set)') { throw 'no game_dir configured (victory.toml or VICTORY_GAME_DIR), and no -Exe' }
+    if (-not $gameDir) { throw (Get-VictoryMessage bench-game-dir-missing) }
     $exes = @(Get-ChildItem -LiteralPath $gameDir -Filter '*.exe' -File)
-    if ($exes.Count -ne 1) { throw "game_dir holds $($exes.Count) executables; name one with -Exe" }
+    if ($exes.Count -ne 1) { throw (Get-VictoryMessage bench-choose-exe @{count = $exes.Count}) }
     $Exe = $exes[0].FullName
 }
 if (-not $Seed) { $Seed = $dataDir }
@@ -550,7 +542,7 @@ if (-not $Out) {
 $outFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out).TrimEnd('\', '/') + '\'
 $rootFull = [IO.Path]::GetFullPath($root).TrimEnd('\', '/') + '\'
 if ($outFull.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "the run folder $Out is inside the repository ($root); put it beside cache_dir or elsewhere (not inside cache_dir)"
+    throw (Get-VictoryMessage bench-run-dir-invalid @{path = $Out; repo = $root})
 }
 $frames = Join-Path $Out 'frames'
 $runData = Join-Path $Out 'data'
@@ -567,7 +559,7 @@ if ($FirstBoot) {
 } elseif (Test-Path -LiteralPath $Seed) {
     Copy-Item -Recurse -Force -LiteralPath $Seed -Destination $runData
 } else {
-    throw "the seed data folder $Seed does not exist (no saves yet? run once with -FirstBoot)"
+    throw (Get-VictoryMessage bench-seed-missing @{seed = $Seed})
 }
 
 # What `victory play` is asked: the options, then -Switches (a later --set wins). `play` clears the other
@@ -589,7 +581,7 @@ if ($Route) {
     $entries = @($text -split "`r?`n" | ForEach-Object { $_ -replace '#.*$', '' } | ForEach-Object { $_ -split ',' } |
         ForEach-Object { $_.Trim() } | Where-Object { $_ })
     foreach ($e in $entries) {
-        if ($e -notmatch '^\d+(\.\d+)?(-\d+(\.\d+)?)?:\w+$') { throw "-Route: '$e' is not <seconds>:<key> or <from>-<to>:<key>" }
+        if ($e -notmatch '^\d+(\.\d+)?(-\d+(\.\d+)?)?:\w+$') { throw (Get-VictoryMessage bench-route-invalid @{route = $e}) }
     }
     $playSet['VICTORY_KEYS'] = $entries -join ','
     $playSet['VICTORY_KEYS_FROM'] = 'world'
@@ -648,7 +640,7 @@ if ($Dlss -ne 'off') {
     $here = Split-Path -Parent $victory
     $sl += (Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
     if (-not ($sl | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') })) {
-        throw "no NVIDIA files (sl.interposer.dll) for -Dlss ${Dlss}: run 'victory get-dlss' first, or use -Dlss off"
+        throw (Get-VictoryMessage bench-dlss-missing @{dlss = $Dlss})
     }
 }
 
@@ -666,7 +658,7 @@ function Send-Keys([string[]]$names) {
         } catch [IO.IOException] {
             # The title reads the file every 50 ms; past about 5 s of clashes
             # (a stalled title, say) the keys are dropped, not the run.
-            if ($try -ge 200) { Write-Warning "keys not sent ($($names -join ' ')): $($_.Exception.Message)"; return }
+            if ($try -ge 200) { Write-Warning (Get-VictoryMessage bench-key-error @{keys = ($names -join ' '); error = $_.Exception.Message}); return }
             Start-Sleep -Milliseconds 25
         }
     }
@@ -781,20 +773,32 @@ function Get-Frame([double]$timeout = 5) {
 # The variables the run sets (VICTORY_* and the switches), set inside the
 # try below so its finally always puts the old values back.
 $saved = @{}
+$statusPath = Join-Path $Out 'status.jsonl'
+$stderr = Join-Path $Out 'console-stderr.log'
 $set = @{
     # (One of the variables `play` keeps; the others go through --set.)
     VICTORY_DATA_DIR  = $runData
+    VICTORY_STATUS_FILE = $statusPath
     # A plain log, whatever started the script (the lines are matched).
     NO_COLOR          = '1'
 }
 
 # Watches the log for the world's first frame line (read as it grows).
 $offset = 0
+$statusOffset = 0L
+$playLog = $null
 $pending = ''
 $worldAt = $null
 function Watch-Log {
-    if ($script:worldAt -or -not (Test-Path -LiteralPath $log)) { return }
-    $stream = [System.IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+    if ($script:worldAt) { return }
+    if (-not $script:playLog) {
+        $record = Read-VictoryStatus $statusPath ([ref]$script:statusOffset) |
+            Where-Object event -eq 'log_path' | Select-Object -First 1
+        if ($record) { $script:playLog = $record.path; $script:offset = 0; $script:pending = '' }
+    }
+    $path = if ($script:playLog) { $script:playLog } else { $stderr }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $stream = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {
         if ($stream.Length -le $script:offset) { return }
         [void]$stream.Seek($script:offset, 'Begin')
@@ -813,10 +817,10 @@ function Watch-Log {
     }
 }
 
-Write-Host "run folder: $Out"
-Write-Host "title:      $Exe"
-Write-Host ('setup:      ' + (($config.Keys | ForEach-Object { "$_=$($config[$_])" }) -join ' '))
-Write-Host ('switches:   ' + (($Switches.Keys | Sort-Object | ForEach-Object { "$_=$($Switches[$_])" }) -join ' '))
+Write-Host (Get-VictoryMessage bench-run-dir @{path = $Out})
+Write-Host (Get-VictoryMessage bench-title @{path = $Exe})
+Write-Host (Get-VictoryMessage bench-setup @{values = (($config.Keys | ForEach-Object { "$_=$($config[$_])" }) -join ' ')})
+Write-Host (Get-VictoryMessage bench-switches @{values = (($Switches.Keys | Sort-Object | ForEach-Object { "$_=$($Switches[$_])" }) -join ' ')})
 $launched = Get-Date
 $proc = $null
 $exit = 'stopped by the script'
@@ -870,7 +874,7 @@ try {
     $launched = Get-Date
     # (Standard input from an empty file: `play` must not wait for an answer on a console.)
     $proc = Start-Process -FilePath $victory -ArgumentList $playArgs -WorkingDirectory $root `
-        -RedirectStandardInput $stdin -RedirectStandardOutput $stdout -RedirectStandardError $log -PassThru -NoNewWindow
+        -RedirectStandardInput $stdin -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
     # Taking the handle now keeps the exit code readable after the process ends.
     $null = $proc.Handle
     $lastPress = 0
@@ -888,7 +892,7 @@ try {
         if ($mem -gt $peak) { $peak = $mem }
         if ($SampleEvery -gt 0 -and $t - $lastSample -ge $SampleEvery) { Add-Sample $title; $lastSample = $t }
         if (-not $worldAt) {
-            if ($t -gt $BootTimeout) { Write-Warning "the world did not start within $BootTimeout s"; break }
+            if ($t -gt $BootTimeout) { Write-Warning (Get-VictoryMessage bench-boot-timeout @{seconds = $BootTimeout}); break }
             if ($t -lt 10 -or $t - $lastLook -lt 2) { continue }
             $lastLook = $t
             $frame = Get-Frame
@@ -923,21 +927,27 @@ try {
             Get-Process -Name victory -ErrorAction SilentlyContinue |
                 Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
                 Stop-Process -Force -ErrorAction SilentlyContinue
-            if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
+            if (-not $proc.WaitForExit(30000)) { Write-Warning (Get-VictoryMessage bench-stop-timeout) }
         }
     } catch {
-        Write-Warning "stopping the title: $_"
+        Write-Warning (Get-VictoryMessage bench-stop-error @{error = $_})
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
     }
 }
 
-# What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
+# What `play` finally used: the header of its own log file.
 $effective = [ordered]@{}
+$allStatusOffset = 0L
+$named = Read-VictoryStatus $statusPath ([ref]$allStatusOffset) | Where-Object event -eq 'log_path' | Select-Object -First 1
+$playLog = if ($named) { $named.path } else {
+    Get-Content -LiteralPath $stdout -Encoding UTF8 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^Log: (.+)$' } | Select-Object -First 1 | ForEach-Object { $_.Substring(5).Trim() }
+}
+$reportLog = if ($named -and (Test-Path -LiteralPath $playLog -PathType Leaf)) { $playLog } else { $stderr }
+Copy-Item -LiteralPath $reportLog -Destination $log
 try {
-    $named = @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Where-Object { $_ -match '^Log: (.+)$' })
-    if ($named.Count) {
-        $playLog = ($named[0] -replace '^Log: ', '').Trim()
+    if ($playLog) {
         $header = Get-Content -LiteralPath $playLog -TotalCount 1
         foreach ($token in ($header -split '\s+')) {
             $kv = $token -split '=', 2
@@ -946,7 +956,7 @@ try {
                 $kv[0] -notmatch '_(DIR|FILE|PLAY|ARGS)$') { $effective[$kv[0]] = $kv[1] }
         }
     }
-} catch { Write-Warning "play's log header: $_" }
+} catch { Write-Warning (Get-VictoryMessage bench-header-error @{error = $_}) }
 if ($effective.Count -eq 0) {
     $menuNotes.Add("play's switches could not be read from its log header")
 } else {

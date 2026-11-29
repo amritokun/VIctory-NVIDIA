@@ -34,6 +34,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use victory_core::i18n::tr;
 
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
@@ -46,6 +47,16 @@ const FETCH_FSR: &str = include_str!("../../../scripts/get-amd-fsr.ps1");
 
 /// `scripts\get-d3d12.ps1`, run by Windows PowerShell.
 const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
+
+const FETCH_I18N: &str = include_str!("../../../scripts/victory-i18n.ps1");
+const FETCH_MESSAGES: &str = include_str!("../../../scripts/i18n/messages.json");
+
+fn write_fetch_script(path: &Path, script: &str) -> std::io::Result<()> {
+    let bootstrap = format!("$script:VictoryCatalog = @'\n{FETCH_MESSAGES}\n'@ | ConvertFrom-Json\n{FETCH_I18N}");
+    let script = script.replace(". (Join-Path $PSScriptRoot 'victory-i18n.ps1')", &bootstrap);
+    // Windows PowerShell needs a BOM for the embedded UTF-8 catalog.
+    std::fs::write(path, format!("\u{feff}{script}"))
+}
 
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
@@ -154,6 +165,8 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_STATUS_FILE",
+    "VICTORY_MENU_LANGUAGE",
     "VICTORY_ALLOW_MODDED",
     "VICTORY_MENU_PAD",
     "VICTORY_NATIVE_MOUSE",
@@ -173,6 +186,8 @@ fn stale_switch(name: &str) -> bool {
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
+const NO_DLSS_FRAMEGEN: &str = "FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)";
+const NO_DLSS_SERIES_S: &str = "SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -240,12 +255,7 @@ pub(crate) struct Play {
 /// What a preload is, said before it begins.
 pub(crate) fn explain_preload() {
     println!();
-    println!("Preloading shaders: every shader of the title is translated, then the pipelines the game");
-    println!("made in earlier runs are built, and those it needs while loading are stored where it loads");
-    println!("them from at the start, so it does not stop to make them while you play.");
-    println!("This takes a while, and possibly a long time, depending on your hardware (CPU above all).");
-    println!("What is done is kept: stopped (close this window), the next preload goes on from there.");
-    println!("A later update of this build, or a new graphics driver, may need a new preload.");
+    println!("{}", tr!("play-preload-explanation"));
     println!();
 }
 
@@ -263,10 +273,10 @@ const SHADER_FOLDERS: [&str; 2] = ["shaders", "pipelines"];
 /// cache, which Windows' Disk Cleanup (DirectX Shader Cache) clears.
 pub(crate) fn clear_shaders() -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    println!("Clearing the shader cache in {} ...", cfg.cache_dir.display());
+    println!("{}", tr!("play-clearing-shader-cache", "cache_dir" => cfg.cache_dir.display().to_string()));
     let freed = clear_shaders_in(&cfg.cache_dir)
-        .with_context(|| format!("clearing the shader cache in {} (is the game still running?)", cfg.cache_dir.display()))?;
-    println!("Shader cache cleared: {:.0} MB freed. Shaders are made again as you play, or all at once with a preload.", freed as f64 / 1e6);
+        .with_context(|| tr!("play-clear-cache-error", "cache_dir" => cfg.cache_dir.display().to_string()))?;
+    println!("{}", tr!("play-cache-cleared", "mb" => format!("{:.0}", freed as f64 / 1e6)));
     Ok(())
 }
 
@@ -308,13 +318,14 @@ pub(crate) fn preload(exe: &Path) {
             .arg(&folder)
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")
+            .env("VICTORY_MENU_LANGUAGE", victory_core::i18n::current().tag())
             .status()
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
-        Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
-        Err(e) => println!("The preload did not start ({e}). Starting the game."),
+        Ok(s) if s.success() => println!("{}", tr!("play-preload-complete", "minutes" => format!("{:.1}", minutes))),
+        Ok(s) => println!("{}", tr!("play-preload-stopped", "s" => s.to_string(), "minutes" => format!("{:.1}", minutes))),
+        Err(e) => println!("{}", tr!("play-preload-start-error", "e" => e.to_string())),
     }
 }
 
@@ -336,7 +347,7 @@ fn home() -> Result<PathBuf> {
     if let Some(home) = victory_core::config::home_override() {
         return Ok(home);
     }
-    let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
+    let base = std::env::var_os("LOCALAPPDATA").context(tr!("play-no-localappdata"))?;
     Ok(PathBuf::from(base).join("victory"))
 }
 
@@ -531,10 +542,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     if !dlss_on {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
-            off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
+            off.push(NO_DLSS_FRAMEGEN);
         }
         if series_s && s_res != "720" {
-            off.push("SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS");
+            off.push(NO_DLSS_SERIES_S);
         }
         if !off.is_empty() {
             set(NO_DLSS_NOTE, &off.join("\n"));
@@ -563,7 +574,7 @@ fn stamp(seconds: u64) -> String {
 /// player's own start, 2026-11-26) had the same name, and one of them was
 /// left without a log.
 fn log_file(logs: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
+    std::fs::create_dir_all(logs).with_context(|| tr!("play-create-logs", "logs" => logs.display().to_string()))?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(logs)
         .into_iter()
         .flatten()
@@ -586,20 +597,21 @@ const LOG_PREFIX: &str = "victory-nvidia-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| tr!("play-create-download-dir", "to" => to.display().to_string()))?;
     let script = to.join("get-nvidia-sdks.ps1");
-    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
+    write_fetch_script(&script, FETCH).with_context(|| tr!("play-write-download-script", "script" => script.display().to_string()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
         .arg(to)
+        .env("VICTORY_MENU_LANGUAGE", victory_core::i18n::current().tag())
         .status()
-        .context("starting Windows PowerShell")?;
+        .context(tr!("play-starting-windows-powershell"))?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
         status.success() && has_streamline(&to.join("Streamline").join("bin").join("x64")),
-        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
+        "{}", tr!("play-dlss-download-error")
     );
     Ok(())
 }
@@ -619,8 +631,7 @@ pub(crate) fn get_dlss() -> Result<()> {
 fn offer_dlss(picked: bool) {
     let Ok(to) = nvidia_home() else { return };
     if picked {
-        println!("DLSS was picked in the F1 menu: fetching NVIDIA's DLSS and frame generation files from");
-        println!("github.com/NVIDIA-RTX/Streamline (NVIDIA's own, under NVIDIA's licences; about 70 MB, once).");
+        println!("{}", tr!("play-dlss-menu-download"));
         let _ = std::fs::remove_file(to.join("declined"));
         if let Err(e) = fetch(&to) {
             println!("{e:#}");
@@ -629,19 +640,18 @@ fn offer_dlss(picked: bool) {
     }
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
+        println!("{}", tr!("play-dlss-unavailable"));
         return;
     }
-    println!("NVIDIA's DLSS and frame generation files are not on this PC yet. They are NVIDIA's own,");
-    println!("under NVIDIA's licences, and come from github.com/NVIDIA-RTX/Streamline (about 70 MB, once).");
-    print!("Download them now? [Y/n] ");
+    println!("{}", tr!("play-dlss-missing"));
+    print!("{}", tr!("play-download-files-prompt"));
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
-        println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
+        println!("{}", tr!("play-dlss-skipped"));
     } else if let Err(e) = fetch(&to) {
         println!("{e:#}");
     }
@@ -649,20 +659,21 @@ fn offer_dlss(picked: bool) {
 
 /// Runs the AMD fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
 fn fetch_fsr(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| tr!("play-create-download-dir", "to" => to.display().to_string()))?;
     let script = to.join("get-amd-fsr.ps1");
-    std::fs::write(&script, FETCH_FSR).with_context(|| format!("writing {}", script.display()))?;
+    write_fetch_script(&script, FETCH_FSR).with_context(|| tr!("play-write-download-script", "script" => script.display().to_string()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
         .arg(to)
+        .env("VICTORY_MENU_LANGUAGE", victory_core::i18n::current().tag())
         .status()
-        .context("starting Windows PowerShell")?;
+        .context(tr!("play-starting-windows-powershell"))?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
         status.success() && has_fsr(to),
-        "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+        "{}", tr!("play-fsr-download-error")
     );
     Ok(())
 }
@@ -679,25 +690,23 @@ fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+        println!("{}", tr!("play-fsr-unavailable"));
         return;
     }
     if card.is_empty() {
-        println!("FSR 3 frame generation is chosen, and AMD's files for it are not on this PC yet.");
+        println!("{}", tr!("play-fsr-missing"));
     } else {
-        println!("This card ({card}) has no DLSS frame generation (it needs an RTX 40 or later), but AMD's");
-        println!("FSR 3 frame generation runs on it (2x). AMD's files for it are not on this PC yet.");
+        println!("{}", tr!("play-fsr-for-card", "card" => card));
     }
-    println!("They are AMD's own, under AMD's licence, and come from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK");
-    println!("(about 30 MB, once).");
-    print!("Download them now? [Y/n] ");
+    println!("{}", tr!("play-fsr-download-source"));
+    print!("{}", tr!("play-download-files-prompt"));
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
-        println!("Not downloaded. `victory get-fsr` does it later; the title runs without frame generation.");
+        println!("{}", tr!("play-fsr-skipped"));
     } else if let Err(e) = fetch_fsr(&to) {
         println!("{e:#}");
     }
@@ -725,20 +734,21 @@ fn older_rtx(name: &str) -> bool {
 
 /// Runs the fetcher: MFG Unlocker from its author's GitHub release into `to`.
 fn fetch_mfg(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| tr!("play-create-download-dir", "to" => to.display().to_string()))?;
     let script = to.join("get-mfg-unlocker.ps1");
-    std::fs::write(&script, FETCH_MFG).with_context(|| format!("writing {}", script.display()))?;
+    write_fetch_script(&script, FETCH_MFG).with_context(|| tr!("play-write-download-script", "script" => script.display().to_string()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
         .arg(to)
+        .env("VICTORY_MENU_LANGUAGE", victory_core::i18n::current().tag())
         .status()
-        .context("starting Windows PowerShell")?;
+        .context(tr!("play-starting-windows-powershell"))?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
         status.success() && to.join(MFG_DLL).is_file(),
-        "MFG Unlocker did not arrive (see above); the game runs without it"
+        "{}", tr!("play-mfg-download-error")
     );
     Ok(())
 }
@@ -748,7 +758,7 @@ pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_mfg(&to)?;
-    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `victory play --set VICTORY_MFG_UNLOCKER=1`).");
+    println!("{}", tr!("play-mfg-enable"));
     Ok(())
 }
 
@@ -761,20 +771,15 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     if declined.exists() || !std::io::stdin().is_terminal() {
         return false;
     }
-    println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
-    println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
-    println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and loaded by victory.exe at every start with DLSS frame");
-    println!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
-    println!("frame generation (2x) on this card.");
-    print!("Turn MFG Unlocker on? [y/N] ");
+    println!("{}", tr!("play-mfg-explanation", "card" => card));
+    print!("{}", tr!("play-mfg-prompt"));
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     let _ = std::fs::create_dir_all(&to);
     if !answer.trim().to_ascii_lowercase().starts_with('y') {
         let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
-        println!("Left off. F1, MFG UNLOCKER turns it on later.");
+        println!("{}", tr!("play-mfg-skipped"));
         return false;
     }
     let mut text = std::fs::read_to_string(menu_file).unwrap_or_default();
@@ -783,7 +788,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     }
     text.push_str("VICTORY_MFG_UNLOCKER=1\r\n");
     if let Err(e) = std::fs::write(menu_file, text) {
-        println!("Could not save the choice ({e}); on for this start only.");
+        println!("{}", tr!("play-mfg-save-error", "e" => e.to_string()));
     }
     true
 }
@@ -804,7 +809,7 @@ fn mfg_dll() -> Option<PathBuf> {
     let to = mfg_home().ok()?;
     let dll = to.join(MFG_DLL);
     if !dll.is_file() {
-        println!("MFG UNLOCKER is on and not on this PC yet: downloading it.");
+        println!("{}", tr!("play-mfg-download"));
         if let Err(e) = fetch_mfg(&to) {
             println!("{e:#}");
             return None;
@@ -829,8 +834,8 @@ fn mfg_loaded(s: &BTreeMap<String, String>) -> bool {
 /// Backspace opens its menu.
 fn load_mfg_dll(dll: &Path) {
     match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", dll) {
-        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+        Ok(()) => println!("{}", tr!("play-mfg-loaded", "dll" => dll.display().to_string())),
+        Err(code) => println!("{}", tr!("play-mfg-load-error", "code" => code.to_string())),
     }
 }
 
@@ -855,13 +860,16 @@ pub(crate) fn load_mfg_from_menu() {
         return;
     }
     if !on("VICTORY_FRAMEGEN") {
-        println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
-        println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+        explain_mfg_skipped();
         return;
     }
     if let Some(dll) = mfg_dll() {
         load_mfg_dll(&dll);
     }
+}
+
+fn explain_mfg_skipped() {
+    println!("{}", tr!("play-mfg-inactive"));
 }
 
 /// Loads every mod DLL of `%LOCALAPPDATA%\victory\mods`, by name, after MFG Unlocker's own
@@ -883,8 +891,8 @@ pub(crate) fn load_mods() {
     for dll in dlls {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match victory_hle::streamline::load_mod(&format!("mod {name} (victory\\mods)"), &dll) {
-            Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
-            Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
+            Ok(()) => println!("{}", tr!("play-mod-loaded", "name" => name, "dll" => dll.display().to_string())),
+            Err(code) => println!("{}", tr!("play-mod-load-error", "name" => name, "code" => code.to_string())),
         }
     }
 }
@@ -892,7 +900,7 @@ pub(crate) fn load_mods() {
 /// `D3D12` beside this program: where Windows looks for Microsoft's newer
 /// Direct3D 12 runtime (main.rs's `D3D12SDKPath`).
 fn d3d12_dir() -> Result<PathBuf> {
-    let program = std::env::current_exe().context("this program's own path")?;
+    let program = std::env::current_exe().context(tr!("play-current-exe"))?;
     Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
 }
 
@@ -922,20 +930,21 @@ fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
 
 /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
 fn fetch_d3d12(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside victory.exe)", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| tr!("play-create-runtime-dir", "to" => to.display().to_string()))?;
     let script = std::env::temp_dir().join(format!("victory-get-d3d12-{}.ps1", std::process::id()));
-    std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
+    write_fetch_script(&script, FETCH_D3D12).with_context(|| tr!("play-write-download-script", "script" => script.display().to_string()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
         .arg(to)
+        .env("VICTORY_MENU_LANGUAGE", victory_core::i18n::current().tag())
         .status()
-        .context("starting Windows PowerShell")?;
+        .context(tr!("play-starting-windows-powershell"))?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
         status.success() && to.join("D3D12Core.dll").is_file(),
-        "Microsoft's Direct3D 12 runtime did not arrive (see above)"
+        "{}", tr!("play-d3d12-download-error")
     );
     Ok(())
 }
@@ -970,7 +979,8 @@ fn check_shader_model() -> Result<()> {
     // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
     // D3D12\ beside victory.exe), so there is no shader model to answer: fetch as below 6.6.
     let asked = shader_model();
-    let on = asked.as_ref().and_then(|(_, card)| card.as_deref()).map(|c| format!(" on {c}")).unwrap_or_default();
+    let on = asked.as_ref().and_then(|(_, card)| card.as_deref())
+        .map(|c| tr!("play-card-qualifier", "c" => c)).unwrap_or_default();
     let found = asked.map(|(model, _)| model);
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
@@ -981,24 +991,18 @@ fn check_shader_model() -> Result<()> {
     if !had {
         match found {
             Some(found) if found < needed => {
-                println!("This PC's Direct3D 12 runs shader model {}.{}{on}, and the game's translated shaders need 6.6.", found.0, found.1);
-                println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
-                println!("runs 6.6.");
+                println!("{}", tr!("play-d3d12-windows-10-shader-model", "major" => found.0.to_string(), "minor" => found.1.to_string(), "on" => on.as_str()));
             }
             Some(_) => {
-                println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
-                println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
-                println!("takes them.");
+                println!("{}", tr!("play-d3d12-windows-10-root-signature"));
             }
             None => {
-                println!("No Direct3D 12 device could be made with this PC's own runtime, and the game's translated");
-                println!("shaders need shader model 6.6. Microsoft's newer runtime (the D3D12 Agility SDK) runs 6.6.");
+                println!("{}", tr!("play-d3d12-device-unavailable"));
             }
         }
-        println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
-        println!("and goes into {}.", to.display());
+        println!("{}", tr!("play-d3d12-download-source", "to" => to.display().to_string()));
         let yes = if std::io::stdin().is_terminal() {
-            print!("Download it now? [Y/n] ");
+            print!("{}", tr!("play-d3d12-download-prompt"));
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
             let _ = std::io::stdin().read_line(&mut answer);
@@ -1013,13 +1017,13 @@ fn check_shader_model() -> Result<()> {
                     crate::match_d3d12_core();
                     match shader_model().map(|(model, _)| model) {
                         Some(now) if now >= needed => {
-                            println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
+                            println!("{}", tr!("play-d3d12-ready", "major" => now.0.to_string(), "minor" => now.1.to_string()));
                             return Ok(());
                         }
                         Some(now) => {
-                            println!("With Microsoft's runtime the GPU{on} still runs shader model {}.{}.", now.0, now.1);
+                            println!("{}", tr!("play-d3d12-gpu-model", "on" => on.as_str(), "major" => now.0.to_string(), "minor" => now.1.to_string()));
                         }
-                        None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
+                        None => println!("{}", tr!("play-d3d12-device-error")),
                     }
                 }
                 Err(e) => println!("{e:#}"),
@@ -1027,8 +1031,7 @@ fn check_shader_model() -> Result<()> {
         }
     }
     if found.is_some_and(|found| found >= needed) {
-        println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("{}", tr!("play-d3d12-fallback"));
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
@@ -1036,19 +1039,11 @@ fn check_shader_model() -> Result<()> {
     if now >= needed {
         return Ok(());
     }
-    anyhow::bail!(
-        "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
-         refused and the game would close at once. {}",
-        now.0,
-        now.1,
-        if to.join("D3D12Core.dll").is_file() {
+    anyhow::bail!("{}", tr!("play-d3d12-model-too-old", "major" => now.0.to_string(), "minor" => now.1.to_string(), "on" => on.as_str(), "advice" => if to.join("D3D12Core.dll").is_file() {
             runtime_in_place_advice(crate::windows_build())
         } else {
-            "`victory get-d3d12` fetches Microsoft's newer runtime into D3D12 beside victory.exe; \
-             or use Windows 11"
-                .to_owned()
-        }
-    )
+            tr!("play-d3d12-install-advice")
+        }))
 }
 
 /// What to do when Microsoft's runtime is beside victory.exe and the card still runs below 6.6,
@@ -1058,15 +1053,8 @@ fn check_shader_model() -> Result<()> {
 /// fetched and still 6.5, on a card whose driver runs 6.8.
 fn runtime_in_place_advice(build: Option<u32>) -> String {
     match build {
-        Some(build) if build < 22000 => format!(
-            "Microsoft's newer runtime is in place (D3D12 beside victory.exe), and this Windows 10 \
-             (build {build}) did not take it. Windows 10 loads it from version 1909 with its updates \
-             (build 18363.1350, or 19041.789 for 2004 and 20H2; 1809 and LTSC 2019 not at all): \
-             update Windows (Windows Update), or the graphics driver"
-        ),
-        _ => "Microsoft's newer runtime is in place (D3D12 beside victory.exe), so it is the graphics \
-              driver: update it, or use Windows 11"
-            .to_owned(),
+        Some(build) if build < 22000 => tr!("play-d3d12-update-windows-10", "build" => build.to_string()),
+        _ => tr!("play-d3d12-update-driver"),
     }
 }
 
@@ -1118,15 +1106,13 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     if total_gb >= MEMORY_NEEDED_GB as f64 {
         return None;
     }
-    let file = if most_mb == 0 { "no page file".to_owned() } else { format!("a page file of at most {:.0} GB", most_mb as f64 / 1024.0) };
+    let file = if most_mb == 0 {
+        tr!("play-no-page-file")
+    } else {
+        tr!("play-page-file-at-most-gb", "mb" => format!("{:.0}", most_mb as f64 / 1024.0))
+    };
     let needed_mb = (MEMORY_NEEDED_GB as f64 - ram_gb).ceil() * 1024.0;
-    Some(format!(
-        "Windows can give programs at most {total_gb:.0} GB of memory on this PC: {ram_gb:.0} GB of RAM and {file}.\n\
-         While the game runs it can take about 48 GB; when Windows runs out, the game stops, often with \"Failed to allocate\".\n\
-         Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change.\n\
-         Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {needed_mb:.0} MB),\n\
-         then restart Windows."
-    ))
+    Some(tr!("play-memory-warning", "total_gb" => format!("{:.0}", total_gb), "ram_gb" => format!("{:.0}", ram_gb), "file" => file, "needed_mb" => format!("{:.0}", needed_mb)))
 }
 
 /// The file that says this victory.exe (its bytes) had its first start, where
@@ -1177,19 +1163,16 @@ pub(crate) struct Ready {
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
 pub(crate) fn prepare(o: &Play) -> Result<Ready> {
-    let program = std::env::current_exe().context("this program's own path")?;
+
+    let program = std::env::current_exe().context(tr!("play-current-exe"))?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
         None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
-                here.display()
-            )
+            tr!("play-game-not-found", "GAME" => GAME, "here" => here.display().to_string())
         })?,
     };
-    anyhow::ensure!(exe.is_file(), "no {}", exe.display());
+    anyhow::ensure!(exe.is_file(), "{}", tr!("play-file-not-found", "exe" => exe.display().to_string()));
     let exe =
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
@@ -1201,7 +1184,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
 
     let home = home()?;
-    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+    std::fs::create_dir_all(&home).with_context(|| tr!("play-create-home", "home" => home.display().to_string()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
@@ -1222,7 +1205,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             let _ = std::fs::write(&file, MNK_BINDINGS);
         }
         if file.is_file() {
-            println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
+            println!("{}", tr!("play-mouse-keyboard-enabled", "file" => file.display().to_string()));
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
@@ -1268,8 +1251,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         if mfg_loaded(&s) {
             s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
         } else {
-            println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
-            println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+            explain_mfg_skipped();
         }
     }
     // The first start of this victory.exe (no mark for its bytes yet): every shader is made
@@ -1291,8 +1273,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
-        println!("First start of this version of victory.exe: every shader is made before the game starts,");
-        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
+        println!("{}", tr!("play-first-start-preload"));
         preload = true;
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
@@ -1304,16 +1285,21 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let mods_line = if mods.is_empty() {
         String::new()
     } else {
-        println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
+        println!("{}", tr!("play-dll-proxies", "modules" => mods.join(", ")));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
     let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
     for l in no_dlss_note.lines() {
-        println!("{l}");
+        println!("{}", match l {
+            NO_DLSS_FRAMEGEN => tr!("play-fsr-without-dlss"),
+            NO_DLSS_SERIES_S => tr!("play-series-s-without-dlss"),
+            _ => l.to_owned(),
+        });
     }
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
-        .with_context(|| format!("writing {}", log.display()))?;
-    println!("Log: {}", log.display());
+        .with_context(|| tr!("play-write-log", "log" => log.display().to_string()))?;
+    println!("{}", tr!("play-log", "log" => log.display().to_string()));
+    crate::status::log_path(&log);
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
     let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
@@ -1360,9 +1346,9 @@ fn keep_ram() {
         (ok, if ok { 0 } else { GetLastError() })
     };
     if ok {
-        println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
+        println!("{}", tr!("play-keep-ram", "gb" => gb.to_string()));
     } else {
-        println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+        println!("{}", tr!("play-keep-ram-error", "gb" => gb.to_string(), "error" => error.to_string()));
     }
 }
 
@@ -1407,7 +1393,7 @@ fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
     if std::io::stdin().is_terminal() {
-        print!("Press Enter to close this window.");
+        print!("{}", tr!("play-press-enter-close-window"));
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
     }

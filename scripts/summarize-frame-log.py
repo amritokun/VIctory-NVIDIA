@@ -1,11 +1,15 @@
 """Summarize VIctory diagnostic frame samples without printing raw log lines."""
 
 import argparse
+from pathlib import Path
+from runpy import run_path
 from bisect import bisect_left
 from datetime import datetime
 import json
 import re
 from statistics import median
+
+message = run_path(str(Path(__file__).with_name("victory_i18n.py")))["message"]
 
 FRAME = re.compile(
     r"\b(\d+(?:\.\d+)?) fps, (\d+(?:\.\d+)?) ms/frame"
@@ -96,22 +100,22 @@ def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=message("python-frame-log-help"))
     parser.add_argument("log")
     parser.add_argument("--min-draws", type=int, default=1000)
     parser.add_argument("--slow-ms", type=float, default=200)
-    parser.add_argument("--start", type=float, default=0, help="seconds after the first FPS sample")
-    parser.add_argument("--end", type=float, help="exclusive seconds after the first FPS sample")
+    parser.add_argument("--start", type=float, default=0, help=message("python-frame-log-start"))
+    parser.add_argument("--end", type=float, help=message("python-frame-log-end"))
     args = parser.parse_args()
     if args.min_draws < 0 or args.slow_ms <= 0 or args.start < 0:
-        parser.error("min-draws and start must be nonnegative, and slow-ms positive")
+        parser.error(message("python-frame-log-range"))
     if args.end is not None and args.end <= args.start:
-        parser.error("end must be greater than start")
+        parser.error(message("python-frame-log-end-before-start"))
     try:
         with open(args.log, encoding="utf-8-sig", errors="replace") as log:
             report = summarize(log, args.min_draws, args.slow_ms, args.start, args.end)
     except OSError:
-        parser.exit(1, "Could not read the log.\n")
+        parser.exit(1, message("python-frame-log-read-error") + "\n")
     print(json.dumps(report, indent=2))
 
 

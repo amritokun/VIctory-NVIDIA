@@ -64,6 +64,8 @@ param(
     [switch]$Yes
 )
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'victory-protocol.ps1')
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
 $vhome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 New-Item -ItemType Directory -Force $vhome | Out-Null
@@ -318,17 +320,17 @@ function Show-Rig($rig) {
         "{0} fast cores ({1} threads) + {2} slow cores ({3} threads)" -f $rig.FastCores, $rig.FastLogical, $rig.SlowCores, $rig.SlowLogical
     } else { "{0} threads, all alike" -f $rig.Logical }
     Write-Host ("  CPU      {0}: {1}" -f $rig.CpuName, $cores)
-    $vram = if ($rig.Gpu.VramMB) { '{0:N0} GB' -f ($rig.Gpu.VramMB / 1024) } else { 'memory unknown' }
-    Write-Host ("  GPU      {0}, {1}, driver {2}" -f $rig.Gpu.Name, $vram, $rig.Gpu.Driver)
+    $vram = if ($rig.Gpu.VramMB) { '{0:N0} GB' -f ($rig.Gpu.VramMB / 1024) } else { (Get-VictoryMessage rig-gpu-ram-unknown) }
+    Write-Host (Get-VictoryMessage rig-gpu @{name = $rig.Gpu.Name; vram = $vram; driver = $rig.Gpu.Driver})
     $rated = if ($rig.RamRated -gt $rig.RamSpeed) { " (sticks rated {0})" -f $rig.RamRated } else { '' }
-    Write-Host ("  RAM      {0} GB at {1} MT/s{2}" -f [math]::Round($rig.RamGB), $rig.RamSpeed, $rated)
-    $pf = if ($rig.PageAuto) { 'page file managed by Windows' } elseif ($rig.PageFiles.Count) { 'page file ' + (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ') } else { 'no page file' }
-    Write-Host ("  Commit   {0:N1} GB free of {1:N1} GB ({2})" -f $rig.CommitFreeGB, $rig.CommitLimitGB, $pf)
-    if ($rig.Disk) { Write-Host ("  Disk     game on {0}: {1} {2} ({3})" -f $rig.Disk.Letter, $rig.Disk.Bus, $rig.Disk.Media, $rig.Disk.Name) }
+    Write-Host (Get-VictoryMessage rig-ram @{ram = ([math]::Round($rig.RamGB)); rate = $rig.RamSpeed; rated = $rated})
+    $pf = if ($rig.PageAuto) { (Get-VictoryMessage rig-page-auto) } elseif ($rig.PageFiles.Count) { 'page file ' + (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ') } else { (Get-VictoryMessage rig-page-none) }
+    Write-Host (Get-VictoryMessage rig-commit @{free = ('{0:N1}' -f $rig.CommitFreeGB); total = ('{0:N1}' -f $rig.CommitLimitGB); page = $pf})
+    if ($rig.Disk) { Write-Host (Get-VictoryMessage rig-disk @{drive = $rig.Disk.Letter; bus = $rig.Disk.Bus; media = $rig.Disk.Media; name = $rig.Disk.Name}) }
     $win = if ($rig.Windows10) { "Windows 10 build $($rig.Build)" } else { "Windows 11 build $($rig.Build)" }
     if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside victory.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside victory.exe yet' } }
     Write-Host ("  Windows  {0}" -f $win)
-    Write-Host ("  Display  {0}x{1} at {2} Hz; GPU scheduling {3}; power plan {4}" -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $(if ($rig.Hags) { 'on' } else { 'off' }), $rig.Plan)
+    Write-Host (Get-VictoryMessage rig-display @{width = $rig.Gpu.Width; height = $rig.Gpu.Height; hz = $rig.Gpu.Refresh; hags = $(if ($rig.Hags) { Get-VictoryMessage rig-on } else { Get-VictoryMessage rig-off }); plan = $rig.Plan})
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -336,7 +338,7 @@ function Show-Rig($rig) {
 # ---------------------------------------------------------------------------------------------------------------
 function Test-Rig($rig, [string]$victoryExe) {
     Write-Host ''
-    Write-Host 'Checks' -ForegroundColor Cyan
+    Write-Host (Get-VictoryMessage rig-checks) -ForegroundColor Cyan
 
     # A game process left behind (the F1 menu's SAVE AND RESTART can leave one without a window) holds its memory.
     # So can the shader preload's pipeline workers (`victory warm`) when their parent was closed or killed. Only
@@ -346,30 +348,30 @@ function Test-Rig($rig, [string]$victoryExe) {
     if ($left.Count) {
         foreach ($v in $left) {
             $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
-            Write-Line $tag ("victory.exe already running: pid {0}, {1}, {2:N1} GB committed, {3}" -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
+            Write-Line $tag (Get-VictoryMessage rig-process-running @{pid = $v.Id; kind = $v.Kind; commit = ('{0:N1}' -f $v.CommitGB); state = $v.State})
         }
         $stale = @($left | Where-Object LeftBehind)
-        if ($stale.Count -and (Read-YesNo ("         End the {0} left behind (and anything they started)? Their memory counts against this run." -f $stale.Count) $false)) {
+        if ($stale.Count -and (Read-YesNo (Get-VictoryMessage rig-end-stale @{count = $stale.Count}) $false)) {
             foreach ($v in $stale) { & taskkill.exe /PID $v.Id /T /F 2>&1 | Out-Null }
             Start-Sleep -Seconds 2
             $os = Get-CimInstance Win32_OperatingSystem
             $rig.CommitFreeGB = [math]::Round($os.FreeVirtualMemory / 1MB, 1)
-            Write-Line 'OK' ("ended; commit free now {0:N1} GB" -f $rig.CommitFreeGB)
+            Write-Line 'OK' (Get-VictoryMessage rig-ended-stale @{free = ('{0:N1}' -f $rig.CommitFreeGB)})
         }
         if (@($left | Where-Object { -not $_.LeftBehind }).Count) {
             Write-Host '         The others look like work in progress (a running game, or a preload or warm run whose parent is'
             Write-Host '         still there); close them yourself if they are yours and not needed.'
         }
     } else {
-        Write-Line 'OK' 'no victory.exe left running'
+        Write-Line 'OK' (Get-VictoryMessage rig-none-running)
     }
 
     # Room to commit memory: what ended a run on this PC (E_OUTOFMEMORY, "no shared buffer").
     if ($rig.CommitFreeGB -ge $CommitComfortGB) {
-        Write-Line 'OK' ("{0:N1} GB of commit free (the game wants about {1} GB)" -f $rig.CommitFreeGB, $CommitComfortGB)
+        Write-Line 'OK' (Get-VictoryMessage rig-commit-ok @{free = ('{0:N1}' -f $rig.CommitFreeGB); needed = $CommitComfortGB})
     } else {
         $tag = if ($rig.CommitFreeGB -lt $CommitTightGB) { 'FIX' } else { 'WARN' }
-        Write-Line $tag ("only {0:N1} GB of commit free of {1:N1} GB; the game wants about {2} GB. Runs ended with E_OUTOFMEMORY" -f $rig.CommitFreeGB, $rig.CommitLimitGB, $CommitComfortGB)
+        Write-Line $tag (Get-VictoryMessage rig-commit-low @{free = ('{0:N1}' -f $rig.CommitFreeGB); total = ('{0:N1}' -f $rig.CommitLimitGB); needed = $CommitComfortGB})
         Write-Host  '         ("no shared buffer") when it ran out. What holds the most now:'
         Get-Process | Group-Object Name | ForEach-Object {
             [pscustomobject]@{ Name = $_.Name; GB = ($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum / 1GB; Count = $_.Count }
@@ -389,25 +391,25 @@ function Test-Rig($rig, [string]$victoryExe) {
 
     # The card.
     if (-not $rig.Gpu.Nvidia) {
-        Write-Line 'WARN' "$($rig.Gpu.Name): not an NVIDIA card; DLSS is left off (README: FSR 3 on the Series S profile)"
+        Write-Line 'WARN' (Get-VictoryMessage rig-no-nvidia @{gpu = $rig.Gpu.Name})
     } elseif ($rig.RtxGeneration -ge 40) {
-        if ($rig.Hags) { Write-Line 'OK' ("RTX {0}: DLSS and DLSS frame generation; GPU scheduling is on, as frame generation needs" -f $rig.RtxGeneration) }
-        else { Write-Line 'FIX' 'GPU scheduling is off: DLSS frame generation needs it (Settings > Display > Graphics settings > Hardware-accelerated GPU scheduling, then restart)' }
+        if ($rig.Hags) { Write-Line 'OK' (Get-VictoryMessage rig-rtx-framegen @{series = $rig.RtxGeneration}) }
+        else { Write-Line 'FIX' (Get-VictoryMessage rig-hags-off) }
     } elseif ($rig.RtxGeneration -ge 20) {
-        Write-Line 'OK' ("RTX {0}: DLSS; frame generation only through FSR 3 or the MFG Unlocker mod (README)" -f $rig.RtxGeneration)
+        Write-Line 'OK' (Get-VictoryMessage rig-rtx-no-framegen @{series = $rig.RtxGeneration})
     }
 
     # Windows 10's own Direct3D 12 stops at shader model 6.5; victory.exe offers Microsoft's newer one when it is missing.
     if ($rig.Windows10) {
-        if ($rig.Agility) { Write-Line 'OK' "Windows 10: Microsoft's D3D12 Agility runtime is beside victory.exe ($($rig.Agility)), for shader model 6.6" }
-        else { Write-Line 'WARN' "Windows 10 without D3D12\D3D12Core.dll beside victory.exe: victory.exe will offer to fetch it (victory.exe get-d3d12)" }
+        if ($rig.Agility) { Write-Line 'OK' (Get-VictoryMessage rig-agility-present @{path = $rig.Agility}) }
+        else { Write-Line 'WARN' (Get-VictoryMessage rig-no-old-d3d12) }
     }
 
     # The disk: the title streams from it all the time.
     if ($rig.Disk) {
-        if ($rig.Disk.Bus -eq 'NVMe') { Write-Line 'OK' ("the game is on an NVMe drive ({0}:)" -f $rig.Disk.Letter) }
-        elseif ($rig.Disk.Media -eq 'HDD') { Write-Line 'FIX' ("the game is on a hard disk ({0}:): streaming will stall; move it to an SSD, NVMe best" -f $rig.Disk.Letter) }
-        else { Write-Line 'WARN' ("the game is on a {0} drive ({1}:); an NVMe drive streams faster" -f $rig.Disk.Bus, $rig.Disk.Letter) }
+        if ($rig.Disk.Bus -eq 'NVMe') { Write-Line 'OK' (Get-VictoryMessage rig-disk-nvme @{drive = $rig.Disk.Letter}) }
+        elseif ($rig.Disk.Media -eq 'HDD') { Write-Line 'FIX' (Get-VictoryMessage rig-disk-hdd @{drive = $rig.Disk.Letter}) }
+        else { Write-Line 'WARN' (Get-VictoryMessage rig-disk-other @{bus = $rig.Disk.Bus; drive = $rig.Disk.Letter}) }
     }
 
     # Memory speed: the layer leans on the CPU and its memory more than on the card.
@@ -415,7 +417,7 @@ function Test-Rig($rig, [string]$victoryExe) {
         Write-Line 'WARN' ("RAM runs at {0} MT/s, the sticks are rated {1}: turning on XMP/EXPO in the BIOS speeds up the CPU-bound layer" -f $rig.RamSpeed, $rig.RamRated)
     }
     if ($rig.Plan -and $rig.Plan -match 'saver|Energiebesparing|Economie') {
-        Write-Line 'WARN' "power plan '$($rig.Plan)': the CPU is held back; High performance or Balanced is better"
+        Write-Line 'WARN' (Get-VictoryMessage rig-power-plan @{plan = $rig.Plan})
     }
     if ($rig.Hybrid -and $rig.Windows10) {
         Write-Line 'INFO' ("Windows 10 places threads on fast and slow cores without Intel's Thread Director. The layer keeps its own frame threads on the {0} fast" -f $rig.FastLogical)
@@ -486,7 +488,7 @@ function Get-RigSettings($rig) {
         # Split before each further VICTORY_ name only: a value can hold commas (VICTORY_LEAVE_OUT).
         foreach ($item in ($pair -split ',(?=\s*VICTORY_)')) {
             if ($item -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
-            elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not VICTORY_NAME=value; left out" }
+            elseif ($item.Trim()) { Write-Line 'WARN' (Get-VictoryMessage rig-switch-invalid @{setting = $item}) }
         }
     }
     [pscustomobject]@{ Options = $o; Set = $switchSet; Why = $why }
@@ -567,21 +569,21 @@ function Get-RunSummary([string]$path) {
 
 function Show-RunSummary($s) {
     Write-Host ''
-    Write-Host "Run: $($s.Log)" -ForegroundColor Cyan
+    Write-Host (Get-VictoryMessage rig-run-log @{log = $s.Log}) -ForegroundColor Cyan
     Write-Host ("  settings  {0} {1}, DLSS {2}, frame generation {3}, pipeline workers {4}, texture room {5}" -f $s.Console, $s.Res, $s.Dlss, $(if ($s.FrameGen -and $s.FrameGen -ne '0') { "$($s.FrameGen)x" } else { 'off' }), $(if ($s.Workers) { $s.Workers } else { "layer's" }), $(if ($s.Room) { "$($s.Room) %" } else { "layer's" }))
-    Write-Host ("  length    {0}:{1:00}, of it {2} s in the game (not menus or loading screens)" -f [math]::Floor($s.Seconds / 60), ($s.Seconds % 60), $s.GameSeconds)
+    Write-Host (Get-VictoryMessage rig-run-duration @{duration = ('{0}:{1:00}' -f [math]::Floor($s.Seconds / 60), ($s.Seconds % 60)); game = $s.GameSeconds})
     if ($s.GameSeconds) {
-        Write-Host ("  rendered  median {0:N1} fps, slowest 5 % {1:N1} fps, {2} s under 10 fps (pipelines being made or streaming)" -f $s.FpsMedian, $s.FpsLow, $s.Stalls)
+        Write-Host (Get-VictoryMessage rig-run-frames @{median = ('{0:N1}' -f $s.FpsMedian); low = ('{0:N1}' -f $s.FpsLow); stalls = $s.Stalls})
     }
-    $commit = if ($null -ne $s.MinCommitMB) { ', lowest commit free {0:N1} GB' -f ($s.MinCommitMB / 1024) } else { '' }
-    Write-Host ("  memory    {0} memory-pressure warnings, {1} out-of-memory errors{2}" -f $s.Pressure, $s.OutOfMemory, $commit)
+    $commit = if ($null -ne $s.MinCommitMB) { ', ' + (Get-VictoryMessage rig-run-commit @{commit = ('{0:N1}' -f ($s.MinCommitMB / 1024))}) } else { '' }
+    Write-Host (Get-VictoryMessage rig-run-memory @{pressure = $s.Pressure; errors = $s.OutOfMemory; commit = $commit})
     $tag = if ($s.Ended -eq 'crashed') { 'FIX' } elseif ($s.Ended -eq 'closed') { 'OK' } else { 'WARN' }
-    $end = switch ($s.Ended) { 'crashed' { 'it crashed' } 'closed' { 'it was closed' } default { 'its end is not in the log' } }
+    $end = switch ($s.Ended) { 'crashed' { (Get-VictoryMessage rig-ended-crashed) } 'closed' { (Get-VictoryMessage rig-ended-closed) } default { (Get-VictoryMessage rig-ended-unknown) } }
     Write-Line $tag $end
     if ($s.Crash) { Write-Host "         $($s.Crash)" }
-    elseif ($s.FirstError) { Write-Host ("         first error: " + $s.FirstError.Substring(0, [math]::Min(200, $s.FirstError.Length))) }
-    if ($s.OutOfMemory -gt 0) { Write-Host '         Out of memory: close other programs and give Windows a bigger page file (the checks say how).' }
-    if ($s.Stalls -gt 5) { Write-Host '         Many seconds under 10 fps: a shader preload (-Preload yes) makes those pipelines ahead.' }
+    elseif ($s.FirstError) { Write-Host (Get-VictoryMessage rig-run-first-error @{error = $s.FirstError.Substring(0, [math]::Min(200, $s.FirstError.Length))}) }
+    if ($s.OutOfMemory -gt 0) { Write-Host (Get-VictoryMessage rig-summary-oom) }
+    if ($s.Stalls -gt 5) { Write-Host (Get-VictoryMessage rig-summary-stalls) }
 }
 
 function Add-RunRow($s, [string]$cores, [hashtable]$extra) {
@@ -631,7 +633,7 @@ function Get-TryVariant([string]$kind, [string[]]$options) {
 }
 
 function Show-Compare {
-    if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host "No runs recorded yet ($runsFile): play through this launcher first."; return }
+    if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host (Get-VictoryMessage rig-records-missing @{path = $runsFile}); return }
     $rows = @(Import-Csv -LiteralPath $runsFile)
     Write-Host ''
     Write-Host "Runs in $runsFile : $($rows.Count) ($(@($rows | Where-Object { [int]("0$($_.GameSeconds)") -ge $MinGameSeconds }).Count) with a minute or more in the game)" -ForegroundColor Cyan
@@ -657,11 +659,11 @@ function Show-Compare {
         $pair = @($table | Where-Object { $_.Settings -match "^$kind=\S+$" })
         if ($pair.Count -lt 2) { if ($pair.Count) { Write-Host "  -Try ${kind}: only $($pair[0].Settings) so far; the next -Try $kind start takes the other." }; continue }
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
-        if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
+        if ($few.Count) { Write-Host (Get-VictoryMessage rig-compare-few @{kind = $kind; runs = (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')}); continue }
         $a = $pair[0]; $b = $pair[1]
         $diff = 100.0 * ([double]$b.'Fps median' - [double]$a.'Fps median') / [double]$a.'Fps median'
-        if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
-        else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }
+        if ([math]::Abs($diff) -lt 3) { Write-Host (Get-VictoryMessage rig-compare-no-winner @{kind = $kind; candidate = $b.Settings; base = $a.Settings; diff = ('{0:+0.0;-0.0}' -f $diff)}) }
+        else { Write-Host (Get-VictoryMessage rig-compare-winner @{kind = $kind; candidate = $b.Settings; base = $a.Settings; diff = ('{0:+0.0;-0.0}' -f $diff)}) }
     }
     # What the runs used of Windows' commit: the launcher's thresholds (want $CommitComfortGB GB free, fewer workers under
     # $CommitTightGB) came from one crashed run; these replace guesswork once there are a few runs.
@@ -670,11 +672,11 @@ function Show-Compare {
         $used = @($mem | ForEach-Object { [double]$_.CommitStartGB - [double]$_.MinCommitFreeGB })
         $peak = ($used | Measure-Object -Maximum).Maximum
         $low = ($mem | ForEach-Object { [double]$_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
-        Write-Host ("  Memory: the game took up to {0:N1} GB of commit in {1} run(s) (median {2:N1}); the least left free was {3:N1} GB." -f $peak, $mem.Count, (Get-Median $used), $low)
-        Write-Host ("          The launcher wants {0} GB free; from these runs {1} GB would be enough (the most used plus 15 %)." -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
-        if ($mem.Count -lt 3) { Write-Host '          (Fewer than three runs: keep the current threshold until there are more.)' }
+        Write-Host (Get-VictoryMessage rig-compare-memory @{peak = ('{0:N1}' -f $peak); runs = $mem.Count; median = ('{0:N1}' -f (Get-Median $used)); low = ('{0:N1}' -f $low)})
+        Write-Host (Get-VictoryMessage rig-compare-headroom @{current = $CommitComfortGB; measured = ([math]::Ceiling($peak * 1.15))})
+        if ($mem.Count -lt 3) { Write-Host (Get-VictoryMessage rig-compare-few-memory) }
     } else {
-        Write-Host '  Memory: no runs with commit measurements yet (they are recorded from now on).'
+        Write-Host (Get-VictoryMessage rig-compare-no-memory)
     }
 }
 
@@ -690,7 +692,7 @@ function Get-PreloadDoneCount {
 
 function Read-PreloadChoice([string]$question) {
     if (-not $interactive) { return 'yes' }
-    $answer = [string](Read-Host "$question [Y]es / [n]o, not this time / [s]kip for this version")
+    $answer = [string](Read-Host (Get-VictoryMessage rig-preload-options @{question = $question}))
     switch -regex ($answer.Trim().ToLowerInvariant()) { '^n' { 'no' } '^s' { 'skip' } default { 'yes' } }
 }
 
@@ -699,9 +701,9 @@ function Read-PreloadChoice([string]$question) {
 # ---------------------------------------------------------------------------------------------------------------
 if ($Summary) {
     $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
-    if (-not $path) { Write-Host "No run logs in $(Join-Path $vhome 'logs')."; return }
+    if (-not $path) { Write-Host (Get-VictoryMessage rig-logs-missing @{path = (Join-Path $vhome 'logs')}); return }
     Show-RunSummary (Get-RunSummary $path)
-    if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host "Earlier runs: $runsFile (-Compare compares them)" }
+    if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host (Get-VictoryMessage rig-earlier-runs @{path = $runsFile}) }
     return
 }
 if ($Compare) { Show-Compare; return }
@@ -715,32 +717,50 @@ $candidates = @()
 if ($Exe) { $candidates += $Exe }
 if ($env:VICTORY_GAME_DIR) { $candidates += (Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe') }
 if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
-$toml = Join-Path $repo 'victory.toml'
-if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += (Join-Path $Matches[1] 'game_scarlett_master.exe') }
-foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c = Join-Path $c 'game_scarlett_master.exe' }
-    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $c).Path; break }
+function Find-GameExe($paths) {
+    foreach ($candidate in $paths) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Container)) {
+            $candidate = Join-Path $candidate 'game_scarlett_master.exe'
+        }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+}
+$game = Find-GameExe $candidates
+$runnerCandidates = @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path $repo 'target\release\victory.exe'))
+if (-not $game) {
+    $configRunner = $runnerCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if ($configRunner) {
+        try {
+            $configured = Get-VictoryConfig (Resolve-Path -LiteralPath $configRunner).Path $repo
+            if ($configured.game_dir) {
+                $configuredDir = if ([IO.Path]::IsPathRooted($configured.game_dir)) { $configured.game_dir } else { Join-Path $repo $configured.game_dir }
+                $game = Find-GameExe $configuredDir
+            }
+        } catch { Write-Line 'WARN' (Get-VictoryMessage rig-config-error @{error = $_}) }
+    } else {
+        $toml = Join-Path $repo 'victory.toml'
+        if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $game = Find-GameExe $Matches[1] }
+    }
 }
 if (-not $game -and $interactive) {
-    $typed = (Read-Host 'Path to your own dump''s game_scarlett_master.exe (or its folder)').Trim('"', ' ')
-    if ($typed -and (Test-Path -LiteralPath $typed -PathType Container)) { $typed = Join-Path $typed 'game_scarlett_master.exe' }
-    if ($typed -and (Test-Path -LiteralPath $typed -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $typed).Path }
+    $typed = (Read-Host (Get-VictoryMessage rig-select-dump)).Trim('"', ' ')
+    $game = Find-GameExe $typed
 }
-if (-not $game) { Write-Host 'No game_scarlett_master.exe: give it with -Exe (it is remembered), or set VICTORY_GAME_DIR.'; exit 2 }
+if (-not $game) { Write-Host (Get-VictoryMessage rig-game-missing); exit 2 }
 
 $runner = $null
 foreach ($c in @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path (Split-Path $game -Parent) 'victory.exe'), (Join-Path $repo 'target\release\victory.exe'))) {
     if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $runner = (Resolve-Path -LiteralPath $c).Path; break }
 }
-if (-not $runner) { Write-Host "No victory.exe: put the release's victory.exe beside $game, or build it (cargo build --release --locked -p victory)."; exit 2 }
+if (-not $runner) { Write-Host (Get-VictoryMessage rig-runner-missing @{game = $game}); exit 2 }
 Set-StateValue $state 'exe' $game
 Set-StateValue $state 'victory' $runner
 
 $rig = Get-Rig $game $runner
 Show-Rig $rig
 Write-Host ''
-Write-Host "  Game     $game"
-Write-Host "  Runner   $runner"
+Write-Host (Get-VictoryMessage rig-game-path @{path = $game})
+Write-Host (Get-VictoryMessage rig-runner-path @{path = $runner})
 Test-Rig $rig $runner
 
 # An A/B test: the variant with the fewer long runs so far.
@@ -749,7 +769,7 @@ if ($Try -eq 'cores') {
     if ($rig.Hybrid) {
         $t = Get-TryVariant 'cores' @('layer', 'pcores')
         $Cores = $t.Pick; $variant = "cores=$Cores"
-    } else { Write-Line 'WARN' '-Try cores: this CPU has one kind of core; nothing to compare' }
+    } else { Write-Line 'WARN' (Get-VictoryMessage rig-try-cores) }
 }
 $settings = Get-RigSettings $rig
 if ($Try -eq 'room') {
@@ -757,7 +777,7 @@ if ($Try -eq 'room') {
     if ($settings.Options.FrameGen -ge 2 -and $ours) {
         $t = Get-TryVariant 'room' @('80', [string]$ours)
         $settings.Set['VICTORY_TEXTURE_ROOM_PERCENT'] = $t.Pick; $variant = "room=$($t.Pick)"
-    } else { Write-Line 'WARN' '-Try room: needs frame generation on and a card with more than 12 GB; nothing to compare' }
+    } else { Write-Line 'WARN' (Get-VictoryMessage rig-try-room) }
 }
 if ($variant) {
     $settings.Why.Add(("A/B test {0} this start (long runs so far: {1}); play the same part of the game as in the other runs" -f $variant, (($t.Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')))
@@ -772,48 +792,56 @@ $doPreload = switch ($Preload) { 'yes' { $true } 'no' { $false } default { -not 
 $builtBefore = Get-PreloadDoneCount
 
 Write-Host ''
-Write-Host 'Settings for this PC' -ForegroundColor Cyan
+Write-Host (Get-VictoryMessage rig-settings) -ForegroundColor Cyan
 foreach ($w in $settings.Why) { Write-Host "  - $w" }
 if ($Preload -eq 'auto') {
-    if ($done) { Write-Host '  - shaders already preloaded for this victory.exe and driver' }
-    elseif ($skipped) { Write-Host '  - shader preload skipped for this victory.exe and driver, as you chose (-Preload yes runs it)' }
-    elseif ($builtBefore) { Write-Host ("  - shader preload: partly done ({0:N0} pipelines built so far); it goes on from there" -f $builtBefore) }
-    else { Write-Host "  - shader preload: not done yet for this victory.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
+    if ($done) { Write-Host (Get-VictoryMessage rig-preload-already-done) }
+    elseif ($skipped) { Write-Host (Get-VictoryMessage rig-preload-already-skipped) }
+    elseif ($builtBefore) { Write-Host (Get-VictoryMessage rig-preload-partial @{count = ('{0:N0}' -f $builtBefore)}) }
+    else { Write-Host (Get-VictoryMessage rig-preload-required @{driver = $rig.Gpu.Driver}) }
 }
-if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once frames are being shown (15 s after the first; the layer fits a window inside the screen, scaling the picture)' }
+if (-not $NoFullscreen) { Write-Host (Get-VictoryMessage rig-display-fullscreen) }
 
 $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
-Write-Host 'Command' -ForegroundColor Cyan
+Write-Host (Get-VictoryMessage rig-command) -ForegroundColor Cyan
 Write-Host ("  & '{0}' {1}" -f $runner, (($playArgs | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '))
-Write-Host '  (What the F1 menu saved in victory-settings.txt still goes over these options, as at every start.)'
+Write-Host (Get-VictoryMessage rig-saved-overrides)
 
 if ($Check) { Save-State $state; return }
 
 if ($Preload -eq 'auto' -and $doPreload) {
-    $choice = Read-PreloadChoice 'Preload shaders before the game starts? A while (more on a first time); what is done is kept.'
+    $choice = Read-PreloadChoice (Get-VictoryMessage rig-preload-prompt)
     if ($choice -ne 'yes') { $doPreload = $false; $playArgs = Get-PlayArgs $game $settings $false }
     if ($choice -eq 'skip') {
         Set-StateValue $state 'preloadSkip' $preloadKey
-        Write-Host '  Not asked again for this victory.exe and driver; -Preload yes runs it.'
+        Write-Host (Get-VictoryMessage rig-preload-no-more)
     }
 }
-if ($rig.CommitFreeGB -lt $CommitTightGB -and -not (Read-YesNo 'Commit room is short and the game may run out of memory. Start anyway?' $true)) { Save-State $state; return }
+if ($rig.CommitFreeGB -lt $CommitTightGB -and -not (Read-YesNo (Get-VictoryMessage rig-commit-prompt) $true)) { Save-State $state; return }
 Save-State $state
 
 # ---------------------------------------------------------------------------------------------------------------
 # While it runs: the window, and the title's threads on the fast cores
 # ---------------------------------------------------------------------------------------------------------------
+$priorStatusPath = $env:VICTORY_STATUS_FILE
+$statusPath = if ($priorStatusPath) { $priorStatusPath } else { Join-Path $vhome ('rig-status-{0}.jsonl' -f [guid]::NewGuid().ToString('N')) }
+$statusOffset = if (Test-Path -LiteralPath $statusPath) { (Get-Item -LiteralPath $statusPath).Length } else { 0L }
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0 })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
 # (Not $watch: names are not case-sensitive, and -Watch is the script's switch; assigned to it, this
 # script block became the word False.)
 $watchScript = {
-    param($RunnerPath, $PinIds, $MakeBorderless, $Sync, $LogsDir, $SettleSeconds)
+    param($RunnerPath, $PinIds, $MakeBorderless, $Sync, $LogsDir, $SettleSeconds, $Protocol, $StatusPath, $Offset)
+    . $Protocol
     $seen = @{}
+    $logsByPid = @{}
     $tick = 0
     while (-not $Sync.Stop) {
+        foreach ($record in (Read-VictoryStatus $StatusPath ([ref]$Offset))) {
+            if ($record.event -eq 'log_path') { $logsByPid[[int]$record.pid] = $record.path }
+        }
         $gameMB = 0; $games = 0
         foreach ($p in @(Get-Process victory -ErrorAction SilentlyContinue)) {
             $path = $null
@@ -843,7 +871,9 @@ $watchScript = {
             # this process's log shows frames being presented, and some seconds after that.
             if ($MakeBorderless -and -not $st.Done) {
                 if (-not $st.FramesAt) {
-                    $own = Get-ChildItem $LogsDir -Filter "victory-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    $own = if ($logsByPid.ContainsKey($p.Id)) { Get-Item -LiteralPath $logsByPid[$p.Id] -ErrorAction SilentlyContinue } else {
+                        Get-ChildItem $LogsDir -Filter "victory-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    }
                     if ($own -and (Select-String -LiteralPath $own.FullName -Pattern 'frame times:' -SimpleMatch -List -ErrorAction SilentlyContinue)) { $st.FramesAt = Get-Date }
                 }
                 $h = $p.MainWindowHandle
@@ -872,7 +902,7 @@ $watchScript = {
     }
 }
 $ps = [powershell]::Create()
-[void]$ps.AddScript($watchScript).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync).AddArgument((Join-Path $vhome 'logs')).AddArgument(15)
+[void]$ps.AddScript($watchScript).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync).AddArgument((Join-Path $vhome 'logs')).AddArgument(15).AddArgument((Join-Path $PSScriptRoot 'victory-protocol.ps1')).AddArgument($statusPath).AddArgument($statusOffset)
 $handle = $ps.BeginInvoke()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -880,15 +910,18 @@ $handle = $ps.BeginInvoke()
 # ---------------------------------------------------------------------------------------------------------------
 $began = Get-Date
 $preloadOk = $false
+$watchOffset = $statusOffset
+$env:VICTORY_STATUS_FILE = $statusPath
+try {
 if ($Watch) {
     $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
     if (Test-Path -LiteralPath $watcher) {
-        Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$watcher`"") | Out-Null
-        Write-Host '  live watch: a second window (fps, memory and GPU every minute; it stays open after the game ends)'
-    } else { Write-Line 'WARN' "no $watcher" }
+        Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$watcher`"", '-StatusOffset', $watchOffset) | Out-Null
+        Write-Host (Get-VictoryMessage rig-watch-window)
+    } else { Write-Line 'WARN' (Get-VictoryMessage rig-watch-missing @{path = $watcher}) }
 }
 Write-Host ''
-Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
+Write-Host (Get-VictoryMessage rig-starting) -ForegroundColor Cyan
 & $runner @playArgs 2>&1 | ForEach-Object {
     $line = "$_"
     if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
@@ -897,29 +930,31 @@ Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -Foregroun
 $code = $LASTEXITCODE
 # A restart from the F1 menu (or the first start's warm-up) is a new victory.exe: wait for it as well.
 while (@(Get-Process victory -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+} finally { $env:VICTORY_STATUS_FILE = $priorStatusPath }
+$records = @(Read-VictoryStatus $statusPath ([ref]$statusOffset))
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
 if ($ps.Streams.Error.Count) {
     $first = $ps.Streams.Error[0]
-    Write-Line 'WARN' ("the watcher stopped on an error ({0} in all): {1} (line {2})" -f $ps.Streams.Error.Count, $first.Exception.Message, $first.InvocationInfo.ScriptLineNumber)
+    Write-Line 'WARN' (Get-VictoryMessage rig-watch-error @{count = $ps.Streams.Error.Count; error = $first.Exception.Message; line = $first.InvocationInfo.ScriptLineNumber})
 }
 $ps.Dispose()
 foreach ($n in $sync.Notes) { Write-Host "  $n" }
 
-# The preload counts as done when its process ended with 0 (every step ran to the end); its closing line
-# ("Shaders preloaded in ...") is only a fallback, for a start whose preload process the watcher did not see.
+# Use the preload's result event, then the legacy process exit and closing line.
 $builtAfter = Get-PreloadDoneCount
 if ($doPreload) {
-    $complete = if ($null -ne $sync.PreloadExit) { $sync.PreloadExit -eq 0 } else { $preloadOk }
+    $result = $records | Where-Object { $_.event -eq 'result' -and $_.command -eq 'preload' } | Select-Object -Last 1
+    $complete = if ($result) { $result.ok } elseif ($null -ne $sync.PreloadExit) { $sync.PreloadExit -eq 0 } else { $preloadOk }
     if ($complete) {
         $state = Read-State
         Set-StateValue $state 'preloaded' $preloadKey
         Save-State $state
-        Write-Line 'OK' ("shader preload complete ({0:N0} pipelines built in all); not asked again for this victory.exe and driver" -f $builtAfter)
+        Write-Line 'OK' (Get-VictoryMessage rig-preload-complete @{built = ('{0:N0}' -f $builtAfter)})
     } else {
-        $why = if ($null -ne $sync.PreloadExit) { "ended with code $($sync.PreloadExit)" } else { 'did not report its end' }
-        Write-Line 'WARN' ("shader preload stopped early ({0}): {1:N0} pipelines built so far, {2:N0} of them this time. The next start offers to go on." -f $why, $builtAfter, ($builtAfter - $builtBefore))
+        $why = if ($null -ne $sync.PreloadExit) { (Get-VictoryMessage rig-preload-exit @{code = $sync.PreloadExit}) } else { (Get-VictoryMessage rig-preload-no-result) }
+        Write-Line 'WARN' (Get-VictoryMessage rig-preload-incomplete @{reason = $why; total = ('{0:N0}' -f $builtAfter); built = ('{0:N0}' -f ($builtAfter - $builtBefore))})
     }
 }
 
@@ -927,11 +962,14 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(foreach ($record in ($records | Where-Object event -eq 'log_path')) { Get-Item -LiteralPath $record.path -ErrorAction SilentlyContinue })
+if (-not $logs.Count) {
+    $logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+}
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s
     Add-RunRow $s $Cores $extra
 }
-if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
-else { Write-Host "victory.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+if ($logs.Count) { Write-Host ''; Write-Host (Get-VictoryMessage rig-runs-so-far @{path = $runsFile}) }
+else { Write-Host (Get-VictoryMessage rig-no-new-log @{code = $code; path = (Join-Path $vhome 'logs')}) }

@@ -74,6 +74,8 @@ param(
 )
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'preload-window.ps1')
+. (Join-Path $PSScriptRoot 'victory-protocol.ps1')
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $preloadWindow = $null
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
@@ -86,6 +88,7 @@ $clearShaders = $env:VICTORY_CLEAR_SHADERS -eq '1'
 $homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 $menuDir = if ($env:VICTORY_HOME) { $homeDir } else { $repo }
 $menuFile = Join-Path $menuDir 'victory-settings.txt'
+$script:VictoryLanguage = Resolve-VictoryLanguage $menuFile -IgnoreSaved:$NoMenu
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
@@ -204,8 +207,7 @@ if ($Dlss -ne 'off') {
             $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
         }
     } else {
-        Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
-        Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
+        Write-Host (Get-VictoryMessage foxhound-no-dlss @{ path = $sl })
     }
 }
 # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
@@ -222,8 +224,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     # console: it needs DLSS for the upscaling.
     $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
-        Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
-        Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
+        Write-Host (Get-VictoryMessage foxhound-no-fsr @{ path = $fx })
     }
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
@@ -260,7 +261,7 @@ foreach ($item in $More) {
         if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
             $moreSettings[$Matches[1]] = $Matches[2].Trim()
         } elseif ("$pair") {
-            Write-Host "Ignoring -More `"$pair`": not NAME=VALUE."
+            Write-Host (Get-VictoryMessage foxhound-more-invalid @{pair = $pair})
         }
     }
 }
@@ -284,7 +285,7 @@ if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
     }
     if (Test-Path -LiteralPath $bindings) {
         $settings.VICTORY_MNK_BINDINGS = $bindings
-        Write-Host "mouse/keyboard on: keys and sensitivity in $bindings"
+        Write-Host (Get-VictoryMessage foxhound-input-bindings @{path = $bindings})
     }
 }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
@@ -300,7 +301,7 @@ if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
     if (Test-Path -LiteralPath $mfgDll) {
         $settings.VICTORY_MFG_UNLOCKER = '1'; $settings.VICTORY_MFG_UNLOCKER_DLL = $mfgDll; $settings.VICTORY_FORCE_MFG_RTX40 = '1'
     } else {
-        Write-Warning 'MFG Unlocker did not arrive: frame generation stays at what the card gives (2x on RTX 40).'
+        Write-Warning (Get-VictoryMessage foxhound-mfg-download-failed)
     }
 }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
@@ -315,16 +316,16 @@ $settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($F
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
     # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
-    Write-Host 'Building the layer (a few minutes the first time) ...'
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host (Get-VictoryMessage foxhound-no-cargo @{path = $victory}); exit 1 }
+    Write-Host (Get-VictoryMessage foxhound-building)
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
         else { cargo build --release --locked -p victory }
     } finally { Pop-Location }
-    if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
+    if (-not (Test-Path $victory)) { Write-Host (Get-VictoryMessage foxhound-build-no-output @{path = $victory}); exit 1 }
 }
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host (Get-VictoryMessage launcher-file-missing @{path = $Exe}); exit 1 }
 # Absolute before the folder changes below: the title is started from the repository's folder, where a
 # relative path would not be found (the check above looks from the folder the launcher was started in).
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
@@ -334,10 +335,10 @@ $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $victory) 'D3D12\D3D12Core.dll'))) {
     $model = "$(& $victory shader-model 2>$null | Select-Object -Last 1)".Trim()
     if ($model -notmatch '^\d+\.\d+$' -or [version]$model -lt [version]'6.6') {
-        Write-Host "Direct3D 12 here runs shader model $(if ($model -match '^\d+\.\d+$') { $model } else { 'none (no device)' }); the game's translated shaders need 6.6."
+        Write-Host (Get-VictoryMessage foxhound-shader-model @{model = $(if ($model -match '^\d+\.\d+$') { $model } else { Get-VictoryMessage foxhound-no-device })})
         & $victory get-d3d12
         if ($LASTEXITCODE -ne 0 -and $model -match '^\d+\.\d+$') {
-            Write-Host "Microsoft's Direct3D 12 runtime did not arrive: every shader would be refused. ``$victory get-d3d12`` tries again."
+            Write-Host (Get-VictoryMessage foxhound-d3d12-download-failed @{path = $victory})
             exit 1
         }
     }
@@ -353,7 +354,7 @@ if ($env:GTA6_ADA_MFG -eq '1') {
     $hostDir = Join-Path $repo "target\$Build\ada-mfg"
     foreach ($file in 'dxgi.dll', 'renodx-mfgunlock.addon64') {
         if (-not (Test-Path -LiteralPath (Join-Path $hostDir $file) -PathType Leaf)) {
-            throw "The optional Ada MFG host is missing $file in $hostDir"
+            throw (Get-VictoryMessage foxhound-mfg-host-missing @{file = $file; path = $hostDir})
         }
     }
     $hostExe = Join-Path $hostDir 'victory.exe'
@@ -365,15 +366,18 @@ if ($env:GTA6_ADA_MFG -eq '1') {
 # Switches left over in this window are cleared; path settings and the card stay, as the launcher's KEPT
 # keeps them (apps\victory\src\play.rs; victory.toml gives the paths otherwise). Cleared, VICTORY_HOME sent
 # the preload's and the game's caches to %LOCALAPPDATA% (#751).
-$paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
+$paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG', 'VICTORY_STATUS_FILE', 'VICTORY_MENU_LANGUAGE'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+if ($NoMenu -and -not $env:VICTORY_MENU_LANGUAGE) { $env:VICTORY_MENU_LANGUAGE = "auto" }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+$statusPath = $env:VICTORY_STATUS_FILE
+if (-not $statusPath -and $preload -and -not $NoPreloadWindow) { $env:VICTORY_STATUS_FILE = $statusPath = "$log.jsonl" }
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
-Write-Host "Log: $log"
+Write-Host (Get-VictoryMessage launcher-log @{path = $log})
 Push-Location $repo   # victory.toml is read from here
 try {
     if ($clearShaders) {
@@ -389,22 +393,38 @@ try {
     }
     if ($preload) {
         # With this start's switches (the translations depend on them); its lines go to the log too.
-        Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
+        Write-Host (Get-VictoryMessage foxhound-preload)
         $began = Get-Date
         if (-not $NoPreloadWindow) {
             $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash) -Icon (Get-SplashIcon $Exe) `
                 -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
+        $preloadState = @{ Offset = 0L; Pid = $null }
+        if ($statusPath -and (Test-Path -LiteralPath $statusPath)) { $preloadState.Offset = (Get-Item -LiteralPath $statusPath).Length }
+        $update = {
+            $offset = $preloadState.Offset
+            foreach ($record in (Read-VictoryStatus $statusPath ([ref]$offset))) {
+                if ($record.event -eq 'start' -and $record.command -eq 'preload') { $preloadState.Pid = $record.pid }
+                if ($preloadState.Pid -and $record.pid -eq $preloadState.Pid) { Update-PreloadStatus $preloadWindow $record }
+            }
+            $preloadState.Offset = $offset
+        }
         & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
-            $line = "$_"; $writer.WriteLine("# preload: $line"); Update-PreloadWindow $preloadWindow $line; $line
+            $line = "$_"; $writer.WriteLine("# preload: $line")
+            & $update
+            if ($preloadState.Pid) {
+                if ($preloadWindow) { $preloadWindow.Last = $line.Trim() -replace '^\S+Z\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+', '' }
+            } else { Update-PreloadWindow $preloadWindow $line }
+            $line
         }
         $code = $LASTEXITCODE
+        & $update
         $minutes = ((Get-Date) - $began).TotalMinutes
-        $how = if ($preloadWindow -and $preloadWindow.Skipped) { 'skipped (what it did is kept)' } elseif ($code -eq 0) { 'done' } else { "ended with code $code" }
-        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, $minutes
+        $how = if ($preloadWindow -and $preloadWindow.Skipped) { (Get-VictoryMessage foxhound-preload-skipped) } elseif ($code -eq 0) { Get-VictoryMessage foxhound-preload-done } else { (Get-VictoryMessage foxhound-preload-failed @{code = $code}) }
+        $said = (Get-VictoryMessage foxhound-preload-launch @{result = $how; minutes = ('{0:N1}' -f $minutes)})
         $writer.WriteLine("# $said"); Write-Host $said
-        Complete-PreloadWindow $preloadWindow ('Preload {0} after {1:N1} min.' -f $how, $minutes) ($code -eq 0)
+        Complete-PreloadWindow $preloadWindow (Get-VictoryMessage foxhound-preload-summary @{result = $how; minutes = ('{0:N1}' -f $minutes)}) ($code -eq 0)
     }
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.

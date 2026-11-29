@@ -5,6 +5,7 @@ param(
     [ValidateRange(1,3600)][int]$Seconds = 60,
     [string]$OutputDir = (Join-Path $env:LOCALAPPDATA ('victory\lowspec-audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 )
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $cpu = @(Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
@@ -34,10 +35,10 @@ $rows = for ($i=0; $i -lt $Seconds; $i++) {
         utc=(Get-Date).ToUniversalTime().ToString('o')
         availableBytes=$m.AvailableBytes; committedBytes=$m.CommittedBytes; commitLimit=$m.CommitLimit
         systemPageReadsPerSec=$m.PageReadsPersec; systemPagesInputPerSec=$m.PagesInputPersec
-        workingSetBytes=if($p){$p.WorkingSet64}; privateBytes=if($p){$p.PrivateMemorySize64}
-        processId=if($p){$p.Id}; cpuPercent=$sys.PercentProcessorTime
+        workingSetBytes=$(if($p){$p.WorkingSet64}); privateBytes=$(if($p){$p.PrivateMemorySize64})
+        processId=$(if($p){$p.Id}); cpuPercent=$sys.PercentProcessorTime
     }
     Start-Sleep -Seconds 1
 }
 $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $OutputDir 'memory.csv')
-Write-Host "Audit written to $OutputDir"
+Write-Host (Get-VictoryMessage lowspec-audit-written @{path = $OutputDir})
