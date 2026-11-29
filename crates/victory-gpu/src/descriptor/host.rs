@@ -94,6 +94,22 @@ impl Slots {
         self.selected(u64::MAX, which)
     }
 
+    /// At most `limit` marked slots, in slot order.
+    fn first(&self, limit: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (word, bits) in self.0.iter().enumerate() {
+            let mut marked = bits.load(Ordering::Acquire);
+            while marked != 0 && out.len() < limit {
+                out.push(word as u32 * 64 + marked.trailing_zeros());
+                marked &= marked - 1;
+            }
+            if out.len() == limit {
+                break;
+            }
+        }
+        out
+    }
+
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -164,6 +180,9 @@ pub(crate) struct HostHeap {
     id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    pub(crate) buffer_warm_looked: std::sync::atomic::AtomicU64,
+    warm_buffers: Slots,
+    warm_pending: std::sync::atomic::AtomicBool,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -3125,6 +3144,9 @@ impl HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            buffer_warm_looked: std::sync::atomic::AtomicU64::new(0),
+            warm_buffers: Slots::new(if sampler { 0 } else { count as usize }),
+            warm_pending: std::sync::atomic::AtomicBool::new(false),
             heap,
             cpu,
             gpu,
@@ -4612,6 +4634,23 @@ impl HostHeap {
         self.buffers.all(|_| true)
     }
 
+    pub(crate) fn has_warm_buffers(&self) -> bool {
+        self.warm_pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn warm_buffer_slots(&self, limit: usize) -> Vec<u32> {
+        self.warm_pending.store(false, Ordering::Release);
+        let slots = self.warm_buffers.first(limit);
+        if !slots.is_empty() {
+            self.warm_pending.store(true, Ordering::Release);
+        }
+        slots
+    }
+
+    pub(crate) fn take_warm_buffer(&self, index: u32) -> bool {
+        self.warm_buffers.remove(index)
+    }
+
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
@@ -4774,6 +4813,13 @@ impl HostHeap {
         };
         if was && !FOR_PASS.get() {
             self.changed.put(index);
+            if matches!(view, Some(View::Placed(_, resource, _)) if resource[0] == 1)
+                && self.buffer_frame.load(Ordering::Relaxed) == u64::MAX
+                && crate::draw::warm_buffer_views()
+            {
+                self.warm_buffers.put(index);
+                self.warm_pending.store(true, Ordering::Release);
+            }
         }
         stale
     }
@@ -8821,6 +8867,21 @@ void main() {
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
+    }
+
+    #[test]
+    fn a_warm_buffer_batch_leaves_all_slots_for_the_regular_pass() {
+        let slots = Slots::new(200);
+        for slot in [0, 63, 64, 129, 195] {
+            slots.put(slot);
+        }
+        let first = slots.first(3);
+        assert_eq!(first, [0, 63, 64]);
+        for slot in first {
+            assert!(slots.remove(slot));
+        }
+        assert_eq!(slots.first(512), [129, 195]);
+        assert_eq!(slots.take(), [129, 195]);
     }
 
     #[test]

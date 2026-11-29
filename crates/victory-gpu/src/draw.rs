@@ -1885,10 +1885,69 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
+            warm_looks = host.buffer_warm_looked.load(Ordering::Relaxed),
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }
     found
+}
+
+pub(crate) fn warm_buffer_views() -> bool {
+    crate::toggled!("VICTORY_WARM_BUFFER_VIEWS") && crate::host::aside::on()
+}
+
+/// Look up the host copies of some buffer views during loading frames. In a
+/// 3840x1080 run on an RTX 4090 the first bindless pass took 849 ms with
+/// 69,937 views. Keep the descriptor writes and memory refreshes in the
+/// regular pass. A queued warm-up stops when that first pass is requested.
+fn warm_heap_buffers(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) {
+    use std::sync::atomic::AtomicBool;
+
+    if !host.has_warm_buffers()
+        || host.buffer_frame.load(Ordering::Acquire) != u64::MAX
+        || crate::residency::pressured()
+    {
+        return;
+    }
+    let Some(strides) = host.strides_gpu() else { return };
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Pending;
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            PENDING.store(false, Ordering::Release);
+        }
+    }
+    let pending = Pending;
+    let at = std::ptr::from_ref(heap) as usize;
+    crate::host::aside::background(move || {
+        let _pending = pending;
+        crate::descriptor::with_heap(at, |heap| {
+            let Some(host) = heap.host().filter(|h| h.strides_gpu() == Some(strides)) else { return };
+            let started = std::time::Instant::now();
+            let mut looked = 0;
+            for index in host.warm_buffer_slots(512) {
+                if host.buffer_frame.load(Ordering::Acquire) != u64::MAX {
+                    break;
+                }
+                // Placed views carry their buffer description by value. A
+                // view that refers to a title object can be released while
+                // this optional job is looking at it.
+                if host.take_warm_buffer(index)
+                    && let Some(view @ View::Placed(..)) = heap.handle(index).and_then(crate::descriptor::view)
+                    && crate::descriptor::host::buffer_copy(&view).is_some()
+                {
+                    looked += 1;
+                }
+                if started.elapsed().as_millis() >= 2 {
+                    break;
+                }
+            }
+            host.buffer_warm_looked.fetch_add(looked, Ordering::Relaxed);
+        });
+    });
 }
 
 impl State {
@@ -3288,7 +3347,7 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3724,6 +3783,9 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        if first && !is_bake {
+            warm_heap_buffers(heap, host);
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
