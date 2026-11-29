@@ -143,9 +143,16 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 /// structure builder is off. Independently selectable from `VICTORY_BVH_NO_HIT`
 /// so miss-only shaders and skipped producers can be A/B compared separately
 /// against the same baseline; always off when `VICTORY_BVH_BUILDER=1`.
+///
+/// `VICTORY_RT_SKIP_DEAD=1` skips all 4 dead RT compute classes (`Skin`, `Hair`,
+/// `ProbeTraceBvh`, `RaytraceVBuffer`). `VICTORY_RT_SKIP_DEAD=no_vbuffer` (or
+/// `safe`) skips `Skin`, `Hair`, and `ProbeTraceBvh` while keeping
+/// `CS_RaytraceVBuffer*` alive so water/specular reflection UAVs are never left
+/// uninitialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
+    skip_vbuffer: bool,
     skip_gather_copy: bool,
 }
 
@@ -156,10 +163,20 @@ impl DeadRtPolicy {
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
-        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let mode = skip_dead_env.and_then(|v| v.to_str()).map(|s| s.trim().to_ascii_lowercase());
+        let (skip_dead, skip_vbuffer) = if builder_on {
+            (false, false)
+        } else {
+            match mode.as_deref() {
+                Some("1") => (true, true),
+                Some("no_vbuffer" | "safe") => (true, false),
+                _ => (false, false),
+            }
+        };
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
+            skip_vbuffer,
             skip_gather_copy,
         }
     }
@@ -175,6 +192,7 @@ impl DeadRtPolicy {
             if policy.skip_dead || policy.skip_gather_copy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
+                    skip_vbuffer = policy.skip_vbuffer,
                     skip_gather_copy = policy.skip_gather_copy,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
@@ -202,7 +220,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
                 return Some("screen-probe BVH trace pass without BVH, left out");
             }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_vbuffer => {
                 return Some("ray-tracing vbuffer pass without BVH, left out");
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
@@ -2365,6 +2383,7 @@ mod tests {
             DeadRtPolicy::from_env(None, None, None),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_vbuffer: false,
                 skip_gather_copy: false,
             }
         );
@@ -2372,6 +2391,7 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_vbuffer: false,
                 skip_gather_copy: false,
             }
         );
@@ -2379,6 +2399,23 @@ mod tests {
             DeadRtPolicy::from_env(None, Some(s("1")), None),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_vbuffer: true,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("no_vbuffer")), None),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_vbuffer: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("safe")), None),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_vbuffer: false,
                 skip_gather_copy: false,
             }
         );
@@ -2386,6 +2423,7 @@ mod tests {
             DeadRtPolicy::from_env(None, None, Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_vbuffer: false,
                 skip_gather_copy: true,
             }
         );
@@ -2393,6 +2431,7 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_vbuffer: true,
                 skip_gather_copy: true,
             }
         );
@@ -2400,6 +2439,15 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_vbuffer: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("no_vbuffer")), None),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_vbuffer: false,
                 skip_gather_copy: false,
             }
         );
@@ -2421,14 +2469,22 @@ mod tests {
         };
         let skip_dead_only = DeadRtPolicy {
             skip_dead: true,
+            skip_vbuffer: true,
+            skip_gather_copy: false,
+        };
+        let skip_no_vbuffer = DeadRtPolicy {
+            skip_dead: true,
+            skip_vbuffer: false,
             skip_gather_copy: false,
         };
         let gather_only = DeadRtPolicy {
             skip_dead: false,
+            skip_vbuffer: false,
             skip_gather_copy: true,
         };
         let default_off = DeadRtPolicy {
             skip_dead: false,
+            skip_vbuffer: false,
             skip_gather_copy: false,
         };
 
@@ -2438,6 +2494,34 @@ mod tests {
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
+
+        let vbuffer_full = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_dead_only,
+        );
+        assert!(vbuffer_full.left_out.is_some());
+
+        let vbuffer_safe = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_no_vbuffer,
+        );
+        assert_eq!(vbuffer_safe.left_out, None);
+
+        let skin_safe = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_no_vbuffer,
+        );
+        assert!(skin_safe.left_out.is_some());
+
+        let probes_safe = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],
+            None,
+            skip_no_vbuffer,
+        );
+        assert!(probes_safe.left_out.is_some());
 
         let non_compute = Pending::new_with(
             vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
