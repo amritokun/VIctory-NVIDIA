@@ -25,6 +25,15 @@
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
 //! locks: off by default). The walk runs on a thread of its own, so a slow
 //! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//!
+//! It runs every 30 s, not with every five-second line: `VICTORY_PROCESS_MEMORY=<seconds>`
+//! (5 to 600; `1`, the old "on", is 5) sets another interval. A frame is not
+//! held up by the walk, but the address space is: each `VirtualQuery` takes
+//! its lock, which `VirtualAlloc`, `VirtualProtect` and the write watch take
+//! too, and those run all through a frame here. In the run of 2026-11-29
+//! (RTX 5070, 31.4 GB PC) the walk went over 100,000 to 118,000 regions in
+//! 566 to 873 ms every 5.3 s, so for a seventh of the run another thread
+//! stood querying the address space a region at a time.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -191,20 +200,42 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+/// Milliseconds between walks (`VICTORY_PROCESS_MEMORY`, see the module's
+/// notes); `None`: no line (`=0`).
+fn every_ms() -> Option<u64> {
+    static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| interval_ms(std::env::var("VICTORY_PROCESS_MEMORY").ok().as_deref()))
 }
 
-/// Starts the line on a thread of its own; called with the frame-rate
-/// line's five-second part. A walk still running when the next is due is
-/// not doubled.
+/// [`every_ms`] for a value of the switch.
+fn interval_ms(value: Option<&str>) -> Option<u64> {
+    const DEFAULT_S: u64 = 30;
+    match value.map(str::trim) {
+        Some("0") => None,
+        Some(v) => Some(v.parse::<u64>().map_or(DEFAULT_S, |s| s.clamp(5, 600)) * 1000),
+        None => Some(DEFAULT_S * 1000),
+    }
+}
+
+/// Starts the line on a thread of its own, when [`every_ms`] has passed
+/// since the last one began; called with the frame-rate line's five-second
+/// part. A walk still running when the next is due is not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    /// When the last walk began (`crate::host::coarse_ms`), 0 before the first.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let Some(every) = every_ms() else { return };
+    let now = crate::host::coarse_ms();
+    let last = LAST.load(Relaxed);
+    // (Less a second: the five-second lines that call this come a little
+    // late or early.)
+    if last != 0 && now.saturating_sub(last) + 1000 < every {
         return;
     }
+    if WALKING.swap(true, Relaxed) {
+        return;
+    }
+    LAST.store(now.max(1), Relaxed);
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
         log();
         WALKING.store(false, Relaxed);
@@ -301,6 +332,17 @@ mod tests {
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }
+    }
+
+    #[test]
+    fn the_walk_runs_every_30_s_unless_the_switch_says_otherwise() {
+        assert_eq!(interval_ms(None), Some(30_000));
+        assert_eq!(interval_ms(Some("0")), None);
+        // `1` was "on", walked with every five-second line.
+        assert_eq!(interval_ms(Some("1")), Some(5_000));
+        assert_eq!(interval_ms(Some(" 60 ")), Some(60_000));
+        assert_eq!(interval_ms(Some("100000")), Some(600_000));
+        assert_eq!(interval_ms(Some("often")), Some(30_000));
     }
 
     #[test]
