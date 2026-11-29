@@ -5182,6 +5182,33 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        if crate::port_cbv::on() && self.raw == 0 {
+            if desc.SizeInBytes > 0 {
+                // SAFETY: a live buffer that holds the range.
+                let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: desc.SizeInBytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: a slot of our heap; the range lies in the live buffer.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index)) };
+            } else {
+                null_buffer_view(self.at(index));
+            }
+            self.put(index);
+            self.write_stride(index, 0);
+            self.keep_ref(index, holds.then_some(buffer));
+            return;
+        }
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
@@ -5225,22 +5252,34 @@ impl HostHeap {
     /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
+        let twin = self.twin(index);
+        if self.raw != 0 && twin.is_none() {
+            return false;
+        }
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
             return false;
         };
-        // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
-        // zero location makes a null constant buffer view).
-        unsafe {
-            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+        if let Some(twin) = twin {
+            // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
+            // zero location makes a null constant buffer view).
+            unsafe {
+                host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+                host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+            }
+            self.put(index);
+            self.twin_made(index, true);
+        } else {
+            // Capped host (`raw == 0`, e.g. NVIDIA): shaders read the slot directly as raw SRV.
+            // SAFETY: slot of our heap; the range lies in the live buffer.
+            unsafe {
+                host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index));
+            }
+            self.put(index);
         }
-        self.put(index);
-        self.twin_made(index, true);
         self.write_stride(index, 0);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -6492,6 +6531,29 @@ fn constant_twinned(
     true
 }
 
+fn constant_raw_direct(
+    buffer: &ID3D12Resource,
+    gpu: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    let Some((_, raw)) = constant_descs(base, width, gpu, size) else {
+        return false;
+    };
+    // SAFETY: slot of our heap; the range lies in the live buffer.
+    unsafe {
+        match raw {
+            Some(raw) => host.device.CreateShaderResourceView(buffer, Some(&raw), at),
+            None => null_buffer_view(at),
+        }
+    }
+    crate::port_cbv::twinned();
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -6512,12 +6574,19 @@ fn make_twinned(
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
-            if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
-                // Renderer port 5: shaders read constant buffers as raw bytes
-                // through the twin; a constant buffer view there would be read
-                // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
-                    .then(|| Some(shadow.buffer.clone()));
+            if crate::port_cbv::on() {
+                if let Some(twin) = twin {
+                    // Renderer port 5: shaders read constant buffers as raw bytes
+                    // through the twin; a constant buffer view there would be read
+                    // raw, with no end on AMD.
+                    return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                        .then(|| Some(shadow.buffer.clone()));
+                }
+                if victory_shader::emit::raw_views() == 0 {
+                    // Capped host (e.g. NVIDIA): shaders read slot `at` directly as raw SRV.
+                    return constant_raw_direct(&shadow.buffer, gpu, size, at)
+                        .then(|| Some(shadow.buffer.clone()));
+                }
             }
             if gpu % 256 != 0 {
                 once!(
@@ -7182,6 +7251,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if crate::port_cbv::on() && victory_shader::emit::raw_views() == 0 {
+                return null_buffer_view(at);
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
