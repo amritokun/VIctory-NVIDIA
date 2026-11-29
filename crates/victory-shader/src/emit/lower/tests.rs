@@ -1141,3 +1141,14 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn a_flag_is_put_back_when_the_translation_under_it_panics() {
+    // The host takes the panic for a refusal and goes on translating on this thread.
+    use super::{HALF_MEETS, with_half_meets};
+    let panicked = std::panic::catch_unwind(|| with_half_meets(|| panic!("a translation that panics")));
+    assert!(panicked.is_err());
+    assert!(!HALF_MEETS.get(), "the flag stayed set for the programs after");
+    assert!(with_half_meets(|| HALF_MEETS.get()));
+    assert!(!HALF_MEETS.get());
+}

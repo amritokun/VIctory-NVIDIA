@@ -339,22 +339,28 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
-            // (The programs still held to their header's LDS size, to find the face ones
-            // missing from the exempt list.)
-            #[cfg(feature = "diagnostics")]
-            if emit::lds_clamped() > 0 {
-                tracing::info!(
-                    shader = %&hash[..16],
-                    accesses = emit::lds_clamped(),
-                    mesh = emit::lds_clamped_mesh(),
-                    "LDS bounds kept"
-                );
-            }
-            out
-        })
-        .map_err(|e| e.to_string())
+        // A panic of the translator is a refusal: on the title's own thread (a device method,
+        // which cannot unwind) it ended the game (run s10: a pre-built program in the wave-wide
+        // form, "forward reference outside a phi"). The panic's message is in the log.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            emit::with_program(&hash[..16], || {
+                let out = if masked { emit::with_pixel_mask(run) } else { run() };
+                // (The programs still held to their header's LDS size, to find the face ones
+                // missing from the exempt list.)
+                #[cfg(feature = "diagnostics")]
+                if emit::lds_clamped() > 0 {
+                    tracing::info!(
+                        shader = %&hash[..16],
+                        accesses = emit::lds_clamped(),
+                        mesh = emit::lds_clamped_mesh(),
+                        "LDS bounds kept"
+                    );
+                }
+                out
+            })
+            .map_err(|e| e.to_string())
+        }))
+        .unwrap_or_else(|_| Err("the translator panicked (its message is in the log)".to_owned()))
     };
     let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {

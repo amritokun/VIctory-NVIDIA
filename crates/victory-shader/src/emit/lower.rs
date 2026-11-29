@@ -632,10 +632,22 @@ thread_local! {
 /// Runs `f` while a group of two console waves orders its halves with a per-wave meet
 /// instead of a group barrier, where not every thread of the group arrives.
 pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
-    let was = HALF_MEETS.replace(true);
-    let r = f();
-    HALF_MEETS.set(was);
-    r
+    with_flag(&HALF_MEETS, f)
+}
+
+/// Runs `f` with the thread-local `flag` set, and puts back what it held after, also when `f`
+/// panics: the host takes a translation's panic for a refusal and its thread goes on
+/// translating (`shader_cache`), and a flag left set would change every program after it
+/// there (the wave-wide fallback's, left by one program's panic, did in a study run).
+pub(super) fn with_flag<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Back(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _back = Back(flag, flag.replace(true));
+    f()
 }
 
 pub(super) fn half_meets() -> bool {
@@ -672,10 +684,7 @@ pub(super) fn meet_lds_sites() -> (u32, u32) {
 /// (spinning, bounded): the host has no barrier for part of a group. Groups of whole console
 /// waves only.
 pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
-    let was = PAIR_MEETINGS.replace(true);
-    let r = f();
-    PAIR_MEETINGS.set(was);
-    r
+    with_flag(&PAIR_MEETINGS, f)
 }
 
 /// Polls of a meeting's counter before a host wave goes on without its partner
@@ -693,10 +702,7 @@ const MEETING_POLLS: u32 = 1 << 12;
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    with_flag(&LOCAL_ANY, || with_local_waves(f))
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -726,10 +732,7 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    with_flag(&LOCAL_WAVES, f)
 }
 
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -829,10 +832,7 @@ thread_local! {
 /// so the host draws these draws with this second translation, and every
 /// other draw with the first.
 pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
-    let before = PIXEL_MASK.replace(true);
-    let out = f();
-    PIXEL_MASK.set(before);
-    out
+    with_flag(&PIXEL_MASK, f)
 }
 
 #[cfg(test)]
@@ -897,10 +897,7 @@ thread_local! {
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
-    let before = FIRST_HALF_PAIRS.replace(true);
-    let result = translate();
-    FIRST_HALF_PAIRS.set(before);
-    result
+    with_flag(&FIRST_HALF_PAIRS, translate)
 }
 
 /// Whether programs with console lanes in groups of several host waves take their console
