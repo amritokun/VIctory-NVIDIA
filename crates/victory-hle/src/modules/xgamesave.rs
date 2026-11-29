@@ -217,7 +217,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             // file another program holds (a virus scanner, a backup) must
             // not make the container unreadable.
             if let Err(e) = std::fs::remove_dir_all(entry.path()) {
-                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+                victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xgamesave-an-unfinished-save-version-stays-for-now", {}, dir = %entry.path().display(), %e,);
             }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
@@ -243,7 +243,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         for old in &committed[at + 1..] {
             let path = dir.join(format!("v{old}"));
             if let Err(e) = std::fs::remove_dir_all(&path) {
-                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgamesave-an-older-save-version-stays-for-now", {}, dir = %path.display(), %e,);
             }
         }
         return Ok(Some(Version {
@@ -369,7 +369,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
         commit(&dir, 1, name, &display, &sources).ok()?;
     }
     std::fs::remove_dir_all(old).ok()?;
-    tracing::info!(container = name, "game save moved to the versioned layout");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgamesave-game-save-moved-to-the-versioned-layout", {}, container = name,);
     Some(dir)
 }
 
@@ -463,7 +463,7 @@ fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT>
 }
 
 fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xgamesave-game-save", {}, dir = %dir.display(), %e,);
     if e.kind() == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {

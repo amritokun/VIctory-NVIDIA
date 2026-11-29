@@ -70,13 +70,7 @@ fn tiers(device: &ID3D12Device) -> (bool, i32) {
         .is_ok();
         let heap2 = ok && opts.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
         let tiled = if ok { opts.TiledResourcesTier.0 } else { 0 };
-        tracing::info!(
-            enabled = on(),
-            heap_tier = opts.ResourceHeapTier.0,
-            tiled_tier = tiled,
-            supported = heap2 && tiled >= D3D12_TILED_RESOURCES_TIER_2.0,
-            "physical-page transient RT aliasing (VICTORY_ALIAS_TARGETS=0: off)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-alias-rt-physical-page-transient-rt-aliasing-victory-alias", {}, enabled = on(), heap_tier = opts.ResourceHeapTier.0, tiled_tier = tiled, supported = heap2 && tiled >= D3D12_TILED_RESOURCES_TIER_2.0,);
         (heap2, tiled)
     })
 }
@@ -409,12 +403,12 @@ fn create_tier2_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
     // SAFETY: plain heap creation.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
         crate::residency::allocation_error(&e);
-        tracing::warn!(error = %e, size_mb = size >> 20, "alias_rt: failed to create Tier-2 heap chunk");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-alias-rt-alias-rt-failed-to-create-tier-2", {}, error = %e, size_mb = size >> 20,);
         return None;
     }
     let heap = heap?;
     if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
-        tracing::warn!(error = %e, "alias_rt: heap chunk failed residency");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-alias-rt-alias-rt-heap-chunk-failed-residency", {}, error = %e,);
         return None;
     }
     crate::host::name(&heap, || format!("aliased RT physical chunk ({} MiB)", size >> 20));
@@ -591,13 +585,13 @@ pub(crate) fn try_create(
     let overflow_needed = total.saturating_sub(pages.len());
     if overflow_needed > MAX_OVERFLOW_TILES {
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-alias-rt-alias-rt-tile-count-exceeds-xbox-pages",
+            {},
             total_tiles,
             xbox_pages = pages.len(),
             width = d.Width,
             height = d.Height,
             format = d.Format.0,
-            "alias_rt: tile count exceeds xbox pages by >32, falling back to committed"
         );
         return None;
     }
@@ -731,7 +725,7 @@ pub(crate) fn try_create(
         }
     });
     if let Err(e) = mapped {
-        tracing::warn!(error = %e, "alias_rt: UpdateTileMappings failed, falling back to committed");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-alias-rt-alias-rt-updatetilemappings-failed-falling-back-to", {}, error = %e,);
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -741,15 +735,7 @@ pub(crate) fn try_create(
         + u64::from(total_tiles) * TILE_BYTES;
     let phys = STATS[ST_PHYSICAL].load(Ordering::Relaxed);
     if n == 1 || n.is_power_of_two() || n.is_multiple_of(50) {
-        tracing::info!(
-            aliased_rts = n,
-            virtual_mb = virt >> 20,
-            physical_mb = phys >> 20,
-            saved_mb = virt.saturating_sub(phys) >> 20,
-            overflow_tiles = STATS[ST_OVERFLOW].load(Ordering::Relaxed),
-            fallbacks = STATS[ST_FALLBACK].load(Ordering::Relaxed),
-            "physical-page transient RT aliasing active"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-alias-rt-physical-page-transient-rt-aliasing-active", {}, aliased_rts = n, virtual_mb = virt >> 20, physical_mb = phys >> 20, saved_mb = virt.saturating_sub(phys) >> 20, overflow_tiles = STATS[ST_OVERFLOW].load(Ordering::Relaxed), fallbacks = STATS[ST_FALLBACK].load(Ordering::Relaxed),);
     }
     let footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
     Some((texture, footprint))

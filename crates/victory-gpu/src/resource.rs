@@ -301,7 +301,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
                     | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
                 let refused = asked.is_err() || support.Support1.0 & both != both;
                 if refused {
-                    tracing::info!(format = f, stand_in = to, "the host does not render to this format: a stand-in is used");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-the-host-does-not-render-to-this", {}, format = f, stand_in = to,);
                 }
                 refused
             })
@@ -445,12 +445,7 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     }
     let created = twin_texture(&r.desc, &host.texture);
     if r.desc.flags & 6 == 6 {
-        tracing::info!(
-            resource = ?this,
-            desc = ?r.desc,
-            twin = created.is_some(),
-            "depth texture with unordered access (lazy twin)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-depth-texture-with-unordered-access-lazy-twin", {}, resource = ?this, desc = ?r.desc, twin = created.is_some(),);
     }
     *twin = created.clone();
     created
@@ -557,7 +552,7 @@ fn twin_texture(
         )
     };
     if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-colour-twin-for-a-depth-texture", {}, error = %e, desc = ?d,);
     }
     let Some(texture) = texture else {
         TWINS[1].fetch_add(1, Relaxed);
@@ -622,7 +617,7 @@ fn twin_texture(
             )
         };
         if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-twin-for-a-depth-plane", {}, error = %e, desc = ?d,);
         }
         texture.map(|texture| {
             let _ = crate::host::resident_soon(&host.device, &texture, false);
@@ -712,16 +707,7 @@ pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() < 128 && seen.insert((kind, own, view)) {
         let (fully_typed, relaxed) = casting_support();
-        tracing::info!(
-            kind,
-            texture_format = own,
-            view_format = view,
-            same_family = family(own) == family(view),
-            srgb_pair = SRGB.iter().any(|&(s, l)| (s == view && l == own) || (s == own && l == view)),
-            host_casts_fully_typed = fully_typed,
-            host_relaxed_casts = relaxed,
-            "a view in another format than its typed host texture"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-a-view-in-another-format-than-its", {}, kind, texture_format = own, view_format = view, same_family = family(own) == family(view), srgb_pair = SRGB.iter().any(|&(s, l)| (s == view && l == own) || (s == own && l == view)), host_casts_fully_typed = fully_typed, host_relaxed_casts = relaxed,);
     }
 }
 
@@ -757,7 +743,7 @@ pub(crate) fn casting_support() -> (bool, bool) {
             a.is_ok() && o3.CastingFullyTypedFormatSupported.as_bool(),
             b.is_ok() && o12.RelaxedFormatCastingSupported.as_bool(),
         );
-        tracing::info!(fully_typed = support.0, relaxed = support.1, "host format casting");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-host-format-casting", {}, fully_typed = support.0, relaxed = support.1,);
         support
     })
 }
@@ -950,7 +936,7 @@ pub(crate) extern "system" fn copyable_footprints(
         }
     }
     if !known {
-        tracing::warn!(?desc, "no footprint for this resource");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-footprint-for-this-resource", {}, ?desc,);
     }
     if !total.is_null() {
         // SAFETY: checked non-null.
@@ -1073,7 +1059,7 @@ fn place<'a>(
     };
     for (i, desc) in descs.enumerate() {
         let Some(one) = footprint(desc) else {
-            tracing::warn!(?desc, "no size for this resource");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-size-for-this-resource", {}, ?desc,);
             each(
                 i,
                 AllocationInfo1 {
@@ -1087,7 +1073,7 @@ fn place<'a>(
                 alignment: 0,
             };
         };
-        tracing::debug!(?desc, ?one, "allocation info");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-allocation-info", {}, ?desc, ?one,);
         let offset = total.size.next_multiple_of(one.alignment);
         each(
             i,
@@ -1212,7 +1198,7 @@ impl Memory {
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
         if info.size >= 32 << 20 {
-            tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-memory-for-the-title-from-our-allocator", {}, mb = info.size >> 20, at = ?ptr,);
         }
         Ok(Memory {
             ptr,
@@ -1249,12 +1235,7 @@ pub(crate) extern "system" fn create_heap(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(
-        size = desc.size,
-        kind = desc.properties.kind,
-        flags = format_args!("{:#x}", desc.flags),
-        "heap"
-    );
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-heap", {}, size = desc.size, kind = desc.properties.kind, flags = format_args!("{:#x}", desc.flags),);
     if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
         return E_INVALIDARG;
     }
@@ -1709,11 +1690,16 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         ];
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && said.insert(pair) {
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-a-placed-texture-lies-where-a-texture",
+                {
+                    "pair" => format!("{:?}", pair),
+                    "value1" => (r.desc.mip_levels).to_string(),
+                    "value2" => (o.desc.mip_levels).to_string(),
+                    "value3" => (r.desc.depth_or_array_size).to_string(),
+                    "value4" => (o.desc.depth_or_array_size).to_string(),
+                },
                 view = ?this,
                 texture = ?other,
-                "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
-                r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
             );
         }
     }
@@ -1759,13 +1745,15 @@ fn placed_inside_target(address: u64, this: This) {
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-resource-a-placed-texture-lies-inside-the-memory",
+            {
+                "pair" => format!("{:?}", pair),
+            },
             view = ?this,
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
             target_flags = format_args!("{:#x}", o.desc.flags),
-            "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
 }
@@ -2102,13 +2090,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
                 let on = crate::toggled!("VICTORY_ROOM_REAL");
                 if n == 1 || n.is_multiple_of(20_000) {
-                    tracing::info!(
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-room-for-textures-by-what-lies-free",
+                        {},
                         times = n,
                         in_use_mb = used >> 20,
                         budget_mb = budget >> 20,
                         free_in_blocks_mb = crate::pool::texture_room() >> 20,
                         refused = on,
-                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
                     );
                 }
                 return room_allowed(credited, budget, used, on);
@@ -2815,18 +2803,49 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let [let_go, let_go_mb, again, again_mb, made] = [since[0], since[1] >> 20, since[2], since[3] >> 20, since[4]];
         let walk_ms = began.elapsed().as_millis() as u64;
         let [by_level_n, by_level_mb] = [on_demand[0], on_demand[1] >> 20];
-        tracing::info!(
-            "card accounting: room {room}, the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
-             fills: {copies_n} alive {copies_mb} MB, of which {unmapped_mb} MB are levels whose title memory is not mapped ({partly} copies \
-             with such a level, {largest} of them the largest level, {nothing} with no level mapped; {unknown} without a console layout, not \
-             asked); title textures without a host copy: {without_never} never had one, {without_gone} had one let go; due slots: \
-             {due_slots} ({due_uploaded} uploaded before, {due_other} of nothing the title fills), their textures: {alive_n} with a host \
-             copy alive ({alive_mb} MB, no card memory needed); {never_n} that never had one ({never_mb} MB of title memory: {never_whole} \
-             all mapped {never_whole_mb} MB, {never_part} in part {never_part_mb} MB mapped, {never_none} not mapped); {gone_n} whose host \
-             copy was let go ({gone_mb} MB: {gone_whole} all mapped {gone_whole_mb} MB, {gone_part} in part {gone_part_mb} MB mapped, \
-             {gone_none} not mapped); since the line before: {let_go} host copies let go {let_go_mb} MB, {again} made again {again_mb} MB, \
-             {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own; of the host \
-             copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped)"
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-resource-card-accounting-room-room-the-card-used",
+            {
+                "room" => (room).to_string(),
+                "used_mb" => (used_mb).to_string(),
+                "budget_mb" => (budget_mb).to_string(),
+                "copies_n" => (copies_n).to_string(),
+                "copies_mb" => (copies_mb).to_string(),
+                "unmapped_mb" => (unmapped_mb).to_string(),
+                "partly" => (partly).to_string(),
+                "largest" => (largest).to_string(),
+                "nothing" => (nothing).to_string(),
+                "unknown" => (unknown).to_string(),
+                "without_never" => (without_never).to_string(),
+                "without_gone" => (without_gone).to_string(),
+                "due_slots" => (due_slots).to_string(),
+                "due_uploaded" => (due_uploaded).to_string(),
+                "due_other" => (due_other).to_string(),
+                "alive_n" => (alive_n).to_string(),
+                "alive_mb" => (alive_mb).to_string(),
+                "never_n" => (never_n).to_string(),
+                "never_mb" => (never_mb).to_string(),
+                "never_whole" => (never_whole).to_string(),
+                "never_whole_mb" => (never_whole_mb).to_string(),
+                "never_part" => (never_part).to_string(),
+                "never_part_mb" => (never_part_mb).to_string(),
+                "never_none" => (never_none).to_string(),
+                "gone_n" => (gone_n).to_string(),
+                "gone_mb" => (gone_mb).to_string(),
+                "gone_whole" => (gone_whole).to_string(),
+                "gone_whole_mb" => (gone_whole_mb).to_string(),
+                "gone_part" => (gone_part).to_string(),
+                "gone_part_mb" => (gone_part_mb).to_string(),
+                "gone_none" => (gone_none).to_string(),
+                "let_go" => (let_go).to_string(),
+                "let_go_mb" => (let_go_mb).to_string(),
+                "again" => (again).to_string(),
+                "again_mb" => (again_mb).to_string(),
+                "made" => (made).to_string(),
+                "noted_us" => (noted_us).to_string(),
+                "walk_ms" => (walk_ms).to_string(),
+                "by_level_n" => (by_level_n).to_string(),
+                "by_level_mb" => (by_level_mb).to_string(),
+            },
         );
         WALKING.store(false, Relaxed);
     };
@@ -3227,7 +3246,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         if dead_rts > 0 {
-            tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "reclaimed unmapped idle render targets");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-reclaimed-unmapped-idle-render-targets", {}, dead_rts, freed_mb = dead_bytes >> 20,);
         }
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
@@ -3252,24 +3271,28 @@ pub(crate) fn let_go_idle() {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
         let emptied = empty_working_set();
-        tracing::info!(
-            "hard flush (F7): also {staged} texture staging buffers ({} MB) let go and spare scratch chunks trimmed; \
-             working set given back: {emptied}",
-            staged_bytes >> 20
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-hard-flush-f7-also-staged-texture-staging",
+            {
+                "staged" => (staged).to_string(),
+                "value1" => (staged_bytes >> 20).to_string(),
+                "emptied" => (emptied).to_string(),
+            },
         );
     }
     if flush != 0 {
         let [budget, used] = memory.map_or([0, 0], |[budget, used, ..]| [budget, used]);
-        tracing::info!(
-            "texture flush ({}): {} host copies let go, {} MB: {went} held by their texture alone ({} MB), {slot_went} shown by \
-             slots ({} MB); the card used {} MB of a budget of {} MB before it",
-            if flush == FLUSH_HARD { "F7" } else { "F8" },
-            went + slot_went,
-            (bytes + slot_bytes) >> 20,
-            bytes >> 20,
-            slot_bytes >> 20,
-            used >> 20,
-            budget >> 20
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-texture-flush-host-copies-let-go-mb",
+            {
+                "value1" => (if flush == FLUSH_HARD { "F7" } else { "F8" }).to_string(),
+                "value2" => (went + slot_went).to_string(),
+                "value3" => ((bytes + slot_bytes) >> 20).to_string(),
+                "went" => (went).to_string(),
+                "value4" => (bytes >> 20).to_string(),
+                "slot_went" => (slot_went).to_string(),
+                "value5" => (slot_bytes >> 20).to_string(),
+                "value6" => (used >> 20).to_string(),
+                "value7" => (budget >> 20).to_string(),
+            },
         );
     }
     if went > 0 {
@@ -4221,14 +4244,14 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-host-texture", {}, error = %e, desc = ?d, reserved,);
     }
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
-        tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-a-host-texture-is-not-resident", {}, error = %e, desc = ?d,);
         texture = None;
     }
     if let Some(t) = &texture {
@@ -4455,11 +4478,7 @@ impl Drop for Resource {
             static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = OUTLIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::info!(
-                    n,
-                    desc = ?self.desc,
-                    "a title texture was released while a list not yet reset names its host copy"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-resource-a-title-texture-was-released-while-a", {}, n, desc = ?self.desc,);
             }
         }
         // A running submission may still read the host copy (and a depth
@@ -4496,15 +4515,10 @@ pub(crate) extern "system" fn create_committed(
         return E_INVALIDARG;
     };
     let Some(info) = footprint(&desc) else {
-        tracing::warn!(?desc, "no size for this resource");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-no-size-for-this-resource", {}, ?desc,);
         return E_INVALIDARG;
     };
-    tracing::debug!(
-        dimension = desc.dimension,
-        size = info.size,
-        heap = heap.kind,
-        "committed resource"
-    );
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-committed-resource", {}, dimension = desc.dimension, size = info.size, heap = heap.kind,);
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -4571,7 +4585,7 @@ pub(crate) extern "system" fn register_page_pool(
     if out.is_null() || pages == 0 || !address.is_multiple_of(KIB_64) {
         return E_INVALIDARG;
     }
-    tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-page-pool", {}, address = format_args!("{address:#x}"), pages,);
     let mut pools = page_pools();
     let Some(handle) = pools.last_handle.checked_add(1) else {
         return E_OUTOFMEMORY;
@@ -4615,12 +4629,12 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
-    tracing::debug!(
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-resource-at-an-address",
+        {},
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
         width = desc.width,
         layout,
-        "resource at an address"
     );
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -4884,7 +4898,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
-    tracing::debug!(
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-resource-placed-texture-from-a-view",
+        {},
         address = format_args!("{address:#x}"),
         width = d.width,
         height = d.height,
@@ -4893,7 +4908,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         format = d.format,
         flags = format_args!("{:#x}", d.flags),
         layout = format_args!("{:#x}", d.layout),
-        "placed texture from a view"
     );
     // (The table's lock goes before anything below takes it again.)
     drop(map);
@@ -4939,12 +4953,7 @@ pub(crate) extern "system" fn create_placed(
                 .is_some_and(|end| end <= h.desc.size)
     });
     if !fits {
-        tracing::warn!(
-            ?desc,
-            offset,
-            heap = h.desc.size,
-            "placed resource does not fit"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-placed-resource-does-not-fit", {}, ?desc, offset, heap = h.desc.size,);
         return E_INVALIDARG;
     }
     object::add_ref(heap);
@@ -5037,7 +5046,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Address(_) => "at a title address".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
-            tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-resource-a-gpu-address-above-40-bits", {}, address = format_args!("{at:#x}"), backing, desc = ?r.desc,)
         });
     }
     at

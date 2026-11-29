@@ -74,9 +74,9 @@ pub(crate) fn poll_request(presented: u64) {
     }
     *next = Some(now + Duration::from_millis(250));
     match REQUESTS.consume(marker, presented) {
-        Ok(Some(frame)) => tracing::info!(frame, "capturing the requested frame"),
+        Ok(Some(frame)) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-capturing-the-requested-frame", {}, frame,),
         Ok(None) => {}
-        Err(error) => tracing::warn!(path = ?marker, %error, "capture request could not be consumed"),
+        Err(error) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-capture-capture-request-could-not-be-consumed", {}, path = ?marker, %error,),
     }
 }
 
@@ -142,7 +142,7 @@ fn poll_f9(frame: u64) {
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     if process == std::process::id() {
         F9_FRAME.store(frame + 2, Relaxed);
-        tracing::info!(frame = frame + 2, "F9: this frame and its targets are captured");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-f9-this-frame-and-its-targets-are", {}, frame = frame + 2,);
     }
 }
 
@@ -260,7 +260,13 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
         let _ = WORLD_AT.set(std::time::Instant::now());
-        tracing::info!(frame, "the first frame of 500 draws or more: frames {} and {} are captured", frame + 2, frame + 6);
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-the-first-frame-of-500-draws-or",
+            {
+                "value1" => (frame + 2).to_string(),
+                "value2" => (frame + 6).to_string(),
+            },
+            frame,
+        );
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
@@ -330,8 +336,8 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     let png = encode(w, h, &raw);
     let path = folder.join(format!("{name}.png"));
     match std::fs::write(&path, png) {
-        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+        Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-frame-saved", {}, path = %path.display(),),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-capture-frame-not-saved", {}, error = %e, path = %path.display(),),
     }
 }
 
@@ -384,7 +390,7 @@ pub(crate) fn save_read_back(
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
-            tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-capture-frame-not-saved-not-8-bit-color", {}, format = other.0,);
             return;
         }
     };
@@ -553,7 +559,7 @@ fn dump_one(
                 v.sort_by_key(|e| std::cmp::Reverse(e.1));
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
-            tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-24-bit-depth-plane-values-value-texels", {}, ?resource, depths = ?most(depths), top_bytes = ?most(tops),);
         }
         let name = format!(
             "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -570,7 +576,7 @@ fn dump_one(
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
-            tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-target-not-dumped-format", {}, format = f.Format.0, ?resource,);
         }
         buffer.Unmap(0, None);
     }
@@ -623,7 +629,8 @@ fn stencil_values(
             .collect();
         most.sort_by_key(|v| std::cmp::Reverse(v.1));
         most.truncate(16);
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-stencil-plane-values-value-texels",
+            {},
             frame,
             ?resource,
             width = w,
@@ -631,7 +638,6 @@ fn stencil_values(
             values = ?most,
             texels_with_bit = ?bits,
             bit3_box = ?inside,
-            "stencil plane values (value, texels)"
         );
         buffer.Unmap(0, None);
     }
@@ -734,7 +740,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     // lamp on black have the same highest value.
     let above = values.iter().filter(|v| v.iter().any(|c| c.is_finite() && *c > low)).count();
     let nonzero_percent = above as f32 * 100.0 / values.len().max(1) as f32;
-    tracing::info!(format, low, high, nonzero_percent, "target values");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-target-values", {}, format, low, high, nonzero_percent,);
     // Small float colour targets (the 1x1 luminance and exposure targets):
     // every texel's four channels as numbers. The picture has no alpha and
     // eight bits a channel.
@@ -747,7 +753,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 } else {
                     [0, 1, 2, 3].map(|i| half(u16_at(b, i)))
                 };
-                tracing::info!(format, x, y, ?texel, "target texel");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-target-texel", {}, format, x, y, ?texel,);
             }
         }
     }
@@ -768,7 +774,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
         }
         let nonzero_bits_percent = set as f32 * 100.0 / (w * h).max(1) as f32;
-        tracing::info!(format, nonzero_bits_percent, packed_high, "target values as packed light");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-target-values-as-packed-light", {}, format, nonzero_bits_percent, packed_high,);
         // The same words as plain numbers, by class. Tables of indices and
         // masks say nothing as floats or as packed light: in the title's
         // shadow-mask table 0 is a block in full shadow, a word up to 255
@@ -792,7 +798,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 }
             }
         }
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-capture-target-values-as-words",
+            {},
             format,
             width = w,
             height = h,
@@ -803,7 +810,6 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             larger = classes[4],
             all_ones = classes[5],
             highest_below_ones,
-            "target values as words"
         );
     }
     // Float colours (scene light) go through a cube root: scaled linearly,

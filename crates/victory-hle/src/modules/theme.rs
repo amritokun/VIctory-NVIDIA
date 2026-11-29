@@ -95,7 +95,7 @@ mod imp {
             set(DWMWA_USE_IMMERSIVE_DARK_MODE as u32) || set(19)
         };
         if !ok {
-            tracing::warn!("title bar theme: the window manager refused the attribute");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-theme-title-bar-theme-the-window-manager-refused", {});
             return;
         }
         // The caption repaints only after a frame change.
@@ -111,7 +111,7 @@ mod imp {
                 wm::SWP_FRAMECHANGED | wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
             );
         }
-        tracing::debug!(dark, "title bar theme applied");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-theme-title-bar-theme-applied", {}, dark,);
     }
 
     /// For `WM_SETTINGCHANGE`: applies again if `lparam` names a theme switch.

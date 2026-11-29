@@ -17,7 +17,7 @@ impl FrameLog {
         let path = Path::new(&path);
         Self::create(path, now, drawn)
             .inspect_err(|error| {
-                tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-frame-log-cannot-create-frame-csv", {}, path = %path.display(), %error,);
             })
             .ok()
     }

@@ -50,9 +50,10 @@ pub(crate) fn on() -> bool {
             let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "title textures made from now on are detiled {} (VICTORY_GPU_DETILE=alt)",
-                    if on { "ON THE CARD" } else { "on the PC, as usual" }
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-gpudetile-title-textures-made-from-now-on-are",
+                    {
+                        "value1" => (if on { "ON THE CARD" } else { "on the PC, as usual" }).to_string(),
+                    },
                 );
             }
             on
@@ -183,7 +184,7 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
         if let Some(errors) = errors {
             // SAFETY: the blob's own bytes.
             let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-            tracing::warn!("the texture detile shader: {}", String::from_utf8_lossy(text));
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-gpudetile-the-texture-detile-shader", {"value1" => (String::from_utf8_lossy(text)).to_string()});
         }
         return Err(e);
     }
@@ -212,11 +213,11 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
         let host = crate::host::host()?;
         match make(&host.device) {
             Ok(d) => {
-                tracing::info!("title textures are detiled on the card (VICTORY_GPU_DETILE)");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-gpudetile-title-textures-are-detiled-on-the-card", {});
                 Some(d)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "VICTORY_GPU_DETILE: the detile shader could not be made; textures are detiled on the PC");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-gpudetile-victory-gpu-detile-the-detile-shader-could", {}, error = %e,);
                 None
             }
         }

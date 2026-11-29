@@ -555,13 +555,13 @@ pub(crate) fn presented() {
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-record-the-timeline-begins-victory-timeline", {}, file = %asked.file.display(), frames = asked.frames,);
         begin();
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
-            tracing::warn!("the timeline is without samples of the title's threads");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-the-timeline-is-without-samples-of-the", {});
         }
         if asked.stall > 0.0 && std::thread::Builder::new().name("victory-stall".into()).spawn(watch).is_err() {
-            tracing::warn!("a hang will not write the timeline");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-a-hang-will-not-write-the-timeline", {});
         }
         frame();
         return;
@@ -594,7 +594,7 @@ fn watch() {
         let Some(&after) = asked.after.get(stage.made) else {
             return;
         };
-        tracing::warn!(seconds = asked.stall, frames = stage.frames, "no present: the timeline is written as it stands");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-no-present-the-timeline-is-written-as", {}, seconds = asked.stall, frames = stage.frames,);
         write(asked, stage, after, "stall.");
         return;
     }
@@ -625,7 +625,7 @@ fn write(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>, after: f64,
         stage.made += 1;
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
-        tracing::warn!("no thread to write the timeline");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-no-thread-to-write-the-timeline", {});
     }
 }
 

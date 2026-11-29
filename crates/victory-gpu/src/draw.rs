@@ -319,7 +319,14 @@ fn bake_source_failed(index: u32, view: &View, why: &str) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
         let text: String = format!("{view:?}").chars().take(200).collect();
-        tracing::warn!(slot = index, frame = crate::frame::current(), "a decoration bake's source was not brought up to date: {why}; {text}");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-draw-a-decoration-bake-s-source-was-not",
+            {
+                "why" => (why).to_string(),
+                "text" => (text).to_string(),
+            },
+            slot = index,
+            frame = crate::frame::current(),
+        );
     }
 }
 
@@ -335,7 +342,8 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
         .collect();
     let stale = n[3] + n[4] + n[7] + n[5];
     if stale > 0 && SAID.fetch_add(1, Ordering::Relaxed) < 256 {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-a-decoration-bake-s-sources-were-not",
+            {},
             frame,
             sources = n[1],
             current = n[2],
@@ -345,11 +353,11 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
             host_written_published = n[5],
             not_mapped = n[6],
             failed = n[8],
-            "a decoration bake's sources were not what title memory holds: brought up to date before the bake (VICTORY_BAKE_SOURCES=0: not)"
         );
     }
     if all[0].is_power_of_two() {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-decoration-bakes-sources-since-the-start",
+            {},
             bakes = all[0],
             sources = all[1],
             current = all[2],
@@ -359,7 +367,6 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
             host_written_published = all[5],
             not_mapped = all[6],
             failed = all[8],
-            "decoration bakes' sources, since the start"
         );
     }
 }
@@ -747,7 +754,7 @@ impl State {
         }
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-draw-a-list-ran-again-after-its-descriptor", {}));
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
         self.dynamic.clear();
@@ -1797,7 +1804,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         && let Some(why) = crate::descriptor::host::device_removed()
         && !GONE.swap(true, Ordering::Relaxed)
     {
-        tracing::error!(why, "the host device went while buffer views of the heap were made");
+        victory_i18n::log!(tracing::Level::ERROR, "log-gpu-draw-the-host-device-went-while-buffer-views", {}, why,);
         crate::host::log_removal_context();
     }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
@@ -1879,13 +1886,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let seen = LOGGED.load(Ordering::Relaxed);
     if u64::from(views) > seen + seen / 2 {
         LOGGED.store(u64::from(views), Ordering::Relaxed);
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-buffer-views-of-the-heap-made-ready",
+            {},
             slots = slots.len(),
             views,
             copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
-            "buffer views of the heap made ready for shaders that pick them by index"
         );
     }
     found
@@ -2364,7 +2371,7 @@ impl State {
                     Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
                     _ => None,
                 };
-                tracing::warn!(slot, dword, ?view, "a shader takes the address of a buffer view that is not there: it reads 0");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-draw-a-shader-takes-the-address-of-a", {}, slot, dword, ?view,);
             }
         }
         if kind == USER_VIEW_ADDRESS {
@@ -3445,14 +3452,14 @@ impl State {
             let all_flipped = RESCUED[2].fetch_add(flipped as u64, Ordering::Relaxed) + flipped as u64;
             let all_promoted = RESCUED[3].fetch_add(promoted as u64, Ordering::Relaxed) + promoted as u64;
             if n.is_power_of_two() {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-flushed-deferred-texture-stand-ins-before-decoration",
+                    {},
                     frame = crate::frame::current(),
                     flushes = n,
                     drained_ahead = all_drained,
                     flipped = all_flipped,
                     promoted_from_lists = all_promoted,
                     settled,
-                    "flushed deferred texture stand-ins before decoration bake"
                 );
             }
         }
@@ -3733,7 +3740,7 @@ impl State {
             {
                 match gpu.new_list() {
                     Ok(upload_list) => *bake_slot = Some(BakeList(upload_list)),
-                    Err(e) => tracing::warn!(error = %e, "no host list for synchronous bake uploads"),
+                    Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-draw-no-host-list-for-synchronous-bake-uploads", {}, error = %e,),
                 }
             }
             let exact = bake_exact();
@@ -3754,13 +3761,13 @@ impl State {
                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
                         let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
-                        tracing::info!(
+                        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-a-draw-of-the-title-s-decoration",
+                            {},
                             frame,
                             bakes = n,
                             queued_at_the_last_pass = slots,
                             due_at_the_last_pass = due,
                             uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
-                            "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
                         );
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
@@ -4234,17 +4241,7 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    tracing::warn!(
-                        first_level = first,
-                        blocks_shown_elsewhere = elsewhere.len(),
-                        slot = index,
-                        address = format_args!("{at:#x}"),
-                        bytes = len,
-                        frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
-                        changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
-                    );
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-draw-a-texture-picked-by-index-changed-after", {}, first_level = first, blocks_shown_elsewhere = elsewhere.len(), slot = index, address = format_args!("{at:#x}"), bytes = len, frames_after_upload = frame.saturating_sub(uploaded), looks, changed = n + 1,);
                 }
             }
             let mut partly = None;
@@ -4353,21 +4350,12 @@ impl State {
                     }
                     let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
+                        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-a-first-host-texture-was-admitted-just", {}, so_far = n, slot = index, bytes = reserve,);
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(500) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            "a texture already on the card is brought up to date although the card has no room for new ones"
-                        );
+                        victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-a-texture-already-on-the-card-is", {}, so_far = n, slot = index,);
                     }
                 }
             }
@@ -4576,7 +4564,7 @@ impl State {
             {
                 GONE.store(true, Ordering::Relaxed);
                 let text: String = format!("{view:?}").chars().take(300).collect();
-                tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
+                victory_i18n::log!(tracing::Level::ERROR, "log-gpu-draw-the-host-device-went-while-textures-picked", {"text" => (text).to_string()}, why, slot = index,);
                 crate::host::log_removal_context();
                 return false;
             }
@@ -4958,7 +4946,7 @@ impl State {
             if stencil_at(at) {
                 static STENCIL: AtomicU64 = AtomicU64::new(0);
                 if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::info!(?role, ?at, "stand-in: the depth place names a stencil plane; another depth view of the tables is taken (counted once)");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-stand-in-the-depth-place-names-a", {}, ?role, ?at,);
                 }
                 None
             } else {
@@ -5040,7 +5028,7 @@ impl State {
                         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
                             static WIDE: AtomicU64 = AtomicU64::new(0);
                             if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
-                                tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                                victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-reflections-stand-in-the-picture-s-depth", {}, offset,);
                             }
                             return Some(found);
                         }
@@ -5100,7 +5088,7 @@ impl State {
                             }
                         })
                         .collect();
-                    tracing::info!(program = %p.name, tables = %held.join("; "), "reflections stand-in: a miss program whose rays' image or depth was not found");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-reflections-stand-in-a-miss-program-whose", {}, program = %p.name, tables = %held.join("; "),);
                 }
             }
             return bound;
@@ -5505,13 +5493,13 @@ impl State {
                     .filter(|(_, n)| *n > 0)
                     .map(|(c, n)| format!("{}={n}", c.1))
                     .collect();
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-walls-trace-the-frame-s-main-pass",
+                    {},
                     frame = census.0,
                     main_pass_draws = draws,
                     rectangles = rects.len(),
                     scissors = ?scissors,
                     culling = ?culling,
-                    "walls trace: the frame's main pass by scissor rectangle, and its culling dispatches"
                 );
             }
             census.0 = frame;
@@ -6026,7 +6014,7 @@ impl State {
             self.reads(false)
         );
         if logged {
-            tracing::debug!("draw {line}");
+            victory_i18n::log!(tracing::Level::DEBUG, "log-extra-gpu-draw-draw-line", {"line" => (line).to_string()});
         }
         let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
         if frame.len() < 256 {
@@ -6210,7 +6198,7 @@ impl State {
             return None;
         }
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
+        FIRST.call_once(|| victory_i18n::log!(tracing::Level::INFO, "log-gpu-draw-the-frontend-s-legacy-4k-projection-drawn", {}));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
@@ -7497,11 +7485,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
                 if d.Flags.0 & 7 == 0 {
-                    tracing::debug!(
-                        resource = format_args!("{resource:#x}"),
-                        ?d,
-                        "a shader reads a texture the title fills"
-                    );
+                    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-draw-a-shader-reads-a-texture-the-title", {}, resource = format_args!("{resource:#x}"), ?d,);
                 }
             }
         }

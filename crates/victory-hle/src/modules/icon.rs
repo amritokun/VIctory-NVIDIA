@@ -137,7 +137,7 @@ fn game_logos(dir: &Path) -> Vec<(u32, PathBuf)> {
         .into_iter()
         .filter_map(|(size, rel)| {
             let Some(rel) = safe_relative(&rel) else {
-                tracing::warn!("icon: the manifest names a path outside the game folder; skipped");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-icon-icon-the-manifest-names-a-path-outside", {});
                 return None;
             };
             let full = dir.join(rel).canonicalize().ok()?;
@@ -196,11 +196,11 @@ mod imp {
         let hwnd = hwnd as usize;
         let spawned = std::thread::Builder::new().name("victory-icon".into()).spawn(move || {
             if let Err(why) = run(hwnd as HWND, source) {
-                tracing::warn!("icon: not set ({why})");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-icon-icon-not-set-why", {"why" => (why).to_string()});
             }
         });
         if let Err(e) = spawned {
-            tracing::warn!("icon: no thread ({e})");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-icon-icon-no-thread-e", {"e" => (e).to_string()});
         }
     }
 
@@ -239,7 +239,7 @@ mod imp {
             wm::PostMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, big_icon);
             wm::PostMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, small_icon);
         }
-        tracing::info!(big, small, dpi, "icon set");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-icon-icon-set", {}, big, small, dpi,);
         Ok(())
     }
 

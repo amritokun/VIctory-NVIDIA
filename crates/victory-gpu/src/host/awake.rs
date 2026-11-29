@@ -132,7 +132,7 @@ pub(super) fn sent(device: &ID3D12Device) {
     PER_FRAME.sent(crate::queue::presented());
     let before = LAST.swap(now + 1, Ordering::Relaxed);
     if mode() == Mode::ByTurns && before.saturating_sub(1) / TURN_MS != now / TURN_MS {
-        tracing::info!(on = now / TURN_MS % 2 == 1, "the card is kept awake, by turns");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-awake-the-card-is-kept-awake-by-turns", {}, on = now / TURN_MS % 2 == 1,);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -164,7 +164,7 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
         .name("victory-card-awake".into())
         .spawn(move || {
             if let Err(e) = run(&device, &wanted, &ended) {
-                tracing::warn!(error = %e, "the card is not kept awake");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-awake-the-card-is-not-kept-awake", {}, error = %e,);
             }
         })
         .ok()?;

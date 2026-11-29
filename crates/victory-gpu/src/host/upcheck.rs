@@ -248,23 +248,27 @@ fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
     }
     let all = std::mem::take(stale);
     let sum = |f: fn(&Stale) -> u64| all.values().map(f).sum::<u64>();
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-upcheck-up-copy-check-pieces-kb-sent-up",
+        {
+            "value1" => (sum(|s| s.looked)).to_string(),
+            "value2" => (sum(|s| s.bytes) >> 10).to_string(),
+            "value3" => (all.len()).to_string(),
+            "value4" => (sum(|s| s.sends)).to_string(),
+            "value5" => (sum(|s| s.words)).to_string(),
+        },
         frame = crate::frame::current(),
-        "up-copy check: {} pieces ({} KB) sent up again in {} buffers; {} of them put an older value over {} words the card had written",
-        sum(|s| s.looked),
-        sum(|s| s.bytes) >> 10,
-        all.len(),
-        sum(|s| s.sends),
-        sum(|s| s.words),
     );
     let mut worst: Vec<_> = all.into_iter().filter(|(_, s)| s.words > 0).collect();
     worst.sort_by_key(|(_, s)| std::cmp::Reverse(s.words));
     for ((start, len), s) in worst.into_iter().take(12) {
-        tracing::warn!(
-            "up-copy check: older values sent up to {start:#x}+{len:#x}: {} words in {} pieces: {}",
-            s.words,
-            s.sends,
-            s.some.join(", ")
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-older-values-sent-up",
+            {
+                "start" => format!("{:#x}", start),
+                "len" => format!("{:#x}", len),
+                "value1" => (s.words).to_string(),
+                "value2" => (s.sends).to_string(),
+                "value3" => (s.some.join(", ")).to_string(),
+            },
         );
     }
 }
@@ -370,8 +374,16 @@ pub(super) fn reads(runs: &[&HostList]) {
     let mut all: Vec<_> = std::mem::take(&mut crossed.1).into_iter().collect();
     all.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
     for (((r, rn), (w, wn)), (n, a, b)) in all.into_iter().take(12) {
-        tracing::warn!(
-            "up-copy check: {n} refreshes of {r:#x}+{rn:#x} read title memory that flights in the air may write through              {w:#x}+{wn:#x} (the last at {a:#x}..{b:#x})"
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-n-refreshes-of-r",
+            {
+                "n" => (n).to_string(),
+                "r" => format!("{:#x}", r),
+                "rn" => format!("{:#x}", rn),
+                "w" => format!("{:#x}", w),
+                "wn" => format!("{:#x}", wn),
+                "a" => format!("{:#x}", a),
+                "b" => format!("{:#x}", b),
+            },
         );
     }
 }
@@ -432,10 +444,25 @@ pub(super) fn order(runs: &[&HostList]) {
         *e = (e.0 + n, e.1 + n * *len as u64);
     }
     for (what, (n, bytes)) in kinds {
-        tracing::warn!("up-copy check, copies out of place: {n} ({bytes} bytes): {what}");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-copies-out-of-place",
+            {
+                "n" => (n).to_string(),
+                "bytes" => (bytes).to_string(),
+                "what" => (what).to_string(),
+            },
+        );
     }
     for ((what, len, dst), (n, src, declared)) in all.into_iter().take(16) {
-        tracing::warn!("up-copy check, a copy out of place: {n} times {len:#x} bytes from {src:#x} to {dst:#x}: {what} ({declared:#x} bytes there)");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-a-copy-out-of",
+            {
+                "n" => (n).to_string(),
+                "len" => format!("{:#x}", len),
+                "src" => format!("{:#x}", src),
+                "dst" => format!("{:#x}", dst),
+                "what" => (what).to_string(),
+                "declared" => format!("{:#x}", declared),
+            },
+        );
     }
 }
 
@@ -458,10 +485,10 @@ pub(super) fn at_rest(host: &Host) {
     }
     let began = std::time::Instant::now();
     if look(host).is_none() {
-        tracing::warn!("up-copy check: the look at rest could not be made");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-the-look-at-rest", {});
     }
     look_for_stale();
-    tracing::info!(ms = began.elapsed().as_millis(), "up-copy check: the look at rest is done");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-upcheck-up-copy-check-the-look-at-rest-2", {}, ms = began.elapsed().as_millis(),);
     LAST.store(now_ms(), Ordering::Relaxed);
 }
 
@@ -479,19 +506,24 @@ fn look_for_stale() {
             e.3.push(format!("{words} words in the 64 KiB at {page:#x} (the first at {at:#x}: the copy {copy:#x}, title memory {title:#x})"));
         }
     });
-    tracing::info!(
-        "up-copy check at rest: {} MB of copies held for unchanged compared with title memory, {} copies are stale",
-        compared >> 20,
-        by.len()
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-upcheck-up-copy-check-at-rest-mb-of",
+        {
+            "value1" => (compared >> 20).to_string(),
+            "value2" => (by.len()).to_string(),
+        },
     );
     let mut by: Vec<_> = by.into_iter().collect();
     by.sort_by_key(|(_, e)| std::cmp::Reverse(e.1));
     for ((start, len), (carded, words, pages, some)) in by.into_iter().take(16) {
-        tracing::warn!(
-            "up-copy check at rest, stale: {start:#x}+{len:#x} ({}): {words} words in {pages} pages are not title memory's, and nothing \
-             told of it: {}",
-            if carded { "on the card" } else { "in PC memory" },
-            some.join("; ")
+        victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-upcheck-up-copy-check-at-rest-stale-start",
+            {
+                "start" => format!("{:#x}", start),
+                "len" => format!("{:#x}", len),
+                "value1" => (if carded { "on the card" } else { "in PC memory" }).to_string(),
+                "words" => (words).to_string(),
+                "pages" => (pages).to_string(),
+                "value2" => (some.join("; ")).to_string(),
+            },
         );
     }
 }
@@ -587,12 +619,14 @@ fn look(host: &Host) -> Option<u64> {
         .collect();
     let bytes: u64 = pieces.iter().map(|p| p.2 as u64).sum();
     let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-upcheck-up-copy-check-at-rest-copies-mb",
+        {
+            "value1" => (copies.len()).to_string(),
+            "value2" => (bytes >> 20).to_string(),
+            "words" => (words).to_string(),
+            "value3" => (differs.len()).to_string(),
+        },
         frame = crate::frame::current(),
-        "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side",
-        copies.len(),
-        bytes >> 20,
-        differs.len()
     );
     if differs.is_empty() {
         return Some(0);
@@ -661,9 +695,14 @@ fn look(host: &Host) -> Option<u64> {
     let mut by: Vec<_> = by.into_iter().collect();
     by.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
     for ((start, len), (words, pieces, some)) in by.into_iter().take(16) {
-        tracing::warn!(
-            "up-copy check at rest: {start:#x}+{len:#x}: {words} words in {pieces} pieces are not the CPU side's: {}",
-            some.join("; ")
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-upcheck-up-copy-check-at-rest-start-x",
+            {
+                "start" => format!("{:#x}", start),
+                "len" => format!("{:#x}", len),
+                "words" => (words).to_string(),
+                "pieces" => (pieces).to_string(),
+                "value1" => (some.join("; ")).to_string(),
+            },
         );
     }
     Some(words)

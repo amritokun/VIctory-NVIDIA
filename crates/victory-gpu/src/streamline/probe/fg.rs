@@ -170,7 +170,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             // DLSS-G makes no frames for a window out of focus, with status 0.
             let in_front = host.present_window_focused()==Some(true);
             if let Some(m) = measuring_from {
-                if in_front { focused+=1; } else if round==m || round+1==m+wanted { tracing::warn!(round, "FG probe: window not in front: {}", host.foreground_owner()); }
+                if in_front { focused+=1; } else if round==m || round+1==m+wanted { victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-fg-fg-probe-window-not-in-front", {"value1" => (host.foreground_owner()).to_string()}, round,); }
                 deltas.push(now_shown-last_shown);
                 let ms=|a:Instant,b:Instant|(b-a).as_secs_f64()*1000.0;
                 adv.push(ms(start,advanced)); pres.push(ms(advanced,presented)); settle.push(ms(presented,settled));
@@ -185,7 +185,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 // new swap chain while it makes its resources anew.
                 let resumed = mode==0 || now_shown-last_shown==u64::from(mode);
                 if round+1>=WARMUP && ((in_front_run>=WARMUP && resumed) || Instant::now()>=deadline) {
-                    tracing::info!(round, in_front, resumed, "FG probe: warm-up over, measuring");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-fg-fg-probe-warm-up-over-measuring", {}, round, in_front, resumed,);
                     measuring_from=Some(round+1);
                     native_start=host.present_counts();
                 }
@@ -204,7 +204,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             round += 1;
         }
         let warm = measuring_from.unwrap_or(0);
-        tracing::info!(phase = name, "FG probe: SDK frames shown per present: {per}");
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-fg-fg-probe-sdk-frames-shown-per-present", {"per" => (per).to_string()}, phase = name,);
         let native_end=host.present_counts();
         let native=native_delta(native_start,native_end);
         let measured=u64::from(wanted);

@@ -70,7 +70,7 @@ extern "system" fn create_stream(
     words: *const c_char,
     out: *mut *const u8,
 ) -> HRESULT {
-    tracing::debug!(text = text(words).unwrap_or_default(), "speech (silent)");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-speech-speech-silent", {}, text = text(words).unwrap_or_default(),);
     put(out, &raw const STREAM)
 }
 extern "system" fn stream_size(_: This, _: *const u8, out: *mut usize) -> HRESULT {

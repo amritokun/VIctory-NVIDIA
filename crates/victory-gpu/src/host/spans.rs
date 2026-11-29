@@ -107,7 +107,7 @@ impl Host {
         let spans = made
             .get_or_insert_with(|| {
                 self.make_spans()
-                    .inspect_err(|e| tracing::warn!(error = %e, "no stamps around submissions"))
+                    .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-spans-no-stamps-around-submissions", {}, error = %e,))
                     .ok()
             })
             .as_mut()?;
@@ -194,7 +194,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
     s.2 = now;
     if s.3.len() < 64 && !s.3.contains(&at) {
         s.3.push(at);
-        tracing::info!(address = format_args!("{at:#x}"), now, "a GPU timestamp of the title");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-spans-a-gpu-timestamp-of-the-title", {}, address = format_args!("{at:#x}"), now,);
     }
 }
 
@@ -208,7 +208,7 @@ pub(crate) fn viewport(width: u32, height: u32) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() < 200 && !seen.contains(&(width, height)) {
         seen.push((width, height));
-        tracing::info!(width, height, "a viewport of the title");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-spans-a-viewport-of-the-title", {}, width, height,);
     }
 }
 
@@ -222,10 +222,11 @@ pub(super) fn line(frames: f64) {
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 > 0 {
-            tracing::info!(
-                "GPU timestamps the title asked for per frame: {:.1}, in {:.1} groups written at one time",
-                s.0 as f64 / frames,
-                s.1 as f64 / frames
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-spans-gpu-timestamps-the-title-asked-for-per",
+                {
+                    "value1" => format!("{:.1}", s.0 as f64 / frames),
+                    "value2" => format!("{:.1}", s.1 as f64 / frames),
+                },
             );
         }
         (s.0, s.1) = (0, 0);
@@ -237,14 +238,14 @@ pub(super) fn line(frames: f64) {
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
-    tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working inside their brackets {:.1} ms, \
-         between brackets {:.1} ms (includes unmeasured helpers and idle), the longest {:.1} ms, {:.1} samples skipped",
-        s.count as f64 / frames,
-        ms(s.busy),
-        ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms,
-        s.skipped as f64 / frames
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-spans-the-card-s-own-stamps-per-frame",
+        {
+            "value1" => format!("{:.1}", s.count as f64 / frames),
+            "value2" => format!("{:.1}", ms(s.busy)),
+            "value3" => format!("{:.1}", ms(s.between)),
+            "value4" => format!("{:.1}", s.longest as f64 / spans.ticks_per_ms),
+            "value5" => format!("{:.1}", s.skipped as f64 / frames),
+        },
     );
 }
 

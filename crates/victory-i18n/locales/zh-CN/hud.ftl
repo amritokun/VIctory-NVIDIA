@@ -86,6 +86,8 @@ hud-menu-about-save-next-2 = 每次修改都会自动保存，这里可以再保
 hud-menu-about-reset-1 = 删除已保存的设置，下次启动恢复默认。
 hud-menu-about-reset-2 = 游戏存档会保留。
 hud-menu-about-close-1 = 关闭设置菜单。每次修改都会自动保存。
+hud-menu-about-save-quit-1 = 保存当前设置并关闭游戏。
+hud-menu-about-save-quit-2 = 上次保存游戏后的进度将丢失。
 hud-menu-about-binds-1 = 按键盘或鼠标按键以替换当前绑定。
 hud-menu-about-binds-2 = ESC 取消。左右调整鼠标灵敏度。
 hud-menu-about-binds-3 = 保存到 BINDINGS.INI 后立即生效。
@@ -347,6 +349,7 @@ hud-menu-reset-all-to-play-defaults = 恢复启动默认设置
 hud-menu-export-save-to-saves-in-the-game-folder = 导出存档 (到游戏目录的 SAVES)
 hud-menu-import-save-pick-from-saves = 导入存档 (从 SAVES 选择)
 hud-menu-close = 关闭
+hud-menu-save-and-close-game = 保存设置并关闭游戏
 hud-menu-language-help = 即时切换界面语言并保存。
 
 hud-menu-not-set = 未设置

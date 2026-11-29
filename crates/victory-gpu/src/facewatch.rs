@@ -53,7 +53,7 @@ fn on() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_FACE_WATCH").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("the face programs' buffers are watched, a line a frame (VICTORY_FACE_WATCH=1)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-facewatch-the-face-programs-buffers-are-watched-a", {});
         }
         on
     })
@@ -172,7 +172,8 @@ fn say(b: &mut Book) {
     }
     let in_place = b.written.iter().filter(|w| w.writer.in_place).count();
     let never = b.written.iter().filter(|w| !w.writer.in_place && w.landed == 0).count();
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-facewatch-face-buffers-ranges-the-face-programs-write",
+        {},
         frame = b.frame,
         ranges = b.written.len(),
         written = b.wrote,
@@ -182,7 +183,6 @@ fn say(b: &mut Book) {
         differing = b.differ,
         worst_lag = b.lag,
         behind = b.behind.join("; "),
-        "face buffers: ranges the face programs write, refreshes of other copies over them, and those that differ from title memory after it (VICTORY_FACE_WATCH)"
     );
     if b.said <= 3 || b.said.is_multiple_of(300) {
         for (i, w) in b.written.iter().enumerate().take(32) {
@@ -204,7 +204,8 @@ fn say(b: &mut Book) {
                     )
                 })
                 .collect();
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-facewatch-face-buffer-the-writes-their-copy-back",
+                {},
                 range = format_args!("{:#x}..{:#x}", w.from, w.to),
                 shader = w.shader,
                 writer = w.writer.id,
@@ -217,7 +218,6 @@ fn say(b: &mut Book) {
                 landed = w.landed,
                 landed_of = w.landed_of,
                 readers = readers.join("; "),
-                "face buffer: the writes, their copy back, and the copies that read them (VICTORY_FACE_WATCH)"
             );
         }
     }

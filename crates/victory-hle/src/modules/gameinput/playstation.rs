@@ -583,7 +583,7 @@ mod host {
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
             if !full_reports(handle, pad, &mut reports.feature) {
-                tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
+                victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-playstation-playstation-pad-listed-but-not-answering", {}, path = %lower, pad = name,);
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
@@ -606,7 +606,7 @@ mod host {
                 })
             };
             let Some(id) = id else {
-                tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-playstation-playstation-pad-already-open-over-the-other", {}, path = %lower, pad = name, bluetooth,);
                 if let Some(mac) = mac {
                     TWINS
                         .lock()
@@ -617,7 +617,7 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-playstation-playstation-pad-connected", {}, path = %lower, pad = name, bluetooth,);
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
@@ -626,7 +626,7 @@ mod host {
                 lock().retain(|pad| pad.id != id);
                 // SAFETY: just opened, and no reader has it.
                 unsafe { CloseHandle(handle) };
-                tracing::warn!(%error, "could not start a PlayStation pad reader");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-playstation-could-not-start-a-playstation-pad-reader", {}, %error,);
             }
         }
     }
@@ -677,11 +677,7 @@ mod host {
                 let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
                 if !write(handle, wrote, &report) && !write_failed {
                     write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-playstation-a-playstation-pad-rumble-report-did-not", {}, pad = kind.name(), bluetooth,);
                 }
             }
             // SAFETY: plain data; only the event is set.
@@ -743,12 +739,7 @@ mod host {
                 wanted = asked;
             }
         };
-        tracing::info!(
-            why,
-            pad = kind.name(),
-            bluetooth,
-            "PlayStation pad disconnected"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-playstation-playstation-pad-disconnected", {}, why, pad = kind.name(), bluetooth,);
         lock().retain(|pad| pad.id != id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {

@@ -143,11 +143,7 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
         let error = std::io::Error::last_os_error();
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!(
-                path = %dir.display(),
-                %error,
-                "could not query free storage space; treating it as unlimited"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-storage-could-not-query-free-storage-space-treating", {}, path = %dir.display(), %error,);
         });
     }
     let _ = dir;

@@ -105,12 +105,7 @@ pub(crate) fn wanted() -> bool {
         };
         let tier = options.TiledResourcesTier.0;
         let on = asked.is_ok() && tier >= 2;
-        tracing::info!(
-            tier,
-            on,
-            floor_kb = floor() >> 10,
-            "host copies of title textures take the card's memory level by level"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-tiles-host-copies-of-title-textures-take-the", {}, tier, on, floor_kb = floor() >> 10,);
         on
     })
 }
@@ -182,7 +177,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             let mut made: Option<ID3D12Heap> = None;
             // SAFETY: plain creation; the out pointer is ours.
             if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-tiles-no-heap-for-texture-levels-given-on", {}, error = %e,);
                 return None;
             }
             let fresh = Heap {
@@ -700,26 +695,23 @@ pub(crate) fn status() {
     }
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);
-    tracing::info!(
-        "textures with levels on demand: {} alive ({} made so far), {} MB of the card given to {} levels in all, \
-         {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
-         the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
-         UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
-        s[0],
-        s[4],
-        s[2] >> 20,
-        s[5],
-        s[1].saturating_sub(s[2]) >> 20,
-        s[1] >> 20,
-        s[3] >> 20,
-        s[8],
-        calls,
-        micros,
-        s[6],
-        s[7],
-        s[9],
-        s[10],
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-tiles-textures-with-levels-on-demand-alive-made",
+        {
+            "value1" => (s[0]).to_string(),
+            "value2" => (s[4]).to_string(),
+            "value3" => (s[2] >> 20).to_string(),
+            "value4" => (s[5]).to_string(),
+            "value5" => (s[1].saturating_sub(s[2]) >> 20).to_string(),
+            "value6" => (s[1] >> 20).to_string(),
+            "value7" => (s[3] >> 20).to_string(),
+            "value8" => (s[8]).to_string(),
+            "calls" => (calls).to_string(),
+            "micros" => (micros).to_string(),
+            "value11" => (s[6]).to_string(),
+            "value12" => (s[7]).to_string(),
+            "value13" => (s[9]).to_string(),
+            "value14" => (s[10]).to_string(),
+        },
     );
 }
 

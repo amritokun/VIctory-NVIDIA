@@ -48,7 +48,7 @@ pub fn init_pc(dir: &std::path::Path) -> bool {
     match pc::init(dir) {
         Ok(()) => true,
         Err(error) => {
-            tracing::warn!(%error, "PC FidelityFX is unavailable; retaining the title renderer");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-fidelityfx-pc-fidelityfx-is-unavailable-retaining-the-title", {}, %error,);
             false
         }
     }
@@ -190,7 +190,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
         ffxQuery as *const () as usize,
         ffxDispatch as *const () as usize,
     ][i];
-    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-fidelityfx-fidelityfx-the-title-s-import-goes-through", {}, name, original = format_args!("{original:#x}"),);
     Some(ours)
 }
 
@@ -266,13 +266,13 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         let code = call(desc);
         // SAFETY: as above.
         unsafe { upscale.cast::<CreateUpscale>().write(asked) };
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-fidelityfx-fidelityfx-the-title-s-upscaler-made-at",
+            {},
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
             made_render = ?fitted.max_render,
             made_output = ?fitted.max_output,
             code,
-            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
         );
         code
     } else {
@@ -282,11 +282,11 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         // Frame generation without DLSS leaves the upscaling to the title's
         // own FidelityFX, which is made for the Series S sizes only.
         if code != OK && !streamline::upscaling() {
-            tracing::error!(
+            victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-fidelityfx-fidelityfx-the-title-s-own-upscaler-was",
+                {},
                 code,
                 max_render = ?asked.max_render,
                 max_output = ?asked.max_output,
-                "FidelityFX: the title's own upscaler was not made at these sizes (its shipping FSR4 takes 1280x720 or 1920x1080 in, 1920x1080 out): with frame generation at another output size, set VICTORY_DLSS=1 as well; the title fails at its first upscaling without an upscaler"
             );
         }
         return code;
@@ -294,13 +294,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     // SAFETY: the context was made.
     let handle = unsafe { *context } as usize;
     let created = Created { flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
-    tracing::info!(
-        context = format_args!("{handle:#x}"),
-        flags = format_args!("{:#x}", created.flags),
-        max_render = ?created.max_render,
-        max_output = ?created.max_output,
-        "FidelityFX: the title made its upscaler"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-fidelityfx-fidelityfx-the-title-made-its-upscaler", {}, context = format_args!("{handle:#x}"), flags = format_args!("{:#x}", created.flags), max_render = ?created.max_render, max_output = ?created.max_output,);
     contexts(|c| c.insert(handle, created));
     code
 }
@@ -342,7 +336,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&kind) && seen.len() < 32 {
             seen.push(kind);
-            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-fidelityfx-fidelityfx-the-title-asks-a-query-of", {}, kind = format_args!("{kind:#x}"),);
         }
     }
     // SAFETY: the title's own function, with its arguments.
@@ -403,7 +397,7 @@ fn refused(why: &'static str) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&why) {
         seen.push(why);
-        tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-fidelityfx-fidelityfx-the-title-s-own-upscaling-runs", {"why" => (why).to_string()});
     }
 }
 

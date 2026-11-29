@@ -49,10 +49,7 @@ fn limit() -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_EVENTS)
             .clamp(1, MAX_EVENTS);
-        tracing::info!(
-            limit,
-            "loose PSO identity trace enabled (records per method)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-loose-pso-identity-trace-enabled-records-per", {}, limit,);
         Some(limit)
     })
 }
@@ -71,13 +68,7 @@ pub(super) fn begin(op: Operation) -> Option<Event> {
     let ordinal = CALLS[op as usize].fetch_add(1, Relaxed) + 1;
     if ordinal > limit {
         if ordinal == limit + 1 || ordinal.is_power_of_two() {
-            tracing::info!(
-                slot = op.slot(),
-                seq,
-                ordinal,
-                sampled = limit,
-                "loose PSO trace coverage"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-loose-pso-trace-coverage", {}, slot = op.slot(), seq, ordinal, sampled = limit,);
         }
         return None;
     }
@@ -194,9 +185,13 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
     let count = if graphics { 6 } else { 4 };
     let mut desc_bytes = [0; 8 + 6 * 16];
     if !read_memory(desc as usize, &mut desc_bytes[..8 + count * 16]) {
-        tracing::info!(
-            slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            status = "description unreadable", "loose PSO rejected"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-loose-pso-rejected",
+            {},
+            slot = op.slot(),
+            seq = event.seq,
+            ordinal = event.ordinal,
+            thread = ?std::thread::current().id(),
+            status = "description unreadable",
         );
         return true;
     }
@@ -208,16 +203,30 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
         let vertex_absent = part(4).absent() && part(5).absent();
         let pixel_hash = record43_hash(part(3), true, read_memory);
         let vertex_hash = record43_hash(part(5), true, read_memory);
-        tracing::info!(
-            slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, vertex_absent, pixel_absent, ?vertex_hash, ?pixel_hash,
-            "loose PSO rejected"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-loose-pso-rejected",
+            {},
+            slot = op.slot(),
+            seq = event.seq,
+            ordinal = event.ordinal,
+            thread = ?std::thread::current().id(),
+            root = format_args!("{root:#x}"),
+            ?sizes,
+            vertex_absent,
+            pixel_absent,
+            ?vertex_hash,
+            ?pixel_hash,
         );
     } else {
         let compute_record43_hash = record43_hash(part(3), false, read_memory);
-        tracing::info!(
-            slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, ?compute_record43_hash, "loose PSO rejected"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-loose-pso-rejected",
+            {},
+            slot = op.slot(),
+            seq = event.seq,
+            ordinal = event.ordinal,
+            thread = ?std::thread::current().id(),
+            root = format_args!("{root:#x}"),
+            ?sizes,
+            ?compute_record43_hash,
         );
     }
     true
@@ -290,11 +299,18 @@ impl Created {
             stage_count,
             shaders,
         } = self;
-        tracing::info!(
-            slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), pipeline = format_args!("{pipeline:#x}"),
-            result = format_args!("0x{:08x}", result as u32), stage_count,
-            dxbc = ?shaders.dxbc, compute_dxbc_hash = ?shaders.compute_dxbc_hash, "container PSO creation"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-container-pso-creation",
+            {},
+            slot = event.op.slot(),
+            seq = event.seq,
+            ordinal = event.ordinal,
+            thread = ?std::thread::current().id(),
+            root = format_args!("{root:#x}"),
+            pipeline = format_args!("{pipeline:#x}"),
+            result = format_args!("0x{:08x}", result as u32),
+            stage_count,
+            dxbc = ?shaders.dxbc,
+            compute_dxbc_hash = ?shaders.compute_dxbc_hash,
         );
     }
 }
@@ -304,10 +320,17 @@ pub(super) fn first_bind(this: This, creation_seq: u64, shaders: &[Arc<Shader>])
         return;
     };
     let trace = stages(shaders);
-    tracing::info!(
-        slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-        frame = crate::frame::current(), pipeline = ?this, creation_seq, stage_count = shaders.len(),
-        dxbc = ?trace.dxbc, "container PSO first bind"
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-loose-trace-container-pso-first-bind",
+        {},
+        slot = event.op.slot(),
+        seq = event.seq,
+        ordinal = event.ordinal,
+        thread = ?std::thread::current().id(),
+        frame = crate::frame::current(),
+        pipeline = ?this,
+        creation_seq,
+        stage_count = shaders.len(),
+        dxbc = ?trace.dxbc,
     );
 }
 

@@ -248,7 +248,7 @@ impl Blob {
             && let Some(_lock) = writer(dir, std::time::Duration::ZERO)
             && std::fs::rename(&next, &path).is_err()
         {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-the-host-pipeline-library-saved-last-could", {});
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
@@ -607,7 +607,7 @@ fn library() -> Option<&'static Library> {
             let blob = library_dir().map_or(Blob::None, |d| Blob::of(&d));
             let library = open(&device, blob);
             if library.is_none() {
-                tracing::warn!("no host pipeline library: pipelines are not kept");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-no-host-pipeline-library-pipelines-are-not", {});
             }
             OPENED.store(if library.as_ref().is_some_and(|l| l.warm) { 2 } else { 1 }, Ordering::Relaxed);
             library
@@ -650,7 +650,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             Ok(library) => {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-loaded", {}, bytes, mapped = matches!(blob, Blob::Mapped(_)),);
                 if let Blob::Mapped(file) = &blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
@@ -664,10 +664,10 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     warm: true,
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-rejected-starting-an-empty", {}, error = %e,),
         }
     } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-no-host-pipeline-library-yet-starting-an", {});
     }
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
@@ -742,17 +742,12 @@ fn shards(library: &'static Library) -> &'static [Shard] {
             match make(&device, bytes) {
                 Ok(copy) => all.push(Shard(copy)),
                 Err(e) => {
-                    tracing::warn!(error = %e, made = all.len() + 1, "a copy of the host pipeline library was refused: fewer shards");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-a-copy-of-the-host-pipeline-library", {}, error = %e, made = all.len() + 1,);
                     break;
                 }
             }
         }
-        tracing::info!(
-            shards = all.len() + 1,
-            bytes = bytes.len(),
-            ms = began.elapsed().as_millis() as u64,
-            "host pipeline library shards made (VICTORY_LIBRARY_SHARDS)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-shards-made-victory-library", {}, shards = all.len() + 1, bytes = bytes.len(), ms = began.elapsed().as_millis() as u64,);
         all
     })
 }
@@ -775,7 +770,7 @@ fn load_sharded(
     let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
     if done % 500 == 0 {
         let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
-        tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-shard-loads", {}, ?per, missed = SHARD_MISSES.load(Ordering::Relaxed),);
     }
     if at == 0 {
         return load(&library.library, name);
@@ -863,7 +858,8 @@ pub(crate) fn pipeline(
     if load_took >= std::time::Duration::from_secs(2) {
         // Splits a slow load into the wait for a turn and the same name,
         // the wait for a save, and the driver's own call.
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-pipeline-library-slow-load",
+            {},
             name,
             ms = load_took.as_millis() as u64,
             name_wait_ms = named.as_millis() as u64,
@@ -871,7 +867,6 @@ pub(crate) fn pipeline(
             call_ms = (load_took - held).as_millis() as u64,
             during_save = during_save || SAVING.load(Ordering::Relaxed),
             loaded = loaded.is_ok(),
-            "pipeline library: slow load"
         );
     }
     let refused = match loaded {
@@ -1060,7 +1055,7 @@ pub(crate) fn save(now: bool) {
     }
     let shared = library_dir().unwrap_or_else(|| dir.clone());
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::create_dir_all(&shared)) {
-        tracing::warn!(error = %e, "host pipeline library not saved");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-host-pipeline-library-not-saved", {}, error = %e,);
         return;
     }
     // Those made during the last save go into this one.
@@ -1085,7 +1080,7 @@ pub(crate) fn save(now: bool) {
         let wait = std::time::Duration::from_secs(if now { 30 } else { 0 });
         let lock = if added == 0 { None } else { writer(&shared, wait) };
         if added > 0 && lock.is_none() {
-            tracing::warn!("host pipeline library not saved this time: another run is saving it");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-host-pipeline-library-not-saved-this-time", {});
         }
         if lock.is_none() {
             (0, None)
@@ -1097,7 +1092,7 @@ pub(crate) fn save(now: bool) {
             let serialised = serialise(&library.library, &tmp, size);
             SAVING.store(false, Ordering::Relaxed);
             if let Err(e) = serialised {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-host-pipeline-library-not-serialised", {}, error = %e,);
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
@@ -1130,17 +1125,8 @@ pub(crate) fn save(now: bool) {
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            load_ms_each = LOAD_US.load(Ordering::Relaxed) / LOADED.load(Ordering::Relaxed).max(1) / 1000,
-            make_ms_each = MAKE_US.load(Ordering::Relaxed) / MADE.load(Ordering::Relaxed).max(1) / 1000,
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-saved", {}, bytes, early = used.len(), made = MADE.load(Ordering::Relaxed), loaded = LOADED.load(Ordering::Relaxed), started_early = EARLY.load(Ordering::Relaxed), load_ms_each = LOAD_US.load(Ordering::Relaxed) / LOADED.load(Ordering::Relaxed).max(1) / 1000, make_ms_each = MAKE_US.load(Ordering::Relaxed) / MADE.load(Ordering::Relaxed).max(1) / 1000,),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-host-pipeline-library-not-saved", {}, error = %e,),
     }
 }
 
@@ -1232,11 +1218,7 @@ fn compact() {
     let before = unsafe { library.library.GetSerializedSize() } as u64;
     if !compacts(before, live.len(), keep_bytes()) {
         if keep_bytes() != 0 && before > keep_bytes() {
-            tracing::info!(
-                bytes = before,
-                used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-not-rebuilt-this-run", {}, bytes = before, used = live.len(),);
         }
         return;
     }
@@ -1257,16 +1239,9 @@ fn compact() {
             COMPACTED.store(true, Ordering::Relaxed);
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            tracing::info!(
-                before,
-                after = size,
-                kept,
-                again,
-                refused,
-                "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-host-pipeline-library-rebuilt-with-the-pipelines", {}, before, after = size, kept, again, refused,);
         }
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-library-host-pipeline-library-not-rebuilt-saved-whole", {}, error = %e,),
     }
 }
 
@@ -1429,7 +1404,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-library-title-pipelines-to-start-early", {}, pipelines = set.len(),);
         *used = Some(set);
     }
     used

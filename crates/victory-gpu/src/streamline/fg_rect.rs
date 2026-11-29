@@ -263,14 +263,14 @@ impl Bars {
     pub(crate) fn new() -> Self {
         let mode = match std::env::var("VICTORY_FG_RECT") {
             Ok(text) => parse(&text).unwrap_or_else(|why| {
-                tracing::warn!(value = %text, "VICTORY_FG_RECT ignored: {why}");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-fg-rect-victory-fg-rect-ignored-why", {"why" => (why).to_string()}, value = %text,);
                 Mode::Off
             }),
             Err(_) => Mode::Off,
         };
         let clear = std::env::var("VICTORY_FG_BARS_CLEAR").is_ok_and(|v| v.trim() == "1");
         if mode != Mode::Off || clear {
-            tracing::info!(?mode, clear, "FSR 3 frame generation: generation rectangle switches");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fg-rect-fsr-3-frame-generation-generation-rectangle-switches", {}, ?mode, clear,);
         }
         Bars { mode, clear, hysteresis: Hysteresis::default(), slots: Vec::new(), kept: Vec::new(), zero: None, frame: 0, band: None, logged: None }
     }
@@ -286,13 +286,13 @@ impl Bars {
             let first = self.logged.is_none();
             self.logged = Some(self.band);
             let (top, bottom) = self.band.unwrap_or((0, size[1]));
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fg-rect-fsr-3-frame-generation-generation-rectangle-left",
+                {},
                 depth_size = ?depth,
                 motion_size = ?motion,
                 back_buffer = ?size,
                 generation_rect = ?[0, top, size[0], bottom - top],
                 first,
-                "FSR 3 frame generation: generation rectangle (left, top, width, height)"
             );
         }
     }

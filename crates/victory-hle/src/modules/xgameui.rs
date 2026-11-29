@@ -48,7 +48,7 @@ extern "system" fn profile_card_async(
     _user: *const c_void,
     xuid: u64,
 ) -> HRESULT {
-    tracing::info!(xuid, "profile card: nothing to show");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-profile-card-nothing-to-show", {}, xuid,);
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -74,17 +74,17 @@ extern "system" fn text_entry_async(
     // XGameUiTextEntryInputScope::Password = 31, "the textbox hides characters
     // as the user types"), so the dialog is told to.
     let password = scope == PASSWORD;
-    tracing::info!(title, description, max_length, password, "text entry");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-text-entry", {}, title, description, max_length, password,);
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
         match ask(&title, &description, &default, max_length, password) {
             Some(typed) => {
-                tracing::info!(length = typed.chars().count(), "text entry: done");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-text-entry-done", {}, length = typed.chars().count(),);
                 let mut bytes = limit(&typed, max_length).into_bytes();
                 bytes.push(0);
                 Ok(bytes)
             }
             None => {
-                tracing::info!("text entry: cancelled");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-text-entry-cancelled", {});
                 Err(E_ABORT)
             }
         }
@@ -146,10 +146,10 @@ extern "system" fn message_dialog_async(
     if buttons.is_empty() {
         return xasync::E_INVALIDARG;
     }
-    tracing::info!(title, buttons = buttons.len(), "message dialog");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-message-dialog", {}, title, buttons = buttons.len(),);
     xasync::pending_with(block, (&raw const MESSAGE).cast(), move || {
         let chosen = choose(&title, &content, &buttons, default, cancel);
-        tracing::info!(chosen, "message dialog: done");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-message-dialog-done", {}, chosen,);
         Ok(chosen.to_le_bytes().to_vec())
     })
 }
@@ -170,11 +170,7 @@ extern "system" fn error_dialog_async(
     context: *const c_char,
 ) -> HRESULT {
     let context = text(context).unwrap_or_default();
-    tracing::warn!(
-        error = format_args!("{:#010x}", error as u32),
-        context,
-        "error dialog"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xgameui-error-dialog", {}, error = format_args!("{:#010x}", error as u32), context,);
     xasync::pending_with(block, (&raw const ERROR).cast(), move || {
         show_error(error, &context);
         Ok(Vec::new())
@@ -193,7 +189,7 @@ extern "system" fn achievements_async(
     _user: *const c_void,
     title_id: u32,
 ) -> HRESULT {
-    tracing::info!(title_id, "achievements: nothing to show");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-achievements-nothing-to-show", {}, title_id,);
     xasync::finished(block, (&raw const CLOSED).cast(), S_OK)
 }
 
@@ -201,7 +197,7 @@ extern "system" fn achievements_async(
 /// multiplayer invites, state sharing): no one to reach offline, so they
 /// close as if dismissed (`E_ABORT`, as a cancelled text entry).
 fn dismissed(block: *mut AsyncBlock, what: &str) -> HRESULT {
-    tracing::info!(what, "a page for other players: dismissed offline");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-a-page-for-other-players-dismissed-offline", {}, what,);
     xasync::finished(block, (&raw const CLOSED).cast(), E_ABORT)
 }
 #[allow(clippy::too_many_arguments)]
@@ -301,7 +297,7 @@ extern "system" fn notification_position(_: This, _position: u32) -> HRESULT {
 /// dialogs stand in for the system's always, so the title's callbacks are
 /// kept by nobody and never called (nor, then, its responses awaited).
 extern "system" fn set_ui_callbacks(_: This, _callbacks: *const c_void, system: bool) -> HRESULT {
-    tracing::info!(system, "XGameUiSetUiCallbacks: our dialogs show");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameui-xgameuisetuicallbacks-our-dialogs-show", {}, system,);
     S_OK
 }
 
@@ -361,6 +357,7 @@ fn ask(title: &str, _: &str, default: &str, _: u32, password: bool) -> Option<St
 }
 
 mod dialog {
+    use victory_core::i18n::{self, tr};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -389,54 +386,18 @@ mod dialog {
         max: u32,
         password: bool,
     ) -> Option<String> {
-        let mut t: Vec<u16> = Vec::new();
-        fn dword(t: &mut Vec<u16>, v: u32) {
-            t.extend([v as u16, (v >> 16) as u16]);
-        }
-        fn text(t: &mut Vec<u16>, s: &str) {
-            t.extend(s.encode_utf16().filter(|&c| c != 0));
-            t.push(0);
-        }
-        let style = wm::WS_POPUP | wm::WS_CAPTION | wm::WS_SYSMENU;
-        let flags = (wm::DS_MODALFRAME | wm::DS_CENTER | wm::DS_SETFOREGROUND) as u32;
-        dword(&mut t, style | flags);
-        dword(&mut t, wm::WS_EX_TOPMOST);
-        t.extend([4, 0, 0, 240, 62, 0, 0]); // items, x, y, cx, cy, no menu, default class
-        text(&mut t, title);
-        let mut item = |style: u32, rect: [u16; 4], id: u16, class: u16, caption: &str| {
-            if t.len() % 2 == 1 {
-                t.push(0); // items start on a DWORD
-            }
-            dword(&mut t, wm::WS_CHILD | wm::WS_VISIBLE | style);
-            dword(&mut t, 0);
-            t.extend(rect);
-            t.extend([id, 0xffff, class]);
-            text(&mut t, caption);
-            t.push(0); // no creation data
-        };
+        let mut t = Template::new(title, 4, [240, 76]);
         let (button, edit, label) = (0x80, 0x81, 0x82);
         let tab = wm::WS_TABSTOP;
-        item(0, [7, 7, 226, 10], 0xffff, label, description);
+        t.item(0, [7, 7, 226, 23], 0xffff, label, description);
         let mut edit_style = wm::WS_BORDER | tab | wm::ES_AUTOHSCROLL as u32;
         if password {
             edit_style |= wm::ES_PASSWORD as u32;
         }
-        item(edit_style, [7, 20, 226, 12], EDIT as u16, edit, default);
-        let ok = wm::BS_DEFPUSHBUTTON as u32 | tab;
-        item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, "OK");
-        let cancel = wm::BS_PUSHBUTTON as u32 | tab;
-        item(
-            cancel,
-            [183, 40, 50, 14],
-            wm::IDCANCEL as u16,
-            button,
-            "Cancel",
-        );
-        // The template must start on a DWORD.
-        let template: Vec<u32> = t
-            .chunks(2)
-            .map(|c| u32::from(c[0]) | u32::from(c.get(1).copied().unwrap_or(0)) << 16)
-            .collect();
+        t.item(edit_style, [7, 33, 226, 12], EDIT as u16, edit, default);
+        t.item(wm::BS_DEFPUSHBUTTON as u32 | tab, [129, 54, 50, 14], wm::IDOK as u16, button, &tr!("hud-dialog-ok"));
+        t.item(wm::BS_PUSHBUTTON as u32 | tab, [183, 54, 50, 14], wm::IDCANCEL as u16, button, &tr!("hud-dialog-cancel"));
+        let template = t.words();
         let mut entry = Entry { max, typed: None };
         // SAFETY: a complete template and our dialog procedure; `entry`
         // outlives the modal dialog.
@@ -509,7 +470,8 @@ mod dialog {
             let style = wm::WS_POPUP | wm::WS_CAPTION | wm::WS_SYSMENU;
             let flags = (wm::DS_MODALFRAME | wm::DS_CENTER | wm::DS_SETFOREGROUND) as u32;
             t.dword(style | flags);
-            t.dword(wm::WS_EX_TOPMOST);
+            let direction = if i18n::current().rtl() { wm::WS_EX_LAYOUTRTL } else { 0 };
+            t.dword(wm::WS_EX_TOPMOST | direction);
             // Items, x, y, cx, cy, no menu, the default class.
             t.0.extend([items, 0, 0, size[0], size[1], 0, 0]);
             t.text(title);
@@ -643,14 +605,14 @@ mod dialog {
     /// The error code and the title's context in a modal message box.
     #[allow(dead_code)] // unused in test builds
     pub(super) fn show_error(error: i32, context: &str) {
-        let text = if context.is_empty() {
-            format!("Error {:#010x}", error as u32)
-        } else {
-            format!("{context}\n\nError {:#010x}", error as u32)
-        };
+        let code = tr!("hud-dialog-error-code", "code" => format!("{:#010x}", error as u32));
+        let text = if context.is_empty() { code } else { format!("{context}\n\n{code}") };
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, caption) = (wide(&text), wide("Error"));
-        let style = wm::MB_OK | wm::MB_ICONERROR | wm::MB_TOPMOST | wm::MB_SETFOREGROUND;
+        let (text, caption) = (wide(&text), wide(&tr!("hud-dialog-error")));
+        let mut style = wm::MB_OK | wm::MB_ICONERROR | wm::MB_TOPMOST | wm::MB_SETFOREGROUND;
+        if i18n::current().rtl() {
+            style |= wm::MB_RIGHT | wm::MB_RTLREADING;
+        }
         // SAFETY: NUL-terminated strings; no owner window.
         unsafe { wm::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style) };
     }

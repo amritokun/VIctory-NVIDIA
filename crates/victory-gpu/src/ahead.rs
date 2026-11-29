@@ -76,7 +76,7 @@ pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         if std::thread::Builder::new().name("victory-ahead".into()).spawn(fill).is_err() {
-            tracing::warn!("no thread for the buffers made ahead: each is made when it is asked for");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-ahead-no-thread-for-the-buffers-made-ahead", {});
         }
     });
 }
@@ -220,8 +220,14 @@ fn fill() {
             };
             let next_card = memory.is_none_or(|[budget, used, ..]| card_pressure(card_high, budget, used));
             if sampled.is_none() || next_ram != ram_high || next_card != card_high {
-                tracing::info!(?physical, ?commit, ?memory, ram_pressure = next_ram, card_pressure = next_card,
-                    "lowspec ahead pool pressure (bytes)");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-ahead-lowspec-ahead-pool-pressure-bytes",
+                    {},
+                    ?physical,
+                    ?commit,
+                    ?memory,
+                    ram_pressure = next_ram,
+                    card_pressure = next_card,
+                );
             }
             ram_high = next_ram;
             card_high = next_card;
@@ -247,16 +253,16 @@ fn fill() {
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
-                tracing::info!(
-                    "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
-                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
-                    first(),
-                    shared,
-                    card,
-                    began.elapsed().as_secs_f64(),
-                    TAKEN[0].load(Ordering::Relaxed),
-                    TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-ahead-buffers-of-64-kib-made-ahead-victory",
+                    {
+                        "value1" => (first()).to_string(),
+                        "shared" => (shared).to_string(),
+                        "card" => (card).to_string(),
+                        "value4" => format!("{:.1}", began.elapsed().as_secs_f64()),
+                        "value5" => (TAKEN[0].load(Ordering::Relaxed)).to_string(),
+                        "value6" => (TAKEN[1].load(Ordering::Relaxed)).to_string(),
+                        "value7" => (first().min(KEPT)).to_string(),
+                    },
                 );
                 want = first().min(KEPT);
             }

@@ -123,11 +123,7 @@ impl HeapRefusal {
     /// after it.
     fn report(&self) {
         match *self {
-            Self::NoDeviceRange { size, align } => tracing::warn!(
-                size,
-                align,
-                "no free APU device-address range fits the request"
-            ),
+            Self::NoDeviceRange { size, align } => victory_core::i18n::log!(tracing::Level::WARN, "log-hle-audio-no-free-apu-device-address-range-fits", {}, size, align,),
             Self::HostAllocator { len_bytes } => super::xmem::report_allocator_refusal(len_bytes),
         }
     }
@@ -159,7 +155,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
-        tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from our allocator");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-audio-audio-memory-for-the-title-from-our", {}, mb = size >> 20, at = ?ptr,);
     }
     Ok((ptr, apu))
 }
@@ -582,17 +578,17 @@ impl Xma {
         };
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
-        tracing::debug!(
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-xma-voice-enabled",
+            {},
             index,
             words = ?(0..10).map(|w| format!("{:08x}", context.get(w))).collect::<Vec<_>>(),
-            "XMA voice enabled"
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
         // Going on from the context before it, if that one kept its carry.
         let decoder = resume_carry(context, context.channels(), rate(context));
         if decoder.is_some() {
-            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-xma-voice-goes-on-from-its-overlap", {}, index,);
         }
         *slot = Some(Voice {
             decoder,
@@ -623,7 +619,8 @@ impl Xma {
             return;
         };
         let t = &voice.trace;
-        tracing::debug!(
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-xma-voice-disabled",
+            {},
             index,
             ms = t.since.elapsed().as_millis(),
             produced = t.produced,
@@ -636,7 +633,6 @@ impl Xma {
             input_ended_ms = ?t.ended_ms,
             read_bit = context.field(2, 0, 26),
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
-            "XMA voice disabled"
         );
     }
 
@@ -678,7 +674,7 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-slow-xma-decoding-pass", {}, active, ms = took.as_millis(),);
         }
     }
 }
@@ -791,12 +787,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
-            tracing::debug!(
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-xma-frame-did-not-decode",
+                {},
                 at,
                 bits = frame.bits,
                 head = ?&frame.data[..frame.data.len().min(8)],
                 %e,
-                "XMA frame did not decode"
             );
         }
     }
@@ -893,14 +889,14 @@ fn voice_log(xma: &Xma) {
             continue;
         };
         let taken = voice.trace.taken * SAMPLES_PER_BLOCK / context.channels();
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-audio-xma-voice-position",
+            {},
             index,
             ms = voice.trace.since.elapsed().as_millis(),
             produced = voice.trace.produced,
             taken,
             read_bit = context.field(2, 0, 26),
             ended = voice.ended,
-            "XMA voice position"
         );
     }
 }
@@ -1000,7 +996,7 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-audio-coprocessor-message-dropped", {}, kind, dropped = self.dropped,);
             return;
         }
         let mut message = Message {
@@ -1023,10 +1019,7 @@ pub struct Acp {
 
 /// Past the methods we know: a newer title's.
 extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "audio coprocessor method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-audio-audio-coprocessor-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
@@ -1102,7 +1095,7 @@ extern "system" fn submit(
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-audio-first-coprocessor-command-of-this-kind", {}, command,);
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {

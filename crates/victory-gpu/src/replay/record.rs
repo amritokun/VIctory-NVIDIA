@@ -463,7 +463,7 @@ impl Recorder {
         let mut problems = lock(&self.problems);
         let seen = problems.entry(what.to_owned()).or_insert(0);
         if *seen == 0 {
-            tracing::warn!("frame recorder: {what}");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-frame-recorder-what", {"what" => (what).to_string()});
         }
         *seen += n;
     }
@@ -833,8 +833,8 @@ pub(crate) fn from_env(device: &ID3D12Device) {
         return;
     };
     match start(settings, device) {
-        Ok(folder) => tracing::info!(folder = %folder.display(), "frame recorder on"),
-        Err(e) => tracing::warn!(error = %e, "frame recorder not started"),
+        Ok(folder) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-record-frame-recorder-on", {}, folder = %folder.display(),),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-record-frame-recorder-not-started", {}, error = %e,),
     }
 }
 

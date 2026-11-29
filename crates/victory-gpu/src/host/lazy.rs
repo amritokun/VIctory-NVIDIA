@@ -36,13 +36,7 @@ pub(super) fn min() -> Option<u64> {
     static MIN: OnceLock<Option<u64>> = OnceLock::new();
     *MIN.get_or_init(|| {
         let mb = std::env::var("VICTORY_LAZY_COMPARE_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
-        tracing::info!(
-            mb,
-            hot = hot_life(),
-            sweep = sweep_len(),
-            "copies in the card's memory this large are compared only where written lately, before a send, and in a sweep \
-             (VICTORY_LAZY_COMPARE_MB)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-lazy-copies-in-the-card-s-memory-this", {}, mb, hot = hot_life(), sweep = sweep_len(),);
         Some(mb << 20)
     })
 }
@@ -70,7 +64,7 @@ pub(super) fn narrow() -> bool {
     *ON.get_or_init(|| {
         let on = min().is_some() && std::env::var_os("VICTORY_LAZY_NARROW").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("flights' writes to big card copies count only where written lately (VICTORY_LAZY_NARROW)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-lazy-flights-writes-to-big-card-copies-count", {});
         }
         on
     })
@@ -300,14 +294,5 @@ fn log() {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or(0, |s| s.values().map(|s| s.hot.iter().filter(|&&h| h > 0).count()).sum());
-    tracing::info!(
-        hot,
-        forced,
-        swept,
-        left,
-        found,
-        hot_now,
-        "lazy compares in the last 5 s (VICTORY_LAZY_COMPARE_MB): pieces compared as written lately, before a send, in the \
-         sweep; left out; found written; written lately now"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-lazy-lazy-compares-in-the-last-5-s", {}, hot, forced, swept, left, found, hot_now,);
 }

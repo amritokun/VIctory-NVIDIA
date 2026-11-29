@@ -124,24 +124,7 @@ pub(crate) fn read_caps(device: &ID3D12Device) {
             no_typed_load.push(name);
         }
     }
-    tracing::info!(
-        shader_model = format_args!("{}.{}", caps.model >> 4, caps.model & 15),
-        wave_min = caps.wave_min,
-        wave_max = caps.wave_max,
-        wave_ops = caps.wave_ops,
-        native16 = caps.native16,
-        int64 = caps.int64,
-        doubles = caps.doubles,
-        rovs = caps.rovs,
-        barycentrics = caps.barycentrics,
-        typed_uav_loads = caps.typed_loads,
-        no_typed_load = no_typed_load.join(" "),
-        binding_tier = caps.binding_tier,
-        mesh_tier = caps.mesh_tier,
-        atomic64_typed = caps.atomic64_typed,
-        atomic64_heap = caps.atomic64_heap,
-        "host shader caps"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-refused-host-shader-caps", {}, shader_model = format_args!("{}.{}", caps.model >> 4, caps.model & 15), wave_min = caps.wave_min, wave_max = caps.wave_max, wave_ops = caps.wave_ops, native16 = caps.native16, int64 = caps.int64, doubles = caps.doubles, rovs = caps.rovs, barycentrics = caps.barycentrics, typed_uav_loads = caps.typed_loads, no_typed_load = no_typed_load.join(" "), binding_tier = caps.binding_tier, mesh_tier = caps.mesh_tier, atomic64_typed = caps.atomic64_typed, atomic64_heap = caps.atomic64_heap,);
     let _ = CAPS.set(caps);
 }
 
@@ -250,17 +233,7 @@ pub(crate) fn failed(
         first
     });
     if first {
-        tracing::warn!(
-            key,
-            stage,
-            hr = format_args!("{hr:#010x}"),
-            removed = removed.map(|r| format!("{r:#010x}")),
-            messages,
-            lacks = lacks.join(", "),
-            reason,
-            error = %error,
-            "host pipeline failed (logged once per key)"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-refused-host-pipeline-failed-logged-once-per-key", {}, key, stage, hr = format_args!("{hr:#010x}"), removed = removed.map(|r| format!("{r:#010x}")), messages, lacks = lacks.join(", "), reason, error = %error,);
     }
 }
 
@@ -272,8 +245,8 @@ fn retried(shaders: &[std::sync::Arc<Shader>], made: &windows::core::Result<ID3D
         s.changed = true;
     });
     match made {
-        Ok(_) => tracing::warn!(key = key(shaders), "host pipeline made on the retry without the pipeline library"),
-        Err(e) => tracing::warn!(key = key(shaders), error = %e, "host pipeline refused on the retry too"),
+        Ok(_) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-refused-host-pipeline-made-on-the-retry-without", {}, key = key(shaders),),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-refused-host-pipeline-refused-on-the-retry-too", {}, key = key(shaders), error = %e,),
     }
 }
 
@@ -314,13 +287,16 @@ pub(crate) fn summary(always: bool) {
         Some((s.keys.len(), reasons.join("; "), s.untranslated.len(), s.retried, s.retry_made))
     });
     if let Some((failed, reasons, untranslated, retried, retry_made)) = line {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-refused-pipeline-failures-failed-host-pipelines-failed-untranslated",
+            {
+                "failed" => (failed).to_string(),
+                "value1" => (if reasons.is_empty() { "none" } else { &reasons }).to_string(),
+                "untranslated" => (untranslated).to_string(),
+            },
             failed,
             untranslated,
             retried,
             retry_made,
-            "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
-            if reasons.is_empty() { "none" } else { &reasons }
         );
     }
 }

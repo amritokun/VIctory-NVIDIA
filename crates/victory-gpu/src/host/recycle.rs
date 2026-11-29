@@ -125,7 +125,8 @@ pub(crate) fn keep(kind: Kind, class: u64, buffer: &ID3D12Resource, data: *mut u
 fn say(kind: Kind) {
     let c = &COUNTS[kind as usize];
     let pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-recycle-a-list-s-buffers-taken-again-instead",
+        {},
         kind = ["shared", "upload", "card"][kind as usize],
         again = c[0].load(Relaxed),
         made = c[1].load(Relaxed),
@@ -133,7 +134,6 @@ fn say(kind: Kind) {
         let_go = c[3].load(Relaxed),
         kept = pool.kept.len(),
         kept_mb = pool.bytes >> 20,
-        "a list's buffers taken again instead of made (VICTORY_BUFFER_POOL=1)"
     );
 }
 

@@ -19,31 +19,20 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
-use super::{Host, HostList, transition};
+use victory_i18n::tr;
+
+use super::overlay::{Buffers, Canvas, Geometry};
+use super::{Host, HostList};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
-/// A character's dots, and with the space beside and below it.
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-/// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
-const RIM: u32 = 3;
-
-/// Graphs under the text (FPS, the game's CPU, its memory, the card's
-/// memory): each [`GRAPH`] dots high with [`GRAPH_GAP`] below, one sample a
-/// dot across the box, the newest on the right (two minutes at [`EVERY`]).
+/// Four graphs under the text, with one sample every half second (two minutes).
 const GRAPHS: u32 = 4;
 const GRAPH: u32 = 16;
 const GRAPH_GAP: u32 = 3;
-const HISTORY: usize = (COLUMNS * CELL.0) as usize;
-
-/// The texts are put into one of these in turn: the card reads the others,
-/// at most half a second old.
-const UPLOADS: usize = 4;
+const HISTORY: usize = 240;
+const PANEL_LINES: u32 = 14;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -93,92 +82,36 @@ fn flush_pressed() -> Option<u8> {
     (process == std::process::id()).then_some(kind)
 }
 
-/// A box's characters in a line, and lines.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Shape {
-    columns: u32,
-    lines: u32,
-    /// Graphs under the lines ([`GRAPHS`]).
-    graphs: u32,
-}
-
-/// The numbers panel's box.
-const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
-
-/// The box's size in pixels, a dot being `scale` of them each way.
-const fn size(shape: Shape, scale: u32) -> (u32, u32) {
-    (
-        (shape.columns * CELL.0 + 2 * RIM) * scale,
-        (shape.lines * CELL.1 + shape.graphs * (GRAPH + GRAPH_GAP) + 2 * RIM) * scale,
-    )
-}
-
-/// Pixels to a dot for a picture that high: a 720-line screenshot of it
-/// shows one and a third.
-fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
-}
-
-/// Whether a dot of the picture of `lines` and `graphs` is white.
-fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
-    };
-    if let Some(below) = y.checked_sub(shape.lines * CELL.1) {
-        return graph_lit(graphs, shape, x, below);
-    }
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
-}
-
-/// Whether a dot `below` the lines, `x` across, is white: a bar as high as
-/// the sample in its column (0 to 1 of the graph's scale), and a dotted line
-/// at the bottom of each graph.
-fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
-    let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
-    let width = shape.columns * CELL.0;
-    if i >= shape.graphs as usize || within >= GRAPH || x >= width {
-        return false;
-    }
-    if within == GRAPH - 1 {
+/// A graph keeps its newest sample at the right. Older columns with no
+/// sample have only the dotted baseline.
+fn graph_lit(samples: &[f32], width: u32, x: u32, y: u32, height: u32) -> bool {
+    if y == height - 1 {
         return x % 2 == 0;
     }
-    let Some(samples) = graphs.get(i) else {
+    let back = (width - 1 - x) as usize * HISTORY / width as usize;
+    let Some(&value) = samples.len().checked_sub(1 + back).and_then(|i| samples.get(i)) else {
         return false;
     };
-    // The newest on the right.
-    let back = (width - 1 - x) as usize;
-    let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else {
-        return false;
-    };
-    let high = (value.clamp(0.0, 1.0) * (GRAPH - 1) as f32).round() as u32;
-    within + high >= GRAPH - 1
+    let high = (value.clamp(0.0, 1.0) * (height - 1) as f32).round() as u32;
+    y + high >= height - 1
 }
 
-/// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(shape, scale);
-    let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
+fn paint_graphs(canvas: &mut Canvas<'_>, geometry: Geometry, history: &[Vec<f32>], scale: u32) {
+    let top = geometry.rim + PANEL_LINES * geometry.row;
+    let available = geometry.height.saturating_sub(top + geometry.rim) / GRAPHS;
+    let gap = (GRAPH_GAP * scale).min(available.saturating_sub(1));
+    let height = (GRAPH * scale).min(available.saturating_sub(gap));
+    let width = geometry.inner_width();
+    for (i, graph) in history.iter().enumerate() {
+        let top = top + i as u32 * (height + gap);
+        for y in 0..height {
+            for x in 0..width {
+                if graph_lit(graph, width, x, y, height) {
+                    canvas.dot(geometry.rim + x, top + y, 255);
+                }
             }
         }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
     }
-    out
 }
 
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
@@ -288,41 +221,47 @@ struct Pc {
 fn pc_lines(pc: Pc) -> [String; 2] {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     [
-        format!("CPU GAME {:.0}%  PC {:.0}%", pc.cpu_game, pc.cpu_pc),
-        format!("FREE RAM {:.1}/{:.0} GB  COMMIT LEFT {:.1}", gb(pc.free), gb(pc.total), gb(pc.commit_left)),
+        tr!("hud-panel-cpu", "game" => format!("{:.0}", pc.cpu_game), "pc" => format!("{:.0}", pc.cpu_pc)),
+        tr!("hud-panel-memory", "free" => format!("{:.1}", gb(pc.free)), "total" => format!("{:.0}", gb(pc.total)), "left" => format!("{:.1}", gb(pc.commit_left))),
     ]
 }
-
-/// The line that names the graphs, top to bottom.
-const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 
 /// Show the applied mode and, when the backend reports it, the last present count.
 fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
-        FramegenReading::Off => "FRAME GEN OFF".to_owned(),
-        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
+        FramegenReading::Off => tr!("hud-panel-fg-off"),
+        FramegenReading::Dlss(None) => tr!("hud-panel-fg-wait"),
         FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+            tr!("hud-panel-fg-on", "multiplier" => per, "fps" => format!("{:.1}", fps * f64::from(per)))
         }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
+        FramegenReading::Fsr => tr!("hud-panel-fg-fsr"),
     }
 }
 
 /// The upscaling line: DLSS's mode and preset, or that the title's own
 /// upscaling runs.
 fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+    let mode_name = |mode: &str| match mode {
+        "quality" => tr!("hud-menu-quality"),
+        "balanced" => tr!("hud-menu-balanced"),
+        "performance" => tr!("hud-menu-performance"),
+        "ultra performance" => tr!("hud-menu-ultra-performance"),
+        "ultra quality" => tr!("hud-panel-ultra-quality"),
+        "off" => tr!("hud-menu-off"),
+        _ => mode.to_owned(),
+    };
     match dlss {
-        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
-        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
-        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
+        Some((mode, Some(preset))) => tr!("hud-panel-dlss-preset", "mode" => mode_name(mode), "preset" => preset.to_string()),
+        Some((mode, None)) => tr!("hud-panel-dlss", "mode" => mode_name(mode)),
+        None => tr!("hud-panel-native"),
     }
 }
 
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds,
 /// `output` the picture's size.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
+fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> [String; PANEL_LINES as usize] {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
@@ -335,123 +274,27 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
     let dlss = crate::streamline::upscaled_lately();
     let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
     let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
+        Some((_, scene, out, _)) => tr!("hud-panel-scene", "scene" => size(scene), "output" => size(out)),
+        None => tr!("hud-panel-output", "output" => size([output.0, output.1])),
     };
-    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
+    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { tr!("hud-panel-rt-on") } else { tr!("hud-panel-rt-off") };
     let [cpu, free] = pc_lines(pc);
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
+    [
+        tr!("hud-panel-fps", "fps" => format!("{fps:.1}"), "ms" => format!("{ms:.1}"), "worst" => format!("{worst:.0}")),
+        tr!("hud-panel-build", "console" => console, "build" => env!("VICTORY_BUILD")),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::framegen_reading()),
-        rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        rays,
+        tr!("hud-panel-gpu", "busy" => format!("{:.1}", ms - idle), "wait" => format!("{:.1}", c[3] / 1e3)),
+        tr!("hud-panel-draws", "draws" => format!("{:.0}", c[10]), "dropped" => format!("{:.0}", c[8])),
+        tr!("hud-panel-ram", "used" => format!("{:.1}", gb(private))),
+        tr!("hud-panel-vram", "used" => format!("{:.1}", gb(used)), "budget" => format!("{:.1}", gb(budget)), "shared" => format!("{:.1}", gb(shared))),
         cpu,
         free,
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-        LEGEND.to_owned(),
+        tr!("hud-panel-overhead", "cost" => format!("{cost:.0}")),
+        tr!("hud-panel-legend"),
     ]
-}
-
-/// The buffers of a box that size and format.
-struct Buffers {
-    shape: Shape,
-    format: DXGI_FORMAT,
-    scale: u32,
-    pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
-    /// The upload written last.
-    turn: usize,
-    /// It is not in the card's buffer yet.
-    fresh: bool,
-}
-
-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
-unsafe impl Send for Buffers {}
-
-impl Buffers {
-    fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(shape, scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
-        }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
-    }
-
-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
-    }
-
-    /// Records the copy of the box onto `back` (of `width` x `height`, in the
-    /// state to be copied into), its upper left corner at `at`.
-    fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
-        if at.0 >= width || at.1 >= height {
-            return;
-        }
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut self.fresh) {
-                list.CopyResource(&self.card, &self.uploads[self.turn].0);
-                crate::barstat::rb(list, &[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&self.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: self.format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: self.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w.min(width - at.0), bottom: h.min(height - at.1), back: 1 };
-            list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
-        }
-    }
 }
 
 /// The panel of a presenter.
@@ -551,7 +394,7 @@ impl Panel {
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let pc = self.sample(1e3 / ms.max(0.001), host);
-        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
+        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host).into();
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -575,34 +418,32 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
+        let scale = (height / 540).clamp(1, 8);
+        let geometry = Geometry::new((width, height), PANEL_LINES, 30, 55, GRAPHS * (GRAPH + GRAPH_GAP) * scale);
+        if self.buffers.as_ref().is_none_or(|b| !b.matches(geometry, format)) {
+            self.buffers = Buffers::new(host, geometry, format);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines, &self.history);
+            buffers.write(&self.lines, false, |canvas| paint_graphs(canvas, geometry, &self.history, scale));
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
+        buffers.copy(list, back, (0, 0), (width, height));
         self.cost += began.elapsed();
     }
 }
 
 /// How long the start's notice stays.
 const NOTICE_FOR: Duration = Duration::from_secs(30);
-/// The longest notice line, in characters.
-const NOTICE_COLUMNS: u32 = 52;
 
 /// What this card does for frame generation, said at the top of the picture
 /// for the first [`NOTICE_FOR`] of a run (`crate::streamline::notice`); in
 /// every build, nothing without a notice.
 pub(super) struct Notice {
     lines: Vec<String>,
-    shape: Shape,
+    locale: u64,
+    picture_height: u32,
     since: Option<Instant>,
     buffers: Option<Buffers>,
     written: bool,
@@ -611,18 +452,20 @@ pub(super) struct Notice {
 
 impl Notice {
     pub(super) fn new() -> Notice {
-        // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
+        let lines = Self::lines();
+        Notice {
+            done: lines.is_empty(), lines, locale: victory_i18n::generation(),
+            picture_height: 0, since: None, buffers: None, written: false,
+        }
+    }
+
+    fn lines() -> Vec<String> {
         let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
-        // What the start itself has to say comes before both, with an empty line after it.
         let mut start = crate::start_notice::lines();
         if !start.is_empty() {
             start.push(String::new());
         }
-        let lines: Vec<String> =
-            start.into_iter().chain(warmup).chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
-        let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
-        let shape = Shape { columns, lines: lines.len() as u32, graphs: 0 };
-        Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
+        start.into_iter().chain(warmup).chain(crate::streamline::notice()).collect()
     }
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
@@ -633,17 +476,22 @@ impl Notice {
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
-            // (Its buffers stay: the card may still read them.)
-            std::mem::forget(self.buffers.take());
+            self.buffers = None;
             self.done = true;
             return;
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, self.shape, format, scale);
+        let locale = victory_i18n::generation();
+        if self.locale != locale {
+            self.locale = locale;
+            self.lines = Self::lines();
+            self.written = false;
+        }
+        let y = height / 30;
+        let geometry = Geometry::new((width, height - y), self.lines.len() as u32 * 2, 42, 55, 0);
+        if self.buffers.as_ref().is_none_or(|b| !b.matches(geometry, format)) {
+            self.buffers = Buffers::new(host, geometry, format);
             self.written = false;
             if self.buffers.is_none() {
                 self.done = true;
@@ -652,11 +500,10 @@ impl Notice {
         }
         let Some(buffers) = &mut self.buffers else { return };
         if !std::mem::replace(&mut self.written, true) {
-            buffers.write(&self.lines, &[]);
+            self.picture_height = buffers.write(&self.lines, true, |_| {}).1;
         }
-        let (w, _) = size(self.shape, scale);
-        let at = (width.saturating_sub(w) / 2, 24 * scale);
-        buffers.copy(&list.list, back, at, (width, height));
+        let at = (width.saturating_sub(geometry.width) / 2, y);
+        buffers.copy(list, back, at, (geometry.width, self.picture_height));
     }
 }
 
@@ -668,7 +515,7 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
 }
 
 /// The explainer's box: what holds the frame rate back now, and what helps.
-const ADVISOR: Shape = Shape { columns: 68, lines: 9, graphs: 0 };
+const ADVISOR_LINES: u32 = 9;
 /// The lines [`advice`] may fill; the last two are the first start's ([`FIRST_START`]).
 const ADVICE_LINES: usize = 7;
 
@@ -692,8 +539,8 @@ fn f2_pressed() -> bool {
 const FIRST_START_FOR: Duration = Duration::from_secs(60);
 /// What it says then, below the advice.
 const FIRST_START: [&str; 2] = [
-    "SHOWN FOR 1 MINUTE ON THE FIRST START OF A NEW BUILD, TO SAY WHAT",
-    "THE GAME IS DOING. KEEP IT ON: F2, OR F1 > WHAT LIMITS FPS (F2)",
+    "hud-advisor-first",
+    "hud-advisor-keep",
 ];
 
 /// Whether this is the first start of this build here: its mark
@@ -737,58 +584,58 @@ struct Sample {
 }
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
-fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+fn advice(s: &Sample, locale: victory_i18n::Locale) -> Vec<String> {
+    let mut out = vec![victory_i18n::in_locale!(locale, "hud-advisor-fps", "fps" => format!("{:.0}", s.fps), "ms" => format!("{:.1}", s.ms))];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
-            out.push(format!("  TRY: {help}"));
+            out.push(victory_i18n::in_locale!(locale, "hud-advisor-try", "help" => victory_i18n::in_locale!(locale, help)));
         }
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
     let gpu_help = if s.rays {
-        "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+        "hud-advisor-gpu-rays"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        "hud-advisor-gpu-dlss"
     } else if s.framegen < 2 {
-        "TURN ON FRAME GENERATION IN F1"
+        "hud-advisor-gpu-fg"
     } else {
-        "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+        "hud-advisor-gpu-res"
     };
-    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    let gpu_line = |key: &str| victory_i18n::in_locale!(locale, key, "busy" => format!("{:.0}", s.gpu_ms), "frame" => format!("{:.0}", s.ms));
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
-            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+            victory_i18n::in_locale!(locale, "hud-advisor-compile", "count" => s.making),
+            "hud-advisor-compile-help",
         );
         if gpu {
-            add(gpu_line("ALSO"), gpu_help);
+            add(gpu_line("hud-advisor-also-gpu"), gpu_help);
         }
     } else if capped {
-        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+        add(victory_i18n::in_locale!(locale, "hud-advisor-cap", "cap" => format!("{:.0}", s.cap)), "hud-advisor-cap-help");
     } else if gpu {
-        add(gpu_line("LIMIT"), gpu_help);
+        add(gpu_line("hud-advisor-limit-gpu"), gpu_help);
     } else {
         let help = if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+            "hud-advisor-cpu-fg"
         } else {
-            "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
+            "hud-advisor-cpu-apps"
         };
         let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        add(victory_i18n::in_locale!(locale, "hud-advisor-cpu", "idle" => format!("{idle:.0}"), "frame" => format!("{:.0}", s.ms)), help);
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
-            format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
-            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+            victory_i18n::in_locale!(locale, "hud-advisor-vram", "used" => format!("{:.1}", s.vram), "budget" => format!("{:.1}", s.budget)),
+            "hud-advisor-memory-help",
         );
     }
     if s.making == 0 && s.dropped >= 1.0 {
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
-            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+            victory_i18n::in_locale!(locale, "hud-advisor-draws", "dropped" => format!("{:.0}", s.dropped)),
+            "hud-advisor-draws-help",
         );
     }
     out
@@ -840,7 +687,7 @@ impl Advisor {
             self.first = false;
             self.changed = true;
         }
-        if self.first_since.is_some_and(|at| at.elapsed() >= FIRST_START_FOR) {
+        if self.first && self.first_since.is_some_and(|at| at.elapsed() >= FIRST_START_FOR) {
             self.first = false;
             self.changed = true;
         }
@@ -884,7 +731,7 @@ impl Advisor {
             dlss,
             framegen: crate::streamline::shown_per_frame(),
         };
-        self.lines = advice(&sample);
+        self.lines = advice(&sample, victory_i18n::current());
         self.changed = true;
         (self.since, self.frames) = (now, 1);
     }
@@ -908,10 +755,9 @@ impl Advisor {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, ADVISOR, format, scale);
+        let geometry = Geometry::new((width, height), ADVISOR_LINES, 43, 55, 0);
+        if self.buffers.as_ref().is_none_or(|b| !b.matches(geometry, format)) {
+            self.buffers = Buffers::new(host, geometry, format);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
@@ -920,13 +766,11 @@ impl Advisor {
             let mut lines = self.lines.clone();
             lines.resize(ADVICE_LINES, String::new());
             if self.first && !advisor_shown().load(Ordering::Relaxed) {
-                lines.extend(FIRST_START.map(str::to_owned));
+                lines.extend(FIRST_START.map(|id| tr!(id)));
             }
-            lines.resize(ADVISOR.lines as usize, String::new());
-            buffers.write(&lines, &[]);
+            buffers.write(&lines, false, |_| {});
         }
-        let (w, _) = size(ADVISOR, scale);
-        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+        buffers.copy(list, back, (width.saturating_sub(geometry.width) / 2, 0), (width, height));
     }
 }
 
@@ -941,92 +785,48 @@ impl Notice {
 mod tests {
     use super::*;
 
-    /// Every character the lines use has its own picture, and no two look
-    /// alike.
-    #[test]
-    fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./- %:").collect();
-        for (i, a) in used.iter().enumerate() {
-            assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
-            assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
-            for b in &used[i + 1..] {
-                assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
-            }
-        }
-    }
-
     /// The frame generation line fits the box and says what is shown.
     #[test]
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
-        assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
-        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
-        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
-        assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
+        assert_eq!(generated(27.5, Off), tr!("hud-panel-fg-off"));
+        assert_eq!(generated(27.5, Dlss(None)), tr!("hud-panel-fg-wait"));
+        for (per, fps) in [(0, "0.0"), (1, "27.5"), (2, "55.0")] {
+            assert_eq!(generated(27.5, Dlss(Some(per))), tr!("hud-panel-fg-on", "multiplier" => per, "fps" => fps));
+        }
+        assert_eq!(generated(27.5, Fsr), tr!("hud-panel-fg-fsr"));
     }
 
     /// The upscaling line names DLSS's mode and preset, and fits the box.
     #[test]
     fn the_upscaler_is_told() {
-        assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
-        assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
-        assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
-        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
+        assert_eq!(upscaler(Some(("quality", Some('K')))), tr!("hud-panel-dlss-preset", "mode" => tr!("hud-menu-quality"), "preset" => "K"));
+        assert_eq!(upscaler(Some(("ultra performance", None))), tr!("hud-panel-dlss", "mode" => tr!("hud-menu-ultra-performance")));
+        assert_eq!(upscaler(None), tr!("hud-panel-native"));
     }
 
+    /// DirectWrite draws the final F3 row above the four graphs, even at 720p.
     #[test]
-    fn a_box_is_painted() {
-        let lines = vec!["I".to_owned(), " i".to_owned()];
-        for scale in [1, 2, 4] {
-            let (width, height) = size(PANEL, scale);
-            let pitch = (width * 4).next_multiple_of(256) as usize;
-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, &[], PANEL, scale, colours, pitch);
-            assert_eq!(picture.len(), pitch * height as usize);
-            let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
-            // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
-            assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
-            // Small letters are shown as capitals, a line and a cell on.
-            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
-            // Nothing past a line's end.
-            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
-        }
+    fn paints_the_legend_and_leaves_room_for_all_graphs() {
+        use super::super::font::{self, Style};
+        let below = GRAPHS * (GRAPH + GRAPH_GAP);
+        let geometry = Geometry::new((1280, 720), PANEL_LINES, 30, 55, below);
+        let legend = tr!("hud-panel-legend");
+        let bitmap = font::bitmap(&legend, Style::new(geometry.pixels, geometry.inner_width(), geometry.row, false)).unwrap();
+        assert!(bitmap.alpha.iter().any(|&alpha| alpha > 0));
+        assert!(geometry.rim + PANEL_LINES * geometry.row + below + geometry.rim <= geometry.height);
     }
 
-    /// A graph's newest sample is its rightmost column, as high as its value;
-    /// a column with no sample yet is dark but for the dotted bottom line.
     #[test]
     fn graphs_are_bars_of_their_samples() {
-        let lines: Vec<String> = Vec::new();
-        let graphs = vec![vec![0.0, 1.0], vec![0.5]];
-        let top = RIM + LINES * CELL.1;
-        let right = RIM + COLUMNS * CELL.0 - 1;
-        let at = |x: u32, y: u32| lit(&lines, &graphs, PANEL, x, y);
-        // First graph, newest sample 1.0: lit from its top down.
-        assert!(at(right, top));
-        assert!(at(right, top + GRAPH - 2));
-        // The one before it, 0.0: dark above the bottom line.
-        assert!(!at(right - 1, top));
-        assert!(!at(right - 1, top + GRAPH - 2));
-        // No sample further left: dark.
-        assert!(!at(right - 5, top + GRAPH - 2));
-        // The bottom line is dotted.
-        assert_ne!(at(RIM, top + GRAPH - 1), at(RIM + 1, top + GRAPH - 1));
-        // Second graph, 0.5: dark at its top, lit near its bottom.
-        let second = top + GRAPH + GRAPH_GAP;
-        assert!(!at(right, second));
-        assert!(at(right, second + GRAPH - 3));
-        // The gap between graphs is dark.
-        assert!(!at(right, top + GRAPH));
-        // The box holds the graphs.
-        let (_, height) = size(PANEL, 1);
-        assert_eq!(height, top + GRAPHS * (GRAPH + GRAPH_GAP) + RIM);
+        let at = |x: u32, y: u32| graph_lit(&[0.0, 1.0], HISTORY as u32, x, y, GRAPH);
+        let right = HISTORY as u32 - 1;
+        assert!(at(right, 0));
+        assert!(at(right, GRAPH - 2));
+        assert!(!at(right - 1, 0));
+        assert!(!at(right - 1, GRAPH - 2));
+        assert!(!at(right - 5, GRAPH - 2));
+        assert_ne!(at(0, GRAPH - 1), at(1, GRAPH - 1));
     }
 
     /// CPU use in percent: the game's of all processors, the PC's of its
@@ -1041,15 +841,6 @@ mod tests {
         assert_eq!(cpu_percent((5, 5, 5), (5, 5, 5), 1.0, 4.0), (0.0, 0.0));
     }
 
-    /// The PC's lines and the legend fit the box.
-    #[test]
-    fn the_pc_lines_fit() {
-        let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
-        for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-        }
-    }
-
     #[test]
     fn counters_that_went_back_to_nothing_count_from_there() {
         let (mut a, mut b) = (Counters::default(), Counters::default());
@@ -1061,6 +852,7 @@ mod tests {
 
     #[test]
     fn the_advisor_names_what_limits_the_frame_rate() {
+        let advice = |sample: &Sample| super::advice(sample, victory_i18n::english());
         let base = Sample {
             fps: 20.0,
             ms: 50.0,
@@ -1086,10 +878,6 @@ mod tests {
         assert!(capped[1].contains("CAP"), "{capped:?}");
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
-        let first = FIRST_START.map(str::to_owned);
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
-            assert!(line.len() <= ADVISOR.columns as usize, "{line}");
-            assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
-        }
+
     }
 }

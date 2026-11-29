@@ -160,7 +160,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         Err(Some(e)) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-inplace-title-memory-not-opened-in-place-a", {}, start = format_args!("{start:#x}"), len, error = %e,);
             }
             None
         }
@@ -212,17 +212,17 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
-        s[0],
-        s[1] >> 20,
-        s[2],
-        s[3] >> 20,
-        s[4],
-        s[5],
-        s[6],
-        s[7]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-inplace-title-memory-in-place-windows-mb-title",
+        {
+            "value1" => (s[0]).to_string(),
+            "value2" => (s[1] >> 20).to_string(),
+            "value3" => (s[2]).to_string(),
+            "value4" => (s[3] >> 20).to_string(),
+            "value5" => (s[4]).to_string(),
+            "value6" => (s[5]).to_string(),
+            "value7" => (s[6]).to_string(),
+            "value8" => (s[7]).to_string(),
+        },
     );
 }
 
@@ -763,7 +763,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
             if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-inplace-no-view-of-the-title-s-pages", {}, error = %std::io::Error::last_os_error(),);
             }
             v.whole.push((section, base));
             base
@@ -1449,9 +1449,9 @@ pub(crate) fn tick() {
             let took = std::time::Instant::now();
             let probe = probe(&host.device, &|| host.video_memory(), mb.min(1024));
             for line in &probe.lines {
-                tracing::info!("in place probe: {line}");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-inplace-in-place-probe-line", {"line" => (line).to_string()});
             }
-            tracing::info!("in place probe: took {:.0} ms", took.elapsed().as_secs_f64() * 1000.0);
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-inplace-in-place-probe-took-0-ms", {"value1" => format!("{:.0}", took.elapsed().as_secs_f64() * 1000.0)});
             now
         }
         Err(started) => started,
@@ -1466,11 +1466,11 @@ pub(crate) fn tick() {
         std::thread::spawn(move || {
             let spans = crate::shadow::spans();
             for line in census_of(&spans) {
-                tracing::info!("in place {line}");
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-inplace-in-place-line", {"line" => (line).to_string()});
             }
             if which == 0 && probe_level() >= 2 {
                 for line in real_part(&spans) {
-                    tracing::info!("in place probe: {line}");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-inplace-in-place-probe-line", {"line" => (line).to_string()});
                 }
             }
         });

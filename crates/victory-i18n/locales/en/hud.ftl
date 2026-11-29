@@ -86,6 +86,8 @@ hud-menu-about-save-next-2 = SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.
 hud-menu-about-reset-1 = DELETES YOUR SAVED SETTINGS: THE LAUNCHER DEFAULTS COME
 hud-menu-about-reset-2 = BACK AT THE NEXT START. YOUR GAME SAVES ARE KEPT.
 hud-menu-about-close-1 = CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.
+hud-menu-about-save-quit-1 = SAVES THESE SETTINGS AND CLOSES THE GAME.
+hud-menu-about-save-quit-2 = PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.
 hud-menu-about-binds-1 = THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.
 hud-menu-about-binds-2 = ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.
 hud-menu-about-binds-3 = SAVED TO BINDINGS.INI AND USED AT ONCE.
@@ -347,6 +349,7 @@ hud-menu-reset-all-to-play-defaults = RESET ALL TO PLAY DEFAULTS
 hud-menu-export-save-to-saves-in-the-game-folder = EXPORT SAVE (TO SAVES IN THE GAME FOLDER)
 hud-menu-import-save-pick-from-saves = IMPORT SAVE (PICK FROM SAVES)
 hud-menu-close = CLOSE
+hud-menu-save-and-close-game = SAVE AND CLOSE GAME
 hud-menu-language-help = CHANGES THE INTERFACE LANGUAGE AT ONCE AND SAVES IT.
 
 hud-menu-not-set = NOT SET

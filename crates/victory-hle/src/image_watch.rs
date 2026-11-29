@@ -73,14 +73,14 @@ fn hold(base: usize) {
         return;
     }
     let names: Vec<String> = held.iter().map(|(word, value)| format!("{}={value}", word.name)).collect();
-    tracing::info!("the title's image: holding {} (VICTORY_IMAGE_HOLD)", names.join(" "));
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-image-watch-the-title-s-image-holding-victory-image", {"value1" => (names.join(" ")).to_string()});
     let _ = std::thread::Builder::new().name("victory-image-hold".into()).spawn(move || {
         let mut failed = false;
         loop {
             for (word, value) in &held {
                 if !write(base, word, *value) && !failed {
                     failed = true;
-                    tracing::warn!(word = %word.name, "the title's image: a held word cannot be written (VICTORY_IMAGE_HOLD)");
+                    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-image-watch-the-title-s-image-a-held-word", {}, word = %word.name,);
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -136,7 +136,7 @@ pub(crate) fn start(base: usize) {
                         None => format!("{}=?", word.name),
                     })
                     .collect();
-                tracing::info!("the title's image: {}", values.join(" "));
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-image-watch-the-title-s-image", {"value1" => (values.join(" ")).to_string()});
                 last = now;
             }
         });

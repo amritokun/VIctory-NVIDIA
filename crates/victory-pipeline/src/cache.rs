@@ -98,7 +98,7 @@ impl Cache {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         if path.is_file() {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            victory_i18n::log!(tracing::Level::TRACE, "log-pipeline-cache-cache-hit", {}, converter = converter.id(), key = %key.to_hex(),);
             return Ok(path);
         }
         // Hash-identical misses in the same cache share one conversion.

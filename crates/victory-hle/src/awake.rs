@@ -54,13 +54,13 @@ pub fn hold() -> Option<Awake> {
     // SAFETY: a valid context; the string is copied by the call.
     let request = unsafe { PowerCreateRequest(&context) };
     if request.is_null() || request as isize == -1 {
-        tracing::info!("the screen's power request was not created");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-awake-the-screen-s-power-request-was-not", {});
         return None;
     }
     for flag in [PowerRequestDisplayRequired, PowerRequestSystemRequired] {
         // SAFETY: the request we just created.
         if unsafe { PowerSetRequest(request, flag) } == 0 {
-            tracing::info!(flag, "the screen's power request was refused");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-awake-the-screen-s-power-request-was-refused", {}, flag,);
             // SAFETY: as above, and it is not handed out.
             unsafe {
                 windows_sys::Win32::System::Power::PowerClearRequest(

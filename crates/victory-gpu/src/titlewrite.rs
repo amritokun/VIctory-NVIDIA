@@ -265,7 +265,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&file) {
             let _ = file.write_all(line.as_bytes());
         }
-        tracing::info!(image, offset = format_args!("{offset:#x}"), stayed, changed, "a write of the title's that mostly changes nothing, noted");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-titlewrite-a-write-of-the-title-s-that", {}, image, offset = format_args!("{offset:#x}"), stayed, changed,);
     });
 }
 

@@ -424,7 +424,7 @@ fn lazy() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
+            victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-list-submitted-lists-keep-no-host-list-until", {});
         }
         on
     })
@@ -536,14 +536,14 @@ fn cut(this: This, wait: ValueWait) {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
+        ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-no-host-list-for-the-part-after", {}));
         list.gate.push(wait);
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-list-is-cut-at-a-wait", {}, parts = list.earlier.len() + 2,);
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
@@ -603,7 +603,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
-                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-list-named-twice-by-a-submission", {})
                     });
                 }
             }
@@ -776,7 +776,7 @@ pub(crate) extern "system" fn create_list_x(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "console command list");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-list-console-command-list", {}, ?desc,);
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
@@ -792,7 +792,7 @@ fn new_list(
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    tracing::debug!(kind, "command list");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-list-command-list", {}, kind,);
     #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
@@ -829,7 +829,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-no-host-command-list", {}, error = %e,);
                 None
             }
         }),
@@ -907,7 +907,8 @@ pub(crate) fn check_put(lists: &[This], at: &str) {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&(this as usize)) {
             seen.push(this as usize);
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-list-s-put-pointer-or-limit",
+                {},
                 at,
                 list = ?this,
                 // SAFETY: as above.
@@ -915,7 +916,6 @@ pub(crate) fn check_put(lists: &[This], at: &str) {
                 put = format_args!("{:#x?}", put),
                 caller = crate::object::caller(2),
                 zeroed = on == 2,
-                "a list's put pointer or limit is not zero"
             );
         }
         if on == 2 {
@@ -1251,7 +1251,7 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     let (data, size) = crate::resource::buffer_bytes(buffer)?;
     let end = offset.checked_add(len)?;
     if end > size {
-        tracing::warn!(offset, len, size, "copy outside its buffer");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-copy-outside-its-buffer", {}, offset, len, size,);
         return None;
     }
     // SAFETY: inside the buffer, checked above.
@@ -1305,7 +1305,7 @@ fn unlike(dst: This, src: This) -> bool {
     if unlike {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-copy-between-a-stand-in-target-and", {}, ?dst, ?src,)
         });
     }
     unlike
@@ -1352,7 +1352,7 @@ impl CopyLaps {
         let n = SLOW.fetch_add(1, Relaxed) + 1;
         if n <= 32 || n.is_multiple_of(256) {
             let [back, source, first, levels, record] = self.us;
-            tracing::info!(slow = n, us, back, source, first, levels, record, what = %what(), "a slow texture copy");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-slow-texture-copy", {}, slow = n, us, back, source, first, levels, record, what = %what(),);
         }
     }
 }
@@ -1400,11 +1400,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::info!(
-                        ?dst,
-                        ?src,
-                        "a copy between two title textures that share one host texture is left out: the first one"
-                    );
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-copy-between-two-title-textures-that", {}, ?dst, ?src,);
                 });
                 return;
             }
@@ -1519,16 +1515,7 @@ extern "system" fn copy_texture_region(
                     let d = unsafe { r.GetDesc() };
                     format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
                 });
-                tracing::info!(
-                    copies = n,
-                    made = ?made,
-                    source = ?source,
-                    source_kind = src.kind,
-                    destination_kind = dst.kind,
-                    destination_offset = dst.footprint.offset,
-                    destination_bytes = ?dst.footprint.bytes(),
-                    "a texture to buffer copy (a read back)"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-texture-to-buffer-copy-a-read", {}, copies = n, made = ?made, source = ?source, source_kind = src.kind, destination_kind = dst.kind, destination_offset = dst.footprint.offset, destination_bytes = ?dst.footprint.bytes(),);
             }
             return;
         };
@@ -1900,13 +1887,13 @@ fn clear_lost(why: usize, handle: u64, resource: This) {
     const WHY: [&str; 3] = ["no host list", "no view at the handle", "no host texture"];
     let n = LOST[why].fetch_add(1, Relaxed) + 1;
     if n == 1 || n.is_multiple_of(4096) {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-clear-the-host-never-did",
+            {},
             depth = why >= 3,
             why = WHY[why % 3],
             lost = n,
             handle = format_args!("{handle:#x}"),
             resource = ?resource,
-            "a clear the host never did"
         );
     }
 }
@@ -2087,10 +2074,7 @@ fn clear_uav(
         else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                tracing::warn!(
-                    cpu,
-                    "a clear of an unordered access view not recorded here: not done"
-                )
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-clear-of-an-unordered-access-view", {}, cpu,)
             });
             return;
         };
@@ -2151,7 +2135,7 @@ fn clear_uav_on_host(
     };
     if crate::resource::host_resource(resource).is_none() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("a clear of a buffer's unordered access view: not done"));
+        ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-clear-of-a-buffer-s-unordered", {}));
         return false;
     }
     // A clear of some rectangles keeps the rest: the texture's contents first.
@@ -2197,7 +2181,7 @@ fn clear_uav_on_host(
                 });
             }
             (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(error = %e, "clears of unordered access views: no heap for their views");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-clears-of-unordered-access-views-no-heap", {}, error = %e,);
                 return false;
             }
         }
@@ -2375,12 +2359,12 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 let shape = (flags, control, address == 0);
                 if seen.len() < 64 && !seen.contains(&shape) {
                     seen.push(shape);
-                    tracing::info!(
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-pipeline-sync",
+                        {},
                         flags = format_args!("{flags:#x}"),
                         control = format_args!("{control:#x}"),
                         address = format_args!("{address:#x}"),
                         size = format_args!("{size:#x}"),
-                        "a pipeline sync"
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
@@ -2467,10 +2451,7 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SEEN: AtomicBool = AtomicBool::new(false);
     if mask != u64::MAX && !SEEN.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            mask = format_args!("{mask:#018x}"),
-            "a sample mask that leaves samples out: masked draws discard those pixels"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-a-sample-mask-that-leaves-samples-out", {}, mask = format_args!("{mask:#018x}"),);
     }
 }
 
@@ -2522,10 +2503,7 @@ impl Noted {
 extern "system" fn depth_force_z_order_x(_: This, force: i32) {
     static NOTED: Noted = Noted::new();
     if NOTED.first(force as u32 as u64) {
-        tracing::warn!(
-            force,
-            "SetPixelShaderDepthForceZOrderX: a depth order the host does not apply"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-setpixelshaderdepthforcezorderx-a-depth-order-the-host-does", {}, force,);
     }
 }
 
@@ -2544,10 +2522,10 @@ extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) 
     let setting =
         u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
     if setting != 0 && NOTED.first(setting) {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-rssetshadingrate-a-shading-rate-the-host-does",
+            {},
             rate = format_args!("{rate:#x}"),
             combiners = ?[first, second],
-            "RSSetShadingRate: a shading rate the host does not apply"
         );
     }
 }
@@ -2725,7 +2703,7 @@ mod state {
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-list-indirect-mesh-dispatches-dropped", {}));
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, [x, 1, 1]));
@@ -2879,14 +2857,7 @@ extern "system" fn execute_indirect(
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
         seen.push(signature as usize);
-        tracing::info!(
-            stride,
-            ?args,
-            max,
-            address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
-            "indirect execution dropped (first time for this signature)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-indirect-execution-dropped-first-time-for-this", {}, stride, ?args, max, address = ?address.map(|a| format!("{a:#x}")), counted = !count.is_null(),);
     }
 }
 
@@ -3052,14 +3023,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-        tracing::info!(
-            address = format_args!("{address:#x}"),
-            comparison,
-            reference,
-            wide,
-            met = wait.met(),
-            "a list waits for a memory value"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-list-a-list-waits-for-a-memory-value", {}, address = format_args!("{address:#x}"), comparison, reference, wide, met = wait.met(),);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(host) = host_list(this) {

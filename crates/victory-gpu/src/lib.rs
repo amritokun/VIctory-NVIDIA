@@ -242,7 +242,7 @@ pub(crate) fn world_frame(drawn: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
-        tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-lib-the-world-the-first-frame-of-500", {}, frames = frames_begun(),);
     }
 }
 

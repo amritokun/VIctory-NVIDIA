@@ -92,11 +92,11 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
     };
     match made {
         Ok(q) => {
-            tracing::info!("VICTORY_UPLOAD_QUEUE=1: independent buffer copy queue ready");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-upq-victory-upload-queue-1-independent-buffer-copy", {});
             Some(q)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "upload copy queue unavailable; using original uploads");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-upq-upload-copy-queue-unavailable-using-original-uploads", {}, error = %e,);
             None
         }
     }
@@ -153,7 +153,7 @@ pub(super) unsafe fn send(
                 fail(format_args!("upload copy queue signal failed ({e})"));
             }
             if let Err(e) = drawing.Wait(&q.fence, q.sent) {
-                tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-upq-upload-queue-gpu-wait-failed-waiting-on", {}, error = %e,);
                 if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));
                 }
@@ -166,7 +166,7 @@ pub(super) unsafe fn send(
     match made {
         Ok(slot) => Some(slot),
         Err(e) => {
-            tracing::warn!(error = %e, "upload queue preparation failed; using original uploads");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-upq-upload-queue-preparation-failed-using-original-uploads", {}, error = %e,);
             None
         }
     }
@@ -194,15 +194,21 @@ pub(super) fn line(frames: f64) {
     if let Some(threshold) = threshold() {
         let [sent, bytes, fallback] = [0, 1, 2].map(|i| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         if threshold == 0 {
-            tracing::info!(
-                "VICTORY_UPLOAD_QUEUE: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
-                bytes / 1048576.0
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-upq-victory-upload-queue-sent-1-uploads-frame",
+                {
+                    "sent" => format!("{:.1}", sent),
+                    "value1" => format!("{:.1}", bytes / 1048576.0),
+                    "fallback" => format!("{:.1}", fallback),
+                },
             );
         } else {
-            tracing::info!(
-                "VICTORY_UPLOAD_QUEUE at {} MiB: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
-                threshold >> 20,
-                bytes / 1048576.0
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-upq-victory-upload-queue-at-mib-sent-1",
+                {
+                    "value1" => (threshold >> 20).to_string(),
+                    "sent" => format!("{:.1}", sent),
+                    "value2" => format!("{:.1}", bytes / 1048576.0),
+                    "fallback" => format!("{:.1}", fallback),
+                },
             );
         }
     }

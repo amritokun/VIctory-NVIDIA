@@ -103,11 +103,13 @@ impl Misses {
         }
         by.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
         let list: Vec<String> = by.iter().map(|(h, n)| format!("{h} x{n}")).collect();
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pairmiss-pair-exchanges-that-ran-out-total-this",
+            {
+                "total" => (total).to_string(),
+                "value1" => (list.join(", ")).to_string(),
+            },
             total,
             programs = by.len(),
-            "pair exchanges that ran out: {total} this frame, by program hash: {} (waves of console programs on a 32-lane card that waited their bound for the other half while it was still running; their groups left the program without storing more, so that output is missing for the frame, never stale; a program that stays in this line has halves that meet a different number of times: VICTORY_WAVE_PAIR_NOT=<hash> keeps it out of the form)",
-            list.join(", ")
         );
     }
 }

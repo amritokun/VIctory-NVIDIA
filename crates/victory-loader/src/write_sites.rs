@@ -252,7 +252,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let code: [u8; 16] = unsafe { std::ptr::read_unaligned(at as *const _) };
         let to = *place + *used;
         let Some((len, body)) = stub(&code, at, to) else {
-            tracing::warn!(image, offset = format_args!("{offset:#x}"), "not a write of the kind that can be looked at first");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-loader-write-sites-not-a-write-of-the-kind-that", {}, image, offset = format_args!("{offset:#x}"),);
             continue;
         };
         let Some(jump) = crate::console_insn::jump(at, to) else {
@@ -293,7 +293,7 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
     };
     // SAFETY: by the caller.
     let places = unsafe { apply(name, base, size, &list) };
-    tracing::info!(image = name, places, "writes of the title's that look first (VICTORY_WRITE_SITES)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-write-sites-writes-of-the-title-s-that-look", {}, image = name, places,);
 }
 
 #[cfg(test)]

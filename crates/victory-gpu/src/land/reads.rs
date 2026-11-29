@@ -241,20 +241,19 @@ pub(super) fn log(frames: f64) {
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
     let touched = c[n::READ] + c[n::WRITTEN] + c[n::OURS_READ] + c[n::OURS_WRITTEN];
     let f = |i: usize| c[i] as f64 / frames;
-    tracing::info!(
-        "landed pages watched for a first touch per frame (VICTORY_LAND_READS=1): {:.0} made no-access ({:.1} MB); first touched \
-         by other code than ours {:.0} read, {:.0} written, by ours {:.0} read, {:.0} written; landed in again untouched {:.0}; \
-         changed by something else first {:.0}; {} waiting now; first touches {:.1} frames after their landing",
-        f(n::WATCHED),
-        f(n::WATCHED) * PAGE as f64 / (1 << 20) as f64,
-        f(n::READ),
-        f(n::WRITTEN),
-        f(n::OURS_READ),
-        f(n::OURS_WRITTEN),
-        f(n::AGAIN),
-        f(n::LOST),
-        kept().len(),
-        if touched == 0 { 0.0 } else { c[n::FRAMES] as f64 / touched as f64 },
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-reads-landed-pages-watched-for-a-first-touch",
+        {
+            "value1" => format!("{:.0}", f(n::WATCHED)),
+            "value2" => format!("{:.1}", f(n::WATCHED) * PAGE as f64 / (1 << 20) as f64),
+            "value3" => format!("{:.0}", f(n::READ)),
+            "value4" => format!("{:.0}", f(n::WRITTEN)),
+            "value5" => format!("{:.0}", f(n::OURS_READ)),
+            "value6" => format!("{:.0}", f(n::OURS_WRITTEN)),
+            "value7" => format!("{:.0}", f(n::AGAIN)),
+            "value8" => format!("{:.0}", f(n::LOST)),
+            "value9" => (kept().len()).to_string(),
+            "value10" => format!("{:.1}", if touched == 0 { 0.0 } else { c[n::FRAMES] as f64 / touched as f64 }),
+        },
     );
     let r: Vec<(usize, [u64; 5])> = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&k, &v)| (k, v)).collect();
     // Runs of MiB next to each other with no touch by other code count as one.
@@ -281,13 +280,14 @@ pub(super) fn log(frames: f64) {
     read.sort_by_key(|(_, v)| std::cmp::Reverse(v[0]));
     let read: Vec<String> =
         read.iter().take(8).map(|(k, v)| format!("{:#x} {} read {} written {} again {}", k * REGION, v[0], v[2], v[3], v[1])).collect();
-    tracing::info!(
-        "landed MiB never touched by other code since the start (VICTORY_LAND_READS=1): {} of {} pages watched ({:.0}%),          biggest (range, landed in again untouched/watched): {}; most watched of the touched: {}",
-        left,
-        all,
-        if all == 0 { 0.0 } else { left as f64 * 100.0 / all as f64 },
-        list.join(", "),
-        read.join(", "),
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-reads-landed-mib-never-touched-by-other-code",
+        {
+            "left" => (left).to_string(),
+            "all" => (all).to_string(),
+            "value3" => format!("{:.0}", if all == 0 { 0.0 } else { left as f64 * 100.0 / all as f64 }),
+            "value4" => (list.join(", ")).to_string(),
+            "value5" => (read.join(", ")).to_string(),
+        },
     );
 }
 

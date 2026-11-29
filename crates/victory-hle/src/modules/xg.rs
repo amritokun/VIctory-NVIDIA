@@ -99,12 +99,13 @@ pub extern "system" fn XGSuggestSwizzleMode(
         _ => 0,
     };
     if flags != 0 {
-        tracing::debug!(flags, "swizzle mode suggestion flags not looked at");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xg-swizzle-mode-suggestion-flags-not-looked-at", {}, flags,);
     }
     match layout_swizzle(dim, layout, desc.flags) {
         Some(mode) => {
             *out = SWIZZLED | mode.0;
-            tracing::debug!(
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xg-suggested-swizzle-mode",
+                {},
                 width = desc.width,
                 height = desc.height,
                 depth_or_array = desc.depth_or_array,
@@ -114,12 +115,11 @@ pub extern "system" fn XGSuggestSwizzleMode(
                 flags = format_args!("{:#x}", desc.flags),
                 asked = format_args!("{flags:#x}"),
                 layout = format_args!("{:#x}", *out),
-                "suggested swizzle mode"
             );
             S_OK
         }
         None => {
-            tracing::warn!(?desc, "no 64 KiB tiled mode for this description");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-no-64-kib-tiled-mode-for-this", {}, ?desc,);
             E_NOTIMPL
         }
     }
@@ -161,16 +161,16 @@ fn create(desc: ResourceDesc, tiled: bool, out: *mut This) -> HRESULT {
     let _lock = Exclusive::hold();
     initialize();
     let Some(texture) = texture(&desc) else {
-        tracing::warn!(?desc, "no texture layout");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-no-texture-layout", {}, ?desc,);
         return E_INVALIDARG;
     };
-    tracing::debug!(
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xg-texture-computer",
+        {},
         width = desc.width,
         height = desc.height,
         format = desc.format,
         layout = format_args!("{:#x}", desc.layout),
         size = texture.size,
-        "texture computer"
     );
     let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
@@ -452,7 +452,7 @@ extern "system" fn copy_into(
         .layout
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-copy-into-a-texture-failed", {}, ?r, desc = ?c.desc, subresource,);
     }
     result(r)
 }
@@ -491,7 +491,7 @@ extern "system" fn copy_from(
         .layout
         .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-copy-out-of-a-texture-failed", {}, ?r, desc = ?c.desc, subresource,);
     }
     result(r)
 }
@@ -617,7 +617,7 @@ extern "system" fn element_offset(
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
         Err(e) => {
-            tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-texel-outside-its-texture", {}, ?e, mip, x, y, z,);
             0
         }
     }
@@ -680,11 +680,7 @@ extern "system" fn view_descriptor(this: This, plane: u32, out: *mut [u32; 8]) -
     }
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
-        tracing::warn!(
-            desc = ?computer(this).desc,
-            plane,
-            "XG: a texture view descriptor was asked for; refused (views are made through the device here)"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-xg-a-texture-view-descriptor-was-asked", {}, desc = ?computer(this).desc, plane,);
     });
     E_INVALIDARG
 }
@@ -741,7 +737,7 @@ extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
     match p.layout.offset(mip, 0, 0, 0) {
         Ok(at) => p.offset + at,
         Err(e) => {
-            tracing::warn!(?e, plane, mip, "mip outside its texture");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-mip-outside-its-texture", {}, ?e, plane, mip,);
             0
         }
     }
@@ -788,7 +784,7 @@ pub extern "system" fn XGSetHardwareVersion(version: u32) {
     initialize();
     HARDWARE_VERSION.store(version, Ordering::Relaxed);
     if version < SCARLETT {
-        tracing::error!(version, "XG: Xbox One layouts are not modelled; Series layouts are computed");
+        victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-xg-xg-xbox-one-layouts-are-not-modelled", {}, version,);
     }
 }
 
@@ -901,10 +897,7 @@ pub struct Texture1dDesc {
 
 /// Past the methods we know: a newer title's.
 extern "system" fn beyond<const SLOT: usize>(_: This) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "texture computer method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-texture-computer-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
@@ -1059,7 +1052,7 @@ fn create_classic(desc: Option<Classic>, out: *mut This) -> HRESULT {
         return E_INVALIDARG;
     };
     let Some((resource, tiled)) = desc.resource() else {
-        tracing::warn!(swizzle = desc.swizzle, "XG description without a usable swizzle mode");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-xg-description-without-a-usable-swizzle-mode", {}, swizzle = desc.swizzle,);
         return E_INVALIDARG;
     };
     let hr = create(resource, tiled, out);
@@ -1071,7 +1064,7 @@ fn create_classic(desc: Option<Classic>, out: *mut This) -> HRESULT {
     let l = &computer(made).texture.planes[0].layout;
     let own = l.mips[0].pitch * l.desc.block;
     if desc.pitch != own {
-        tracing::warn!(asked = desc.pitch, own, "XG: a row pitch of the caller's is not laid out here");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-xg-a-row-pitch-of-the-caller", {}, asked = desc.pitch, own,);
         release(made);
         // SAFETY: the caller's out pointer.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -1308,7 +1301,7 @@ pub extern "system" fn XGComputeTileShape(
         match layout {
             Ok(l) => l.block,
             Err(e) => {
-                tracing::warn!(?e, kind, format, samples, "no tile shape");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xg-no-tile-shape", {}, ?e, kind, format, samples,);
                 return E_INVALIDARG;
             }
         }

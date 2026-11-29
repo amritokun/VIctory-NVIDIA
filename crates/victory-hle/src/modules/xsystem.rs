@@ -119,7 +119,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
 /// `XSystemHandleTrack`: a debug aid that reports runtime handles as they
 /// are made and closed. None are reported here.
 extern "system" fn handle_track(_: This, _callback: *const (), _context: *mut c_void) -> HRESULT {
-    tracing::debug!("XSystemHandleTrack: runtime handles are not reported");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xsystem-xsystemhandletrack-runtime-handles-are-not-reported", {});
     S_OK
 }
 
@@ -277,7 +277,7 @@ mod device_type {
             data.cast::<u32>()
                 .write_unaligned(console_mode(console::current()));
         }
-        tracing::debug!(console = console::current().name(), "device type read");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xsystem-device-type-read", {}, console = console::current().name(),);
         SUCCESS
     }
 

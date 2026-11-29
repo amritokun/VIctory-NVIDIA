@@ -247,7 +247,7 @@ fn clamp() -> Option<&'static Clamp> {
     crate::host::made_aside(&CLAMP, &ASKED, "victory-clamp", || match make() {
         Ok(c) => Some(c),
         Err(e) => {
-            tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-indirect-no-argument-clamp-indirect-execution-dropped", {}, error = %e,);
             None
         }
     })
@@ -329,7 +329,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
-    let code = crate::hlsl::compile_compute("clamp", source).inspect_err(|e| tracing::warn!(error = %e, "argument clamp: no compiler took it"))?;
+    let code = crate::hlsl::compile_compute("clamp", source).inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-indirect-argument-clamp-no-compiler-took-it", {}, error = %e,))?;
     // SAFETY: the code's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes = code.as_slice();
@@ -579,7 +579,7 @@ pub(crate) fn early() {
     let began = std::time::Instant::now();
     let one = clamp().is_some();
     let batched = batch_clamp().is_some();
-    tracing::info!(one, batched, ms = began.elapsed().as_millis() as u64, "argument clamps made early");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-indirect-argument-clamps-made-early", {}, one, batched, ms = began.elapsed().as_millis() as u64,);
 }
 
 /// The batched clamp's pipeline ([`batch`]).
@@ -593,7 +593,7 @@ fn batch_clamp() -> Option<&'static Clamp> {
         match made {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-indirect-no-batched-argument-clamp-records-are-clamped", {}, error = %e,);
                 None
             }
         }

@@ -202,11 +202,7 @@ impl Player {
                 unsafe { list.CopyResource(base, &masters[id]) };
             }
         })?;
-        tracing::info!(
-            buffers = bases.len(),
-            mb = total >> 20,
-            "bases of merged copies"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-merge-bases-of-merged-copies", {}, buffers = bases.len(), mb = total >> 20,);
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let counts = gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, CALLS * 12, flags)?.0;
         self.merger = Some(Merger {

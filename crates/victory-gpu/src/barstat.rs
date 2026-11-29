@@ -272,36 +272,29 @@ pub(crate) fn log(frames: f64) {
         const NAMES: [&str; BUCKETS] = ["1", "2", "3-4", "5-8", "9-16", "17-32", "33+"];
         (0..BUCKETS).map(|i| format!("{}:{:.1}", NAMES[i], c[at + i])).collect::<Vec<_>>().join(" ")
     };
-    tracing::info!(
-        "barrier stats per frame (VICTORY_BARRIER_STATS=1): ResourceBarrier calls {:.0} with barriers: global UAV {:.0}, \
-         per-resource UAV {:.0}, transition {:.0}, aliasing {:.0}; enhanced Barrier calls {:.0} with global {:.0}, buffer {:.0}, \
-         texture {:.0}; dispatches {:.0} direct + {:.0} indirect; title UAV-type waits (barrier, barrier group, pipeline sync) \
-         {:.0}: redundant {:.0} (the next dispatch touches nothing the dispatches since the last needed wait touched, unless \
-         both only read it; hazards counted: read after write, write after write, write after read), needed {:.0} (it does), \
-         unknown {:.0} bindings + {:.0} draw/copy/list start between + {:.0} at list end (counted as needed), back-to-back \
-         repeats of a needed wait {:.0}; dispatches per run with no title wait between: [{}]; if redundant waits were \
-         dropped: [{}]; unknown = by-address, dynamically indexed or placed views; host-made waits (clamp passes, copies) \
-         are in the counts but not judged",
-        c[CALLS],
-        c[GLOBAL_UAV],
-        c[RES_UAV],
-        c[TRANSITION],
-        c[ALIASING],
-        c[ENH_CALLS],
-        c[ENH_GLOBAL],
-        c[ENH_BUFFER],
-        c[ENH_TEXTURE],
-        c[DISPATCH_DIRECT],
-        c[DISPATCH_INDIRECT],
-        c[TITLE_WAITS],
-        c[REDUNDANT],
-        c[NEEDED],
-        c[UNKNOWN_BINDING],
-        c[UNKNOWN_BETWEEN],
-        c[UNKNOWN_END],
-        c[BACK_TO_BACK],
-        hist(RUNS),
-        hist(RUNS_IF_DROPPED),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-barstat-barrier-stats-per-frame-victory-barrier-stats",
+        {
+            "value1" => format!("{:.0}", c[CALLS]),
+            "value2" => format!("{:.0}", c[GLOBAL_UAV]),
+            "value3" => format!("{:.0}", c[RES_UAV]),
+            "value4" => format!("{:.0}", c[TRANSITION]),
+            "value5" => format!("{:.0}", c[ALIASING]),
+            "value6" => format!("{:.0}", c[ENH_CALLS]),
+            "value7" => format!("{:.0}", c[ENH_GLOBAL]),
+            "value8" => format!("{:.0}", c[ENH_BUFFER]),
+            "value9" => format!("{:.0}", c[ENH_TEXTURE]),
+            "value10" => format!("{:.0}", c[DISPATCH_DIRECT]),
+            "value11" => format!("{:.0}", c[DISPATCH_INDIRECT]),
+            "value12" => format!("{:.0}", c[TITLE_WAITS]),
+            "value13" => format!("{:.0}", c[REDUNDANT]),
+            "value14" => format!("{:.0}", c[NEEDED]),
+            "value15" => format!("{:.0}", c[UNKNOWN_BINDING]),
+            "value16" => format!("{:.0}", c[UNKNOWN_BETWEEN]),
+            "value17" => format!("{:.0}", c[UNKNOWN_END]),
+            "value18" => format!("{:.0}", c[BACK_TO_BACK]),
+            "value19" => (hist(RUNS)).to_string(),
+            "value20" => (hist(RUNS_IF_DROPPED)).to_string(),
+        },
     );
 }
 

@@ -153,15 +153,17 @@ pub extern "system" fn create(
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
-    tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-device-d3d12-x-device", {}, version = format_args!("{version:#x}"),);
     if version != CHECKED_VERSION {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-device-device-layouts-were-checked-against-checked-version",
+            {
+                "CHECKED_VERSION" => format!("{:#x}", CHECKED_VERSION),
+            },
             version = format_args!("{version:#x}"),
-            "device layouts were checked against {CHECKED_VERSION:#x} only"
         );
     }
     if !is_device(iid) {
-        tracing::warn!(iid = %guid_text(iid), "device created as an unknown interface");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-device-device-created-as-an-unknown-interface", {}, iid = %guid_text(iid),);
         return E_NOINTERFACE;
     }
     if out.is_null() {
@@ -169,11 +171,7 @@ pub extern "system" fn create(
     }
     let build = RUNTIME_BUILD.load(std::sync::atomic::Ordering::Relaxed);
     let newer = layout_is_newer(iid, build);
-    tracing::info!(
-        newer,
-        runtime_build = format_args!("{}.{}", build >> 32, build & 0xffff_ffff),
-        "list and queue layouts"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-device-list-and-queue-layouts", {}, newer, runtime_build = format_args!("{}.{}", build >> 32, build & 0xffff_ffff),);
     if newer {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -191,7 +189,7 @@ pub extern "system" fn create_with_level(
     out: *mut This,
 ) -> HRESULT {
     if minimum > HIGHEST_FEATURE_LEVEL {
-        tracing::warn!(minimum = format_args!("{minimum:#x}"), "device asked for a feature level above ours");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-device-device-asked-for-a-feature-level-above", {}, minimum = format_args!("{minimum:#x}"),);
         return UNSUPPORTED;
     }
     let version = CHECKED_VERSION;
@@ -272,12 +270,7 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
     };
-    tracing::info!(
-        flags = config.flags,
-        page_table_pages = config.page_table_pages,
-        preserved_bytes = config.preserved_bytes,
-        "graphics virtual memory"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-device-graphics-virtual-memory", {}, flags = config.flags, page_table_pages = config.page_table_pages, preserved_bytes = config.preserved_bytes,);
     (config.lowest, config.highest) = user_space();
     S_OK
 }
@@ -486,7 +479,7 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
         // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
         32 => fixed(&[10, 100]),
         _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-device-device-feature-query-not-implemented", {}, feature, size,);
             E_NOTIMPL
         }
     }
@@ -581,12 +574,12 @@ fn log_format_query(q: &[u32; 3], hr: HRESULT) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() < 64 && !seen.contains(&q[0]) {
         seen.push(q[0]);
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-device-format-support-asked",
+            {},
             format = q[0],
             support1 = format_args!("{:#x}", q[1]),
             support2 = format_args!("{:#x}", q[2]),
             hr = format_args!("{:#x}", hr),
-            "format support asked"
         );
     }
 }
@@ -776,17 +769,7 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             })
             .collect();
         let stages = deserialize_parts(desc, if compute { 1 } else { 7 });
-        tracing::warn!(
-            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
-            calls,
-            description = format_args!("{words:x?}"),
-            parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
-            metadata = format_args!("{metadata:?}"),
-            program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
-            stages = format_args!("{stages}"),
-            make,
-            "a pipeline made from loose parts"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-device-a-pipeline-made-from-loose-parts", {}, method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" }, calls, description = format_args!("{words:x?}"), parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()), metadata = format_args!("{metadata:?}"), program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))), stages = format_args!("{stages}"), make,);
     }
     match built {
         Some(Ok(container)) if make => {

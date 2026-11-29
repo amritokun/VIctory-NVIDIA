@@ -510,10 +510,10 @@ fn start() {
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
-            tracing::warn!(error = %e, "a thread less to translate lists");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-thin-a-thread-less-to-translate-lists", {}, error = %e,);
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-thin-list-calls-are-written-down-and-translated", {}, threads,);
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -538,19 +538,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}",
-        s[0],
-        s[1] / 1000.0,
-        s[2],
-        CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3],
-        s[4],
-        s[4] * frames,
-        s[5] / 1000.0,
-        in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-thin-list-calls-translated-by-threads-of-ours", {"value1" => format!("{:.0}", s[0]), "value2" => format!("{:.1}", s[1] / 1000.0), "value3" => format!("{:.1}", s[2]), "value4" => format!("{:.1}", CHUNKS.swap(0, Relaxed) as f64 / frames), "value5" => format!("{:.2}", s[3]), "value6" => format!("{:.2}", s[4]), "value7" => format!("{:.0}", s[4] * frames), "value8" => format!("{:.2}", s[5] / 1000.0), "value9" => (in_order()).to_string(), "value10" => format!("{:.0}", REPEATS.swap(0, Relaxed) as f64 / frames)});
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
@@ -1256,20 +1244,21 @@ mod repeat {
 
     pub(super) fn line(frames: f64) {
         let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
-        tracing::info!(
-            "translated lists word for word as one to three frames before, per frame (VICTORY_THIN_REPEAT): lists {:.1} of {:.1} ({:.1} ms of translation), same calls {:.1}; calls {:.0} of {:.0}, indirect {:.0} of {:.0}, draws {:.0} of {:.0}; draws with the calls in front {:.0} ({:.0} calls)",
-            c[1],
-            c[0],
-            c[2] / 1000.0,
-            c[3],
-            c[5],
-            c[4],
-            c[7],
-            c[6],
-            c[9],
-            c[8],
-            c[10],
-            c[11]
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-thin-translated-lists-word-for-word-as-one",
+            {
+                "value1" => format!("{:.1}", c[1]),
+                "value2" => format!("{:.1}", c[0]),
+                "value3" => format!("{:.1}", c[2] / 1000.0),
+                "value4" => format!("{:.1}", c[3]),
+                "value5" => format!("{:.0}", c[5]),
+                "value6" => format!("{:.0}", c[4]),
+                "value7" => format!("{:.0}", c[7]),
+                "value8" => format!("{:.0}", c[6]),
+                "value9" => format!("{:.0}", c[9]),
+                "value10" => format!("{:.0}", c[8]),
+                "value11" => format!("{:.0}", c[10]),
+                "value12" => format!("{:.0}", c[11]),
+            },
         );
     }
 }

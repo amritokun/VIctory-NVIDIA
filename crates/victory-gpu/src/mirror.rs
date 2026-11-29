@@ -190,7 +190,7 @@ fn pass() -> Option<&'static Pass> {
                 })
             }
         };
-        made().inspect_err(|e| tracing::warn!(error = %e, "no light for mirrors' views")).ok()
+        made().inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-mirror-no-light-for-mirrors-views", {}, error = %e,)).ok()
     })
     .as_ref()
 }
@@ -204,7 +204,7 @@ impl Pass {
         }
         let pipeline = self
             .make(format)
-            .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "no pipeline to light a mirror's view of this format"))
+            .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-mirror-no-pipeline-to-light-a-mirror-s", {}, error = %e, format = format.0,))
             .ok();
         made.push((format.0, pipeline.clone()));
         pipeline
@@ -341,13 +341,13 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
     list.changed_something();
     let n = LIT.fetch_add(1, Relaxed);
     if n < 3 {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-mirror-a-mirror-s-view-is-given-the",
+            {},
             level,
             constant,
             size = ?[to.Width, u64::from(to.Height)],
             rect = ?[rect.left, rect.top, rect.right, rect.bottom],
             format = to.Format.0,
-            "a mirror's view is given the light around (VICTORY_MIRROR_AMBIENT)"
         );
     }
     true

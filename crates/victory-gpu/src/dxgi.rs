@@ -246,7 +246,7 @@ fn display_size() -> (u32, u32) {
             Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
             _ => (3840, 2160),
         };
-        tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-dxgi-display-mode-reported-to-the-title", {}, width = size.0, height = size.1,);
         size
     })
 }
@@ -263,10 +263,10 @@ fn refresh_rates() -> &'static [u32] {
             if (61..=240).contains(&hz) {
                 rates.push(hz);
             } else {
-                tracing::warn!(hz, "VICTORY_DISPLAY_REFRESH outside 61..=240: ignored");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-dxgi-victory-display-refresh-outside-61-240-ignored", {}, hz,);
             }
         }
-        tracing::info!(?rates, "display refresh rates reported to the title");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-dxgi-display-refresh-rates-reported-to-the-title", {}, ?rates,);
         rates
     })
 }

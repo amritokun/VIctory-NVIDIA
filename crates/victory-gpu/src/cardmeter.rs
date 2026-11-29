@@ -146,9 +146,7 @@ fn make() -> Option<Meter> {
         if mapped.is_null() || frequency == 0 {
             return None;
         }
-        tracing::info!(
-            "the card's time is measured by kind of list, a timestamp where each list begins and ends (VICTORY_CARD_METER=0: not)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-the-card-s-time-is-measured-by", {});
         Some(Meter {
             heap,
             back,
@@ -174,17 +172,7 @@ pub(crate) fn line(frames: f64) {
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
-    tracing::info!(
-        "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
-         {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
-         {:.1} ms in {:.0} of our compare lists",
-        ms(lists_us),
-        lists as f64 / frames,
-        ms(sync_us),
-        syncs as f64 / frames,
-        ms(check_us),
-        checks as f64 / frames
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-the-card-s-time-per-frame-by", {"value1" => format!("{:.1}", ms(lists_us)), "value2" => format!("{:.0}", lists as f64 / frames), "value3" => format!("{:.1}", ms(sync_us)), "value4" => format!("{:.0}", syncs as f64 / frames), "value5" => format!("{:.1}", ms(check_us)), "value6" => format!("{:.0}", checks as f64 / frames)});
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -350,33 +338,36 @@ pub(crate) fn collect() {
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
         let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
-        tracing::info!(
-            "card time of the title's lists by what they bind, per frame over {} frames: {:.1} ms in {:.0} lists of {} kinds; the largest follow",
-            m.frames,
-            all as f64 / 1e3 / frames,
-            table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
-            table.len()
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-card-time-of-the-title-s-lists", {"value1" => (m.frames).to_string(), "value2" => format!("{:.1}", all as f64 / 1e3 / frames), "value3" => format!("{:.0}", table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames), "value4" => (table.len()).to_string()});
         for (name, (n, us)) in table.into_iter().take(24) {
-            tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-card-6-2-ms-a-frame-in",
+                {
+                    "value1" => format!("{:6.2}", us as f64 / 1e3 / frames),
+                    "value2" => format!("{:5.1}", n as f64 / frames),
+                    "name" => (name).to_string(),
+                },
+            );
         }
         if !m.by_pipeline.is_empty() {
             let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
             table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
             let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
-            tracing::info!(
-                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
-                m.frames,
-                all as f64 / 1e3 / frames,
-                table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
-                table.len()
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-card-time-by-pipeline-from-where-it",
+                {
+                    "value1" => (m.frames).to_string(),
+                    "value2" => format!("{:.1}", all as f64 / 1e3 / frames),
+                    "value3" => format!("{:.0}", table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames),
+                    "value4" => (table.len()).to_string(),
+                },
             );
             for (name, (n, us)) in table.into_iter().take(48) {
-                tracing::info!(
-                    "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
-                    us as f64 / 1e3 / frames,
-                    n as f64 / frames,
-                    us as f64 / n.max(1) as f64
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-cardmeter-pipeline-6-2-ms-a-frame-in",
+                    {
+                        "value1" => format!("{:6.2}", us as f64 / 1e3 / frames),
+                        "value2" => format!("{:6.1}", n as f64 / frames),
+                        "value3" => format!("{:7.1}", us as f64 / n.max(1) as f64),
+                        "name" => (name).to_string(),
+                    },
                 );
             }
         }

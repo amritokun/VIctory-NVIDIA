@@ -127,7 +127,7 @@ fn ensure_dpi_aware() {
             {
                 let set_dpi: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
                 let ok = set_dpi(PER_MONITOR_AWARE_V2);
-                tracing::info!(ok = ok != 0, "per-monitor v2 DPI awareness requested");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-per-monitor-v2-dpi-awareness-requested", {}, ok = ok != 0,);
             }
         }
     });
@@ -237,12 +237,12 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
             spawn_backdrop(hwnd, sw, sh);
         }
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-borderless-fullscreen-applied",
+            {},
             screen = ?(sw, sh),
             content = ?(cw, ch),
             placed = ?(x, y, width, height),
             stretch,
-            "borderless fullscreen applied"
         );
     }
 }
@@ -345,7 +345,7 @@ fn english_input() {
             let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
             let count = kb::GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()).max(0) as usize;
             let found = layouts.iter().take(count).find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409).copied();
-            if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
+            if found.is_none() { victory_core::i18n::log!(tracing::Level::WARN, "log-hle-lifecycle-en-us-keyboard-layout-unavailable-keeping-current", {}); }
             found.unwrap_or(std::ptr::null_mut()) as usize
         });
         if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
@@ -519,7 +519,7 @@ fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i
     if !offscreen() || !parent.is_null() {
         return (ex_style, x, y);
     }
-    tracing::info!("the title's window is kept off the screen (VICTORY_WINDOW_OFFSCREEN=1)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-the-title-s-window-is-kept-off", {});
     (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
 }
 
@@ -550,7 +550,7 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
         }
         return (x, y, width, height);
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-title-window-fitted-to-the-screen", {}, width, height, to = ?fitted, ?limit,);
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
@@ -569,10 +569,7 @@ fn window_limit() -> Option<(i32, i32)> {
         let value = std::env::var_os("VICTORY_WINDOW_MAX")?;
         let parsed = value.to_str().and_then(parse_window_limit);
         if parsed.is_none() {
-            tracing::warn!(
-                ?value,
-                "ignoring invalid VICTORY_WINDOW_MAX; expected positive WIDTHxHEIGHT"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-lifecycle-ignoring-invalid-victory-window-max-expected-positive", {}, ?value,);
         }
         parsed
     })
@@ -659,7 +656,7 @@ extern "system" fn window_proc(
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
-        tracing::debug!(big = wparam == wm::ICON_BIG as usize, "icon: the title set its own");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-lifecycle-icon-the-title-set-its-own", {}, big = wparam == wm::ICON_BIG as usize,);
     }
     // A live theme switch: the top-level window's caption follows it.
     // SAFETY: a plain query on our window.
@@ -876,10 +873,12 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     }
     let constrain = constrained().clone();
     let suspend = routines().clone();
-    tracing::info!(
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-why-suspending-the-title",
+        {
+            "why" => (why).to_string(),
+        },
         constrained = constrain.len(),
         routines = suspend.len(),
-        "{why}: suspending the title"
     );
     victory_gpu::log_defrag_counters();
     // Whoever comes first (the routines or the deadline) runs `then`; the
@@ -887,7 +886,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("{how}; ending the title");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-how-ending-the-title", {"how" => (how).to_string()});
         if let Some(then) = then.take() {
             then();
         }
@@ -946,8 +945,8 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         command.spawn()
     });
     match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
-        Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
+        Ok(child) => victory_core::i18n::log!(tracing::Level::INFO, "log-hle-lifecycle-relaunched", {}, pid = child.id(), ?args,),
+        Err(e) => victory_core::i18n::log!(tracing::Level::WARN, "log-hle-lifecycle-relaunch-failed-the-title-just-ends", {}, %e,),
     }
 }
 

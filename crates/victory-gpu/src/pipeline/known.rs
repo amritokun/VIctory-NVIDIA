@@ -129,7 +129,7 @@ fn book() -> Option<&'static Mutex<Book>> {
         let book: &'static Mutex<Book> = Box::leak(Box::new(Mutex::new(Book::new(dir.clone()))));
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(move || {
             let (keys, shaders) = read(&dir);
-            tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-known-title-pipelines-known-from-earlier-runs", {}, pipelines = keys.len(), shaders = shaders.len(),);
             book.lock().unwrap_or_else(|e| e.into_inner()).read(keys, shaders);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -196,11 +196,11 @@ fn flush(book: &Mutex<Book>) {
             .open(dir.join(file))
             .and_then(|mut f| f.write_all(bytes));
         if let Err(e) = written {
-            tracing::warn!(error = %e, file, "title pipelines not written down");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-known-title-pipelines-not-written-down", {}, error = %e, file,);
             return;
         }
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-known-title-pipelines-written-down", {}, pipelines = added,);
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the

@@ -131,10 +131,7 @@ pub fn toggle_vehicle_auto_center() -> bool {
             std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1");
         }
     }
-    tracing::info!(
-        auto_center_disabled = disabled,
-        "vehicle camera auto-center toggled (F8)"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-mousehook-vehicle-camera-auto-center-toggled-f8", {}, auto_center_disabled = disabled,);
     disabled
 }
 
@@ -696,7 +693,7 @@ pub fn vehicle_seat() -> VehicleSeat {
         VehicleSeat::AircraftPilot => 3,
     };
     if LAST_LOGGED_SEAT.swap(code, Ordering::Relaxed) != code {
-        tracing::info!(?seat, "vehicle seat state changed");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-mousehook-vehicle-seat-state-changed", {}, ?seat,);
     }
     seat
 }
@@ -707,13 +704,13 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     if !gameinput::native_mouse_enabled() {
-        tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-mousehook-native-mouse-aiming-disabled-victory-native-mouse", {});
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
         Err(e) => {
-            tracing::warn!(error = %e, "native mouse hook not installed: after_stub failed");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-mousehook-native-mouse-hook-not-installed-after-stub", {}, error = %e,);
             return;
         }
     };
@@ -721,18 +718,18 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            sens = gameinput::mouse_sensitivity(),
-            invert_y = gameinput::mouse_invert_y(),
-            "native mouse camera hook installed (auto-releases on Map/Menu/F1; Weapon Wheel uses mouse stick; F9 toggle; [/] sens)"
-        ),
+        Ok(()) => victory_core::i18n::log!(tracing::Level::INFO, "log-hle-mousehook-native-mouse-camera-hook-installed-auto-releases",
+                      {},
+                      at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                      sens = gameinput::mouse_sensitivity(),
+                      invert_y = gameinput::mouse_invert_y(),
+                  ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
-            tracing::warn!(
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-mousehook-native-mouse-camera-hook-skipped-prologue-at",
+                {},
                 error = %e,
                 found = ?bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()),
-                "native mouse camera hook skipped: prologue at 0x140e4e3d0 differs (another title/build?)"
             );
             return;
         }
@@ -749,22 +746,16 @@ pub unsafe fn install(base: usize) {
                     auto_center_before,
                 )
             } {
-                Ok(()) => tracing::info!(
-                    site = format_args!("{:#x}", PREFERRED + AUTO_CENTER_CALL_SITE),
-                    target = format_args!("{:#x}", PREFERRED + AUTO_CENTER_TARGET),
-                    disabled = vehicle_auto_center_disabled(),
-                    "vehicle camera auto-center hook installed (F8 / F1 toggle)"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "vehicle camera auto-center hook skipped: call site at 0x1407c5ee1 differs"
-                ),
+                Ok(()) => victory_core::i18n::log!(tracing::Level::INFO, "log-hle-mousehook-vehicle-camera-auto-center-hook-installed-f8",
+                              {},
+                              site = format_args!("{:#x}", PREFERRED + AUTO_CENTER_CALL_SITE),
+                              target = format_args!("{:#x}", PREFERRED + AUTO_CENTER_TARGET),
+                              disabled = vehicle_auto_center_disabled(),
+                          ),
+                Err(e) => victory_core::i18n::log!(tracing::Level::WARN, "log-hle-mousehook-vehicle-camera-auto-center-hook-skipped-call", {}, error = %e,),
             }
         }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "vehicle camera auto-center hook skipped: after_stub failed"
-        ),
+        Err(e) => victory_core::i18n::log!(tracing::Level::WARN, "log-hle-mousehook-vehicle-camera-auto-center-hook-skipped-after", {}, error = %e,),
     }
 }
 

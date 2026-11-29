@@ -58,7 +58,7 @@ pub fn mount(root: &Path) -> Option<char> {
     let letter = (b'D'..=b'Z').rev().find(|&l| {
         host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
     })?;
-    tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-virtual-drive", {}, drive = %char::from(letter), root = %root.display(),);
     drives.push((letter.into(), wide));
     Some(letter.into())
 }
@@ -76,7 +76,7 @@ pub fn mount_at(letter: char, root: &Path) {
     };
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
-    tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-virtual-drive", {}, drive = %letter, root = %root.display(), hides_host_drive,);
     let mut drives = drives();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
@@ -250,10 +250,10 @@ fn wide(path: *const u16) -> Wide {
 
 /// Every title path at debug level, with the host path if rewritten.
 fn trace(path: &[u16], host: Option<&[u16]>) {
-    tracing::debug!(
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-files-title-path",
+        {},
         path = %String::from_utf16_lossy(path),
         host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
-        "title path"
     );
 }
 
@@ -269,7 +269,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
         _ => {
-            tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-files-title-path", {}, path = %String::from_utf8_lossy(bytes),);
             return None;
         }
     }
@@ -323,7 +323,7 @@ mod title_io {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             let on = std::env::var_os("VICTORY_FILE_BUFFERED").is_none_or(|v| v != "0");
-            tracing::info!(on, "title files: read-only opens go through the host's file cache (VICTORY_FILE_BUFFERED)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-title-files-read-only-opens-go-through", {}, on,);
             on
         })
     }
@@ -347,12 +347,12 @@ mod title_io {
         let kind = (flags & 0xFFFF_0000, read_only);
         if !kinds.contains(&kind) {
             kinds.push(kind);
-            tracing::info!(
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-title-file-opened-the-first-with-these",
+                {},
                 flags = format_args!("{flags:#010x}"),
                 sent = format_args!("{out:#010x}"),
                 access = format_args!("{access:#010x}"),
                 path,
-                "title file opened, the first with these flags"
             );
         }
         out
@@ -386,12 +386,14 @@ mod title_io {
         let v: [u64; 4] = std::array::from_fn(|i| READS[i].swap(0, Relaxed));
         if v[0] >= 1000 {
             let secs = (now - last).max(1) as f64 / 1000.0;
-            tracing::info!(
-                "title ReadFile, last {secs:.1} s: {} calls ({} of 4 KiB or less), {:.1} MB, {:.0} us a call in the host's ReadFile",
-                v[0],
-                v[3],
-                v[1] as f64 / 1e6,
-                v[2] as f64 / v[0] as f64 / 1e3,
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-title-readfile-last-secs-1-s-calls",
+                {
+                    "secs" => format!("{:.1}", secs),
+                    "value1" => (v[0]).to_string(),
+                    "value2" => (v[3]).to_string(),
+                    "value3" => format!("{:.1}", v[1] as f64 / 1e6),
+                    "value4" => format!("{:.0}", v[2] as f64 / v[0] as f64 / 1e3),
+                },
             );
         }
     }
@@ -1336,13 +1338,13 @@ pub extern "system" fn ReadFile(
     // refresh that guards its blocks before it does will not see it.
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+        ONCE.call_once(|| victory_core::i18n::log!(tracing::Level::INFO, "log-hle-files-readfile-a-read-of-the-title-s", {}, len,));
     }
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-files-readfile-the-title-s-buffer-could-not", {}, n, buffer = format_args!("{buffer:p}"), len,);
         }
     }
     drop(writing);

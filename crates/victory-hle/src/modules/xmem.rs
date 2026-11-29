@@ -373,11 +373,7 @@ pub extern "system" fn XMemVirtualAlloc(
         kind &= !MEM_WRITE_WATCH;
         at = allocate(kind);
         if !at.is_null() {
-            tracing::warn!(
-                size,
-                at = format_args!("{at:p}"),
-                "XMemVirtualAlloc placement taken unwatched"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemvirtualalloc-placement-taken-unwatched", {}, size, at = format_args!("{at:p}"),);
         }
     }
     if !at.is_null() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
@@ -385,14 +381,7 @@ pub extern "system" fn XMemVirtualAlloc(
         // refresh: said for the first ones, to tell who makes them.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-            tracing::info!(
-                at = format_args!("{:#x}", at as usize),
-                size,
-                kind = format_args!("{kind:#x}"),
-                flags = format_args!("{flags:#x}"),
-                asked_at = format_args!("{:#x}", base as usize),
-                "XMemVirtualAlloc without write watching (the title's own address, or a placeholder)"
-            );
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmemvirtualalloc-without-write-watching-the-title-s", {}, at = format_args!("{:#x}", at as usize), size, kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), asked_at = format_args!("{:#x}", base as usize),);
         }
     }
     if at.is_null() {
@@ -400,22 +389,22 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
-            tracing::warn!(
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemvirtualalloc-refused",
+                {},
                 size,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
                 %error,
-                "XMemVirtualAlloc refused"
             );
         }
     }
     if base.is_null() {
-        tracing::debug!(
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xmem-xmemvirtualalloc",
+            {},
             size,
             kind = format_args!("{kind:#x}"),
             flags = format_args!("{flags:#x}"),
             at = format_args!("{at:p}"),
-            "XMemVirtualAlloc"
         );
     }
     if !at.is_null() && !placeholder {
@@ -464,10 +453,7 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
         *e
     };
     if n.is_power_of_two() {
-        tracing::info!(
-            "title memory asked for as protection {protect:#x}, kind {kind:#x}, flags {flags:#x}: {n} times, {} MB, last {at:#x}+{size:#x}",
-            bytes >> 20
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-title-memory-asked-for-as-protection-protect", {"protect" => format!("{:#x}", protect), "kind" => format!("{:#x}", kind), "flags" => format!("{:#x}", flags), "n" => (n).to_string(), "value1" => (bytes >> 20).to_string(), "at" => format!("{:#x}", at), "size" => format!("{:#x}", size)});
     }
 }
 
@@ -586,7 +572,7 @@ fn hooks() -> [usize; 2] {
                     GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
                 }
                 .map_or(0, |f| f as usize);
-                tracing::info!(found = at != 0, "xmem allocation hooks");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmem-allocation-hooks", {}, found = at != 0,);
                 at
             }),
             None => 0,
@@ -661,7 +647,7 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     const ALLOCATION_GRANULARITY: usize = 64 << 10;
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
     if align > 2 * MIB {
-        tracing::warn!(size, align, "XMemAllocDefault: an alignment past 2 MiB");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemallocdefault-an-alignment-past-2-mib", {}, size, align,);
         return std::ptr::null_mut();
     }
     let mut flags = GRAPHICS;
@@ -708,7 +694,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         reservation.cast()
     };
     if block.is_null() {
-        tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemallocdefault-the-host-heap-is-out-of", {}, size,);
         return block.cast();
     }
     victory_gpu::procmem::heap_block(layout.size(), true);
@@ -992,7 +978,7 @@ impl Drop for Section {
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
         if trace_sections() {
-            tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmem-backing-section-closing", {}, section = self.handle as usize, pages = self.pages,);
         }
         // SAFETY: our handle. `backing` drops after this method, requesting
         // deletion only after this section and its Arc-owned views are gone.
@@ -1085,7 +1071,7 @@ impl Pages {
         }
         static REUSING: std::sync::Once = std::sync::Once::new();
         REUSING.call_once(|| {
-            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-page-numbers-reach-the-title-s-21", {});
         });
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
@@ -1288,7 +1274,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let section = match Section::new(size, n, dir) {
         Ok(section) => Arc::new(section),
         Err(error) => {
-            tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemallocatephysicalpages-failed", {}, n, file_backed = dir.is_some(), %error,);
             // Requested file backing is fail-closed: never retry this large
             // allocation against the pagefile and consume the host's RAM.
             // SAFETY: checked non-null.
@@ -1299,18 +1285,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if dir.is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::info!(
-                pages = n,
-                bytes = size,
-                "XMem physical pages backed by temporary sparse files"
-            )
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmem-physical-pages-backed-by-temporary-sparse", {}, pages = n, bytes = size,)
         });
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xmem-xmemallocatephysicalpages", {}, n, flags = format_args!("{flags:#x}"),);
     // Eligibility belongs to this exact section, not an environment flag.
     // Disk mappings under Wine have returned success from native GPU import
     // APIs while exposing corrupt bytes, so they are always excluded.
@@ -1324,7 +1302,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
-        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemallocatephysicalpages-out-of-page-numbers", {}, n,);
         // SAFETY: checked non-null. The section goes with `section`.
         unsafe { count.write(0) };
         return 0;
@@ -1340,7 +1318,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmem-physical-pages-allocated", {}, section = section.handle as usize, first_page = first, pages = n,);
     }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
@@ -1371,7 +1349,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
             *by_section.entry(slice.section.handle as usize).or_insert(0usize) += 1;
         }
         for (section, pages) in by_section {
-            tracing::info!(section, pages, "xmem physical pages freed");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmem-physical-pages-freed", {}, section, pages,);
         }
     }
     drop(gone);
@@ -1404,7 +1382,7 @@ impl View {
             )
         };
         if at.Value.is_null() {
-            tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not mapped for a write");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-physical-pages-not-mapped-for-a-write", {}, error = %std::io::Error::last_os_error(), n,);
             return None;
         }
         let view = View {
@@ -1413,7 +1391,7 @@ impl View {
             owner: slice.section.clone(),
         };
         if !slice.section.commit_view(at.Value as usize, len) {
-            tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-physical-pages-not-committed-for-a-write", {}, error = %std::io::Error::last_os_error(), n,);
             return None;
         }
         Some(view)
@@ -1446,7 +1424,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
         let Some(slice) = table.pages.get(page) else {
-            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-a-physical-page-the-title-does-not", {}, page, offset, len,);
             return None;
         };
         match runs.last_mut() {
@@ -1814,12 +1792,12 @@ fn arrange(base: usize, pages: &[usize]) {
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            tracing::warn!(
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-renderer-port-1-pages-mapped-into-the",
+                {},
                 at = format_args!("{base:#x}"),
                 pages = pages.len(),
                 section_pages = section.pages,
                 reservation = bytes / PAGE,
-                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
             );
         }
         return;
@@ -1859,13 +1837,13 @@ fn arrange(base: usize, pages: &[usize]) {
     }
     if moved > 0 {
         let all = ARRANGED[0].fetch_add(moved, Ordering::Relaxed) + moved;
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-renderer-port-1-the-title-s-32",
+            {},
             at = format_args!("{base:#x}"),
             pages = pages.len(),
             moved,
             all,
             not_fresh = ARRANGED[1].load(Ordering::Relaxed),
-            "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
         );
     }
 }
@@ -1888,7 +1866,7 @@ fn remap_saved(pages: usize) {
     let calls = REMAP_SAVED[0].fetch_add(1, Ordering::Relaxed) + 1;
     let all = REMAP_SAVED[1].fetch_add(pages as u64, Ordering::Relaxed) + pages as u64;
     if calls == 1 || calls.is_multiple_of(4096) {
-        tracing::info!(calls, pages = all, "page mappings that showed the same pages already were left alone (VICTORY_REMAP_SAME=0 maps them again)");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-page-mappings-that-showed-the-same-pages", {}, calls, pages = all,);
     }
 }
 
@@ -1962,14 +1940,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
     if let Some(i) = (0..n).find(|&i| slices[i].is_none()) {
-        tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemmapphysicalpages-unknown-page-nothing-changed", {}, page = pages[i],);
         return std::ptr::null_mut();
     }
     unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemmapphysicalpages-unknown-page", {}, page = pages[i],);
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
@@ -2260,7 +2238,7 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
         let _changing = victory_gpu::title_memory_remapping();
         let physical = physical();
         if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
-            tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-a-page-mapping-copy-from-a-page", {}, from = format_args!("{from:#x}"),);
             return false;
         }
     }
@@ -2354,7 +2332,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 }
                 let slice = table.pages.get(&page).cloned();
                 if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-xmemmapphysicalpagesscatter-unknown-page", {}, page,);
                     ok = false;
                 }
                 ops.push(Op::new(to, slice));
@@ -2461,11 +2439,12 @@ impl Drop for Busy {
             BUSY.2.store(is, Ordering::Relaxed);
             static SAID: AtomicU64 = AtomicU64::new(0);
             if asked_threads().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
-                tracing::info!(
-                    "title pages are mapped by {} (VICTORY_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls",
-                    if is { "several threads" } else { "the caller alone" },
-                    all as f64 / 1e6,
-                    window.as_secs_f64() * 1e3
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-title-pages-are-mapped-by-victory-map",
+                    {
+                        "value1" => (if is { "several threads" } else { "the caller alone" }).to_string(),
+                        "value2" => format!("{:.0}", all as f64 / 1e6),
+                        "value3" => format!("{:.0}", window.as_secs_f64() * 1e3),
+                    },
                 );
             }
         }
@@ -2623,7 +2602,7 @@ mod pool {
             let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
                 .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
                 .count();
-            tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-extra-hle-xmem-threads-that-map-pages-side-by-side", {}, started,);
         });
         pool
     }
@@ -2767,11 +2746,11 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         if quiet {
             return false;
         }
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-mapping-physical-pages-failed-not-a-placeholder",
+            {},
             address = format_args!("{base:#x}"),
             len,
             error = %std::io::Error::last_os_error(),
-            "mapping physical pages failed (not a placeholder?)"
         );
         return false;
     }
@@ -2804,7 +2783,7 @@ fn commit(base: usize, len: usize) -> bool {
         let freed_mb = freed / (1024 * 1024);
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::info!(freed_mb, "physical pages committed after spare scratch freed");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-physical-pages-committed-after-spare-scratch-freed", {}, freed_mb,);
         }
         return true;
     }
@@ -2824,7 +2803,7 @@ fn commit_refused(len: usize, what: &str, error: std::io::Error) {
             system_commit().as_ref(),
         ));
     } else {
-        tracing::warn!(len, %error, "committing {what} failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xmem-committing-what-failed", {"what" => (what).to_string()}, len, %error,);
     }
 }
 
@@ -2991,7 +2970,7 @@ fn lazy_views() -> bool {
         let on = std::env::var_os("VICTORY_LAZY_VIEWS").is_some_and(|v| v == "1");
         if on {
             victory_gpu::use_lazy_views(materialize);
-            tracing::info!("title pages are mapped on the host when first touched (VICTORY_LAZY_VIEWS=1)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-title-pages-are-mapped-on-the-host", {});
         }
         on
     });
@@ -3073,16 +3052,11 @@ fn soft_views() -> u8 {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     if let Some(line) = soft_line(&mut before, 10) {
-                        tracing::info!("{line}");
+                        tracing::info!(i18n_display = %line.localized(), "{line}");
                     }
                 }
             });
-            tracing::info!(
-                pool = which & SOFT_POOL != 0,
-                copies = which & SOFT_COPIES != 0,
-                line = said.is_ok(),
-                "title views are kept in the books alone until the title's CPU touches them (VICTORY_SOFT_VIEWS)"
-            );
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-title-views-are-kept-in-the-books", {}, pool = which & SOFT_POOL != 0, copies = which & SOFT_COPIES != 0, line = said.is_ok(),);
         }
         which
     });
@@ -3193,7 +3167,7 @@ static LAST_FAULT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// The log's line about the views in our books alone over the last
 /// `seconds` (since `before` held the counts), or `None` if there was
 /// nothing to say.
-fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Option<String> {
+fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Option<victory_core::i18n::Diagnostic<'static>> {
     let n = soft_since(&mut before.0);
     let guards = victory_gpu::soft_view_guards();
     let guarded = [guards[0].wrapping_sub(before.1[0]), guards[1].wrapping_sub(before.1[1])];
@@ -3212,27 +3186,18 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
             _ => format!(" (the last at {at:#x}, code {code:#x})"),
         }
     };
-    Some(format!(
-        "title views kept in the books alone (VICTORY_SOFT_VIEWS), last {seconds} s: {} noted with no view of the host's ({} by the title's mapping calls, {} by page-mapping copies), \
-         {} let go untouched (no map, no unmap); {} made views of the host's: {} by a fault of the title's code{}, {} by a fault of other code{}, \
-         {} asked for by the GPU side, {} by a call of the title's; {} reads of the GPU side served from the pages ({} MB); \
-         guarded in the books: {} blocks, {} more as other views of guarded pages; {now} such views now",
-        of(Soft::Noted),
-        of(Soft::NotedPool),
-        of(Soft::NotedCopies),
-        of(Soft::Gone),
-        of(Soft::Real),
-        of(Soft::FaultTitle),
-        last(0),
-        of(Soft::FaultOther),
-        last(2),
-        of(Soft::Asked),
-        of(Soft::TitleCall),
-        of(Soft::Reads),
-        of(Soft::ReadBytes) >> 20,
-        guarded[0],
-        guarded[1],
-    ))
+    let mut args = victory_core::i18n::Args::new();
+    for (name, count) in [
+        ("seconds", seconds), ("noted", of(Soft::Noted)), ("pool", of(Soft::NotedPool)), ("copies", of(Soft::NotedCopies)),
+        ("gone", of(Soft::Gone)), ("mapped", of(Soft::Real)), ("gameFaults", of(Soft::FaultTitle)), ("otherFaults", of(Soft::FaultOther)),
+        ("gpuRequests", of(Soft::Asked)), ("gameRequests", of(Soft::TitleCall)), ("reads", of(Soft::Reads)),
+        ("readMb", of(Soft::ReadBytes) >> 20), ("blocks", guarded[0]), ("guardedViews", guarded[1]), ("total", now as u64),
+    ] {
+        args.set(name, count);
+    }
+    args.set("lastGame", last(0));
+    args.set("lastOther", last(2));
+    Some(victory_core::i18n::Diagnostic { id: "log-hle-xmem-deferred-views", args })
 }
 
 /// Takes the view at `at` out of [`LAZY`]; whether it was lazy.
@@ -3523,11 +3488,11 @@ pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL
     title_memory_status(status, limit as u64, used as u64);
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-the-title-asks-the-system-s-memory",
+            {},
             total_mb = status.ullTotalPhys >> 20,
             available_mb = status.ullAvailPhys >> 20,
             load = status.dwMemoryLoad,
-            "the title asks the system's memory status"
         );
     });
     1
@@ -3570,13 +3535,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
-        tracing::info!(
-            asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
-            "the title asks how much memory it uses"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-the-title-asks-how-much-memory-it", {}, asked = asked + 1, which = _which, limit_mb = stats.title_limit >> 20, used_mb = stats.title_used >> 20,);
     }
     static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let peak = PEAK
@@ -3636,7 +3595,7 @@ fn has_working_set_tail(build: u64) -> bool {
 /// transfers involve tools memory, which a retail console has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
-    tracing::info!(kind, size, "XMemTransferMemory");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmemtransfermemory", {}, kind, size,);
     if size == 0 {
         return 1;
     }
@@ -3798,11 +3757,7 @@ pub struct MemOption {
 /// its allocators, which ours stand in for.
 /// shortcut: logged, not acted on.
 pub extern "system" fn XMemSetOption(option: MemOption) {
-    tracing::info!(
-        option = option.option,
-        value = option.value,
-        "XMemSetOption: logged only"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xmem-xmemsetoption-logged-only", {}, option = option.option, value = option.value,);
 }
 
 /// `XMemGetWriteWatch` and `XMemResetWriteWatch`: the host's write watch,
@@ -4686,7 +4641,7 @@ mod tests {
         for (i, least) in [8, 4, 4, 3, 1, 1, 6].into_iter().enumerate() {
             assert!(after[i] - before[i] >= least, "count {i}: {} to {}", before[i], after[i]);
         }
-        let line = soft_line(&mut ([0; SOFT_FIELDS], [0; 2]), 10).expect("something to say");
+        let line = soft_line(&mut ([0; SOFT_FIELDS], [0; 2]), 10).expect("something to say").to_string();
         assert!(line.contains("noted with no view of the host's") && line.contains("by a fault of other code (the last at"), "{line}");
         assert!(alias_as(heap as u64, 0, 4 * PAGE as u64, false, true));
         map_pages(pool as *mut c_void, 4, std::ptr::null(), true);

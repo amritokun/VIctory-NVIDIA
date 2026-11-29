@@ -508,6 +508,7 @@ log-gpu-menu-settings-menu-save-import-not-staged = settings menu: save import n
 log-gpu-menu-settings-menu-save-import-staged-put-in = settings menu: save import staged; put in place at the next start
 log-gpu-menu-settings-menu-save-not-exported = settings menu: save not exported
 log-gpu-menu-settings-menu-saved = settings menu: saved
+log-gpu-menu-settings-menu-saved-closing-game = settings menu: saved, closing the game
 log-gpu-merge-bases-of-merged-copies = bases of merged copies
 log-gpu-merge-indirect-executions-per-frame-all-0-joins = indirect executions per frame: { $all }, { $joins } could join the one before them in one execution (VICTORY_INDIRECT_MERGE=1 joins them: now { $value1 }), { $joined } joined; of the others { $first } first on their list, { $between } after a title call that records, { $counted } with a count buffer or more records (theirs or the one's before), { $alone } kept alone, { $differs } of another kind or pipeline, { $clamped } clamped by a pass of their own, { $rebound } after the title changed their binding, { $constants } after it changed root constants only, { $unsettled } after a binding that changed the list, { $apart } with their record apart
 log-gpu-mesh-rest-mesh-pipelines-are-unbound-before-other-work = mesh pipelines are unbound before other work (VICTORY_MESH_REST)

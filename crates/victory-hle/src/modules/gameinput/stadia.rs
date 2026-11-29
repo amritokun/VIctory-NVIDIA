@@ -262,11 +262,11 @@ fn open_pad() -> Option<Pad> {
                 continue;
             }
             let input_len = usize::from(caps.InputReportByteLength).max(1);
-            tracing::info!(
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-stadia-stadia-controller-connected-over-hid",
+                {},
                 vendor = format_args!("{:#06x}", attributes.VendorID),
                 product = format_args!("{:#06x}", attributes.ProductID),
                 report = input_len,
-                "Stadia controller connected over HID"
             );
             return Some(Pad {
                 handle,

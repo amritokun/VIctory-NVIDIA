@@ -391,11 +391,11 @@ pub(crate) fn init(dir: &Path) -> bool {
     match load(dir) {
         Ok(ffx) => {
             let _ = FFX.set(ffx);
-            tracing::info!(folder = %dir.display(), ml = ml_requested(), "FidelityFX frame generation: signed SDK libraries loaded");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fidelityfx-frame-generation-signed-sdk-libraries-loaded", {}, folder = %dir.display(), ml = ml_requested(),);
             true
         }
         Err(why) => {
-            tracing::warn!(folder = %dir.display(), "FSR 3 frame generation: {why}; it stays off");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-why-it-stays", {"why" => (why).to_string()}, folder = %dir.display(),);
             false
         }
     }
@@ -522,7 +522,7 @@ pub(crate) fn swap_chain(
 ) -> Option<IDXGISwapChain3> {
     let ffx = FFX.get()?;
     if super::FG_READY.load(Acquire) {
-        tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-stays-off-dlss", {});
         return None;
     }
     let ml = if ml_requested() {
@@ -533,11 +533,11 @@ pub(crate) fn swap_chain(
             })
         });
         let Some(selected) = selected else {
-            tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-4-frame-generation-the-adapter-does", {});
             return None;
         };
         if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-4-frame-generation-only-the-donor", {}, format = desc.Format.0,);
             return None;
         }
         Some(selected)
@@ -546,14 +546,14 @@ pub(crate) fn swap_chain(
     };
     if let Some(proxy) = super::fsr_present_factory(factory) {
         if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, ml) {
-            tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-the-display-swap", {});
             return Some(chain);
         }
-        tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-streamline-s-dxgi", {});
     }
     let chain = make_swap_chain(ffx, factory, queue, hwnd, desc, ml);
     if chain.is_none() {
-        tracing::warn!("FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-fidelityfx-did-not", {});
     }
     chain
 }
@@ -586,7 +586,7 @@ fn make_swap_chain(
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
     if code != OK {
-        tracing::warn!(code, "FSR 3 frame generation: FidelityFX swap chain creation failed");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-fidelityfx-swap-chain", {}, code,);
         return None;
     }
     if made.is_null() {
@@ -601,19 +601,19 @@ fn make_swap_chain(
         Err(e) => {
             // SAFETY: the context just created and an interpolation swap chain still held here.
             unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
-            tracing::warn!(error = %e, "FSR 3 frame generation: the swap chain has no IDXGISwapChain3");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-the-swap-chain", {}, error = %e,);
             return None;
         }
     };
     if let Some(ml) = ml {
         let valid = ffx.query.is_some_and(|query| active_provider(query, &mut context, ml.swap_chain, b"4.0.0"));
         if !valid {
-            tracing::warn!("FSR 4 frame generation: the created proxy did not confirm provider 4.0.0; using ordinary presents");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-4-frame-generation-the-created-proxy", {});
             // SAFETY: the just-created proxy has no presents or callbacks queued.
             unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             return None;
         }
-        tracing::info!("FSR 4 frame generation: FidelityFX confirmed swap-chain provider 4.0.0");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-4-frame-generation-fidelityfx-confirmed-swap", {});
     }
     camera::clear();
     // Prevent DXGI's exclusive fullscreen Alt+Enter transition, which freezes
@@ -634,12 +634,7 @@ fn make_swap_chain(
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
     let hudless = std::env::var("VICTORY_FRAMEGEN_HUDLESS").map_or(true, |v| v.trim() != "0");
     super::HUDLESS_WANTED.store(hudless, Release);
-    tracing::info!(
-        width = desc.Width,
-        height = desc.Height,
-        format = desc.Format.0,
-        "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-our-swap-chain", {}, width = desc.Width, height = desc.Height, format = desc.Format.0,);
     Some(swap_chain)
 }
 
@@ -653,7 +648,7 @@ pub(crate) fn resizing() {
     if let Some(live) = live.as_mut()
         && retire(ffx, live)
     {
-        tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-its-context-goes", {});
     }
 }
 
@@ -665,7 +660,7 @@ pub(crate) fn drop_swap_chain() {
     retire(ffx, &mut live);
     // SAFETY: all presents have settled, and frame generation has retired.
     let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
-    tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-destroyed-the-diagnostic", {}, code,);
     SWAP_CHAIN.store(false, Release);
 }
 
@@ -699,7 +694,7 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
          (ffx.dispatch)(&mut *live.swap_chain_context, &raw mut wait))
     };
     if disabled != OK || drained != OK {
-        tracing::warn!(disabled, drained, "FidelityFX could not drain generation; keeping its context alive");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fidelityfx-could-not-drain-generation-keeping-its", {}, disabled, drained,);
         return false;
     }
     // SAFETY: the proxy has disabled generation and drained every queued present.
@@ -783,7 +778,7 @@ pub(crate) fn before_present(
         // without a generated frame from the game frame before it.
         crate::host::settle_now(crate::host::WHY_SYNC);
         if retire(ffx, live) {
-            tracing::info!(frame_id = live.frame_id, "FSR 3 frame generation: its context was retired for a movie present");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-its-context-was", {}, frame_id = live.frame_id,);
         }
     }
     // The textures' states are those the submissions before this present
@@ -807,7 +802,7 @@ pub(crate) fn before_present(
         if let Some(inputs) = &fresh
             && live.missing_camera.observe(inputs.pose.is_some())
         {
-            tracing::warn!("FSR 4 frame generation: no matching velocity-pass camera; using ordinary presents");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-4-frame-generation-no-matching-velocity", {});
         }
         fresh = fresh.filter(|inputs| inputs.pose.is_some());
         if fresh.is_none() {
@@ -833,18 +828,18 @@ pub(crate) fn before_present(
             if !retire(ffx, live) {
                 return;
             }
-            tracing::info!(display = ?size, max_render = ?render, "FSR 3 frame generation: its context is made again for other sizes");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-its-context-is", {}, display = ?size, max_render = ?render,);
         }
         if live.framegen.is_none() && live.refused != Some((size, render)) {
             match create_context(ffx, device, size, render, (format, hudless_format), flags, live.ml) {
                 Some(context) => {
-                    tracing::info!(
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-its-context-was-2",
+                        {},
                         display = ?size,
                         max_render = ?render,
                         format = format.0,
                         hudless_format = hudless_format.0,
                         flags = format_args!("{flags:#x}"),
-                        "FSR 3 frame generation: its context was made"
                     );
                     live.framegen = Some((context, size, render, format, flags, hudless_format));
                     live.refused = None;
@@ -962,7 +957,7 @@ pub(crate) fn before_present(
         }
     }
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id, "FSR 3 frame generation switched");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-3-frame-generation-switched", {}, on, frame_id,);
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
@@ -994,8 +989,13 @@ pub(crate) fn presented(swap_chain: &IDXGISwapChain3, frame: u64) {
         if let Ok(presents) = unsafe { swap_chain.GetLastPresentCount() } {
             let generated_dispatches = GENERATED_DISPATCHES.load(Relaxed).saturating_sub(live.generated_start);
             let rendered = live.frame_id.saturating_sub(live.prepare_start) + 1;
-            tracing::info!(frame, rendered, generated_dispatches, proxy_presents = presents.saturating_sub(baseline),
-                "FSR 4 frame generation: proxy presentation counters");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-4-frame-generation-proxy-presentation-counters",
+                {},
+                frame,
+                rendered,
+                generated_dispatches,
+                proxy_presents = presents.saturating_sub(baseline),
+            );
             live.reported_presents = true;
         }
     }
@@ -1037,18 +1037,18 @@ fn create_context(
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
     if code != OK || context.is_null() {
-        tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-3-frame-generation-its-context-was-3", {}, code, display = ?size, max_render = ?render, format = format.0,);
         return None;
     }
     if let Some(ml) = ml {
         let valid = ffx.query.is_some_and(|query| active_provider(query, &mut context, ml.generator, b"4.0.2"));
         if !valid {
-            tracing::warn!("FSR 4 frame generation: the created generator did not confirm provider 4.0.2; using ordinary presents");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fsr-fsr-4-frame-generation-the-created-generator", {});
             // SAFETY: no callback has been registered for this new context.
             unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             return None;
         }
-        tracing::info!("FSR 4 frame generation: FidelityFX confirmed generator provider 4.0.2");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-fsr-fsr-4-frame-generation-fidelityfx-confirmed-generator", {});
     }
     Some(context)
 }
@@ -1224,21 +1224,12 @@ mod tests {
         }
     }
 
-    /// The start's notice: what runs and why, in lines the picture's box and font show.
+    /// The start's notice explains what runs and why.
     #[test]
     fn the_notice_says_what_the_card_does() {
         use super::super::{NoDlss, NoDlssFg, abi, dlssg_generated_frames, notice_of};
-        let shown = |lines: &[String]| {
-            for l in lines {
-                assert!(l.len() <= 52, "{l}");
-                assert!(l.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b" .,:()/->+!?_=*".contains(&c)), "{l}");
-            }
-        };
-        let lines = |f, dlss_live, fsr_live| {
-            let l = notice_of(&f, dlss_live, fsr_live).into_iter().map(|l| l.to_ascii_uppercase()).collect::<Vec<_>>();
-            shown(&l);
-            l.join("|")
-        };
+        let english = victory_i18n::english();
+        let lines = |f, dlss_live, fsr_live| notice_of(&f, dlss_live, fsr_live, english).join("|");
         // RTX 40/50: DLSS frame generation.
         let mut rtx40 = facts(true, true, true, false);
         rtx40.adapter = "NVIDIA GeForce RTX 4070".into();
@@ -1313,7 +1304,7 @@ mod tests {
         // Nothing asked: nothing said.
         let mut quiet = facts(true, true, true, false);
         (quiet.dlss_fg_asked, quiet.fsr_asked) = (false, false);
-        assert!(notice_of(&quiet, false, false).is_empty());
+        assert!(notice_of(&quiet, false, false, english).is_empty());
 
         // DLSS-G frame count selection: turning off always sends 1 (even with 3x-6x selected
         // on an RTX 40), and turning on clamps 3x-6x to the card's reported max.

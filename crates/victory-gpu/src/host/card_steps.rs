@@ -1253,12 +1253,11 @@ mod late {
         for page in from / PAGE..to.div_ceil(PAGE) {
             if pages.insert(page) {
                 COUNTS[3].fetch_add(1, Ordering::Relaxed);
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-card-steps-the-title-wrote-a-constant",
+                    {},
                     page = format_args!("{:#x}", page * PAGE),
                     fill = format_args!("{from:#x}+{:#x}", to - from),
                     by,
-                    "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
-                     there wait from now on"
                 );
             }
         }
@@ -1314,10 +1313,10 @@ pub(super) mod put_off {
             let fence = Fence(unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?);
             let signals = Fence(fence.0.clone());
             if let Err(e) = std::thread::Builder::new().name("victory-late-fills".into()).spawn(move || worker(signals)) {
-                tracing::warn!(error = %e, "no thread for fills put off to the card's turn: they are done when prepared");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-card-steps-no-thread-for-fills-put-off-to", {}, error = %e,);
                 return None;
             }
-            tracing::info!("fills on learned pages are done when the card gets to their submission (VICTORY_LATE_FILLS=1)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-fills-on-learned-pages-are-done-when", {});
             Some(fence)
         })
         .as_ref()
@@ -1388,7 +1387,7 @@ pub(super) mod put_off {
                 }
             });
             if done.is_err() {
-                tracing::warn!("a fill put off to the card's turn failed: the card runs its submission anyway");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-card-steps-a-fill-put-off-to-the-card", {});
             }
             // (Write-combined upload memory: out to memory before the card is
             // let go.)
@@ -1899,38 +1898,36 @@ pub(super) fn log(frames: f64) {
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
-        tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-submissions-refused-for-the-card-s-steps", {"value1" => (all.join("; ")).to_string()});
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB in {:.1} copies into the buffer between (VICTORY_CARD_STEPS_JOIN={}); {:.2} submissions refused \
-         and waited; {:.2} fills read where a copy at its place takes its bytes from (VICTORY_PLACED_READS)",
-        stage(),
-        d[0],
-        d[1],
-        d[2] / 1024.0,
-        READS.swap(0, Ordering::Relaxed) as f64 / frames,
-        join_gap(),
-        d[3],
-        d[4],
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-steps-done-on-the-card-instead-of",
+        {
+            "value1" => (stage()).to_string(),
+            "value2" => format!("{:.2}", d[0]),
+            "value3" => format!("{:.2}", d[1]),
+            "value4" => format!("{:.1}", d[2] / 1024.0),
+            "value5" => format!("{:.1}", READS.swap(0, Ordering::Relaxed) as f64 / frames),
+            "value6" => (join_gap()).to_string(),
+            "value7" => format!("{:.2}", d[3]),
+            "value8" => format!("{:.2}", d[4]),
+        },
     );
     let c: Vec<f64> = COPIED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if stage() >= 2 {
-        tracing::info!(
-            "card steps, copies done on the card read before they landed, per frame (VICTORY_CARD_FORWARD={}): {:.2}              submissions refused for a refresh of another host copy, {:.2} for a read on the CPU; {:.2} brought into the              other host copy on the card, {:.1} KB",
-            u8::from(forward_on()),
-            c[0],
-            c[1],
-            c[2],
-            c[3] / 1024.0,
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-card-steps-copies-done-on-the-card",
+            {
+                "value1" => (u8::from(forward_on())).to_string(),
+                "value2" => format!("{:.2}", c[0]),
+                "value3" => format!("{:.2}", c[1]),
+                "value4" => format!("{:.2}", c[2]),
+                "value5" => format!("{:.1}", c[3] / 1024.0),
+            },
         );
     }
     let served = SERVED.swap(0, Ordering::Relaxed) as f64 / frames;
     if placed_fills() {
-        tracing::info!(
-            "fills behind a copy at its place shown that copy's bytes on the card, per frame (VICTORY_PLACED_FILLS=1): {served:.2}"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-fills-behind-a-copy-at-its-place", {"served" => format!("{:.2}", served)});
     }
     if late::on() {
         // (Index 3 counts in all, the others since the last line.)
@@ -1939,19 +1936,17 @@ pub(super) fn log(frames: f64) {
             .enumerate()
             .map(|(i, c)| if i == 3 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
             .collect();
-        tracing::info!(
-            "card steps, places the title writes after sending (VICTORY_CARD_STEPS_LEARN), per frame: {:.1} fills on the card \
-             and {:.1} on the CPU compared at landing, {:.2} and {:.2} found written again, {:.2} submissions waited for a \
-             learned page; {} pages learned; {:.1} fills in {:.2} submissions done when the card got to them \
-             (VICTORY_LATE_FILLS)",
-            c[0],
-            c[4],
-            c[1],
-            c[5],
-            c[2],
-            late::COUNTS[3].load(Ordering::Relaxed),
-            c[6],
-            c[7]
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-card-steps-card-steps-places-the-title-writes-after",
+            {
+                "value1" => format!("{:.1}", c[0]),
+                "value2" => format!("{:.1}", c[4]),
+                "value3" => format!("{:.2}", c[1]),
+                "value4" => format!("{:.2}", c[5]),
+                "value5" => format!("{:.2}", c[2]),
+                "value6" => (late::COUNTS[3].load(Ordering::Relaxed)).to_string(),
+                "value7" => format!("{:.1}", c[6]),
+                "value8" => format!("{:.2}", c[7]),
+            },
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -1962,15 +1957,27 @@ pub(super) fn log(frames: f64) {
         for ((len, from, to), (n, src, dst)) in noted.into_iter().take(5) {
             let n = n as f64 / frames;
             if to.1 == 0 {
-                tracing::info!("done on the card, per frame: {n:.2} fills of {len:#x} bytes from the host copy of {:#x}+{:#x} (last {src:#x})", from.0, from.1);
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-done-on-the-card-per-frame-n",
+                    {
+                        "n" => format!("{:.2}", n),
+                        "len" => format!("{:#x}", len),
+                        "value1" => format!("{:#x}", from.0),
+                        "value2" => format!("{:#x}", from.1),
+                        "src" => format!("{:#x}", src),
+                    },
+                );
             } else {
-                tracing::info!(
-                    "done on the card, per frame: {n:.2} copies of {len:#x} bytes from the host copy of {:#x}+{:#x} (last {src:#x}) \
-                     to that of {:#x}+{:#x} (last {dst:#x})",
-                    from.0,
-                    from.1,
-                    to.0,
-                    to.1
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-card-steps-done-on-the-card-per-frame-n-2",
+                    {
+                        "n" => format!("{:.2}", n),
+                        "len" => format!("{:#x}", len),
+                        "value1" => format!("{:#x}", from.0),
+                        "value2" => format!("{:#x}", from.1),
+                        "src" => format!("{:#x}", src),
+                        "value3" => format!("{:#x}", to.0),
+                        "value4" => format!("{:#x}", to.1),
+                        "dst" => format!("{:#x}", dst),
+                    },
                 );
             }
         }

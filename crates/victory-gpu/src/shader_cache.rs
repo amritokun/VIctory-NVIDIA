@@ -30,7 +30,7 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "no shader cache"),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-shader-cache-no-shader-cache", {}, error = %e,),
     }
 }
 
@@ -108,10 +108,7 @@ fn build() -> [u8; 32] {
     let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-shader-cache-victory-shader-loop-limit-translated-loops-stop", {}, limit,);
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
@@ -137,9 +134,7 @@ fn build() -> [u8; 32] {
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
         if victory_shader::emit::early_depth() {
-            tracing::info!(
-                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shader-cache-victory-early-depth-1-pixel-programs-whose", {});
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
@@ -259,7 +254,7 @@ fn worker_turn() -> Option<Turn<'static>> {
             "auto" => processors.saturating_sub(TITLE_THREADS),
             n => n.parse().ok()?,
         };
-        tracing::info!(limit = limit.max(1), "translations at once on the pipeline workers");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-shader-cache-translations-at-once-on-the-pipeline-workers", {}, limit = limit.max(1),);
         Some(Turns::new(limit))
     });
     turns.as_ref().map(Turns::take)
@@ -346,11 +341,11 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
             if emit::lds_clamped() > 0 {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-shader-cache-lds-bounds-kept",
+                    {},
                     shader = %&hash[..16],
                     accesses = emit::lds_clamped(),
                     mesh = emit::lds_clamped_mesh(),
-                    "LDS bounds kept"
                 );
             }
             out
@@ -406,14 +401,11 @@ fn cached(
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
-            tracing::debug!(
-                path = %path.display(),
-                "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
-            );
+            victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shader-cache-shader-cache-entry-carries-slot-sampled-while", {}, path = %path.display(),);
             let _ = std::fs::remove_file(&path);
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader from the cache");
+            victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shader-cache-shader-from-the-cache", {}, path = %path.display(),);
             return Ok(shader);
         }
     }
@@ -422,8 +414,8 @@ fn cached(
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
-            Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
-            Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
+            Ok(()) => victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shader-cache-shader-translated-and-cached", {}, path = %path.display(),),
+            Err(error) => victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shader-cache-shader-translated-cache-write-failed", {}, path = %path.display(), %error,),
         }
         return Ok(shader);
     }

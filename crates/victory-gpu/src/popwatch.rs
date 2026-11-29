@@ -363,10 +363,15 @@ fn watch(from: &mpsc::Receiver<Job>) {
             side.lone_frames += u64::from(!lone.is_empty());
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
-                tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
-                    now.frame,
-                    now.ms as f64 / 1e3
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-popwatch-pop-watch-frame-at-2-s-blips",
+                    {
+                        "value1" => (now.frame).to_string(),
+                        "value2" => format!("{:.2}", now.ms as f64 / 1e3),
+                        "blips" => (blips).to_string(),
+                        "steps" => format!("{:?}", steps),
+                        "lone" => format!("{:?}", lone),
+                        "since" => format!("{:?}", since),
+                    },
                 );
             }
             if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
@@ -379,17 +384,18 @@ fn watch(from: &mpsc::Receiver<Job>) {
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
             for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
-                tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
-                    s.frames,
-                    s.blip_frames,
-                    s.blips,
-                    s.still,
-                    s.steps,
-                    s.lone_frames,
-                    s.lone
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-popwatch-pop-watch-since-the-start-a-b",
+                    {
+                        "value1" => (n & 1).to_string(),
+                        "value2" => (n >> 1).to_string(),
+                        "value3" => (s.frames).to_string(),
+                        "value4" => (s.blip_frames).to_string(),
+                        "value5" => (s.blips).to_string(),
+                        "value6" => (s.still).to_string(),
+                        "value7" => (s.steps).to_string(),
+                        "value8" => (s.lone_frames).to_string(),
+                        "value9" => (s.lone).to_string(),
+                    },
                 );
             }
         }

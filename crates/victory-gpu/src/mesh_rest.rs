@@ -39,10 +39,7 @@ pub(crate) fn note_mesh_bind() {
 pub(crate) fn line(frames: f64) {
     let [mesh, rests, draws] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if mesh + rests > 0.0 {
-        tracing::info!(
-            "mesh pipelines per frame (VICTORY_MESH_REST={:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound in their place before other work ({draws:.1} with a draw)",
-            mode()
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-mesh-rest-mesh-pipelines-per-frame-victory-mesh-rest", {"value1" => format!("{:?}", mode()), "mesh" => format!("{:.1}", mesh), "rests" => format!("{:.1}", rests), "draws" => format!("{:.1}", draws)});
     }
 }
 
@@ -72,7 +69,7 @@ pub(crate) fn mode() -> Mode {
             _ => Mode::Off,
         };
         if mode != Mode::Off {
-            tracing::info!(?mode, "mesh pipelines are unbound before other work (VICTORY_MESH_REST)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-mesh-rest-mesh-pipelines-are-unbound-before-other-work", {}, ?mode,);
         }
         mode
     })
@@ -116,7 +113,7 @@ pub(crate) fn rest() -> Option<&'static Rest> {
         match made {
             Ok(rest) => Some(rest),
             Err(e) => {
-                tracing::warn!(error = %e, "no rest pipeline: mesh pipelines stay bound");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-mesh-rest-no-rest-pipeline-mesh-pipelines-stay-bound", {}, error = %e,);
                 None
             }
         }

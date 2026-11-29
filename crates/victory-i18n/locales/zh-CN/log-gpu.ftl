@@ -508,6 +508,7 @@ log-gpu-menu-settings-menu-save-import-not-staged = 设置菜单: 保存导入�
 log-gpu-menu-settings-menu-save-import-staged-put-in = 设置菜单: 保存导入阶段;在下次启动时设置
 log-gpu-menu-settings-menu-save-not-exported = 设置菜单: 保存不导出
 log-gpu-menu-settings-menu-saved = 设置菜单:已保存
+log-gpu-menu-settings-menu-saved-closing-game = 设置菜单：已保存，正在关闭游戏
 log-gpu-merge-bases-of-merged-copies = 合并副本的基数
 log-gpu-merge-indirect-executions-per-frame-all-0-joins = 每帧间接执行 { $all } 次，{ $joins } 次可与前一项合并（VICTORY_INDIRECT_MERGE=1，当前{ $value1 }），已合并 { $joined } 次。未合并原因：列表中的第一项 { $first }，中间有游戏记录调用 { $between }，使用计数缓冲区或涉及额外记录 { $counted }，要求独立执行 { $alone }，类型或流水线不同 { $differs }，专用步骤限制 { $clamped }，游戏更改绑定 { $rebound }，只更改根常量 { $constants }，绑定引起列表变化 { $unsettled }，记录位置不连续 { $apart }
 log-gpu-mesh-rest-mesh-pipelines-are-unbound-before-other-work = 网状管线在其他工作之前不受限制(VICTORY_MESH_REST )

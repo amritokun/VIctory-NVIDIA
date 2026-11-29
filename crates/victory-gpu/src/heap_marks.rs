@@ -112,18 +112,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let f = frames.max(1.0);
-    tracing::info!(
-        "the heaps' records asked for at the title's submit, per frame (VICTORY_HEAP_SYNC_AT_SUBMIT=1): the submitting thread \
-         waited {:.2} ms in {:.1} preparings; {:.1} rounds asked for at a submit, {:.1} preparings found theirs asked earlier, \
-         {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory",
-        s[HEAPS_NS] / 1e6 / f,
-        s[HEAPS] / f,
-        s[ROUNDS_ASKED] / f,
-        s[EARLY_ROUNDS] / f,
-        s[LATE_ROUNDS] / f,
-        s[NO_MARK] / f,
-        s[PREP_WRITES] / f,
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-marks-the-heaps-records-asked-for-at-the", {"value1" => format!("{:.2}", s[HEAPS_NS] / 1e6 / f), "value2" => format!("{:.1}", s[HEAPS] / f), "value3" => format!("{:.1}", s[ROUNDS_ASKED] / f), "value4" => format!("{:.1}", s[EARLY_ROUNDS] / f), "value5" => format!("{:.1}", s[LATE_ROUNDS] / f), "value6" => format!("{:.1}", s[NO_MARK] / f), "value7" => format!("{:.1}", s[PREP_WRITES] / f)});
 }
 
 #[cfg(test)]

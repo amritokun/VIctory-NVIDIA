@@ -108,7 +108,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
         let (made, new) = sync(device, &[]);
         let places = new.into_iter().zip(0u32..).collect();
         let _ = PRIMED.set(places);
-        tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-samplers-static-samplers-made-in-the-order-of", {}, samplers = made,);
     }
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
             std::ptr::from_mut(&mut d).cast(),
         );
         let Some(d) = d.filter(|_| made.is_ok()) else {
-            tracing::warn!(error = ?made, "a root signature of the host's own was not read: its static samplers are not in the list");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-samplers-a-root-signature-of-the-host-s", {}, error = ?made,);
             return;
         };
         let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return };
@@ -238,7 +238,7 @@ fn open_alone() -> Option<std::fs::File> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                tracing::warn!(error = %e, "the list of static samplers could not be opened; their order is this process's own");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-samplers-the-list-of-static-samplers-could-not", {}, error = %e,);
                 return None;
             }
         }
@@ -277,7 +277,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
                 made.kept.push(root);
                 taken.push(*w);
             }
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
+            Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-samplers-a-static-sampler-of-the-list-was", {}, error = %e, sampler = line(w),),
         }
     }
     if let Some(file) = &mut file
@@ -287,7 +287,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
             added.insert(0, '\n');
         }
         if let Err(e) = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(added.as_bytes())) {
-            tracing::warn!(error = %e, "the list of static samplers was not written");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-samplers-the-list-of-static-samplers-was-not", {}, error = %e,);
         }
     }
     drop(file);

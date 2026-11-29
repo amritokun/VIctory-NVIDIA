@@ -167,7 +167,7 @@ pub(crate) fn place_process() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
-            tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-no-larger-cache-on-a-part-of", {});
             carve_submit_core_alone();
             return;
         };
@@ -185,18 +185,18 @@ pub(crate) fn place_process() {
         let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
         let on = format!("{lps:#x}");
         if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
-            tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-the-process-is-not-put-on-the", {}, on,);
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
         // SAFETY: this process's own masks.
         if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours & every != every {
-            tracing::warn!(on, mask = %format!("{ours:#x}"), "the process was started with an affinity mask: it is not placed");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-process-was-started-with-an-affinity", {}, on, mask = %format!("{ours:#x}"),);
             return;
         }
         // SAFETY: our own process and a list of the system's own set ids.
         if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), proc_sets.as_ptr(), proc_sets.len() as u32) } == 0 {
-            tracing::warn!(error = %std::io::Error::last_os_error(), "the process could not be put on the larger cache's processors");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-process-could-not-be-put-on", {}, error = %std::io::Error::last_os_error(),);
             return;
         }
         let _ = PROCESS_SETS.set(proc_sets);
@@ -204,12 +204,12 @@ pub(crate) fn place_process() {
             SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
         }
         PLACED.store(true, std::sync::atomic::Ordering::Release);
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-the-process-runs-on-the-logical-processors",
+            {},
             on,
             others = rest.len(),
             submit_core = ?mode,
             submit_set = carved.unwrap_or(0),
-            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=1)"
         );
         let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
             keep_off_the_frames_cores("victory-cores");
@@ -219,7 +219,7 @@ pub(crate) fn place_process() {
             }
         });
         if let Err(error) = watch {
-            tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-runtime-s-background-compiles-stay-on", {}, %error,);
         }
     });
 }
@@ -249,7 +249,7 @@ fn carve_submit_core_alone() {
     cores.sort_unstable();
     cores.dedup();
     if cores.len() < 6 || sets.len() < cores.len() * 2 {
-        tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-no-core-kept-for-the-submitting-thread", {}, cores = cores.len(), logical = sets.len(),);
         return;
     }
     let core = *cores.last().expect("six cores or more");
@@ -259,18 +259,18 @@ fn carve_submit_core_alone() {
     let (mut ours, mut all) = (0usize, 0usize);
     // SAFETY: this process's own masks.
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours & every != every {
-        tracing::warn!(mask = %format!("{ours:#x}"), "the process was started with an affinity mask: no core kept for the submitting thread");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-process-was-started-with-an-affinity-2", {}, mask = %format!("{ours:#x}"),);
         return;
     }
     // SAFETY: our own process and a list of the system's own set ids.
     if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) } == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "no core kept for the submitting thread: the process's sets were refused");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-no-core-kept-for-the-submitting-thread-2", {}, error = %std::io::Error::last_os_error(),);
         return;
     }
     let _ = PROCESS_SETS.set(others);
     SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
     SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
-    tracing::info!(core, set = id, "a physical core kept for the submitting thread alone, every other thread off it (VICTORY_SUBMIT_CORE_ALONE=1)");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-a-physical-core-kept-for-the-submitting", {}, core, set = id,);
 }
 
 /// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
@@ -322,7 +322,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         CloseHandle(snapshot);
     }
     if moved > MOVED.swap(moved, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!(threads = moved, "the runtime's background compiles run on the half the frames' are not on");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-the-runtime-s-background-compiles-run-on", {}, threads = moved,);
     }
 }
 
@@ -338,7 +338,7 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
     let Some((_, rest)) = placed() else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-thread-could-not-be-kept-off", {}, what, error = %std::io::Error::last_os_error(),);
     }
 }
 
@@ -370,7 +370,7 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
         if let Some((_, rest)) = placed() {
             fast.retain(|id| rest.contains(id));
         }
-        tracing::info!(fast = fast.len(), from, "long pipelines are kept on the fast cores");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-long-pipelines-are-kept-on-the-fast", {}, fast = fast.len(), from,);
         fast
     });
     if fast.is_empty() {
@@ -385,7 +385,7 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
     // SAFETY: our own thread and a list of the system's own set ids (or none,
     // which clears the selection).
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), list, n) } == 0 {
-        tracing::warn!(hold, error = %std::io::Error::last_os_error(), "the pipeline worker's processors could not be set");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-pipeline-worker-s-processors-could-not", {}, hold, error = %std::io::Error::last_os_error(),);
     }
 }
 
@@ -432,9 +432,9 @@ pub(crate) fn keep_submit_core(what: &str) {
         let ids = [id];
         // SAFETY: our own thread and a valid system CPU set id.
         if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-submitting-thread-placed-on-dedicated-core-victory", {}, what, set = id, priority = prio,);
         } else {
-            tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-could-not-pin-submitting-thread-to-dedicated", {}, what, error = %std::io::Error::last_os_error(),);
         }
     }
 }
@@ -482,7 +482,7 @@ pub(crate) fn keep_list_worker(what: &str) {
     if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-cores-list-translator-priority-victory-list-priority", {}, what, priority, set,);
     }
 }
 
@@ -503,7 +503,7 @@ fn ask(what: &str, from: u32) {
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-cores-the-thread-s-priority-victory-helper-priority", {}, what, priority, set,);
     }
     select_fast_cores(what, from);
 }
@@ -526,9 +526,9 @@ fn select_fast_cores(what: &str, from: u32) {
     // SAFETY: our own thread and a list of the system's own set ids.
     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
     if ok == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-cores-the-thread-could-not-be-kept-on", {}, what, error = %std::io::Error::last_os_error(),);
     } else {
-        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-the-thread-is-kept-on-the-fast", {}, what, fast = fast.len(), of,);
     }
 }
 
@@ -667,11 +667,13 @@ pub(crate) mod log {
                         format!("{name} x{n} {:.1} ms [{}]", cpus.iter().sum::<u64>() as f64 / 1e3, at.join(" "))
                     })
                     .collect();
-                tracing::info!(
-                    "cpu {name} {:.1} ms, {:.0}% on the fast cores: {}",
-                    all as f64 / 1e3,
-                    on_fast as f64 * 100.0 / all as f64,
-                    threads.join("; ")
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-cores-cpu-name-1-ms-0-on-the",
+                    {
+                        "name" => (name).to_string(),
+                        "value1" => format!("{:.1}", all as f64 / 1e3),
+                        "value2" => format!("{:.0}", on_fast as f64 * 100.0 / all as f64),
+                        "value3" => (threads.join("; ")).to_string(),
+                    },
                 );
             }
         }

@@ -150,18 +150,19 @@ pub(super) fn log_narrow(frames: f64) {
         return;
     }
     let s: Vec<f64> = NARROW_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "narrow barriers per frame (VICTORY_NARROW_BARRIERS mask={mask:#x}): place {:.1} narrowed; groups {:.1} skipped, {:.1} narrowed, {:.1} global; \
-         legacy_buf {:.1} skipped, {:.1} narrowed, {:.1} global; sync {:.1} skipped, {:.1} global",
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-        s[4],
-        s[5],
-        s[6],
-        s[7],
-        s[8],
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-place-narrow-barriers-per-frame-victory-narrow-barriers",
+        {
+            "mask" => format!("{:#x}", mask),
+            "value1" => format!("{:.1}", s[0]),
+            "value2" => format!("{:.1}", s[1]),
+            "value3" => format!("{:.1}", s[2]),
+            "value4" => format!("{:.1}", s[3]),
+            "value5" => format!("{:.1}", s[4]),
+            "value6" => format!("{:.1}", s[5]),
+            "value7" => format!("{:.1}", s[6]),
+            "value8" => format!("{:.1}", s[7]),
+            "value9" => format!("{:.1}", s[8]),
+        },
     );
 }
 

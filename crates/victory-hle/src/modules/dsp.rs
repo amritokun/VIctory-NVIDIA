@@ -116,13 +116,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
-    tracing::info!(
-        base_length,
-        ir_seconds,
-        max_streams,
-        max_channels,
-        "audio DSP connected"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dsp-audio-dsp-connected", {}, base_length, ir_seconds, max_streams, max_channels,);
     let dsp = Box::new(Dsp {
         max_streams,
         active: Mutex::new(0),
@@ -179,14 +173,14 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
-    tracing::debug!(
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dsp-audio-dsp-stream-activated",
+        {},
         kind,
         options,
         frames,
         channels,
         ir_floats,
         computed = convolver.is_some(),
-        "audio DSP stream activated"
     );
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.

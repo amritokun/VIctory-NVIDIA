@@ -116,7 +116,7 @@ extern "system" fn launch_new_game(
     _user: *const c_void,
 ) {
     let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
-    tracing::info!(exe, args, "XLaunchNewGame");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgame-xlaunchnewgame", {}, exe, args,);
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();
@@ -228,10 +228,7 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
 /// (uri)`: an invite comes only through the pending-invite and activation
 /// events, which never fire offline, so no URI a title passes is one.
 extern "system" fn accept_pending_invite(_: This, uri: *const c_char) -> HRESULT {
-    tracing::info!(
-        uri = text(uri).unwrap_or_default(),
-        "an invite accepted: none is pending offline"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgame-an-invite-accepted-none-is-pending-offline", {}, uri = text(uri).unwrap_or_default(),);
     E_INVALIDARG
 }
 
@@ -248,7 +245,7 @@ extern "system" fn write_event(
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        tracing::debug!(%name, "game event dropped");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xgame-game-event-dropped", {}, %name,);
     }
     S_OK
 }

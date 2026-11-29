@@ -437,7 +437,7 @@ impl<B: Clone> Pool<B> {
         if ripe.ahead > 0 && !ripe.is(block) {
             let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-pool-textures-cut-from-blocks-made-while-lists", {"n" => (n).to_string()});
             }
         }
         let again = start < block.used_to;
@@ -791,39 +791,36 @@ fn stats() {
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
-    tracing::info!(
-        "texture blocks (VICTORY_POOL_STATS=1): {} of them ({} MB), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
-         {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
-         under a half, {} under three quarters, {} above; textures by their piece: {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to \
-         1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
-         they hold {} MB",
-        c.blocks,
-        mb(c.blocks * BLOCK),
-        mb(HELD.load(Ordering::Relaxed)),
-        live.iter().map(|l| l[0]).sum::<u64>(),
-        mb(c.free),
-        c.ranges,
-        c.largest >> 10,
-        mb(c.wide),
-        mb(c.resting),
-        c.empty,
-        c.full[0],
-        c.full[1],
-        c.full[2],
-        c.full[3],
-        live[0][0],
-        mb(live[0][1]),
-        live[1][0],
-        mb(live[1][1]),
-        live[2][0],
-        mb(live[2][1]),
-        live[3][0],
-        mb(live[3][1]),
-        live[4][0],
-        mb(live[4][1]),
-        smaller[0],
-        mb(smaller[2]),
-        mb(smaller[1]),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-pool-texture-blocks-victory-pool-stats-1-of",
+        {
+            "value1" => (c.blocks).to_string(),
+            "value2" => (mb(c.blocks * BLOCK)).to_string(),
+            "value3" => (mb(HELD.load(Ordering::Relaxed))).to_string(),
+            "value4" => (live.iter().map(|l| l[0]).sum::<u64>()).to_string(),
+            "value5" => (mb(c.free)).to_string(),
+            "value6" => (c.ranges).to_string(),
+            "value7" => (c.largest >> 10).to_string(),
+            "value8" => (mb(c.wide)).to_string(),
+            "value9" => (mb(c.resting)).to_string(),
+            "value10" => (c.empty).to_string(),
+            "value11" => (c.full[0]).to_string(),
+            "value12" => (c.full[1]).to_string(),
+            "value13" => (c.full[2]).to_string(),
+            "value14" => (c.full[3]).to_string(),
+            "value15" => (live[0][0]).to_string(),
+            "value16" => (mb(live[0][1])).to_string(),
+            "value17" => (live[1][0]).to_string(),
+            "value18" => (mb(live[1][1])).to_string(),
+            "value19" => (live[2][0]).to_string(),
+            "value20" => (mb(live[2][1])).to_string(),
+            "value21" => (live[3][0]).to_string(),
+            "value22" => (mb(live[3][1])).to_string(),
+            "value23" => (live[4][0]).to_string(),
+            "value24" => (mb(live[4][1])).to_string(),
+            "value25" => (smaller[0]).to_string(),
+            "value26" => (mb(smaller[2])).to_string(),
+            "value27" => (mb(smaller[1])).to_string(),
+        },
     );
 }
 
@@ -1009,7 +1006,8 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     if into + level > piece.len {
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 || n.is_power_of_two() {
-            tracing::error!(
+            victory_i18n::log!(tracing::Level::ERROR, "log-gpu-pool-pool-the-card-reads-a-pooled-texture",
+                {},
                 times = n,
                 base = format_args!("{base:#x}"),
                 piece_start = format_args!("{:#x}", piece.start),
@@ -1020,14 +1018,14 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
                 height = desc.Height,
                 levels = desc.MipLevels,
                 format = desc.Format.0,
-                "POOL: the card reads a pooled texture's first level past the end of the piece it was placed in"
             );
         }
     }
     // Every placement offset and where the first level lies, a few of them.
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     if into > 0 && SHOWN.fetch_add(1, Ordering::Relaxed) < 40 {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-pool-pool-a-texture-s-first-level-lies",
+            {},
             into = format_args!("{into:#x}"),
             piece_start = format_args!("{:#x}", piece.start),
             piece_len = format_args!("{:#x}", piece.len),
@@ -1036,7 +1034,6 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
             levels = desc.MipLevels,
             format = desc.Format.0,
             alignment = desc.Alignment,
-            "pool: a texture's first level lies past its piece's start"
         );
     }
 }
@@ -1198,12 +1195,12 @@ pub(crate) unsafe fn texture(
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pool-no-block-of-texture-memory", {}, error = %e,);
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident_soon(device, h, true)
         {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pool-a-block-of-texture-memory-is-not", {}, error = %e,);
             return None;
         }
         heap
@@ -1340,7 +1337,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, ?kind, "no block of buffers");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pool-no-block-of-buffers", {}, error = %e, ?kind,);
             return None;
         }
         let heap = heap?;
@@ -1349,7 +1346,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             CpuBuffer::Shared => crate::host::mapped(device),
         });
         if let Err(e) = waited {
-            tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pool-a-block-of-buffers-is-not-resident", {}, error = %e, ?kind,);
             return None;
         }
         Some(heap)

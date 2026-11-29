@@ -106,8 +106,8 @@ pub(crate) fn frame() {
             // SAFETY: plain data, every byte of it written.
             let bytes = unsafe { std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), size_of_val(&records[..])) };
             match std::fs::write(&file, bytes) {
-                Ok(()) => tracing::info!(file, records = records.len(), "book of faults written"),
-                Err(e) => tracing::warn!(file, %e, "book of faults not written"),
+                Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-faultbook-book-of-faults-written", {}, file, records = records.len(),),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-faultbook-book-of-faults-not-written", {}, file, %e,),
             }
         });
     } else if times.get(MADE.load(Relaxed) as usize).is_some_and(|&t| began.elapsed().as_secs() >= t) {

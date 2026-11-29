@@ -177,7 +177,7 @@ pub extern "system" fn XApuConnect(
         (DECODE_CONVERT_OPUS | CONVERT_PCM, 256 | 480 | 512 | 960 | 1024) => {}
         (DECODE_OPUS | DECODE_CONVERT_OPUS | CONVERT_PCM, _) => return E_INVALIDARG,
         (process, _) => {
-            tracing::warn!(process, "audio decoder: unknown processing kind");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-apu-audio-decoder-unknown-processing-kind", {}, process,);
             return E_NOTIMPL;
         }
     }
@@ -202,12 +202,7 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
-    tracing::info!(
-        streams,
-        memory = input.memory,
-        options = input.options,
-        "audio decoder connected"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-apu-audio-decoder-connected", {}, streams, memory = input.memory, options = input.options,);
     let connection = Box::new(Connection {
         memory,
         layout,
@@ -287,7 +282,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: an activate command is this struct.
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
             let (channels, start_pitch) = (activate.channels, activate.start_pitch);
-            tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-apu-audio-stream-activated", {}, stream, channels, process = connection.process,);
             result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else {
@@ -547,12 +542,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
     }
     log.0 = Some(Instant::now());
     for (&(connection, stream), &frames) in &log.1 {
-        tracing::info!(
-            connection = format_args!("{connection:#x}"),
-            stream,
-            frames,
-            "Opus stream position"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-apu-opus-stream-position", {}, connection = format_args!("{connection:#x}"), stream, frames,);
     }
 }
 

@@ -165,7 +165,7 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     };
     // SAFETY: the title passes an interface id (null is tolerated).
     let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    victory_i18n::log!(tracing::Level::WARN, "log-gpu-object-unknown-interface", {}, object = KINDS[kind], %iid,);
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
@@ -301,7 +301,7 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
-    tracing::debug!(object = ?this, %name, "named");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-object-named", {}, object = ?this, %name,);
     S_OK
 }
 
@@ -382,12 +382,12 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
 ) -> HRESULT {
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         let args = argument_text([this as usize, second, third, fourth]);
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-object-method-not-implemented",
+            {},
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
             caller = caller(1),
             args = %args,
-            "method not implemented"
         );
     }
     E_NOTIMPL

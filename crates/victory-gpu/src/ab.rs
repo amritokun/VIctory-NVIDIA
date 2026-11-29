@@ -98,13 +98,18 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
-    tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; the next begins after frame {}",
-        p.number,
-        on.join(" "),
-        p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64,
-        crate::queue::presented()
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-ab-a-b-phase-bits-was-on-frames",
+        {
+            "value1" => (p.number).to_string(),
+            "was" => (was).to_string(),
+            "value2" => (on.join(" ")).to_string(),
+            "value3" => (p.frames.len()).to_string(),
+            "mean" => format!("{:.1}", mean),
+            "median" => format!("{:.1}", median),
+            "most" => format!("{:.1}", most),
+            "value4" => format!("{:.0}", p.draws as f64 / p.frames.len().max(1) as f64),
+            "value5" => (crate::queue::presented()).to_string(),
+        },
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);

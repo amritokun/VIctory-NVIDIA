@@ -137,12 +137,12 @@ pub(crate) fn log(frames: f64) {
     leave::log(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
-        tracing::info!(
-            "blocks landed in beside the guards per frame: {:.0}, {:.0} of them held by the copy they were landed through, which takes \
-             them no more (VICTORY_LAND_TAKEN={})",
-            t[0],
-            t[1],
-            u8::from(taken()),
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-land-blocks-landed-in-beside-the-guards-per",
+            {
+                "value1" => format!("{:.0}", t[0]),
+                "value2" => format!("{:.0}", t[1]),
+                "value3" => (u8::from(taken())).to_string(),
+            },
         );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -151,50 +151,8 @@ pub(crate) fn log(frames: f64) {
     }
     let ms = |i: usize| s[i] / 1000.0;
     let mb = |v: f64| v / (1 << 20) as f64;
-    tracing::info!(
-        "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
-         looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
-         ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
-         {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
-        u8::from(on()),
-        threads(),
-        ms(stat::GATHER),
-        ms(stat::SCAN_BESIDE),
-        ms(stat::SCAN),
-        ms(stat::CARD),
-        ms(stat::CARD_ALL),
-        s[stat::JOBS],
-        ms(stat::BACK),
-        ms(stat::BACK_ALL),
-        ms(stat::LOCK),
-        ms(stat::NOTES),
-        ms(stat::DONE),
-        ms(stat::READ_BACKS),
-        ms(stat::TOLD),
-        ms(stat::REST),
-    );
-    tracing::info!(
-        "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
-         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
-         (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
-        s[stat::PIECES],
-        s[stat::NEW_PIECES],
-        s[stat::PAGES],
-        s[stat::NEW_PAGES],
-        mb(s[stat::NEW_PAGES] * PAGE as f64),
-        mb(s[stat::NEW_BLOCKS] * 32.0),
-        mb(s[stat::DWORDS] * 4.0),
-        s[stat::BESIDE],
-        u8::from(beside_on()),
-        s[stat::DIRECT],
-        s[stat::MISSING],
-        mb(s[stat::TWICE]),
-        s[stat::HAD],
-        mb(s[stat::HAD_BYTES]),
-        u8::from(skip_on()),
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-land-landing-per-frame-victory-land-threads-which", {"value1" => (u8::from(on())).to_string(), "value2" => (threads()).to_string(), "value3" => format!("{:.2}", ms(stat::GATHER)), "value4" => format!("{:.2}", ms(stat::SCAN_BESIDE)), "value5" => format!("{:.2}", ms(stat::SCAN)), "value6" => format!("{:.2}", ms(stat::CARD)), "value7" => format!("{:.2}", ms(stat::CARD_ALL)), "value8" => format!("{:.0}", s[stat::JOBS]), "value9" => format!("{:.2}", ms(stat::BACK)), "value10" => format!("{:.2}", ms(stat::BACK_ALL)), "value11" => format!("{:.2}", ms(stat::LOCK)), "value12" => format!("{:.2}", ms(stat::NOTES)), "value13" => format!("{:.2}", ms(stat::DONE)), "value14" => format!("{:.2}", ms(stat::READ_BACKS)), "value15" => format!("{:.2}", ms(stat::TOLD)), "value16" => format!("{:.2}", ms(stat::REST))});
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-land-landed-per-frame-0-pieces-0-with", {"value1" => format!("{:.0}", s[stat::PIECES]), "value2" => format!("{:.0}", s[stat::NEW_PIECES]), "value3" => format!("{:.0}", s[stat::PAGES]), "value4" => format!("{:.0}", s[stat::NEW_PAGES]), "value5" => format!("{:.1}", mb(s[stat::NEW_PAGES] * PAGE as f64)), "value6" => format!("{:.1}", mb(s[stat::NEW_BLOCKS] * 32.0)), "value7" => format!("{:.2}", mb(s[stat::DWORDS] * 4.0)), "value8" => format!("{:.0}", s[stat::BESIDE]), "value9" => (u8::from(beside_on())).to_string(), "value10" => format!("{:.0}", s[stat::DIRECT]), "value11" => format!("{:.0}", s[stat::MISSING]), "value12" => format!("{:.1}", mb(s[stat::TWICE])), "value13" => format!("{:.0}", s[stat::HAD]), "value14" => format!("{:.1}", mb(s[stat::HAD_BYTES])), "value15" => (u8::from(skip_on())).to_string()});
 }
 
 /// Threads kept for landing, and the work they are at.

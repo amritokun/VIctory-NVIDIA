@@ -278,20 +278,14 @@ extern "system" fn close_mount(_: This, _: *const c_void) {}
 
 /// Only other packages are uninstalled this way, and none is installed.
 extern "system" fn uninstall_package(_: This, id: *const c_char) -> bool {
-    tracing::info!(
-        id = text(id).unwrap_or_default(),
-        "package uninstall refused"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xpackage-package-uninstall-refused", {}, id = text(id).unwrap_or_default(),);
     false
 }
 
 static MOUNT: u8 = 0;
 
 extern "system" fn mount_async(_: This, id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
-    tracing::info!(
-        id = text(id).unwrap_or_default(),
-        "package mount: not installed"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xpackage-package-mount-not-installed", {}, id = text(id).unwrap_or_default(),);
     xasync::finished(block, (&raw const MOUNT).cast(), NO_PACKAGE)
 }
 extern "system" fn mount_result(
@@ -336,7 +330,7 @@ extern "system" fn enumerate(
     callback: *const c_void,
 ) -> HRESULT {
     if kind != 0 || callback.is_null() {
-        tracing::debug!(kind, "packages enumerated: none");
+        victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xpackage-packages-enumerated-none", {}, kind,);
         return S_OK;
     }
     let title = runtime::title();
@@ -440,7 +434,7 @@ extern "system" fn write_stats(_: This, out: *mut WriteStats) -> HRESULT {
 
 /// No UWP app is installed beside the game.
 extern "system" fn uninstall_uwp_instance(_: This, name: *const c_char) -> HRESULT {
-    tracing::info!(name = text(name).unwrap_or_default(), "UWP instance uninstall: none installed");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xpackage-uwp-instance-uninstall-none-installed", {}, name = text(name).unwrap_or_default(),);
     NO_PACKAGE
 }
 

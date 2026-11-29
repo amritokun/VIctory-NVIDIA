@@ -970,12 +970,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::heap_hooks::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
-        tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
-            twins as f64 / frames,
-            moved as f64 / frames,
-            lost as f64 / frames
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-raw-twins-of-buffer-views-made-per", {"value1" => format!("{:.0}", twins as f64 / frames), "value2" => format!("{:.1}", moved as f64 / frames), "value3" => format!("{:.1}", lost as f64 / frames)});
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
@@ -983,48 +978,15 @@ pub(crate) fn sync_line(frames: f64) {
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
-        tracing::info!(
-            "writes of view slots per frame (VICTORY_SPANS_QUICK=1): {:.0} leaving the placed views' spans alone, {:.0} under \
-             their lock; the heaps' records in jobs of {} pages (VICTORY_SYNC_FINE)",
-            quick[0],
-            quick[1],
-            sync_jobs().0
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-writes-of-view-slots-per-frame-victory", {"value1" => format!("{:.0}", quick[0]), "value2" => format!("{:.0}", quick[1]), "value3" => (sync_jobs().0).to_string()});
     }
     if pages == 0 {
         return;
     }
     if sync_in_place() {
-        tracing::info!(
-            "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=1): {:.1} pages per frame, {short} of them not all \
-             there since the last line",
-            pages as f64 / frames
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-the-heaps-records-read-where-they-are", {"value1" => format!("{:.1}", pages as f64 / frames), "short" => (short).to_string()});
     }
-    tracing::info!(
-        "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
-         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
-         draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
-         {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
-        pages as f64 / frames,
-        looked as f64 / frames,
-        mirrored as f64 / frames,
-        tabled as f64 / frames,
-        later as f64 / frames,
-        micros as f64 / 1000.0 / frames,
-        waited as f64 / 1000.0 / frames,
-        kinds[0],
-        kinds[1],
-        kinds[2],
-        kinds[3],
-        kinds[4],
-        split[0] / frames,
-        split[1] / (1 << 20) as f64 / frames,
-        split[2] / 1e6 / frames,
-        split[3] / 1e6 / frames,
-        split[4] / 1e6 / frames
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-descriptor-records-the-title-copied-into-its", {"value1" => format!("{:.1}", pages as f64 / frames), "value2" => format!("{:.0}", looked as f64 / frames), "value3" => format!("{:.1}", mirrored as f64 / frames), "value4" => format!("{:.1}", tabled as f64 / frames), "value5" => format!("{:.1}", later as f64 / frames), "value6" => format!("{:.2}", micros as f64 / 1000.0 / frames), "value7" => format!("{:.2}", waited as f64 / 1000.0 / frames), "value8" => format!("{:.0}", kinds[0]), "value9" => format!("{:.0}", kinds[1]), "value10" => format!("{:.0}", kinds[2]), "value11" => format!("{:.0}", kinds[3]), "value12" => format!("{:.0}", kinds[4]), "value13" => format!("{:.1}", split[0] / frames), "value14" => format!("{:.1}", split[1] / (1 << 20) as f64 / frames), "value15" => format!("{:.2}", split[2] / 1e6 / frames), "value16" => format!("{:.2}", split[3] / 1e6 / frames), "value17" => format!("{:.2}", split[4] / 1e6 / frames)});
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -1580,11 +1542,12 @@ fn shape_census(shape: &Shape, count: usize) {
     if count == 1000 || (count > 0 && count.is_multiple_of(50_000)) {
         let distinct: Vec<String> = seen.iter().map(|s| s.len().to_string()).collect();
         let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-placed-view-shapes-distinct-values-per-word",
+            {
+                "value1" => (distinct.join(" ")).to_string(),
+                "value2" => (last.join(" ")).to_string(),
+            },
             shapes = count,
-            "placed view shapes, distinct values per word (0 unordered, 1-14 the resource, 15-24 the view's words 0-9, 25-28 its words 12-15): {}; the last: {}",
-            distinct.join(" "),
-            last.join(" ")
         );
     }
 }
@@ -1901,10 +1864,7 @@ fn wait_for(resource: usize, handle: u64) {
     if now {
         let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::info!(
-                n,
-                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-descriptor-host-copies-made-for-small-unordered-access", {}, n,);
         }
     }
     if many || now {
@@ -2557,7 +2517,7 @@ pub(crate) extern "system" fn create_heap(
     // interface version; find the flag that tells them apart if a title
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
-    tracing::debug!(?desc, placed, "descriptor heap");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-descriptor-descriptor-heap", {}, ?desc, placed,);
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;

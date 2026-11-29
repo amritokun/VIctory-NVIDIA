@@ -76,7 +76,7 @@ pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT
             put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
         }
         iid => {
-            tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstoragegetfactory-unknown-interface", {}, iid = ?iid.map(Guid::to_string),);
             no_interface(out)
         }
     }
@@ -193,11 +193,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     };
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-opening-a-file-failed", {}, path = name, %error,);
         return from_win32(&error);
     }
     let kept = name.clone();
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-file-opened", {}, path = name, iid = iid_text(iid),);
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
@@ -219,12 +219,7 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
-    tracing::info!(
-        capacity,
-        name = text(name),
-        iid = iid_text(iid),
-        "dstorage: status array"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-status-array", {}, capacity, name = text(name), iid = iid_text(iid),);
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
@@ -294,16 +289,7 @@ extern "system" fn create_queue(
 fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
     let name = text(desc.name);
     let auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
-    tracing::info!(
-        source = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
-        name,
-        options = desc.options,
-        auto_submit,
-        iid = iid_text(iid),
-        "dstorage: queue"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-queue", {}, source = desc.source_type, capacity = desc.capacity, priority = desc.priority, name, options = desc.options, auto_submit, iid = iid_text(iid),);
     let Some(scheduler) = scheduler() else {
         return E_OUTOFMEMORY;
     };
@@ -331,12 +317,12 @@ fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
 
 /// The console pins its workers; ours are the host's to place.
 extern "system" fn set_cpu_affinity(_: Factory, affinity: u64) -> HRESULT {
-    tracing::debug!(affinity = format_args!("{affinity:#x}"), "dstorage: CPU affinity (not applied)");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-cpu-affinity-not-applied", {}, affinity = format_args!("{affinity:#x}"),);
     S_OK
 }
 
 extern "system" fn set_debug_flags(_: Factory, flags: u32) {
-    tracing::debug!(flags = format_args!("{flags:#x}"), "dstorage: debug flags (not applied)");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-debug-flags-not-applied", {}, flags = format_args!("{flags:#x}"),);
 }
 
 /// `DSTORAGE_STATS`: 0x100 bytes of counters, all zero here.
@@ -360,7 +346,7 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(256)
     }) << 20;
-    tracing::info!(size, floor, "dstorage: staging buffer size");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-staging-buffer-size", {}, size, floor,);
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
     }
@@ -443,7 +429,7 @@ impl Io {
                 Ok("direct") => Io::Direct,
                 _ => Io::DEFAULT,
             };
-            tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-how-files-are-read-victory-dstorage", {}, ?io,);
             io
         })
     }
@@ -513,7 +499,7 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     // SAFETY: a file we hold open.
     let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
     if handle == INVALID_HANDLE_VALUE {
-        tracing::warn!(error = %std::io::Error::last_os_error(), flags, "dstorage: a file could not be opened again");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-file-could-not-be-opened", {}, error = %std::io::Error::last_os_error(), flags,);
         return None;
     }
     // SAFETY: a handle just opened, ours alone.
@@ -601,7 +587,7 @@ type FileRef = *const Instance<File>;
 /// Reads already running hold it, so the handles close with the last
 /// reference instead.
 extern "system" fn close_file(_: FileRef) {
-    tracing::debug!("dstorage: file closed by the title (handles kept until released)");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-file-closed-by-the-title-handles", {});
 }
 
 /// `IDStorageFileX::GetHandle`: a new handle to the file (read access,
@@ -618,7 +604,7 @@ extern "system" fn file_handle(this: FileRef) -> HANDLE {
         DuplicateHandle(GetCurrentProcess(), first, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
     };
     if ok == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: GetHandle failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-gethandle-failed", {}, error = %std::io::Error::last_os_error(),);
         return std::ptr::null_mut();
     }
     out
@@ -930,10 +916,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         if started == 0 {
-            tracing::warn!("dstorage: no worker thread could start");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-no-worker-thread-could-start", {});
             return false;
         }
-        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-workers-victory-dstorage-workers-victory-dstorage", {}, workers = started, priority,);
         stuck::watch(scheduler);
         true
     });
@@ -978,7 +964,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
         Ok(()) => 0,
         Err(hr) => *hr as u32,
     };
-    tracing::info!(
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-walls-trace-a-read-request-is-done",
+        {},
         file,
         offset = request.offset,
         source_size = request.source_size,
@@ -988,7 +975,6 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
         ms = started.elapsed().as_millis() as u64,
         ok = result.is_ok(),
         hr = format_args!("{hr:#010x}"),
-        "walls trace: a read request is done"
     );
 }
 
@@ -1064,7 +1050,7 @@ mod stuck {
             return;
         }
         let limit = limit();
-        tracing::info!(ms = limit, "dstorage: stuck watch (VICTORY_DSTORAGE_STUCK_MS)");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-stuck-watch-victory-dstorage-stuck-ms", {}, ms = limit,);
         let _ = std::thread::Builder::new().name("dstorage stuck".into()).spawn(move || {
             // Queue, sequence number (0 for the unsubmitted list), stage:
             // when it got there.
@@ -1091,19 +1077,20 @@ mod stuck {
                         };
                         let statuses = lane.unsubmitted.iter().filter(|c| matches!(c, Command::Status(_))).count();
                         name((id, 0, Stage::Unsubmitted), age, &|age| {
-                            tracing::warn!(
+                            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-commands-enqueued-and-not-submitted",
+                                {},
                                 queue = id,
                                 ms = age,
                                 commands = lane.unsubmitted.len(),
                                 statuses,
                                 capacity = lane.capacity,
-                                "dstorage stuck: commands enqueued and not submitted"
                             )
                         });
                     }
                     if let Some(&(seq, Read { request, note })) = lane.reads.front() {
                         name((id, seq, Stage::Unstarted), ms(note.submitted), &|age| {
-                            tracing::warn!(
+                            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-a-read-submitted-and-not",
+                                {},
                                 queue = id,
                                 seq,
                                 ms = age,
@@ -1113,7 +1100,6 @@ mod stuck {
                                 staging = lanes.staging,
                                 need = staging_bytes(&request),
                                 running = lanes.running_since.len(),
-                                "dstorage stuck: a read submitted and not started"
                             )
                         });
                     }
@@ -1124,7 +1110,8 @@ mod stuck {
                         };
                         let before = lane.reads.front().map(|r| r.0).into_iter().chain(lane.running.first().copied()).min();
                         name((id, seq, Stage::Unwritten), stream_log::now().saturating_sub(enqueued), &|age| {
-                            tracing::warn!(
+                            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-a-status-entry-not-written",
+                                {},
                                 queue = id,
                                 seq,
                                 ms = age,
@@ -1132,14 +1119,14 @@ mod stuck {
                                 held_by = before,
                                 unstarted = lane.reads.len(),
                                 running = lane.running.len(),
-                                "dstorage stuck: a status entry not written, earlier reads not done"
                             )
                         });
                     }
                 }
                 for (&(id, seq), read) in &lanes.running_since {
                     name((id, seq, Stage::Running), ms(Some(read.since)), &|age| {
-                        tracing::warn!(
+                        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-a-read-running",
+                            {},
                             queue = id,
                             seq,
                             ms = age,
@@ -1148,7 +1135,6 @@ mod stuck {
                             source = read.source,
                             destination = read.destination,
                             options = format_args!("{:x}", read.options),
-                            "dstorage stuck: a read running"
                         )
                     });
                 }
@@ -1162,7 +1148,13 @@ mod stuck {
                             Stage::Running => "running",
                             Stage::Unwritten => "status not written",
                         };
-                        tracing::warn!(queue = key.0, seq = key.1, ms = since.elapsed().as_millis() as u64, stage, "dstorage stuck: moved on");
+                        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-moved-on",
+                            {},
+                            queue = key.0,
+                            seq = key.1,
+                            ms = since.elapsed().as_millis() as u64,
+                            stage,
+                        );
                     }
                     still
                 });
@@ -1293,7 +1285,10 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-last-1-s",
+                {
+                    "value1" => format!("{:.1}", elapsed.as_secs_f64()),
+                },
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -1302,8 +1297,6 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
             );
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -1599,7 +1592,7 @@ impl Signal {
             unsafe { std::mem::transmute(self.method(Self::SIGNAL)) };
         let hr = signal(self.fence, self.value);
         if hr < 0 {
-            tracing::warn!(hr = format_args!("{:#010x}", hr as u32), "dstorage: a fence signal failed");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-fence-signal-failed", {}, hr = format_args!("{:#010x}", hr as u32),);
         }
     }
 }
@@ -1725,7 +1718,8 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
         filled += usize::from(list_hash(&read.request) != read.note.at_enqueue);
         empty += usize::from(list_of(&read.request).is_some_and(|l| l.contains(&0)));
     }
-    tracing::info!(
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-trace-a-batch",
+        {},
         queue,
         early,
         commands = commands.len(),
@@ -1733,7 +1727,6 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
         lists_filled_since_enqueued = filled,
         lists_not_filled = empty,
         oldest_ms = reads().next().and_then(|r| r.note.enqueued).map_or(0, |t| t.elapsed().as_millis() as u64),
-        "dstorage trace: a batch"
     );
 }
 
@@ -1765,7 +1758,8 @@ impl Traced {
                 let to = (offset + len).min((i + 1) * PAGE) - i * PAGE;
                 let others = writers.entry(page).or_default();
                 for &(other, a, b) in others.iter().filter(|&&(_, a, b)| a < to && from < b) {
-                    tracing::warn!(
+                    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-trace-two-running-requests-write-the",
+                        {},
                         page,
                         from,
                         to,
@@ -1773,7 +1767,6 @@ impl Traced {
                         other,
                         other_from = a,
                         other_to = b,
-                        "dstorage trace: two running requests write the same bytes of a page"
                     );
                 }
                 others.push((job.seq, from, to));
@@ -1812,7 +1805,8 @@ impl Traced {
             return;
         }
         let since = |t: Option<std::time::Instant>| t.map_or(0, |t| t.elapsed().as_millis() as u64);
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-trace-a-request",
+            {},
             seq = job.seq,
             queue = job.lane,
             early = note.early,
@@ -1829,7 +1823,6 @@ impl Traced {
             mapping_changed = moved,
             first_page = self.pages.first().copied().unwrap_or(0),
             ok = result.is_ok(),
-            "dstorage trace: a request"
         );
     }
 }
@@ -1875,7 +1868,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         return;
     };
     let Some(entry) = entries.get(index as usize) else {
-        tracing::warn!(index, "dstorage: status entry out of range");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-status-entry-out-of-range", {}, index,);
         return;
     };
     entry.store(E_PENDING, Ordering::Release);
@@ -1920,11 +1913,7 @@ fn queue(this: QueueRef, command: Command) {
             break;
         }
         if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
-            tracing::warn!(
-                queue = id,
-                commands = lane.unsubmitted.len(),
-                "dstorage: a queue full of commands that are not submitted submits itself"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-queue-full-of-commands-that", {}, queue = id, commands = lane.unsubmitted.len(),);
             lanes.submit(id, true);
             scheduler.work.notify_all();
             continue;
@@ -1935,7 +1924,7 @@ fn queue(this: QueueRef, command: Command) {
             .unwrap_or_else(|e| e.into_inner());
     }
     if let Some(ms) = full.map(|t| t.elapsed().as_millis() as u64).filter(|&ms| ms >= stuck::limit()) {
-        tracing::warn!(queue = id, ms, "dstorage stuck: an enqueue waited for room in a full queue");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-stuck-an-enqueue-waited-for-room", {}, queue = id, ms,);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1960,7 +1949,7 @@ extern "system" fn submit(this: QueueRef) {
     };
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::debug!(commands = pending, "dstorage: submit");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-submit", {}, commands = pending,);
     lanes.submit(id, false);
     scheduler.work.notify_all();
 }
@@ -1996,10 +1985,10 @@ extern "system" fn enqueue_set_event(this: QueueRef, event: HANDLE) {
 // which the console allows for requests already started. Drop the matching
 // unstarted reads (failing them with E_ABORT) if a title waits on a cancel.
 extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
-    tracing::warn!(
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-cancel-by-tag-the-requests-run",
+        {},
         mask = format_args!("{mask:#x}"),
         value = format_args!("{value:#x}"),
-        "dstorage: cancel by tag (the requests run to completion)"
     );
 }
 
@@ -2035,10 +2024,10 @@ extern "system" fn error_record(this: QueueRef, out: *mut ErrorRecord) {
     let mut record = first.map_or_else(ErrorRecord::none, |(_, r)| *r);
     record.failure_count = count;
     if count > 0 {
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-the-title-retrieves-its-queue-s",
+            {},
             count,
             hr = format_args!("{:#010x}", record.hresult as u32),
-            "dstorage: the title retrieves its queue's failures"
         );
     }
     // SAFETY: checked non-null; the title passes room for the record.
@@ -2103,7 +2092,10 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-extra-hle-dstorage-dstorage-request-failed-why",
+            {
+                "why" => (why).to_string(),
+            },
             options = format_args!("{options:#x}"),
             offset = request.offset,
             source_size = request.source_size,
@@ -2113,7 +2105,6 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             name = text(request.name),
             path = source_path(request),
             hr = format_args!("{:#010x}", hr as u32),
-            "dstorage: request failed: {why}"
         );
         hr
     };
@@ -2150,12 +2141,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
-    tracing::trace!(
-        options = format_args!("{options:#x}"),
-        offset = request.offset,
-        size,
-        "dstorage: request done"
-    );
+    victory_core::i18n::log!(tracing::Level::TRACE, "log-hle-dstorage-dstorage-request-done", {}, options = format_args!("{options:#x}"), offset = request.offset, size,);
     Ok(())
 }
 
@@ -2199,7 +2185,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+                victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-zlib-stream", {}, ?other,);
                 Err(INVALID_DATA)
             }
         }
@@ -2214,11 +2200,11 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     match TABLES.get_or_init(load_bcpack_tables) {
         Ok(tables) => Ok(tables),
         Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-bcpack-requests-fail-why-more-at", {"why" => (why).to_string()});
             Err(E_NOTIMPL)
         }
         Err(_) => {
-            tracing::debug!("dstorage: BCPack request failed: no tables");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-dstorage-dstorage-bcpack-request-failed-no-tables", {});
             Err(E_NOTIMPL)
         }
     }
@@ -2306,7 +2292,7 @@ fn spare_budget() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
         let mb = std::env::var("VICTORY_DSTORAGE_BUFFER_BUDGET").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
-        tracing::info!(mb, "dstorage: spare buffers kept by the workers, all together, at most (VICTORY_DSTORAGE_BUFFER_BUDGET; 0: no bound)");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-spare-buffers-kept-by-the-workers", {}, mb,);
         mb
     }) << 20
 }
@@ -2420,11 +2406,7 @@ impl Drop for Scratch {
                 } else if spare.0.len() < SPARE_COUNT {
                     let n = LET_GO.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_power_of_two() {
-                        tracing::info!(
-                            let_go = n,
-                            kept_mb = KEPT.load(Ordering::Relaxed) >> 20,
-                            "dstorage: a spare buffer was let go: the workers' spare buffers are at their budget (VICTORY_DSTORAGE_BUFFER_BUDGET)"
-                        );
+                        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-a-spare-buffer-was-let-go", {}, let_go = n, kept_mb = KEPT.load(Ordering::Relaxed) >> 20,);
                     }
                 }
             });
@@ -2467,13 +2449,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // opening it and the kernel's write fails the read (and a busy host
         // can refuse one): opened again and tried again, since the title
         // never learns of a failed read.
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-read-of-the-file-failed",
+            {},
             %error,
             offset = request.offset,
             size = out.len(),
             done,
             tries,
-            "dstorage: a read of the file failed"
         );
         if tries == READ_RETRIES {
             break Err(from_win32(&error));
@@ -2528,13 +2510,13 @@ fn into_destination(
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
         }
-        tracing::warn!(
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-destination-s-page-list-changed",
+            {},
             list = format_args!("{list:p}"),
             offset,
             len,
             first = pages.first(),
             first_now = now.first(),
-            "dstorage: a destination's page list changed during the write; written to its new pages too"
         );
         pages = now;
     }
@@ -2575,22 +2557,17 @@ fn into_pages(
     if written {
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-dstorage-dstorage-a-destination-s-physical-pages-written", {}, offset, len, tries,);
         }
         Ok(())
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-retries-used-up", {}, known, last_error = std::io::Error::last_os_error().raw_os_error(),);
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
         // is a model or texture that silently holds whatever its pages
         // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-destination-s-physical-pages-could", {}, offset, len, pages = pages.len(),);
         Err(E_INVALIDARG)
     }
 }
@@ -2628,11 +2605,7 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         pages = read_list(list, offset, len);
         known = super::xmem::pages_known(&pages, offset, len);
     }
-    tracing::warn!(
-        ms = started.elapsed().as_millis() as u64,
-        known,
-        "dstorage: a destination's page list was not filled in yet"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-dstorage-dstorage-a-destination-s-page-list-was", {}, ms = started.elapsed().as_millis() as u64, known,);
     pages
 }
 
