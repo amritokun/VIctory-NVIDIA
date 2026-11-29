@@ -2372,7 +2372,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|mb| mb.min(8192) << 20)
     });
-    let most = requested.unwrap_or_else(|| match memory {
+    let most = requested.unwrap_or(match memory {
         Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
         _ => 3072 << 20,
     });
@@ -3568,10 +3568,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = made.as_ref().is_some_and(|(host, _)| {
-                        crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
-                            && std::sync::Arc::strong_count(host) == 1
-                    });
+                    let idle = !busy
+                        && made.as_ref().is_some_and(|(host, _)| {
+                            crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
+                                && std::sync::Arc::strong_count(host) == 1
+                        });
                     if idle {
                         // As the sweep lets a copy go (`let_go_idle`).
                         crate::texture::unstage(at as This);

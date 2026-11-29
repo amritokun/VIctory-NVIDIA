@@ -3767,6 +3767,21 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// Tests that take the batched copy of mappings (`map_aliases`, whose
+    /// preflight holds `title_memory_remapping`: the remap lock for all of
+    /// title memory, whatever `VICTORY_RANGE_LOCK` says) hold this shared;
+    /// `a_read_by_range_waits_only_for_a_remapping_that_meets_it` holds it
+    /// alone. In one test process such a copy on another thread refused its
+    /// read apart from the remapping thousands of times (9 runs in 10 of
+    /// `cargo test -p victory-hle --lib`), which is that lock working, not the
+    /// range lock failing. One-at-a-time copies (`alias_as`, `map_alias`)
+    /// lock only their own range and need no guard.
+    static WHOLE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn changing_everything() -> std::sync::RwLockReadGuard<'static, ()> {
+        WHOLE.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
@@ -4356,6 +4371,7 @@ mod tests {
     /// source an earlier range of the same call maps is served.
     #[test]
     fn batched_copies_that_cannot_be_served_change_nothing() {
+        let _whole = changing_everything();
         if side_by_side() <= 1 {
             return;
         }
@@ -4903,6 +4919,7 @@ mod tests {
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let _alone = WHOLE.write().unwrap_or_else(|e| e.into_inner());
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
         let mut n = 6;
@@ -5015,6 +5032,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _whole = changing_everything();
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
@@ -5080,6 +5098,7 @@ mod tests {
     /// (`a_failed_alias_leaves_the_destination_it_showed`).
     #[test]
     fn a_batched_copy_with_an_unknown_source_leaves_every_destination_it_showed() {
+        let _whole = changing_everything();
         let physical_pages = allocate(4);
         let reserve = |n: usize| {
             XMemVirtualAlloc(

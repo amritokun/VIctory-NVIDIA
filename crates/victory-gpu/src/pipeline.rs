@@ -893,6 +893,8 @@ unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
 /// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
 /// whose console parts come loose, not in a container. They are put into one
 /// and the pipeline goes on as any other.
+// Nothing calls it since e6aab8ae added it.
+#[allow(dead_code)]
 pub(crate) extern "system" fn create_loose_compute(
     _: This,
     desc: *const [u64; 11],

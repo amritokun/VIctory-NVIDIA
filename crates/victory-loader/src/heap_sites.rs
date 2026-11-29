@@ -2614,11 +2614,7 @@ mod stub_tests {
             if site.name.starts_with("special pool slot index") {
                 regs[6] = t + 0x600;
             }
-            if generated(site) {
-                let setup = frame_users::SETUP
-                    .iter()
-                    .find(|s| s.0 == site.window)
-                    .map_or(&[][..], |s| s.1);
+            if generated(site) && let Some(setup) = frame_users::tested_setup(site.window) {
                 for &(reg, kind, value) in setup {
                     regs[reg as usize] = match kind {
                         1 => t + u64::from(value),
@@ -2747,7 +2743,7 @@ mod stub_tests {
         let mut missing = 0;
         for site in sites()
             .into_iter()
-            .filter(|s| !generated(s) || frame_users::TESTED.contains(&s.window))
+            .filter(|s| !generated(s) || frame_users::tested_setup(s.window).is_some())
             .chain(pools)
         {
             let Some(window) = windows.get(&site.window) else {

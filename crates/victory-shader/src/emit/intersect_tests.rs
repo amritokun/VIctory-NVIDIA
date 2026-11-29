@@ -852,8 +852,8 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
 /// Multi-wave compute programs that write title memory only through `Fields::Flat`
 /// (`global_store_dword` / `global_atomic_add`) and synchronize across waves of the CTA with
 /// `s_barrier`: `dx.op.barrier` must include `UAV_FENCE_GLOBAL` (bit 2, mode 11), validate with
-/// `dxil.dll`, and make cross-wave global stores and atomics visible after `s_barrier` on both
-/// hardware and WARP.
+/// `dxil.dll`, and make cross-wave global stores and atomics visible after `s_barrier` on each
+/// available SM 6.6 hardware or WARP device.
 #[test]
 fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
     let build_flat_cs = |words: &[u32]| -> HostShader {
@@ -1019,11 +1019,25 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
+    let require_hardware = std::env::var("VICTORY_REQUIRE_HW_GPU").is_ok_and(|v| v == "1");
+    let force_warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    assert!(
+        !(require_hardware && force_warp),
+        "VICTORY_REQUIRE_HW_GPU=1 requires VICTORY_WARP to be disabled"
+    );
     for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
+        if force_warp && !warp {
             continue;
+        }
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) if require_hardware && !warp => {
+                panic!("VICTORY_REQUIRE_HW_GPU=1 but no SM 6.6 hardware GPU: {e}");
+            }
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipping dispatch");
+                continue;
+            }
         };
         let (root, pso) = host
             .compute_pipeline(&cross_wave)
@@ -1051,7 +1065,5 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
             assert_eq!(mem[256 + t], want, "{label}: thread {t} reading partner {partner}");
         }
         eprintln!("ran flat global_store/atomic + s_barrier cross-wave test on {label}");
-        ran += 1;
     }
-    assert_eq!(ran, 2, "expected both hardware and WARP SM 6.6 devices");
 }

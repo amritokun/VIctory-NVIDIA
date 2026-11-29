@@ -371,6 +371,8 @@ mod timing {
 
 /// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
 /// free at once.
+// Nothing calls it since 5dcb1829.
+#[allow(dead_code)]
 fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     match MEMORY.try_lock() {
         Ok(guard) => guard,
