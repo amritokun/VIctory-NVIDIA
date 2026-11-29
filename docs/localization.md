@@ -27,6 +27,13 @@ Create a UTF-8 TOML file named after its BCP-47 language tag in either:
 VICTORY_HOME\ui-locales\<tag>.toml
 ```
 
+Tags are canonicalized without conflating Chinese scripts. A user catalog
+named `zh-TW.toml`, `zh-Hant-HK.toml` or `zh-Hant.toml` remains Traditional
+Chinese and is never replaced by the built-in Simplified Chinese catalog.
+`zh-CN` and `zh-Hans-*` use the built-in Simplified catalog when no more
+specific user file exists. Tags are restricted to BCP-47-style ASCII
+subtags, so a catalog setting cannot escape the locale directory.
+
 For example `fr-FR.toml`:
 
 ```toml
