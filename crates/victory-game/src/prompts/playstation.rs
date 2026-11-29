@@ -1,15 +1,16 @@
-//! PlayStation symbols in place of the letters of the title's Xbox button
-//! pictures.
+//! PlayStation prompts in place of the title's Xbox button pictures, drawn
+//! here from lines and arcs into the shapes each icon already has (the hook
+//! can redraw an icon's shapes, not add any).
 //!
-//! Mostly only the letters change: an icon keeps its back shape (the
-//! button's frame), any shapes between, and the colour of the letters. A,
-//! B, X and Y become cross, circle, square and triangle, drawn here from
-//! lines and arcs as outlines about two thirds of their disc across and
-//! centred in it. LB, RB, LT and RT read L1, R1, L2 and R2 in the host's
-//! font, in the room of the title's own lettering, and the stick clicks
-//! read L3 and R3 in a plain disc. View becomes the touchpad: a white
-//! silhouette with no disc. Menu keeps its picture (its three lines are
-//! those of Options), as do the sticks' directions and the direction pad.
+//! A, B, X and Y keep their disc and the colour of their letters, which
+//! become cross, circle, square and triangle outlines about two thirds of
+//! the disc across. The shoulders and triggers become near-square tags in
+//! the frame's colour reading L1, R1, L2 and R2 in the host's font, in the
+//! colour of the title's letters. The stick clicks read L3 and R3 in a
+//! plain disc. View becomes the touchpad and Menu the Options button, both
+//! silhouettes in the frame's colour with no disc, and the direction pad
+//! four separate arrows, the pressed ones bright and the others dim. The
+//! sticks' directions keep their pictures.
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -47,6 +48,27 @@ const TOUCHPAD_TOP: f64 = 1.2;
 const TOUCHPAD_BOTTOM: f64 = 1.0;
 const TOUCHPAD_HEIGHT: f64 = 0.5;
 const TOUCHPAD_BOW: f64 = 0.06;
+/// The Options button, as shares of the frame: a pill (its width and
+/// height) under three short lines (their width, thickness and the gap
+/// between them, and the gap above the pill).
+const OPTIONS_PILL: [f64; 2] = [0.20, 0.34];
+const OPTIONS_LINES: [f64; 3] = [0.30, 0.06, 0.05];
+const OPTIONS_GAP: f64 = 0.07;
+/// A shoulder's tag: its height as a multiple of the title's lettering's
+/// (the lettering is 56% of the tag), its width as a share of its height,
+/// its corners' radius as a share of its height, and the room of its
+/// lettering as shares of its width and height.
+const TAG_HEIGHT: f64 = 1.0 / 0.56;
+const TAG_WIDTH: f64 = 1.2;
+const TAG_CORNER: f64 = 0.2;
+const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
+/// The direction pad's arrows, as shares of the frame: how far each
+/// reaches from the middle, its width, and the gap from the middle to its
+/// point. The arrows not pressed keep this share of the frame's opacity.
+const DPAD_REACH: f64 = 0.44;
+const DPAD_WIDTH: f64 = 0.26;
+const DPAD_GAP: f64 = 0.05;
+const DPAD_DIM: u32 = 3;
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,10 +84,12 @@ enum Symbol {
 enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
-    /// The front shape becomes the lettering, in its own room.
+    /// The back shape becomes a tag in the frame's colour and the front
+    /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
-    /// The two front shapes, the title's two letters, become the two
-    /// characters, in the room of both.
+    /// The back shape becomes a tag and the two front shapes, the title's
+    /// two letters, the two characters on it; the shapes between (a hold
+    /// ring) stay.
     Trigger(&'static str),
     /// The front shape becomes the lettering in a plain disc; the shapes
     /// between go.
@@ -73,10 +97,17 @@ enum Redraw {
     /// The back shape becomes the touchpad, in the frame's colour; the
     /// others go.
     Touchpad,
+    /// The back shape becomes the Options button, in the frame's colour;
+    /// the others go.
+    Options,
+    /// The back shape becomes the arrows not pressed, dim, and the front
+    /// shape the pressed ones, both in the frame's colour; the others go.
+    Dpad(&'static [PadControl]),
 }
 
-fn redraw(controls: &[PadControl]) -> Option<Redraw> {
+fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
     use PadControl as C;
+    let pad = |control: &PadControl| matches!(control, C::Up | C::Down | C::Left | C::Right);
     Some(match controls {
         [C::A] => Redraw::Face(Symbol::Cross),
         [C::B] => Redraw::Face(Symbol::Circle),
@@ -89,6 +120,8 @@ fn redraw(controls: &[PadControl]) -> Option<Redraw> {
         [C::LeftStick] => Redraw::Stick("L3"),
         [C::RightStick] => Redraw::Stick("R3"),
         [C::View] => Redraw::Touchpad,
+        [C::Menu] => Redraw::Options,
+        _ if !controls.is_empty() && controls.iter().all(pad) => Redraw::Dpad(controls),
         _ => return None,
     })
 }
@@ -270,6 +303,90 @@ fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
     }
 }
 
+/// A filled box around `middle`, `half` its width and height, its corners
+/// rounded by `radius`; clockwise.
+fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
+    let [x, y] = middle;
+    let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
+    let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
+    let start = [left + radius, top];
+    Contour {
+        start,
+        edges: vec![
+            Edge::Line([right - radius, top]),
+            corner([right, top], [right, top + radius]),
+            Edge::Line([right, bottom - radius]),
+            corner([right, bottom], [right - radius, bottom]),
+            Edge::Line([left + radius, bottom]),
+            corner([left, bottom], [left, bottom - radius]),
+            Edge::Line([left, top + radius]),
+            corner([left, top], start),
+        ],
+    }
+}
+
+/// The Options button around `middle`, in a frame `frame` across: three
+/// short lines over a small upright pill.
+fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
+    let [x, y] = middle;
+    let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
+    let [width, thickness, gap] = OPTIONS_LINES.map(|share| share * frame);
+    let lines = 3.0 * thickness + 2.0 * gap;
+    let top = y - (lines + OPTIONS_GAP * frame + pill_height) / 2.0;
+    let mut contours: Vec<Contour<Twips>> = (0..3)
+        .map(|index| {
+            let upper = top + f64::from(index) * (thickness + gap);
+            polygon(
+                &[
+                    [x - width / 2.0, upper],
+                    [x + width / 2.0, upper],
+                    [x + width / 2.0, upper + thickness],
+                    [x - width / 2.0, upper + thickness],
+                ],
+                true,
+            )
+        })
+        .collect();
+    let pill_middle = [x, top + lines + OPTIONS_GAP * frame + pill_height / 2.0];
+    contours.push(rounded_box(
+        pill_middle,
+        [pill_width / 2.0, pill_height / 2.0],
+        pill_width / 2.0,
+    ));
+    contours
+}
+
+/// The direction pad's arrow for `direction` around `middle`, in a frame
+/// `frame` across: an arm pointing at the middle.
+fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
+    let (reach, half, gap) = (
+        DPAD_REACH * frame,
+        DPAD_WIDTH * frame / 2.0,
+        DPAD_GAP * frame,
+    );
+    // Up's arrow, then turned a quarter at a time (y down).
+    let up = [
+        [-half, -reach],
+        [half, -reach],
+        [half, -gap - half],
+        [0.0, -gap],
+        [-half, -gap - half],
+    ];
+    let turn = |[u, v]: Twips| -> Twips {
+        match direction {
+            PadControl::Right => [-v, u],
+            PadControl::Down => [-u, -v],
+            PadControl::Left => [v, -u],
+            _ => [u, v],
+        }
+    };
+    let points = up.map(|point| {
+        let [u, v] = turn(point);
+        [middle[0] + u, middle[1] + v]
+    });
+    polygon(&points, true)
+}
+
 /// The left, top, right and bottom edges of a shape or of contours.
 type Room = [f64; 4];
 
@@ -335,6 +452,20 @@ fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
         .collect()
 }
 
+/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall,
+/// kept inside the frame; and the room of the lettering on it.
+fn tag(frame: Room, letters: f64) -> (Contour<Twips>, Room) {
+    let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
+    let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
+    let [x, y] = middle(frame);
+    let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], height * TAG_CORNER);
+    let [w, h] = [
+        width * TAG_LETTERING[0] / 2.0,
+        height * TAG_LETTERING[1] / 2.0,
+    ];
+    (box_, [x - w, y - h, x + w, y + h])
+}
+
 /// A shape's room and the colour of its fill, when that is one colour.
 fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
     let look = movie.shape_look(shape)?;
@@ -382,7 +513,43 @@ fn redrawn(
             bodies.push(gfx::shape(front, rgba, &[])?);
             bodies
         }
-        Redraw::Bumper(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::Options => {
+            let button = options(middle(frame), across);
+            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&button))?];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies.push(gfx::shape(front, rgba, &[])?);
+            bodies
+        }
+        Redraw::Dpad(pressed) => {
+            let directions = [
+                PadControl::Up,
+                PadControl::Right,
+                PadControl::Down,
+                PadControl::Left,
+            ];
+            let arrows = |on: bool| -> Vec<Contour<Twips>> {
+                directions
+                    .into_iter()
+                    .filter(|direction| pressed.contains(direction) == on)
+                    .map(|direction| arrow(middle(frame), across, direction))
+                    .collect()
+            };
+            let [r, g, b, a] = frame_rgba;
+            let dim = [r, g, b, u8::try_from(u32::from(a) / DPAD_DIM).ok()?];
+            let mut bodies = vec![gfx::shape(back, dim, &rounded(&arrows(false)))?];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies.push(gfx::shape(front, frame_rgba, &rounded(&arrows(true)))?);
+            bodies
+        }
+        Redraw::Bumper(text) => {
+            let (tag, room) = tag(frame, room[3] - room[1]);
+            let mut bodies = vec![
+                gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
+                drawn(&lettering(text, glyphs, room)?.concat())?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Trigger(text) => {
             // The two front shapes, left one first.
             let [.., _, next, _] = *shapes else {
@@ -391,15 +558,12 @@ fn redrawn(
             let (other, other_rgba) = look(movie, next)?;
             let mut pair = [(next, other, other_rgba), (front, room, rgba)];
             pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
-            let both = [
-                other[0].min(room[0]),
-                other[1].min(room[1]),
-                other[2].max(room[2]),
-                other[3].max(room[3]),
-            ];
-            let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, both)?).ok()?;
+            let letters = other[3].max(room[3]) - other[1].min(room[1]);
+            let (tag, room) = tag(frame, letters);
+            let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
             let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
             vec![
+                gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
                 gfx::shape(left, left_rgba, &rounded(&first))?,
                 gfx::shape(right, right_rgba, &rounded(&second))?,
             ]
@@ -444,8 +608,8 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, inset, playstation, polygon, redraw, rounded, symbol, touchpad,
-        triangle_corners, turning,
+        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, rounded,
+        symbol, touchpad, triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -542,38 +706,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_known_buttons_change() {
-        use PadControl as C;
+    fn every_redrawn_icon_changes_and_the_sticks_directions_keep_theirs() {
         let original = title_like();
 
         let redrawn = playstation(&original, &square).unwrap();
 
-        let changed: Vec<u16> = looks(&original)
-            .into_iter()
-            .zip(looks(&redrawn))
-            .filter(|(before, after)| before != after)
-            .map(|((id, _), _)| id)
-            .collect();
-        // The letters of the face buttons and the shoulders; the two
-        // letters of each trigger; a stick click's letter and the shape
-        // between; and all three shapes of View.
-        let mut expected: Vec<u16> = [C::A, C::B, C::X, C::Y, C::LeftShoulder, C::RightShoulder]
-            .into_iter()
-            .map(front)
-            .collect();
-        for pair in [C::LeftTrigger, C::RightTrigger, C::LeftStick, C::RightStick] {
-            expected.extend([front(pair) - 1, front(pair)]);
+        for (number, shapes) in known_icons() {
+            let changed = shapes
+                .iter()
+                .filter(|&&shape| look(&original, shape) != look(&redrawn, shape))
+                .count();
+            match controls(number).and_then(redraw) {
+                Some(_) => assert!(changed > 0, "icon {number}"),
+                None => assert_eq!(changed, 0, "icon {number}"),
+            }
         }
-        let view = front(C::View);
-        expected.extend([view - 2, view - 1, view]);
-        expected.sort_unstable();
-        assert_eq!(changed, expected);
-        // Every new shape keeps the letters' colour, but the touchpad,
-        // which takes the frame's.
-        for id in expected {
-            let colour = if id == view - 2 { WHITE } else { LETTERS };
-            assert_eq!(look(&redrawn, id).unwrap().rgba, Some(colour), "{id}");
-        }
+        // A face symbol keeps the letters' colour.
+        assert_eq!(
+            look(&redrawn, front(PadControl::A)).unwrap().rgba,
+            Some(LETTERS)
+        );
     }
 
     #[test]
@@ -674,19 +826,94 @@ mod tests {
     }
 
     #[test]
-    fn a_trigger_puts_its_two_characters_in_its_two_letters_room() {
+    fn a_shoulder_becomes_a_tag_reading_its_name() {
+        let redrawn = playstation(&title_like(), &square).unwrap();
+        let bumper = front(PadControl::LeftShoulder);
+
+        let tag = look(&redrawn, bumper - 2).unwrap();
+        let label = look(&redrawn, bumper).unwrap();
+
+        // The letter was 640 twips tall, so the tag would be 1143 tall and
+        // 1371 wide: it is kept inside the 1280-twip frame, in the frame's
+        // colour, with the lettering inside it in the letters' colour.
+        assert_eq!((tag.low.x, tag.high.x), (0, 1280));
+        assert_eq!((tag.low.y, tag.high.y), (69, 1211));
+        assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
+        assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
+        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
+        // The shape between is gone.
+        let gone = look(&redrawn, bumper - 1).unwrap();
+        assert_eq!(
+            (gone.low, gone.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
+    }
+
+    #[test]
+    fn a_trigger_puts_its_two_characters_on_its_tag() {
         let redrawn = playstation(&title_like(), &square).unwrap();
         let trigger = front(PadControl::LeftTrigger);
 
+        let tag = look(&redrawn, trigger - 2).unwrap();
         let left = look(&redrawn, trigger - 1).unwrap();
         let right = look(&redrawn, trigger).unwrap();
 
-        // Two half-em squares 0.1 em apart, 1.1 ems wide, fill the 680
-        // twips both letters spanned, around their middle.
-        assert_eq!((left.low.x, right.high.x), (300, 980));
-        assert!(left.high.x < right.low.x);
+        // "L" in the left letter's shape and "2" in the right one's, both
+        // on the tag and around its middle.
+        assert!(tag.low.x <= left.low.x && left.high.x < right.low.x);
+        assert!(right.high.x <= tag.high.x);
         for drawn in [left, right] {
             assert!((drawn.low.y + drawn.high.y - 2 * 640).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn menu_becomes_the_options_button_with_no_disc() {
+        let redrawn = playstation(&title_like(), &square).unwrap();
+        let menu = front(PadControl::Menu);
+
+        let button = look(&redrawn, menu - 2).unwrap();
+
+        // Three lines 30% of the frame wide over a pill 20% wide, all 69%
+        // of the frame tall around its middle, in the frame's colour.
+        assert_eq!(button.rgba, Some(WHITE));
+        assert_eq!((button.low.x, button.high.x), (448, 832));
+        assert_eq!((button.low.y, button.high.y), (198, 1082));
+        for gone in [menu - 1, menu] {
+            let gone = look(&redrawn, gone).unwrap();
+            assert_eq!(
+                (gone.low, gone.high),
+                (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+            );
+        }
+        assert_eq!(options([0.0; 2], 1000.0).len(), 4);
+    }
+
+    #[test]
+    fn the_pad_is_four_arrows_the_pressed_ones_bright() {
+        use PadControl as C;
+        let redrawn = playstation(&title_like(), &square).unwrap();
+        let up = front(C::Up);
+
+        let dim = look(&redrawn, up - 2).unwrap();
+        let bright = look(&redrawn, up).unwrap();
+
+        // Up alone is bright, above the middle; the three others are dim,
+        // at a third of the frame's opacity.
+        assert_eq!(bright.rgba, Some(WHITE));
+        assert_eq!(dim.rgba, Some([0xFF, 0xFF, 0xFF, 0x55]));
+        assert!(bright.high.y < 640);
+        assert!(dim.high.y > 640 && dim.low.x < 640 && dim.high.x > 640);
+        // Each arrow is a five-sided arm pointing at the middle, apart from
+        // the others.
+        for direction in [C::Up, C::Right, C::Down, C::Left] {
+            let arm = arrow([0.0; 2], 1000.0, direction);
+            assert_eq!(arm.edges.len(), 5, "{direction:?}");
+            let nearest = arm
+                .points()
+                .map(|[x, y]| x.hypot(y))
+                .fold(f64::MAX, f64::min);
+            assert!((nearest - 50.0).abs() < 1e-9, "{direction:?}");
         }
     }
 
@@ -779,8 +1006,9 @@ mod tests {
                 [C::LeftStick] => Some(Redraw::Stick("L3")),
                 [C::RightStick] => Some(Redraw::Stick("R3")),
                 [C::View] => Some(Redraw::Touchpad),
-                // Menu's three lines are those of Options; the sticks'
-                // directions and the direction pad keep their pictures.
+                [C::Menu] => Some(Redraw::Options),
+                [C::Up | C::Down | C::Left | C::Right, ..] => Some(Redraw::Dpad(controls)),
+                // The sticks' directions keep their pictures.
                 _ => None,
             };
             assert_eq!(redraw(controls), expected, "icon {number}");
@@ -790,7 +1018,10 @@ mod tests {
             .filter(|(_, controls)| redraw(controls).is_some())
             .map(|&(number, _)| number)
             .collect();
-        assert_eq!(redrawn, [16, 25, 30, 31, 32, 33, 34, 35, 36, 37, 39]);
+        let mut expected: Vec<u32> = (4..=11).collect();
+        expected.extend([16, 25]);
+        expected.extend(30..=39);
+        assert_eq!(redrawn, expected);
     }
 
     #[test]

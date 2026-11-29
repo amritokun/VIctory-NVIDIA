@@ -1,19 +1,19 @@
 # PlayStation button prompts
 
 The Xbox build of the title has Xbox button pictures only. With
-`VICTORY_PROMPTS=playstation` its prompts show a PlayStation pad's symbols
-instead, inside the title's own button frames and in the colour of the
-title's own letters.
+`VICTORY_PROMPTS=playstation` its prompts show a PlayStation pad's buttons
+instead, drawn in the colours of the title's own pictures.
 
 | Xbox | Shown as |
 |---|---|
-| A, B, X, Y | cross, circle, square, triangle |
-| LB, RB | L1, R1 |
-| LT, RT | L2, R2 |
+| A, B, X, Y | cross, circle, square, triangle, in the title's disc |
+| LB, RB | L1, R1 on a near-square tag |
+| LT, RT | L2, R2 on a near-square tag (a hold ring the title draws stays) |
 | left and right stick clicks | L3, R3 in a plain disc |
-| View | the touchpad, a white silhouette with no disc |
-| Menu | unchanged: its three lines are those of Options |
-| sticks' directions, D-pad | unchanged |
+| View | the touchpad, a silhouette with no disc |
+| Menu | the Options button: a small pill under three short lines, no disc |
+| D-pad | four separate arrows, the pressed ones bright, the others dim |
+| sticks' directions | unchanged |
 
 ## Turning it on
 
@@ -28,7 +28,7 @@ The switch is read once, at start.
 | Value | Prompts |
 |---|---|
 | not set, `keys` | keyboard key caps (the default) |
-| `playstation` | PlayStation symbols |
+| `playstation` | PlayStation buttons |
 | anything else (`gamepad`) | the title's Xbox pictures |
 
 It only changes the pictures. Which pad is read is `VICTORY_CONTROLS`
@@ -41,14 +41,13 @@ other shapes drawn. When the title's streaming store hands over its icon
 movie (a Scaleform movie of vector shapes), the hook keeps a redrawn copy in
 memory and answers the title's later requests for that movie with it.
 VIctory reads and writes no file for it, the title's files stay as they
-are, and no image ships with VIctory:
+are, and no image ships with VIctory. Everything is drawn in code from
+lines and arcs, into the shapes each icon already has: the hook can redraw
+a shape, give it a colour and empty it, but not add one.
 
-- An icon keeps its back shape (the frame) and every shape but the letters.
-  The letters' shapes are replaced, in their own fill colour.
-- Cross, circle, square and triangle are drawn in code from lines and arcs,
-  as outlines with room inside. They are sized against the button's disc,
-  found from the letter's height (the letters take 46% of it). Each
-  symbol's own width and stroke, as shares of the disc:
+- A, B, X and Y keep their disc. The letter becomes the symbol, in the
+  letter's colour, as an outline sized against the disc (found from the
+  letter's height, 46% of it):
 
   | Symbol | Width | Stroke |
   |---|---|---|
@@ -58,23 +57,32 @@ are, and no image ships with VIctory:
   | cross | 55% | 12% (the bars, with flat ends) |
 
   The triangle is raised a twelfth of its height so that it looks centred.
-- L1, R1, L2 and R2 are set in Segoe UI Bold (the host's font, as the key
-  caps are) in the room of the title's own lettering. A trigger's two
-  letters are two shapes, so each gets one character.
+- A shoulder's or trigger's back shape becomes a near-square tag in the
+  frame's colour, 1.2 times as wide as it is tall, kept inside the frame.
+  L1, R1, L2 and R2 are set on it in Segoe UI Bold (the host's font, as
+  the key caps are), in the colour of the title's letters, as tall as the
+  title's own lettering. A trigger's two letters are two shapes, so each
+  gets one character; the shapes between them and the frame (a hold ring)
+  stay.
 - A stick click reads L3 or R3 in the same font, 43% of its frame tall
   like the title's L and R of the sticks' directions, and the shapes
   between its frame and its letter (the click's arrows or ring) go.
 - View's frame and letters go, and its back shape becomes the touchpad in
   the frame's colour: 1.2 frames wide at the top, one at the bottom, half
   a frame tall, the bottom edge bowing down a little.
+- Menu's disc and lines go, and its back shape becomes the Options button
+  in the frame's colour: three lines 30% of the frame wide over a pill 20%
+  wide and 34% tall.
+- The D-pad's shapes become four arrows pointing at the middle, each 26%
+  of the frame wide and reaching 44% from the middle. The pressed ones are
+  in the frame's colour, the others at a third of its opacity.
 - An icon that does not look as expected (a letter that is not one solid
   colour, a shape drawn elsewhere too) keeps its Xbox picture.
 
-Not changed: Options keeps the title's ≡ disc rather than a PlayStation
-pad's small pill with three lines; L1, R1, L2 and R2 keep the title's
-shoulder and trigger shapes rather than square tags; the D-pad keeps its
-picture rather than four separate arrows; and the controls page in
-Settings keeps the title's picture of an Xbox pad.
+Not changed, because it would need an image rather than shapes drawn in
+code: the picture of an Xbox pad on the controls page in Settings. The
+title's animated hold prompts are not in the icon movie and keep their own
+pictures, as they do with the key caps.
 
 The log says `prompts: PlayStation symbols drawn into the icon movie` once
 the copy is made; the start prints `prompts        PlayStation symbols:
