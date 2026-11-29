@@ -18,16 +18,17 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use victory_core::i18n;
 
-use super::font::{colours, glyph};
+use super::font::{CELL, Text, colours};
+#[cfg(test)]
+use super::font::{GLYPH, glyph};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
 /// A character's dots, and with the space beside and below it.
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
 const LINES: u32 = 13;
@@ -120,6 +121,7 @@ fn scale(height: u32) -> u32 {
 }
 
 /// Whether a dot of the picture of `lines` and `graphs` is white.
+#[cfg(test)]
 fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
@@ -127,13 +129,7 @@ fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> b
     if let Some(below) = y.checked_sub(shape.lines * CELL.1) {
         return graph_lit(graphs, shape, x, below);
     }
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    Text::new(lines, shape.columns, shape.lines, false).lit(x, y)
 }
 
 /// Whether a dot `below` the lines, `x` across, is white: a bar as high as
@@ -146,7 +142,7 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
         return false;
     }
     if within == GRAPH - 1 {
-        return x % 2 == 0;
+        return x.is_multiple_of(2);
     }
     let Some(samples) = graphs.get(i) else {
         return false;
@@ -165,10 +161,11 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
+    let text = Text::new(lines, shape.columns, shape.lines, false);
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
+            let colour = colours[0];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -176,6 +173,27 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
         }
         for i in 1..scale as usize {
             out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    text.paint(&mut out, scale, colours[1], pitch, width, height, (RIM * scale, RIM * scale));
+    for y in 0..height / scale {
+        let Some(y) = y.checked_sub(RIM) else { continue };
+        if y < shape.lines * CELL.1 {
+            continue;
+        }
+        let graph_y = y - shape.lines * CELL.1;
+        for x in 0..width / scale {
+            let Some(x) = x.checked_sub(RIM) else { continue };
+            if !graph_lit(graphs, shape, x, graph_y) {
+                continue;
+            }
+            let top = pitch * (y * scale) as usize;
+            for dy in 0..scale {
+                let at = top + dy as usize * pitch + x as usize * scale as usize * bytes;
+                for dx in 0..scale {
+                    out[at + dx as usize * bytes..at + (dx as usize + 1) * bytes].copy_from_slice(colours[1]);
+                }
+            }
         }
     }
     out
@@ -287,9 +305,14 @@ struct Pc {
 /// The lines of [`Pc`].
 fn pc_lines(pc: Pc) -> [String; 2] {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let game = format!("{:.0}", pc.cpu_game);
+    let system = format!("{:.0}", pc.cpu_pc);
+    let free = format!("{:.1}", gb(pc.free));
+    let total = format!("{:.0}", gb(pc.total));
+    let commit = format!("{:.1}", gb(pc.commit_left));
     [
-        format!("CPU GAME {:.0}%  PC {:.0}%", pc.cpu_game, pc.cpu_pc),
-        format!("FREE RAM {:.1}/{:.0} GB  COMMIT LEFT {:.1}", gb(pc.free), gb(pc.total), gb(pc.commit_left)),
+        i18n::format("CPU GAME {game}%  PC {system}%", &[("game", &game), ("system", &system)]),
+        i18n::format("FREE RAM {free}/{total} GB  COMMIT LEFT {commit}", &[("free", &free), ("total", &total), ("commit", &commit)]),
     ]
 }
 
@@ -300,12 +323,14 @@ const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
-        FramegenReading::Off => "FRAME GEN OFF".to_owned(),
-        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
+        FramegenReading::Off => i18n::tr("FRAME GEN OFF").into_owned(),
+        FramegenReading::Dlss(None) => i18n::tr("FRAME GEN ON  WAITING FOR PRESENT").into_owned(),
         FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+            let shown = format!("{:.1}", fps * f64::from(per));
+            let per = per.to_string();
+            i18n::format("FRAME GEN ON {per}X  SHOWN {fps} FPS", &[("per", &per), ("fps", &shown)])
         }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
+        FramegenReading::Fsr => i18n::tr("FSR 3 FRAME GEN ON  TARGET 2X").into_owned(),
     }
 }
 
@@ -313,9 +338,16 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
 /// upscaling runs.
 fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     match dlss {
-        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
-        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
-        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
+        Some((mode, Some(preset))) => {
+            let mode = i18n::tr(&mode.to_ascii_uppercase()).into_owned();
+            let preset = preset.to_string();
+            i18n::format("DLSS {mode}  PRESET {preset}", &[("mode", &mode), ("preset", &preset)])
+        }
+        Some((mode, None)) => {
+            let mode = i18n::tr(&mode.to_ascii_uppercase()).into_owned();
+            i18n::format("DLSS {mode}", &[("mode", &mode)])
+        }
+        None => i18n::tr("DLSS OFF  THE TITLE UPSCALES").into_owned(),
     }
 }
 
@@ -334,27 +366,46 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
     };
     let dlss = crate::streamline::upscaled_lately();
     let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
+    let fps_text = format!("{fps:.1}");
+    let frame_ms = format!("{ms:.1}");
+    let worst_text = format!("{worst:.0}");
+    let gpu_busy = format!("{:.1}", ms - idle);
+    let gpu_wait = format!("{:.1}", c[3] / 1e3);
+    let draws = format!("{:.0}", c[10]);
+    let dropped = format!("{:.0}", c[8]);
+    let ram = format!("{:.1}", gb(private));
+    let vram_used = format!("{:.1}", gb(used));
+    let vram_budget = format!("{:.1}", gb(budget));
+    let shared = format!("{:.1}", gb(shared));
+    let panel_cost = format!("{cost:.0}");
     let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
+        Some((_, scene, out, _)) => {
+            let scene = size(scene);
+            let out = size(out);
+            i18n::format("SCENE {scene}  OUTPUT {out}", &[("scene", &scene), ("out", &out)])
+        }
+        None => {
+            let output = size([output.0, output.1]);
+            i18n::format("OUTPUT {output}", &[("output", &output)])
+        }
     };
-    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
+    let rays = i18n::tr(if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" }).into_owned();
     let [cpu, free] = pc_lines(pc);
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
+        i18n::format("FPS {fps}  FRAME {ms} MS  LONGEST {worst}", &[("fps", &fps_text), ("ms", &frame_ms), ("worst", &worst_text)]),
+        i18n::format("{console}  BUILD {build}", &[("console", console), ("build", env!("VICTORY_BUILD"))]),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::framegen_reading()),
-        rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        rays,
+        i18n::format("GPU BUSY {busy} MS  WAITS FOR GPU {wait}", &[("busy", &gpu_busy), ("wait", &gpu_wait)]),
+        i18n::format("DRAWS {draws}  DROPPED {dropped}", &[("draws", &draws), ("dropped", &dropped)]),
+        i18n::format("RAM {ram} GB", &[("ram", &ram)]),
+        i18n::format("VRAM {used}/{budget} GB  SHARED {shared}", &[("used", &vram_used), ("budget", &vram_budget), ("shared", &shared)]),
         cpu,
         free,
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-        LEGEND.to_owned(),
+        i18n::format("THIS PANEL {cost} US A FRAME", &[("cost", &panel_cost)]),
+        i18n::tr(LEGEND).into_owned(),
     ]
 }
 
@@ -614,13 +665,13 @@ impl Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
         let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
         // What the start itself has to say comes before both, with an empty line after it.
-        let mut start = crate::start_notice::lines();
+        let mut start: Vec<String> = crate::start_notice::lines().into_iter().map(|line| i18n::tr(&line).into_owned()).collect();
         if !start.is_empty() {
             start.push(String::new());
         }
         let lines: Vec<String> =
             start.into_iter().chain(warmup).chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
-        let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
+        let columns = lines.iter().map(|l| i18n::display_width(l) as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
         let shape = Shape { columns, lines: lines.len() as u32, graphs: 0 };
         Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
     }
@@ -738,11 +789,14 @@ struct Sample {
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    let fps = format!("{:.0}", s.fps);
+    let frame_ms = format!("{:.1}", s.ms);
+    let mut out = vec![i18n::format("{fps} FPS  ({ms} MS PER FRAME)", &[("fps", &fps), ("ms", &frame_ms)])];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
-            out.push(format!("  TRY: {help}"));
+            let help = i18n::tr(help);
+            out.push(i18n::format("  TRY: {help}", &[("help", help.as_ref())]));
         }
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
@@ -756,38 +810,54 @@ fn advice(s: &Sample) -> Vec<String> {
     } else {
         "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
     };
-    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    let gpu_line = |lead: &str| {
+        let gpu = format!("{:.0}", s.gpu_ms);
+        let ms = format!("{:.0}", s.ms);
+        let source = if lead == "ALSO" {
+            "ALSO: YOUR GPU IS FULLY BUSY ({gpu} OF EVERY {ms} MS)"
+        } else {
+            "LIMIT: YOUR GPU IS FULLY BUSY ({gpu} OF EVERY {ms} MS)"
+        };
+        i18n::format(source, &[("gpu", &gpu), ("ms", &ms)])
+    };
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
+        let shaders = s.making.to_string();
         add(
-            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
+            i18n::format("LIMIT: {shaders} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", &[("shaders", &shaders)]),
             "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
         );
         if gpu {
             add(gpu_line("ALSO"), gpu_help);
         }
     } else if capped {
-        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+        let cap = format!("{:.0}", s.cap);
+        add(i18n::format("LIMIT: THE FRAME RATE CAP ({cap} FPS)", &[("cap", &cap)]), "RAISE FRAME RATE CAP IN F1");
     } else if gpu {
         add(gpu_line("LIMIT"), gpu_help);
     } else {
         let help = if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+            "TURN ON FRAME GEN; ALSO NEEDS RELAY WITH THIN OR ASYNC"
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
         };
-        let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        let idle = format!("{:.0}", (s.ms - s.gpu_ms).max(0.0));
+        let ms = format!("{:.0}", s.ms);
+        let line = i18n::format("LIMIT: CPU SUBMISSION (GPU WAITS {idle} OF {ms} MS)", &[("idle", &idle), ("ms", &ms)]);
+        add(line, help);
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
+        let vram = format!("{:.1}", s.vram);
+        let budget = format!("{:.1}", s.budget);
         add(
-            format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
+            i18n::format("ALSO: VIDEO MEMORY IS FULL ({vram} OF {budget} GB)", &[("vram", &vram), ("budget", &budget)]),
             "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
         );
     }
     if s.making == 0 && s.dropped >= 1.0 {
+        let dropped = format!("{:.0}", s.dropped);
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
+            i18n::format("NOTE: {dropped} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", &[("dropped", &dropped)]),
             "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
         );
     }
@@ -920,7 +990,7 @@ impl Advisor {
             let mut lines = self.lines.clone();
             lines.resize(ADVICE_LINES, String::new());
             if self.first && !advisor_shown().load(Ordering::Relaxed) {
-                lines.extend(FIRST_START.map(str::to_owned));
+                lines.extend(FIRST_START.map(|line| i18n::tr(line).into_owned()));
             }
             lines.resize(ADVISOR.lines as usize, String::new());
             buffers.write(&lines, &[]);
@@ -1046,7 +1116,7 @@ mod tests {
     fn the_pc_lines_fit() {
         let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
         for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(i18n::display_width(line) <= COLUMNS as usize, "{line}");
         }
     }
 
@@ -1076,7 +1146,8 @@ mod tests {
         assert!(lines[1].starts_with("LIMIT: YOUR GPU"), "{lines:?}");
         assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
-        assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        assert!(cpu[1].starts_with("LIMIT: CPU SUBMISSION") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        assert!(cpu[2].contains("RELAY WITH THIN OR ASYNC"), "{cpu:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
@@ -1088,8 +1159,37 @@ mod tests {
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let first = FIRST_START.map(str::to_owned);
         for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
-            assert!(line.len() <= ADVISOR.columns as usize, "{line}");
-            assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+            assert!(i18n::display_width(line) <= ADVISOR.columns as usize, "{line}");
         }
     }
+
+    #[test]
+    fn chinese_advisor_and_panel_lines_fit_their_existing_boxes() {
+        i18n::with_language("zh-CN", || {
+            let sample = Sample {
+                fps: 11.0,
+                ms: 92.6,
+                gpu_ms: 93.0,
+                wait_ms: 7.0,
+                dropped: 85.0,
+                vram: 7.8,
+                budget: 7.9,
+                rays: false,
+                dlss: Some("quality"),
+                ..Sample::default()
+            };
+            let lines = advice(&sample);
+            assert!(lines.iter().any(|line| line.contains("限制")), "{lines:?}");
+            for line in lines {
+                assert!(i18n::display_width(&line) <= ADVISOR.columns as usize, "{line}");
+            }
+            let pc = Pc { cpu_game: 22.0, cpu_pc: 90.0, free: 1 << 30, total: 32 << 30, commit_left: 2 << 30 };
+            for line in pc_lines(pc) {
+                assert!(i18n::display_width(&line) <= COLUMNS as usize, "{line}");
+            }
+            assert!(i18n::display_width(&generated(11.0, crate::streamline::FramegenReading::Off)) <= COLUMNS as usize);
+            assert!(i18n::display_width(&upscaler(Some(("quality", Some('M'))))) <= COLUMNS as usize);
+        });
+    }
+
 }

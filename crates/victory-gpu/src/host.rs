@@ -2992,6 +2992,7 @@ fn scratch_wb(host: &Host) -> bool {
 /// Picks a kept chunk of `size` bytes from `spare`: write-combined callers
 /// (`wb == false`) only take write-combined chunks; write-back callers prefer
 /// write-back chunks and reuse write-combined fallback chunks when none exist.
+#[cfg(test)]
 fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
     spare
         .take_if(size, |t| is_wb(t) == wb)
@@ -9225,7 +9226,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -9267,7 +9268,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if self::timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
@@ -9278,7 +9279,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if self::timing() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -12612,7 +12613,9 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
             } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                let ahead_snap = &self.ahead_snap;
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
@@ -12638,21 +12641,22 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
-            for i in lo..hi {
+        let chunk = crate::shadow::wide_chunk();
+        let span_chunks = spans.len().div_ceil(chunk);
+        crate::shadow::wide_each_scoped(span_chunks + due.len(), 1, &|lo, hi| {
+            for job in lo..hi {
                 // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
+                let Some(i) = job.checked_sub(due.len()) else {
+                    due[job].refresh();
                     continue;
                 };
-                let (shadow, from, to) = &spans[i];
-                Self::update(shadow, *from, *to);
+                let from = i * chunk;
+                let to = (from + chunk).min(spans.len());
+                for (shadow, from, to) in &spans[from..to] {
+                    Self::update(shadow, *from, *to);
+                }
             }
         });
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -12843,7 +12847,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { MANY_CHUNK } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
@@ -14666,8 +14670,7 @@ impl Host {
                         list,
                         (texture, base_fmt, placement[0]),
                         over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
-                        &back,
-                        (width, height),
+                        (&back, (width, height)),
                     ) {
                         copy.close();
                         drop(back);
@@ -14721,8 +14724,7 @@ impl Host {
                     list,
                     (texture, view, crate::compose::Placement::WHOLE),
                     None,
-                    &back,
-                    (width, height),
+                    (&back, (width, height)),
                 ) {
                     copy.close();
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
@@ -14757,13 +14759,13 @@ impl Host {
             let capture = read_now
                 .then(|| {
                     if composed {
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -17475,4 +17477,3 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
     }
 }
-

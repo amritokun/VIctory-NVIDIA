@@ -17,7 +17,8 @@ const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -35,6 +36,12 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
+
+/// Generated source metadata that legitimately contains long lists of
+/// per-build offsets and hashes. This only exempts the hex-literal run
+/// heuristic: file type, size, NUL and magic checks still run.
+const HEX_LITERAL_RUN_EXCEPTIONS: &[&str] =
+    &["crates/victory-loader/src/heap_sites/frame_users.rs"];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -178,7 +185,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
         let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
+        if digits > MAX_ENCODED_RUN && !HEX_LITERAL_RUN_EXCEPTIONS.contains(&path) {
             problems.push(format!(
                 "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
             ));
@@ -310,5 +317,33 @@ mod tests {
             table.join(",\n    ")
         );
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn generated_heap_site_offsets_are_not_embedded_asset_data() {
+        let rows: Vec<String> = (0..400)
+            .map(|i| format!("    0x{:x},", (i * 97) + 1))
+            .collect();
+        let src = format!(
+            "pub(super) const TESTED: &[usize] = &[\n{}\n];\n",
+            rows.join("\n")
+        );
+        assert!(
+            check(
+                "crates/victory-loader/src/heap_sites/frame_users.rs",
+                src.as_bytes()
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "crates/victory-loader/src/heap_sites/other.rs",
+                src.as_bytes()
+            )
+            .is_empty()
+        );
+
+        let smuggled = src.replace("pub(super) const TESTED", "pub const DATA");
+        assert!(!check("src/data.rs", smuggled.as_bytes()).is_empty());
     }
 }

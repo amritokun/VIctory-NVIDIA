@@ -43,6 +43,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
+use victory_core::i18n;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -594,6 +595,19 @@ pub(crate) fn framegen_available() -> bool {
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
+    notice_of_english(f, dlss_live, fsr_live)
+        .into_iter()
+        .map(|line| {
+            if let Some(name) = line.strip_prefix("GPU: ") {
+                i18n::format("GPU: {name}", &[("name", name)])
+            } else {
+                i18n::tr(&line).into_owned()
+            }
+        })
+        .collect()
+}
+
+fn notice_of_english(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
     }
@@ -1005,15 +1019,7 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
-        // As the title's device (`host::create`): on the first adapter where
-        // the card takes none.
-        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
-            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
-        }
-        if device.is_none() {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-        }
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
         device?
     };
     device_shader_model(&device)
@@ -3686,10 +3692,12 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
-        assert!(
-            crate::host::BUFFERS >= 8,
-            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
-        );
+        const {
+            assert!(
+                crate::host::BUFFERS >= 8,
+                "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+            );
+        }
     }
 
     #[test]

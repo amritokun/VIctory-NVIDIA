@@ -83,17 +83,26 @@ fn library_dir() -> Option<PathBuf> {
 /// library's file there, so that two runs sharing it do not write one
 /// temporary file at once. Tried for `wait`; `None` if another run still
 /// holds it.
+// `File::try_lock` is stable since 1.89, above the workspace `rust-version`; the pinned toolchain has it.
+#[allow(clippy::incompatible_msrv)]
 fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).ok()?;
     let began = std::time::Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => return None,
+        // SAFETY: `file` is open for the duration of the call. Closing the
+        // returned file releases this exclusive whole-file range lock.
+        if unsafe { LockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } != 0 {
+            return Some(file);
         }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) || began.elapsed() >= wait {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -773,7 +782,7 @@ fn load_sharded(
     let copies = shards(library);
     let at = shard_of(text, copies.len() + 1);
     let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
-    if done % 500 == 0 {
+    if done.is_multiple_of(500) {
         let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
         tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
     }
