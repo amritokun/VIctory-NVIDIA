@@ -318,7 +318,7 @@ pub(crate) struct Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         let g = gate();
-        let private = process_memory().private;
+        let private = compile_private();
         g.state.lock().unwrap_or_else(|e| e.into_inner()).finish(self.id, private);
         g.changed.notify_all();
     }
@@ -339,7 +339,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let figures = crate::memguard::figures_now();
-        let private = process_memory().private;
+        let private = compile_private();
         let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
         if verdict == Verdict::Allow {
             if waited {
@@ -376,6 +376,24 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     }
 }
 
+/// The private bytes a compile is measured by: the process's, less the
+/// card's own memory in use and the memory it shares with the PC
+/// ([`crate::host::video_now`]), which WDDM backs by the process's commit
+/// and which grow with what the title loads, not with a compile.
+///
+/// Why: at world entry the card's memory and the shared memory grew 6.8 GB
+/// in five seconds while 21 compiles ran; counted as theirs it raised a
+/// compile's expected cost from 256 to 1,272 MB, and with it what the gate
+/// held back for the compiles running.
+fn compile_private() -> u64 {
+    own_private(process_memory().private, crate::host::video_now())
+}
+
+/// `private` less the card's memory (`video`: its own in use, shared in use).
+fn own_private(private: u64, video: [u64; 2]) -> u64 {
+    private.saturating_sub(video[0].saturating_add(video[1]))
+}
+
 /// The process's memory: private bytes (committed, ours alone) and the
 /// working set.
 #[derive(Clone, Copy, Default)]
@@ -401,7 +419,7 @@ fn sampler() {
     loop {
         std::thread::sleep(Duration::from_millis(SAMPLE_MS));
         let g = gate();
-        let private = process_memory().private;
+        let private = compile_private();
         g.state.lock().unwrap_or_else(|e| e.into_inner()).sample(private);
         if last_line.elapsed() >= Duration::from_millis(LINE_MS) {
             last_line = Instant::now();
@@ -614,6 +632,21 @@ mod tests {
         let mut plenty = State { single_floor: single_floor_of(None), ..State::default() };
         assert_eq!(start(&mut plenty, "e", figures(20 * GB, 30 * GB), 0), Verdict::Allow);
         assert_eq!(plenty.single, 0);
+    }
+
+    #[test]
+    fn the_card_memory_the_title_loads_is_not_counted_to_a_compile() {
+        // 20 GB private of which 7.7 GB the card's own and 5.2 GB shared.
+        assert_eq!(own_private(20 * GB, [7 * GB, 5 * GB]), 8 * GB);
+        assert_eq!(own_private(GB, [7 * GB, 5 * GB]), 0, "never under nothing");
+        assert_eq!(own_private(3 * GB, [0, 0]), 3 * GB, "before the card is read: as before");
+        // A compile alongside 6 GB of the title's card loading: measured as its own 256 MB.
+        let mut s = State::default();
+        let f = figures(40 * GB, 40 * GB);
+        start(&mut s, "a", f, own_private(10 * GB, [2 * GB, GB]));
+        s.sample(own_private(16 * GB + 256 * MB, [6 * GB, 3 * GB]));
+        let id = s.running[0].id;
+        assert_eq!(s.finish(id, own_private(16 * GB, [6 * GB, 3 * GB])), Some(256 * MB));
     }
 
     #[test]
