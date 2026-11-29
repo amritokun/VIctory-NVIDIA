@@ -777,24 +777,55 @@ fn focused() -> bool {
     process == std::process::id()
 }
 
+/// A held Up or Down moves on by itself, as a keyboard's own repeat does:
+/// after [`REPEAT_AFTER`], one more row every [`REPEAT_EVERY`]. Left and
+/// Right do not repeat: each change is saved to the settings file at once.
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(80);
+
+/// The presses a key held down for `held` has made in all: one when it went
+/// down and, if it `repeats`, one more each [`REPEAT_EVERY`] from
+/// [`REPEAT_AFTER`] on.
+fn presses(held: Duration, repeats: bool) -> u32 {
+    if !repeats || held < REPEAT_AFTER {
+        return 1;
+    }
+    let every = REPEAT_EVERY.as_millis();
+    let after = (held - REPEAT_AFTER).as_millis() / every;
+    u32::try_from(after).unwrap_or(u32::MAX).saturating_add(2)
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
+/// Up and Down held down repeat ([`presses`]).
 fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
-            let mut was = [false; WATCHED.len()];
+            // For each key held down: since when, and the presses sent for it.
+            let mut held: [Option<(std::time::Instant, u32)>; WATCHED.len()] = [None; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let ours = focused();
+                let now = std::time::Instant::now();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-                    if down && !was[i] {
-                        MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
+                    if !down {
+                        held[i] = None;
+                        continue;
                     }
-                    was[i] = down;
+                    let (since, sent) = held[i].get_or_insert((now, 0));
+                    let due = presses(now.duration_since(*since), matches!(vk, VK_UP | VK_DOWN));
+                    if due > *sent {
+                        // At most two at once: a stalled thread does not jump far.
+                        let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                        for _ in 0..(due - *sent).min(2) {
+                            keys.push(MenuKey::Keyboard(vk));
+                        }
+                        *sent = due;
+                    }
                 }
             }
         });
@@ -1786,6 +1817,24 @@ mod binds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A held Up or Down repeats after 400 ms, once every 80 ms; other keys do not.
+    #[test]
+    fn held_up_and_down_repeat() {
+        let ms = Duration::from_millis;
+        // A tap, and a key held under the delay: one press.
+        assert_eq!(presses(ms(0), true), 1);
+        assert_eq!(presses(ms(399), true), 1);
+        // From the delay on: one more, then one each 80 ms.
+        assert_eq!(presses(ms(400), true), 2);
+        assert_eq!(presses(ms(479), true), 2);
+        assert_eq!(presses(ms(480), true), 3);
+        assert_eq!(presses(ms(1200), true), 12);
+        // Keys that do not repeat stay at one press however long.
+        assert_eq!(presses(ms(5000), false), 1);
+        // No overflow, however long.
+        assert_eq!(presses(Duration::MAX, true), u32::MAX);
+    }
 
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
