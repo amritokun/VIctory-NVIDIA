@@ -150,6 +150,9 @@ if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else {
 $settings = @{
     # The controller read every 2 ms, not 8 (victory-hle gameinput.rs; F1's FAST INPUT turns it off)
     VICTORY_FAST_INPUT = '1'
+    # The title's render targets not aliased onto shared card pages: aliased, DLSS frame generation
+    # flickered and showed blocks (upstream #1917, #2247). F1's ALIASED RENDER TARGETS, ON, unsets it.
+    VICTORY_ALIAS_TARGETS = '0'
     # Submission and copy machinery
     # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
     # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch

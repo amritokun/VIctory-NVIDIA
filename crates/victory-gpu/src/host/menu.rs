@@ -281,6 +281,10 @@ const ITEMS: &[Item] = &[
     // How often the controller is read (victory-hle, gameinput.rs `poll_interval`): 2 ms with
     // it, 8 ms without. Read when the game starts; scripts\play-foxhound.ps1 starts with it on.
     Item { var: "VICTORY_FAST_INPUT", label: "FAST INPUT (RESTART)", values: &[("1", "ON (2 MS)"), ("0", "OFF (8 MS)")], live: false },
+    // The title's render targets aliased onto shared card pages (alias_rt.rs: on unless exactly
+    // "0"). Both launchers start with 0: on, DLSS frame generation flickered and showed blocks
+    // (upstream #1917, #2247).
+    Item { var: "VICTORY_ALIAS_TARGETS", label: "ALIASED RENDER TARGETS", values: &[("0", "OFF (NO FG ARTIFACTS)"), ("", "ON")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -331,6 +335,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE CONTROLLER IS READ EVERY 2 MS IN PLACE OF 8 MS:",
             "LESS DELAY ON YOUR INPUT, A LITTLE MORE CPU TIME.",
             "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_ALIAS_TARGETS" => [
+            "ON: RENDER TARGETS SHARE CARD MEMORY AS ON THE CONSOLE.",
+            "WITH DLSS FRAME GEN IT FLICKERS AND SHOWS BLOCKS (ISSUES",
+            "1917, 2247). OFF USES MORE CARD MEMORY. AT NEXT START.",
         ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
@@ -1973,6 +1982,20 @@ mod tests {
         std::fs::write(&blocked, b"not a folder").unwrap();
         assert!(mark_written(&dir.path().join("warmed").join("mark")));
         assert!(!mark_written(&blocked.join("mark")));
+    }
+
+    /// ALIASED RENDER TARGETS: off ("0", the launchers' start) first, on as unset (alias_rt.rs
+    /// reads anything but "0" as on), applied at the next start.
+    #[test]
+    fn aliased_render_targets_start_off_and_on_is_unset() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_ALIAS_TARGETS").expect("in the menu");
+        assert_eq!(item.values.iter().map(|(v, _)| *v).collect::<Vec<_>>(), ["0", ""]);
+        assert_eq!(shown_value(item, "0"), "OFF (NO FG ARTIFACTS)");
+        assert_eq!(shown_value(item, ""), "ON");
+        assert!(!live(item));
+        // Below the console's picture lines: the menu's first page is as before.
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        assert!(row("VICTORY_ALIAS_TARGETS") > row(S_RES));
     }
 
     /// Profile 1 holds every setting but KEY BINDINGS, and reading it back sets the menu to
