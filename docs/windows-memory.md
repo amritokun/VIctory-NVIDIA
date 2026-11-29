@@ -10,10 +10,12 @@ limit. See [Microsoft's page file guidance](https://learn.microsoft.com/en-us/tr
 
 In Event Viewer, check **Windows Logs > System** for **Resource-Exhaustion-Detector,
 event 2004** near the exit. In the VIctory log, look for `memory allocation of`
-or `left to commit`. An application error with `0xc0000409` needs context:
-the allocation failure and the system event can identify a Rust out-of-memory
-abort. For GPU pressure, check **Dedicated GPU memory** and **Shared GPU memory**
-under **Performance > GPU**, and compare them with the application's log.
+or `left to commit`; `crashes.log` has `an allocation of N bytes ... failed`
+with the commit left and the commit limit at that moment. An application
+error with `0xc0000409` needs context: the allocation failure and the system
+event can identify a Rust out-of-memory abort. For GPU pressure, check
+**Dedicated GPU memory** and **Shared GPU memory** under **Performance > GPU**,
+and compare them with the application's log.
 
 If commit is near the limit and paging is disabled, open `sysdm.cpl` and go to
 **Advanced > Performance Settings > Advanced > Virtual memory > Change**.

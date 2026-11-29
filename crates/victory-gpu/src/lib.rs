@@ -169,6 +169,13 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 
+/// The process's allocator in a plain build: the system's, with an
+/// allocation it refuses written to the crash log (`victory_core::heap`).
+/// Diagnostics builds have `copystat`'s, which counts blocks in front of it.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: victory_core::heap::Heap = victory_core::heap::Heap;
+
 #[cfg(windows)]
 pub use host::on_failure;
 pub use host::log_defrag_counters;
