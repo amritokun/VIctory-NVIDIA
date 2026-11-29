@@ -3925,9 +3925,13 @@ impl HostHeap {
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
     /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
+    pub(crate) fn texture_slot_evicted(&self, index: u32, raw: usize) -> bool {
         let _made = self.made.lock(index);
-        if self.made.get(index).is_none_or(|key| key == 0) {
+        let same_texture = self.kept.get(index as usize).is_some_and(|slot| {
+            let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            kept.as_ref().is_some_and(|texture| windows::core::Interface::as_raw(texture) as usize == raw)
+        });
+        if !same_texture || self.made.get(index).is_none_or(|key| key == 0) {
             return false;
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)

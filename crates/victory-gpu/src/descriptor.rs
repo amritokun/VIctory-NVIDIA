@@ -1752,7 +1752,7 @@ pub(crate) fn evictable_slots(
 /// ([`make_waiting`]) or after the draw that reads them through a table.
 /// Returns how many were made. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
+pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[(usize, u32, bool)]) -> u64 {
     let mut n = 0;
     for &(at, index, indexed) in slots {
         // (The heap stays while the lock is held: `mirror`.)
@@ -1765,7 +1765,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        if host.texture_slot_evicted(index, raw) {
             drop(heaps);
             if indexed {
                 crate::sampled::evicted(at, index);
