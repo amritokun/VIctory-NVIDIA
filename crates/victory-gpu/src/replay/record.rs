@@ -1078,6 +1078,7 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
     set!(t, ID3D12GraphicsCommandList_Vtbl.ResourceBarrier = barrier);
     set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barrier);
     set!(t, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat = clear_uav_float);
+    set!(t, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint = clear_uav_uint);
     set!(
         t,
         ID3D12GraphicsCommandList_Vtbl.SetDescriptorHeaps = set_heaps
@@ -1191,7 +1192,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList_Vtbl.CopyTiles,
         ID3D12GraphicsCommandList_Vtbl.ExecuteBundle,
         ID3D12GraphicsCommandList_Vtbl.SOSetTargets,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
         ID3D12GraphicsCommandList_Vtbl.SetPredication,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT64,
@@ -2652,26 +2652,68 @@ unsafe extern "system" fn clear_uav_float(
         own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat)(
             this, gpu, cpu, res, color, n, all,
         );
-        if let Some((r, state)) = of(this)
-            && r.armed.load(Ordering::Relaxed)
-        {
-            let gpu_slot = read(&r.descriptors).gpu(gpu.ptr).map(|(h, i)| (h.id, i));
-            let view = r.view(cpu.ptr);
-            if let Some((heap, index)) = gpu_slot
-                && view.kind == slot::UAV
-                && view.res != NONE
-                && view.res == r.resource(res)
-            {
-                state.push(&Cmd::ClearUavFloat {
-                    heap,
-                    index,
-                    view,
-                    color: color.cast::<[f32; 4]>().read(),
-                    rects: rects(n, all),
-                });
-            } else {
-                r.problem("a floating-point UAV clear has an untracked resource or descriptor");
+        note_uav_clear(this, gpu, cpu, res, "a floating-point", |heap, index, view| {
+            Cmd::ClearUavFloat {
+                heap,
+                index,
+                view,
+                color: color.cast::<[f32; 4]>().read(),
+                rects: rects(n, all),
             }
+        });
+    }
+}
+
+unsafe extern "system" fn clear_uav_uint(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    values: *const u32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: the original call's pointers live through this hook.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint)(
+            this, gpu, cpu, res, values, n, all,
+        );
+        note_uav_clear(this, gpu, cpu, res, "an integer", |heap, index, view| {
+            Cmd::ClearUavUint {
+                heap,
+                index,
+                view,
+                values: values.cast::<[u32; 4]>().read(),
+                rects: rects(n, all),
+            }
+        });
+    }
+}
+
+/// The CPU view is read when the clear is recorded. The GPU handle names a
+/// slot in the version of the shader-visible heap used by the submission.
+unsafe fn note_uav_clear(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    kind: &str,
+    cmd: impl FnOnce(u32, u32, Slot) -> Cmd,
+) {
+    // SAFETY: a list with a shim; the resource is live.
+    if let Some((r, state)) = unsafe { of(this) }
+        && r.armed.load(Ordering::Relaxed)
+    {
+        let gpu_slot = read(&r.descriptors).gpu(gpu.ptr).map(|(h, i)| (h.id, i));
+        let view = r.view(cpu.ptr);
+        if let Some((heap, index)) = gpu_slot
+            && view.kind == slot::UAV
+            && view.res != NONE
+            && view.res == r.resource(res)
+        {
+            state.push(&cmd(heap, index, view));
+        } else {
+            r.problem(&format!("{kind} UAV clear has an untracked resource or descriptor"));
         }
     }
 }

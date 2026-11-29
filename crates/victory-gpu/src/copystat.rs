@@ -1339,6 +1339,7 @@ fn log_heap_elsewhere() {
         elsewhere.saturating_sub(named.iter().sum()),
         HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
     tracing::info!(
         "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
