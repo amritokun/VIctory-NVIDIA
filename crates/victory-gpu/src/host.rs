@@ -1564,6 +1564,37 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The compare's index of unmarked ranges finds what looking through
+    /// all of them found: every range of the copy that overlaps, and no other.
+    #[test]
+    fn unmarked_index_finds_the_overlapping_ranges_of_the_copy() {
+        let unmarked: Vec<(u64, usize, usize, u64)> = vec![
+            (1, 100, 200, 1),
+            (1, 0, 1000, 2),
+            (1, 300, 310, 3),
+            (2, 150, 160, 4),
+            (1, 500, 600, 5),
+            (1, 190, 210, 6),
+        ];
+        let index = super::UnmarkedIndex::new(&unmarked);
+        for id in [1, 2, 3] {
+            for from in (0..1100).step_by(7) {
+                for len in [1, 10, 95, 400] {
+                    let to = from + len;
+                    let mut found: Vec<u64> = index.overlapping(id, from, to).map(|r| r.2).collect();
+                    let mut all: Vec<u64> = unmarked
+                        .iter()
+                        .filter(|&&(i, a, b, _)| i == id && a < to && from < b)
+                        .map(|r| r.3)
+                        .collect();
+                    found.sort_unstable();
+                    all.sort_unstable();
+                    assert_eq!(found, all, "copy {id}, [{from}, {to})");
+                }
+            }
+        }
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -4200,8 +4231,13 @@ struct Deferred {
     /// With [`written_compare`]: ranges declared written by anything but a
     /// shader that marks all it writes (`HostShader::marks_writes`): host
     /// copy, title addresses, and (diagnostics) the shader that declared it
-    /// (0: none, or not known). The compare hashes them whole.
+    /// (0: none, or not known). The compare hashes them whole. Each range
+    /// once per list (`unmarked_seen`), emptied with the list ([`Deferred::clear`]):
+    /// a reused list kept every frame's before, and the compare, which
+    /// looks through them for every range it compares, took 300 ms a frame.
     unmarked: Vec<(u64, usize, usize, u64)>,
+    /// The ranges in `unmarked` (host copy, address, bytes).
+    unmarked_seen: std::collections::HashSet<(u64, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Diagnostics (`VICTORY_DECLARED_BY=1`, [`declared_by`]): which shader
     /// declared which range of which host copy written, in this list: host
     /// copy, title addresses, shader.
@@ -4319,6 +4355,8 @@ impl Deferred {
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
+        self.unmarked.clear();
+        self.unmarked_seen.clear();
         self.filled.clear();
         self.constants.clear();
         self.batch_writes = None;
@@ -7007,6 +7045,43 @@ fn unmarked_of(runs: &[&HostList], picked: &crate::picked::Ranges) -> Vec<(u64, 
     unmarked
 }
 
+/// [`unmarked_of`]'s ranges by host copy, for the compare: each compared
+/// range looks only at the unmarked ranges of its own copy that overlap it,
+/// not through all of them.
+struct UnmarkedIndex {
+    /// Host copy → its ranges (from, to, who) by `from`, and the furthest
+    /// `to` up to each of them (so the first that may reach a title address
+    /// is found by halving).
+    by_copy: std::collections::HashMap<u64, (Vec<(usize, usize, u64)>, Vec<usize>)>,
+}
+
+impl UnmarkedIndex {
+    fn new(unmarked: &[(u64, usize, usize, u64)]) -> UnmarkedIndex {
+        let mut by_copy: std::collections::HashMap<u64, (Vec<(usize, usize, u64)>, Vec<usize>)> =
+            std::collections::HashMap::new();
+        for &(id, a, b, who) in unmarked {
+            by_copy.entry(id).or_default().0.push((a, b, who));
+        }
+        for (ranges, reach) in by_copy.values_mut() {
+            ranges.sort_unstable_by_key(|r| r.0);
+            let mut furthest = 0;
+            reach.extend(ranges.iter().map(|r| {
+                furthest = furthest.max(r.1);
+                furthest
+            }));
+        }
+        UnmarkedIndex { by_copy }
+    }
+
+    /// The ranges of host copy `id` that overlap `[from, to)`.
+    fn overlapping(&self, id: u64, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, u64)> {
+        let (ranges, reach) = self.by_copy.get(&id).map_or((&[][..], &[][..]), |(r, f)| (&r[..], &f[..]));
+        // Before `first`, none reaches past `from`.
+        let first = reach.partition_point(|&furthest| furthest <= from);
+        ranges[first..].iter().take_while(move |r| r.0 < to).filter(move |r| r.1 > from)
+    }
+}
+
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
@@ -8049,6 +8124,7 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                         shared.bind_capture(list);
                         let mut last_bound = (0u64, 0u64);
+                        let unmarked_index = UnmarkedIndex::new(if written_compare() != 0 { &unmarked[..] } else { &[] });
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
@@ -8081,10 +8157,7 @@ impl Host {
                                 let (title_from, title_to) = (start + r.span.from as usize, start + r.span.to as usize);
                                 #[cfg(feature = "diagnostics")]
                                 let mut whom: Vec<(u64, u64)> = Vec::new();
-                                for &(id, a, b, _who) in &unmarked {
-                                    if id != r.shadow.id() || a >= title_to || title_from >= b {
-                                        continue;
-                                    }
+                                for &(a, b, _who) in unmarked_index.overlapping(r.shadow.id(), title_from, title_to) {
                                     let (a, b) = (a.max(title_from) - start, b.min(title_to) - start);
                                     let first = r.shadow.card_piece_of(a).saturating_sub(r.span.first) as usize;
                                     let last = (r.shadow.card_piece_of(b - 1).saturating_sub(r.span.first) as usize).min(pieces - 1);
@@ -11755,7 +11828,10 @@ impl HostList {
         let mut deferred = self.deferred();
         // (Before the shortcut below: a range declared by a shader that marks
         // and again by one that does not is unmarked.)
-        if written_compare() != 0 && !crate::draw::stage_marks() {
+        if written_compare() != 0
+            && !crate::draw::stage_marks()
+            && deferred.unmarked_seen.insert((shadow.id(), address, len))
+        {
             deferred.unmarked.push((shadow.id(), address, address + len, crate::draw::stage_shader()));
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
