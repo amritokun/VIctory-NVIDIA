@@ -74,11 +74,15 @@ that.
   Marvisak/VIctory#3492, three files had the right sizes but zero-filled blocks,
   written by a download that was paused and resumed. One of them was
   `pack\story000_restofworld\story000_restofworld.rpf`, with its first 16 MiB
-  zeroed. Replacing them ended the stop.
+  zeroed. Replacing them ended the stop. In #1250 an archive was cut short
+  instead: `pack\story000\story000.rpf`, shorter than the 20,022,508,672 bytes
+  of a complete copy. Such a file still starts with `9FPR`. The play log shows
+  it right after the file opens, as `dstorage: request failed: reading the
+  source … hr=0x80070026` (the end of the file).
 - **What to do:** check the files themselves, including the `pack` folder.
   Every `.rpf` should start with the bytes `9FPR`. #1217 checks that before the
-  start. Blocks zeroed further into a file only show by comparing whole-file
-  hashes with a copy known to be good.
+  start. A file cut short only shows by its size, and blocks zeroed further into
+  a file only by comparing whole-file hashes, both with a copy known to be good.
 - **Reports:** #1250.
 
 ## `+0x2215c35` or `+0x23cf683`: the game's hang watchdog
@@ -114,7 +118,33 @@ that.
   the game's audio set-up. The stack is `+0x5b97b29`, `+0x63e78`, `+0x4eaa05a`,
   `+0x221c29c`, `+0x2215eca`. The registers read `rdx = 0x…00000001` and
   `r8 = r9 = 0xffffffff00000000`.
-- **What it is:** a check of the game's own; the cause is not known. It has been
-  seen on quite different PCs (AMD and Intel processors, 16 and 32 GB, Series X
-  and Series S).
+- **What it is:** a check of the game's own. In #790 it came twice from an
+  incomplete package, with the same address, stack and registers. One copy had
+  nine files missing under `pack\` (archives and `.ttpf` databases, such as
+  `story000_bvh4.rpf` and `core_licenses_data.rpf`) and a DLL of the wrong size;
+  the other was a damaged set of files. With the files complete, both went past
+  Game Init. It has been seen on quite different PCs (AMD and Intel processors,
+  16 and 32 GB, Series X and Series S).
+- **What to do:** compare the package's files and sizes with a complete copy,
+  `pack\` and its subfolders included. The check before the start knows only
+  some of these files, so it can pass with others missing.
 - **Reports:** #790, #1100.
+
+## `+0x4da6315`: a damaged archive while a scene loads
+
+- **What you see:** an `0x80000003` on the main loop's thread (the stack ends in
+  `+0x2215eca`), as a scene loads. In #3335 it came four milliseconds after
+  `dstorage: request failed: zlib … path="G:\levels.rpf" hr=0x8007000d`.
+- **What it is:** in #3335, `levels.rpf` had the right size but, over part of
+  it, held the bytes 16 further on: the package's extraction had gone wrong.
+  The title's table names a zlib block there (it starts with `0x78`), the bytes
+  did not unpack, and the title stopped on the data it went without. Five runs
+  stopped at the same place. In #3334 it was `pack\story000\story000.rpf`: a
+  copy that had not finished left bytes that differed from the source. Copying
+  it again ended the stop, and with it subtitles that hung and lines of dialogue
+  that did not play at their time.
+- **What to do:** look in the play log for `hr=0x8007000d` just before the stop.
+  If an archive is named there, take that file from a complete copy; its size
+  alone does not show the damage. Comparing the files byte for byte with their
+  source finds it too.
+- **Reports:** #3334, #3335.
