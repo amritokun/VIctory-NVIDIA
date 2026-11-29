@@ -448,12 +448,29 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Its depth-stencil state can write the depth target: depth writes
+    /// on, or stencil on with a write mask ([`writes_depth`]). False: its
+    /// draws only test, and leave a depth texture's colour twin as it was.
+    pub(crate) writes_depth: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+/// Whether a pipeline with depth-stencil state `d` can write its depth
+/// target. The host pipeline takes `d` as the title gave it, so this is
+/// what the card will do: depth is written only with the test on and the
+/// write mask all (D3D12 writes no depth with the test off, also not a
+/// pixel shader's own depth), stencil only with the test on and a write
+/// mask. Stencil writes count whatever their operations: a twin is a copy
+/// of the whole texture.
+fn writes_depth(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    let depth = d.DepthEnable.as_bool() && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    let stencil = d.StencilEnable.as_bool() && d.StencilWriteMask != 0;
+    depth || stencil
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -705,6 +722,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: false,
                 state: String::new(),
             });
         }
@@ -789,6 +807,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: writes_depth(&g.depth),
                 state: String::new(),
             });
         }
@@ -909,6 +928,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth: writes_depth(&g.depth),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1394,6 +1414,34 @@ mod tests {
             }
         }
         assert!(!RootViewBinding::new(2, 17, D3D12_ROOT_PARAMETER_TYPE_SRV, &[]).biased);
+    }
+
+    /// Only a pipeline whose depth-stencil state lets the card write the
+    /// depth target counts as writing it: depth test on with the write mask
+    /// all, or stencil test on with a write mask.
+    #[test]
+    fn a_pipeline_writes_depth_only_when_its_state_can() {
+        let state = |depth: bool, mask, stencil: bool, stencil_mask| D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: depth.into(),
+            DepthWriteMask: mask,
+            StencilEnable: stencil.into(),
+            StencilWriteMask: stencil_mask,
+            ..Default::default()
+        };
+        let (all, zero) = (D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DEPTH_WRITE_MASK_ZERO);
+        // Depth written.
+        assert!(writes_depth(&state(true, all, false, 0)));
+        // Tested only: transparent surfaces, decals.
+        assert!(!writes_depth(&state(true, zero, false, 0)));
+        // The test off writes no depth, whatever the mask.
+        assert!(!writes_depth(&state(false, all, false, 0)));
+        // Stencil written, with or without depth.
+        assert!(writes_depth(&state(true, zero, true, 0xff)));
+        assert!(writes_depth(&state(false, zero, true, 0x01)));
+        // Stencil tested only.
+        assert!(!writes_depth(&state(true, zero, true, 0)));
+        // A stencil write mask without the stencil test writes nothing.
+        assert!(!writes_depth(&state(false, zero, false, 0xff)));
     }
 
     /// A triangle mesh shader of our own and a pixel shader for it.

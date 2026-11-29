@@ -1200,6 +1200,12 @@ const FLAG_MAPPED: u8 = 1 << 1;
 /// ([`TextureQueue::changed_soon`]): taken with the slots looked at before,
 /// the first of a pass.
 const FLAG_SOON: u8 = 1 << 2;
+/// Entry flag: the slot was held back for lack of room on the card as the
+/// write it holds ([`TextureQueue::hold`]), so [`TextureQueue::held`] maps
+/// it to this entry's write. A new write puts a fresh entry, flags 0, and
+/// [`TextureQueue::room`] clears it: the due scan tests this bit, not the
+/// map, for each of its slots under the queue's lock.
+const FLAG_HELD: u8 = 1 << 3;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
 
@@ -1220,7 +1226,8 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`] and [`FLAG_SOON`].
+    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`], [`FLAG_SOON`] and
+    /// [`FLAG_HELD`].
     flags: u8,
 }
 
@@ -1798,8 +1805,10 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
+            // (The bit, not a look in `held` for each of some 40,000 slots
+            // with the lock held: `held` fills when the card is full.)
             let sampled_wake = e.due > frame
-                && self.held.get(&e.index) == Some(&e.write)
+                && e.flags & FLAG_HELD != 0
                 && crate::sampled::sampled_lately(e.index, 24) == Some(true);
             if e.due <= frame || sampled_wake {
                 c[1] += 1;
@@ -2080,7 +2089,10 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if self.update_same(index, write, |e| e.due = e.due.max(due)) {
+        if self.update_same(index, write, |e| {
+            e.due = e.due.max(due);
+            e.flags |= FLAG_HELD;
+        }) {
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -2096,7 +2108,10 @@ impl TextureQueue {
         self.marks.set_held(false);
         let mut back = 0;
         for (index, write) in held {
-            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
+            if self.update_same(index, write, |e| {
+                e.due = e.due.min(frame);
+                e.flags &= !FLAG_HELD;
+            }) {
                 back += 1;
             }
         }
@@ -8969,6 +8984,14 @@ void main() {
                 } else {
                     assert!(!q.mapped.contains_key(&e.index));
                 }
+                // FLAG_HELD stands for "held as this write": the due scan
+                // reads the bit in place of the map.
+                assert_eq!(
+                    e.flags & FLAG_HELD != 0,
+                    q.held.get(&e.index) == Some(&e.write),
+                    "FLAG_HELD of slot {} must match held",
+                    e.index
+                );
             }
             assert_eq!(q.checked.len(), checked_count);
             assert_eq!(q.mapped.len(), mapped_count);
@@ -9035,6 +9058,18 @@ void main() {
         check_invariants(&q);
         assert_eq!(q.room(10), 1);
         assert!(!marks.has_held());
+        check_invariants(&q);
+
+        // A slot written again while held is not held as its new write, and
+        // `room` leaves the new entry alone.
+        let w40 = q.entry(40).unwrap().write;
+        q.hold(40, w40, 100);
+        assert_ne!(q.entry(40).unwrap().flags & FLAG_HELD, 0);
+        check_invariants(&q);
+        q.written(40, 11, 11, false);
+        assert_eq!(q.entry(40).unwrap().flags & FLAG_HELD, 0);
+        check_invariants(&q);
+        assert_eq!(q.room(12), 0);
         check_invariants(&q);
 
         // `changed` overwrites in place, clears cold maps, and preserves min `due`.
