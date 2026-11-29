@@ -1287,17 +1287,27 @@ fn bounced_read(
         // SAFETY: the title's out pointer.
         unsafe { *read = total };
     }
-    if !overlapped.is_null() {
-        // The title's OVERLAPPED says it is done, with how much.
-        // SAFETY: its Internal (status) and InternalHigh (bytes).
-        unsafe {
-            (overlapped as *mut u64).write_unaligned(0);
-            (overlapped as *mut u64)
-                .add(1)
-                .write_unaligned(u64::from(total));
+    complete_overlapped(overlapped, total);
+    1
+}
+
+/// Marks `overlapped` complete with `total` bytes and signals its `hEvent`, if any.
+fn complete_overlapped(overlapped: *mut c_void, total: u32) {
+    use windows_sys::Win32::System::Threading::SetEvent;
+    if overlapped.is_null() {
+        return;
+    }
+    // The title's OVERLAPPED says it is done, with how much, and signals its event.
+    // SAFETY: `overlapped` is a valid `OVERLAPPED` (`Internal`, `InternalHigh`, `Offset`, `hEvent`).
+    unsafe {
+        let words = overlapped.cast::<u64>();
+        words.write_unaligned(0);
+        words.add(1).write_unaligned(u64::from(total));
+        let event = words.add(3).read_unaligned() as usize as *mut c_void;
+        if !event.is_null() {
+            SetEvent(event);
         }
     }
-    1
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -1956,5 +1966,56 @@ mod tests {
             storage.join("escaped.bin").is_file(),
             "a path one level above the drive's root stays in the folder"
         );
+    }
+
+    /// `bounced_read` with an `OVERLAPPED` event handle populates `Internal`/`InternalHigh`
+    /// and signals `hEvent` so callers waiting on the event do not hang.
+    #[test]
+    fn bounced_read_signals_overlapped_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i & 0xFF) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let wide = w(&path.to_string_lossy());
+        let h = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> Handle)(
+            wide.as_ptr(),
+            GENERIC_READ,
+            1,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(h as isize, -1);
+
+        // SAFETY: creates an unsignaled manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        let mut ov: [u64; 4] = [0xDEAD, 0xBEEF, 128, event as usize as u64];
+        let mut out = vec![0u8; 256];
+        let mut got = 0u32;
+        assert_eq!(
+            bounced_read(h, out.as_mut_ptr(), out.len() as u32, &mut got, ov.as_mut_ptr().cast()),
+            1
+        );
+        assert_eq!(got, 256);
+        assert_eq!(out, payload[128..384]);
+        assert_eq!(ov[0], 0);
+        assert_eq!(ov[1], 256);
+        // SAFETY: `event` is a valid event handle created above.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+
+        // SAFETY: closes test handles.
+        unsafe {
+            CloseHandle(event);
+            CloseHandle(h);
+        }
     }
 }
