@@ -1141,3 +1141,44 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn a_vector_load_through_a_descriptor_built_around_a_table_in_the_code() {
+    // The title's pre-built tone map (048a0deb1306b112) reads its spline
+    // coefficients so; refused, they read 0 at the joins after them.
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+        0x7E02_0200, // v_mov_b32 v1, s0 (the byte in the table)
+        0xBE8C_1F00, // 0x10: s_getpc_b64 s[12:13] (0x14)
+        0x800C_FF0C, // s_add_u32 s12, s12, 0x28 (the table at 0x3c)
+        0x0000_0028,
+        0xBE8E_0388, // s_mov_b32 s14, 8 (two dwords)
+        0xBE8F_03FF, // s_mov_b32 s15, 0x31016fac
+        0x3101_6FAC,
+        0xE030_1000, // buffer_load_dword v0, v1, s[12:15], 0 offen
+        0x8003_0001,
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+        0x1111_1111, // 0x3c: the table
+        0x2222_2222,
+    ];
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    lower_with(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer])
+        .expect("a load from the table in the code");
+}
