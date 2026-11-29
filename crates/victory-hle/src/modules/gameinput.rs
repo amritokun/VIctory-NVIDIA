@@ -334,27 +334,34 @@ mod padtape {
     }
 
     pub(super) fn apply(pads: &mut Pads) {
-        static REPLAY: OnceLock<Option<Mutex<Replay>>> = OnceLock::new();
+        static REPLAY: OnceLock<Result<Option<Mutex<Replay>>, ()>> = OnceLock::new();
         static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
         let ms = start().elapsed().as_millis() as u64;
         let replay = REPLAY.get_or_init(|| {
-            let path = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty())?;
+            let Some(path) = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty()) else {
+                return Ok(None);
+            };
             let path = Path::new(&path);
             match Replay::load(path) {
                 Ok(replay) => {
                     println!("input          replayed from a file: {} steps", replay.steps.len());
-                    Some(Mutex::new(replay))
+                    Ok(Some(Mutex::new(replay)))
                 }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "VICTORY_INPUT_REPLAY rejected. Using live pad input");
-                    None
+                    Err(())
                 }
             }
         });
-        if let Some(replay) = replay {
-            let mut replay = replay.lock().unwrap_or_else(|e| e.into_inner());
-            *pads = replay.pads_at(ms);
-            return;
+        match replay {
+            Ok(Some(replay)) => {
+                let mut replay = replay.lock().unwrap_or_else(|e| e.into_inner());
+                *pads = replay.pads_at(ms);
+                return;
+            }
+            // A rejected replay still takes precedence over recording.
+            Err(()) => return,
+            Ok(None) => {}
         }
         let record = RECORD.get_or_init(|| {
             let path = std::env::var_os("VICTORY_INPUT_RECORD").filter(|v| !v.is_empty())?;
@@ -456,6 +463,102 @@ mod padtape {
             assert!(Replay::load(&path).err().unwrap().starts_with("cannot read tape: "));
             std::fs::write(&path, "0 0 -\n\n01 1 1\n02 4 -\n").unwrap();
             assert_eq!(Replay::load(&path).err().as_deref(), Some("line 3: incomplete pad state"));
+        }
+
+        fn live_pads() -> Pads {
+            let mut pads = [None; PADS];
+            pads[0] = Some(PadState { buttons: 0x11, left_x: -0.25, ..PadState::default() });
+            pads
+        }
+
+        // Each scenario gets its own replay and record OnceLocks.
+        fn apply_in_child(replay: Option<&Path>, record: &Path, replay_active: bool) {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let name = format!("{}::poll_child", module_path!().split_once("::").unwrap().1);
+            command.args(["--exact", &name, "--ignored", "--nocapture"]);
+            command.env("VICTORY_INPUT_RECORD", record);
+            if let Some(path) = replay {
+                command.env("VICTORY_INPUT_REPLAY", path);
+            } else {
+                command.env_remove("VICTORY_INPUT_REPLAY");
+            }
+            command.env("PADTAPE_TEST_REPLAY_ACTIVE", if replay_active { "1" } else { "0" });
+            let run = command.output().unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).contains("padtape child polled"),
+                "{run:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "runs in a subprocess with explicit tape paths"]
+        fn poll_child() {
+            let Ok(active) = std::env::var("PADTAPE_TEST_REPLAY_ACTIVE") else { return };
+            let live = live_pads();
+            let expected = if active == "1" { [None; PADS] } else { live };
+            for _ in 0..2 {
+                let mut pads = live;
+                apply(&mut pads);
+                assert_eq!(pads, expected);
+            }
+            println!("padtape child polled");
+        }
+
+        #[test]
+        fn rejected_replay_preserves_the_tape_at_the_record_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let tape = b"0 0 -\r\n0 1 44";
+            let path = temp.path().join("tape.txt");
+            std::fs::write(&path, tape).unwrap();
+
+            apply_in_child(Some(&path), &path, false);
+
+            assert_eq!(std::fs::read(&path).unwrap(), tape);
+        }
+
+        #[test]
+        fn rejected_replay_preserves_a_separate_record_destination() {
+            let temp = tempfile::tempdir().unwrap();
+            let replay = temp.path().join("replay.txt");
+            let record = temp.path().join("record.txt");
+            let tape = b"0 0 -\n0 1 44";
+            std::fs::write(&replay, tape).unwrap();
+            std::fs::write(&record, b"previous recording").unwrap();
+
+            apply_in_child(Some(&replay), &record, false);
+
+            assert_eq!(std::fs::read(&replay).unwrap(), tape);
+            assert_eq!(std::fs::read(&record).unwrap(), b"previous recording");
+        }
+
+        #[test]
+        fn records_live_pads_when_replay_is_unset() {
+            let temp = tempfile::tempdir().unwrap();
+            let record = temp.path().join("record.txt");
+
+            apply_in_child(None, &record, false);
+
+            let mut tape = Replay::load(&record).unwrap();
+            assert_eq!(tape.steps.len(), PADS);
+            assert_eq!(tape.pads_at(u64::MAX), live_pads());
+        }
+
+        #[test]
+        fn valid_replay_takes_precedence_over_recording() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("tape.txt");
+            let tape = b"0 0 -\r\n0 1 -\r\n0 2 -\r\n0 3 -\r\n";
+            std::fs::write(&path, tape).unwrap();
+
+            apply_in_child(Some(&path), &path, true);
+
+            assert_eq!(std::fs::read(&path).unwrap(), tape);
         }
 
         #[test]
