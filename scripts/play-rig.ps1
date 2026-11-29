@@ -132,6 +132,82 @@ public static class RigNative {
         } finally { CloseHandle(process); }
     }
 
+    // DXGI identifies the same adapter by LUID; the kernel reports its active HAGS state.
+    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct AdapterDesc1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint VendorId, DeviceId, SubSysId, Revision;
+        public UIntPtr DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
+        public Luid AdapterLuid;
+        public uint Flags;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct OpenAdapter { public Luid AdapterLuid; public uint Handle; }
+    [StructLayout(LayoutKind.Sequential)] struct QueryAdapter {
+        public uint Handle, Type;
+        public IntPtr Data;
+        public uint Size;
+    }
+    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid iid, out IntPtr factory);
+    [DllImport("gdi32.dll")] static extern int D3DKMTOpenAdapterFromLuid(ref OpenAdapter args);
+    [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref QueryAdapter args);
+    [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref uint handle);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int EnumAdapters1(IntPtr self, uint index, out IntPtr adapter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetDesc1(IntPtr self, out AdapterDesc1 desc);
+    static IntPtr ComMethod(IntPtr obj, int slot) {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), slot * IntPtr.Size);
+    }
+    static bool? QueryHags(Luid luid) {
+        OpenAdapter open = new OpenAdapter { AdapterLuid = luid };
+        if (D3DKMTOpenAdapterFromLuid(ref open) != 0) return null;
+        IntPtr data = IntPtr.Zero;
+        try {
+            data = Marshal.AllocHGlobal(4);
+            Marshal.WriteInt32(data, 0);
+            // KMTQAITYPE_WDDM_2_7_CAPS = 70; HwSchEnabled is bit 1.
+            QueryAdapter query = new QueryAdapter { Handle = open.Handle, Type = 70, Data = data, Size = 4 };
+            int status = D3DKMTQueryAdapterInfo(ref query);
+            if (status != 0) return null;
+            return (Marshal.ReadInt32(data) & 2) != 0;
+        } finally {
+            if (data != IntPtr.Zero) Marshal.FreeHGlobal(data);
+            D3DKMTCloseAdapter(ref open.Handle);
+        }
+    }
+    public static bool? HardwareScheduling(string adapterName) {
+        if (String.IsNullOrWhiteSpace(adapterName)) return null;
+        IntPtr factory = IntPtr.Zero;
+        try {
+            Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387"); // IDXGIFactory1
+            if (CreateDXGIFactory1(ref iid, out factory) < 0 || factory == IntPtr.Zero) return null;
+            var enumerate = (EnumAdapters1)Marshal.GetDelegateForFunctionPointer(ComMethod(factory, 12), typeof(EnumAdapters1));
+            bool found = false;
+            bool? result = null;
+            for (uint i = 0; ; i++) {
+                IntPtr adapter;
+                int hr = enumerate(factory, i, out adapter);
+                if (hr == unchecked((int)0x887A0002)) break; // DXGI_ERROR_NOT_FOUND
+                if (hr < 0 || adapter == IntPtr.Zero) return null;
+                try {
+                    var describe = (GetDesc1)Marshal.GetDelegateForFunctionPointer(ComMethod(adapter, 10), typeof(GetDesc1));
+                    AdapterDesc1 desc;
+                    if (describe(adapter, out desc) < 0) return null;
+                    if ((desc.Flags & 2) != 0 || !String.Equals(desc.Description.Trim(), adapterName.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                    bool? current = QueryHags(desc.AdapterLuid);
+                    // Identical names can refer to different GPUs; never guess when their states differ.
+                    if (found && result != current) return null;
+                    found = true;
+                    result = current;
+                } finally { Marshal.Release(adapter); }
+            }
+            return result;
+        } catch (DllNotFoundException) { return null; }
+          catch (EntryPointNotFoundException) { return null; }
+        finally { if (factory != IntPtr.Zero) Marshal.Release(factory); }
+    }
+
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -228,7 +304,7 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
     }
     $generation = if ($gpu.Name -match 'RTX\s*(\d{2})\d{2}') { [int]$Matches[1] } else { 0 }
 
-    $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode -eq 2
+    $hags = [RigNative]::HardwareScheduling($gpu.Name)
 
     $sticks = @(Get-CimInstance Win32_PhysicalMemory)
     $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
@@ -328,7 +404,7 @@ function Show-Rig($rig) {
     $win = if ($rig.Windows10) { "Windows 10 build $($rig.Build)" } else { "Windows 11 build $($rig.Build)" }
     if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside victory.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside victory.exe yet' } }
     Write-Host ("  Windows  {0}" -f $win)
-    Write-Host ("  Display  {0}x{1} at {2} Hz; GPU scheduling {3}; power plan {4}" -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $(if ($rig.Hags) { 'on' } else { 'off' }), $rig.Plan)
+    Write-Host ("  Display  {0}x{1} at {2} Hz; GPU scheduling {3}; power plan {4}" -f $rig.Gpu.Width, $rig.Gpu.Height, $rig.Gpu.Refresh, $(if ($null -eq $rig.Hags) { 'unknown' } elseif ($rig.Hags) { 'on' } else { 'off' }), $rig.Plan)
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -392,6 +468,7 @@ function Test-Rig($rig, [string]$victoryExe) {
         Write-Line 'WARN' "$($rig.Gpu.Name): not an NVIDIA card; DLSS is left off (README: FSR 3 on the Series S profile)"
     } elseif ($rig.RtxGeneration -ge 40) {
         if ($rig.Hags) { Write-Line 'OK' ("RTX {0}: DLSS and DLSS frame generation; GPU scheduling is on, as frame generation needs" -f $rig.RtxGeneration) }
+        elseif ($null -eq $rig.Hags) { Write-Line 'WARN' 'GPU scheduling could not be queried for this adapter; automatic frame generation is left off' }
         else { Write-Line 'FIX' 'GPU scheduling is off: DLSS frame generation needs it (Settings > Display > Graphics settings > Hardware-accelerated GPU scheduling, then restart)' }
     } elseif ($rig.RtxGeneration -ge 20) {
         Write-Line 'OK' ("RTX {0}: DLSS; frame generation only through FSR 3 or the MFG Unlocker mod (README)" -f $rig.RtxGeneration)
