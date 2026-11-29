@@ -150,7 +150,7 @@ pub fn widened(fov: f32, aspect: f32, factor: f32, output_aspect: f32) -> Option
     if !(factor.is_finite() && (factor - 1.0).abs() > 1e-6) {
         return None;
     }
-    if !(fov.is_finite() && fov > 0.0 && fov < WIDEST && aspect.is_finite() && output_aspect > 0.0) {
+    if !(fov.is_finite() && fov > 0.0 && fov < WIDEST && aspect.is_finite() && output_aspect.is_finite() && output_aspect > 0.0) {
         return None;
     }
     if (aspect - output_aspect).abs() > ASPECT_TOLERANCE * output_aspect {
@@ -220,6 +220,10 @@ mod tests {
         assert_eq!(widened(170.0, wide, 1.2, wide), None);
         assert_eq!(widened(0.0, wide, 1.2, wide), None);
         assert_eq!(widened(f32::NAN, wide, 1.2, wide), None);
+        // An output without a shape (a size of 0 high) is no shape to compare with: nothing, not everything.
+        assert_eq!(widened(50.0, wide, 1.2, f32::INFINITY), None);
+        assert_eq!(widened(50.0, wide, 1.2, f32::NAN), None);
+        assert_eq!(widened(50.0, wide, 1.2, 0.0), None);
         // The widest asked stays under 180.
         assert!(widened(159.0, wide, 1.5, wide).unwrap() < 180.0);
     }
