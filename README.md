@@ -387,6 +387,11 @@ and block artefacts (upstream #1917 and #2247); with it off they were gone in
 our 4X test. Off takes more of the card's memory. **F1 > ALIASED RENDER
 TARGETS > ON** turns it back on after a restart.
 
+**F1 > SWAP CHAIN BUFFERS** (`VICTORY_SWAP_BUFFERS=2..8`) sets the swap chain's
+back buffers, and the count DLSS frame generation is told, together. 8, the
+default, is upstream's count since #1233; fewer are for tests only. It
+applies after a restart.
+
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 

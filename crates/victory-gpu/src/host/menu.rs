@@ -285,6 +285,9 @@ const ITEMS: &[Item] = &[
     // "0"). Both launchers start with 0: on, DLSS frame generation flickered and showed blocks
     // (upstream #1917, #2247).
     Item { var: "VICTORY_ALIAS_TARGETS", label: "ALIASED RENDER TARGETS", values: &[("0", "OFF (NO FG ARTIFACTS)"), ("", "ON")], live: false },
+    // The swap chain's back buffers and DLSS-G's numBackBuffers (host::buffers): unset is 8,
+    // upstream's count since #1233, and neither launcher sets it; fewer are for tests only.
+    Item { var: "VICTORY_SWAP_BUFFERS", label: "SWAP CHAIN BUFFERS (RESTART)", values: &[("", "8 (DEFAULT)"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -335,6 +338,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE CONTROLLER IS READ EVERY 2 MS IN PLACE OF 8 MS:",
             "LESS DELAY ON YOUR INPUT, A LITTLE MORE CPU TIME.",
             "APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_SWAP_BUFFERS" => [
+            "THE BUFFERS THE PICTURE IS SHOWN FROM, ALSO TOLD TO DLSS",
+            "FRAME GEN. 8 IS THE DEFAULT SINCE UPSTREAM 1233. FEWER",
+            "ONLY FOR TESTS. APPLIES AT THE NEXT START.",
         ],
         "VICTORY_ALIAS_TARGETS" => [
             "ON: RENDER TARGETS SHARE CARD MEMORY AS ON THE CONSOLE.",
@@ -1996,6 +2004,22 @@ mod tests {
         // Below the console's picture lines: the menu's first page is as before.
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
         assert!(row("VICTORY_ALIAS_TARGETS") > row(S_RES));
+    }
+
+    /// SWAP CHAIN BUFFERS: 8 first, as unset (host::buffers' default), then counts the layer
+    /// takes (2 to 8), applied at the next start.
+    #[test]
+    fn swap_chain_buffers_start_at_eight_and_offer_only_counts_the_layer_takes() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_SWAP_BUFFERS").expect("in the menu");
+        assert_eq!(item.values.iter().map(|(v, _)| *v).collect::<Vec<_>>(), ["", "2", "3", "4", "6"]);
+        assert_eq!(shown_value(item, ""), "8 (DEFAULT)");
+        assert_eq!(crate::host::BUFFERS, 8);
+        for (v, _) in &item.values[1..] {
+            assert!(crate::host::SWAP_BUFFERS_RANGE.contains(&v.parse::<u32>().unwrap()), "{v}");
+        }
+        assert!(!live(item));
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        assert!(row("VICTORY_SWAP_BUFFERS") > row(S_RES));
     }
 
     /// Profile 1 holds every setting but KEY BINDINGS, and reading it back sets the menu to
