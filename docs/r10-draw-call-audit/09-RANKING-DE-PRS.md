@@ -1,0 +1,43 @@
+# Ranking de PRs pequenas
+
+Ordenação por simplicidade da prova, eliminação estrutural e risco, com desempate condicionado à cobertura medida. As cinco primeiras são P01–P05. Execute um A/B por intervenção e só acumule resultados de PRs aceitas. Para cada A/B, repetir pares alternados A/B e B/A, perfil/commit/cena/cache/driver equivalentes, mediana e p95, reportar dispersão e intervalo do delta entre pares. A captura leve mede frame time e custo total; uma captura de atribuição mede a coluna local. Compare contagens, fences, resultados de cópia e imagem, em especial streaming, reexecução e descartes. Critério comum para abrir PR: economia local além do ruído, nenhum desvio funcional e nenhuma piora sustentada de p95. Abandono comum: ganho nulo dentro da resolução, regressão líquida ou prova insuficiente. Reversão comum: revert de um commit independente e restauração do caminho original.
+
+## Economia e frequência
+
+Os valores abaixo são de CPU, salvo indicação. Todos admitem zero ou regressão líquida. Pessimista = ≤0 ms (sem ocorrência, sem economia líquida ou com regressão). Provável = indeterminado sem custo e frequência da cena. Otimista = limite de remoção a medir no componente indicado, com custos novos descontados. Esse é o teto da economia interna, sem somar envelopes que compartilham trabalho. Para ganho de x ms integralmente exposto no caminho crítico a 75 ms, a diferença é `1000/(75−x) − 1000/75`. Em caminho oculto, o impacto em FPS é zero.
+
+| ID | Evidência e local | Frequência elegível | Pess. / prov. / teto otimista em ms | Confiança estrutural / complexidade / risco de corrupção |
+|---|---|---|---|---|
+| P01 | `Batch::refresh_front/flush_all` → `watch::ahead_snapshot_into` sem leitor | Por front com ahead e por flush light elegível, até duas famílias por submissão | ≤0 / indet. / soma de lock, clear e cópia eliminados | Alta / baixa / baixo |
+| P02 | `Host::submit` chama `copy_spans` no ASK_FIRST e no ASK_ONCE | Um rebuild por submissão late elegível | ≤0 / indet. / tempo do segundo walk elegível, líquido da validação | Alta sobre duplicação / baixa–média / médio |
+| P03 | `joinable` examina Copy/Run em candidate `next` | Um veto estrutural por candidato de join, mesmo quando há early out | ≤0 / indet. / tempo do scan, líquido de manutenção durante gravação | Alta / baixa / médio |
+| P04 | `Shadow::update_ranges/update_free` faz fallback por gap mesmo se a prova cobrir o gap | Por gap fora de pending | ≤0 / indet. / custo das consultas/fallbacks elimináveis, líquido de provas adicionais | Média / média / alto |
+| P05 | `joinable` agrupa `declared_writes` por shadow e depois achata | Por prefixo candidato que chega à união | ≤0 / indet. / custo de agrupamento/clone, líquido de sort de duplicatas | Alta / baixa–média / médio |
+| P06 | `refresh_front` seleciona Touch de stream heterogêneo | Por lista nas submissões com front | ≤0 / indet. / scan evitado, líquido da projeção e memória | Média / média / médio |
+| P07 | `run_deferred` busca forwards e kept linearmente para Fill/Placed | Por fill/place elegível, escala também com forwards | ≤0 / indet. / tempo das buscas antigas líquido da construção do índice | Alta / média / médio |
+| P08 | `Batch::flush_all` usa jobs boxed quando wide e light desligado | Por span no braço legado | ≤0 / indet. / alocações e fan-out removidos mantendo execução | Alta para o braço / baixa–média / médio |
+| P09 | `State::prepare_for` rematerializa VB/IB e emite binds em draws consecutivos | Por draw com mesma máscara/IA e geração estável | ≤0 / indet. / emissão IA redundante e resolução evitada se houver token válido | Alta sobre repetição possível / média / alto |
+| P10 | `Batch::update` publica PREPARING por span | Por update, com contenção entre workers | ≤0 / indet. / atomics e contenção removidos líquidos de agregação | Alta / baixa–média / baixo para bytes, médio para métricas |
+| P11 | `Cargo.toml [profile.release]` sem LTO explícito | Todo código host exercitado | ≤0 / indet. / diferença A/B no CPU exposto, sem limite numérico local | Alta sobre configuração / baixa / baixo, testar UB latente |
+| P12 | `draw::execute_indirect` e `indirect` podem precisar de patch/clamp e subchannel | Por operação com prova de equivalência de assinatura, bytes e produtor | ≤0 / indet. / duração GPU exclusiva dos helpers evitáveis e CPU de gravação associada | Média / média / alto |
+
+## Escopo, dependências e critérios locais
+
+| ID | Algoritmo atual → mudança mínima isolada | Dependência e teste A/B específico | Aceitar / abandonar / reverter |
+|---|---|---|---|
+| P01 | Copia vetor do journal sem consumidor → apagar as duas chamadas, scratch e função órfã | Verificar todos os usos e efeitos de aquisição; medir chamados, ranges evitados e lock-wait | Aceitar cobertura e redução reproduzível com mesmas decisões/bytes. Abandonar se ganho invisível ou dependência real. Repor o snapshot |
+| P02 | Reconstrói spans duas vezes → manter estado computado explícito, inclusive vazio, quando runs idêntico e congelado | Validar Close, Reset, lista sintética/split, ASK_FIRST e waits; comparar spans e ranges antigos e novos | Aceitar equivalência e scan reduzido líquido. Abandonar com cobertura baixa ou conjunto mutável. Restaurar segundo walk |
+| P03 | `any` sobre steps → flag de presença no Deferred, atualizado nos produtores e limpo no reset | Comparar veto antigo/novo com Copy, Run, Host, Placed e listas repetidas | Aceitar mesmas decisões e menos steps lidos. Abandonar se manutenção deslocar custo. Retirar flag |
+| P04 | Fallback consulta cada gap → prova local antes de `update_free` | Depende de invariantes de publicação/pending. Testar writers vizinhos, overlap parcial, alias/remap, guard e readback | Aceitar bytes iguais e menos custo de fallback. Abandonar se proofs negativas dominarem. Restaurar consulta direta |
+| P05 | Dedup/hash por shadow, flatten, sort → alimentar união diretamente | Comparar vetor final e decisões com spans duplicados/sobrepostos e texture backs | Aceitar se menos tempo mesmo no p95 de prefixos grandes. Abandonar se sort dominar. Restaurar agregador |
+| P06 | Scan de todos os steps → projeção ordenada só de eventos que front lê | Validar texture_due, Part, produtor tardio, lifetime de Arc e memória por lista | Aceitar mesma saída e economia líquida de gravação+submissão. Abandonar se payload extra pesar. Remover projeção |
+| P07 | Find linear por Fill/Placed → índice só quando forwards excede limiar medido | Preservar primeira ocorrência, taken e ordem Copy/Fill, verificar bytes publicados | Aceitar economia acima do custo de construção. Abandonar se cardinalidade usual for pequena. Restaurar busca |
+| P08 | Uma closure boxed por item → aplicar executor scoped por chunk ao braço legado | Preservar ordem da fase, waits e independência de shadows. Comparar allocator e p95 | Aceitar redução em perfil real que use o braço. Abandonar sem cobertura. Restaurar wide_run |
+| P09 | Reemite bindings IA → iniciar pela supressão de emissão para views host idênticas enquanto o estado é válido | Somente depois separar lookup e refresh com chave de geração; invalidar em replay/helper/reset | Aceitar mesmos comandos efetivos e menor CPU de gravação. Abandonar se hit rate baixo ou técnica frágil. Remover memo |
+| P10 | Atualiza atomics por shadow → acumular local por chunk, publicar no join | Auditar métricas consumidas durante o flush e ajustes em PREPARING; comparar totais e snapshots de janela | Aceitar menor custo com semântica de contadores preservada. Abandonar se readers exigirem atualização imediata. Restaurar atomics |
+| P11 | Perfil padrão → experimentar ThinLTO isolado, avaliar CGU=1 separadamente | Mesmo rustc/SDK, builds feitas pelo usuário, separar custo de build, compare estabilidade e perfil da CPU | Aceitar redução CPU reproduzível e custo de build acordado. Abandonar se regressão ou efeito nulo. Voltar perfil |
+| P12 | Patch/clamp em ramo com trabalho → bypass de uma classe cuja transformação é identidade provada | Censo de elegibilidade, mesma geração de args/contador e consumidor. Comparar bytes, draws efetivos, GPU waits e subchannels | Aceitar remoção de helpers com resultado idêntico. Abandonar se faltar prova ou os waits dominarem. Restaurar patch |
+
+P01 pode sobrepor medições de P04/P10 na fase de refresh. P02/P03/P05/P06 reduzem grupos de walks com custo parcialmente comum. P11 altera o custo de todas as rotas CPU. P12 cobre só uma subproposta de H1. Avaliar acréscimos no baseline cumulativo, com o mesmo perfil operacional.
+
+[Fontes dos walks](04-COMMAND-LISTS-E-WALKS.md) · [Fontes da coerência](05-REFRESHES-E-COERENCIA.md) · [IA](../../crates/victory-gpu/src/draw.rs#L2546) · [Perfil release](../../Cargo.toml#L72)

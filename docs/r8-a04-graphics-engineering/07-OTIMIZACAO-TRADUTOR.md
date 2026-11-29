@@ -1,0 +1,21 @@
+# Transformações para DXIL e especialização NVIDIA
+
+`bitcode/opt.rs::optimise` já faz folding inteiro e identidades, redundância sob dominância, poda, DCE, LICM e simplificação de memória/phis com modelagem de efeitos. `resource::track` já levanta descritores e certos waterfalls para indexação não uniforme. `lower/analysis.rs` tem fatos de uniformidade, ordem LDS e wave-local. Essas bases permitem provar transformações cedo e conferir efeitos após o lowering.
+
+| Transformação candidata | Validade e dependência | Resultado mensurável e diferencial |
+|---|---|---|
+| Forwarding de CBV através de array de temporários (DXIL-SPIRV) | Definição dominante por componente; índice representável; fonte estável na região; mesma robustez e formato. Excluir ponteiro que escapa e leituras modificadas por alias. | Menos memória privada. Comparar componentes, offsets extremos, alias, inicialização condicional e spill/tempo ativo. |
+| Faixa finita de VGPR indireto (shadPS4) | Propagar intervalos e bits conhecidos, com wrap exato; mapear SSA de componentes finitos e preservar valor antigo sob EXEC. | Menor array baixado. A/B por variação de amplitude, medindo spill ou custo do select. Testar índices nos dois extremos e valor indefinido segundo a ISA. |
+| Shrink de vida de VGPR e pares folded | Adiar ALU especulável até o uso dominante, sem duplicar efeitos. Encerrar forma dupla quando só um plano é observável. Preservar operações FP e não mover através de convergência. | Menor pico de vivos e tráfego local. A/B medir tempo, recompilações e ocupação. Testar phis, EXEC indireto e FP sensível. |
+| Decisão de shuffle por faixa (DXIL-SPIRV) | Provar faixa e bit alto relativos à lane receptora; executar sob conjunto de lanes compatível. | Eliminar exchange e sync. Validar largura, fonte inativa e helper lanes. |
+| Compactação de export ligado (DXIL-SPIRV) | Consumidores exatos, semânticas fixas preservadas, layout cacheado por ABI; escrita sem outro efeito. Há ligação de máscara PS já no VIctory. | Menos vivos e tráfego de export. A/B separar PS vazia, alpha-test e payload AS. Diferencial por consumidor e componentes parcialmente usados. |
+| Reduzir vida e cópias de query (DXIL-SPIRV) | Transferir fatos de estado por query com phi; preservar transições, candidate/committed, flags, máscaras e precisão. | Menos preparação/estado vivo. A/B separar traversal de materialização. Validar hit, miss, procedural, instâncias e abort. |
+| Handles por versão e footprints (DXVK/VKD3D) | Identidade de heap, índice, tipo, intervalo e versão; qualificador não uniforme quando requerido. Ausência de alias precisa ser provada em runtime. | Menos cálculos e sincronização interna. Diferencial com descriptor updates, UAV/RTAS/indirect alias e heap alternado. |
+
+## Seleção e fallback
+
+Começar por capacidades D3D12 de shader model, wave lane counts, binding, mesh, DXR e enhanced barriers, e por um padrão semântico demonstrado no IR. Usar vendor e família para escolha de custo quando houver A/B correspondente; driver entra na política se uma diferença reproduzível o exigir. Usar heurísticas de liveness e metadados de custo para decidir entre variantes exatas. Um modo especializado deve voltar ao lowering genérico exato quando a prova ou capacidade falhar. A existência histórica de aproximações não fornece oráculo nem alternativa exata para os shaders onde elas eram usadas.
+
+Guardar em `shader_cache.rs::cached` identidade de ABI, efeito de capacidades, variante, versão do algoritmo e ligação de estágios. Se a versão de driver apenas seleciona política, modelar a seleção efetiva no cache. A cache de PSO/driver tem requisitos próprios. Validar DXIL estruturalmente e por efeito observável. Métricas de bytecode e validação são diagnóstico intermediário.
+
+D3D12 nativo e capacidades padrão bastam para o plano. NVAPI publica SDK com licença MIT, mas a implementação é do driver NVIDIA, dependente de versão e dispositivo. Qualquer futura integração precisa confirmar feature, redistribuição do pacote concreto, manutenção e fallback PC independente. SER, otimização de traversal e rearranjo de hits exigem caso que preserve o grafo de efeitos e medição D3D12. Instrumentação PIX/Nsight pode ser usada fora do build distribuído. [NVAPI](https://github.com/NVIDIA/nvapi/blob/main/README.md) · [Ray tracing no VIctory](../fork-ray-tracing.md)

@@ -1,0 +1,21 @@
+# Pontos de implementação no VIctory
+
+Branch `docs/rtx4070-findings`, HEAD **6ce37af5d22b090f006e9b1a52ed343b9c6a5365**. O cruzamento local distingue mecanismo presente e extensão possível. As referências externas, licenças, condições e diferenciais estão nos capítulos de origem e de implementação.
+
+| Ponto local | Equivalente existente | Extensão sustentada pela auditoria |
+|---|---|---|
+| [ir.rs](../../crates/victory-shader/src/ir.rs), [structure.rs](../../crates/victory-shader/src/structure.rs) | SSA, análise de máscara e reconstrução de controle | Transportar fatos sobre o escopo do predicado antes/depois da transformação de EXEC. |
+| [spill.rs](../../crates/victory-shader/src/spill.rs), [bitcode/opt.rs](../../crates/victory-shader/src/emit/bitcode/opt.rs) | Registradores indiretos e passes de folding, DCE, CSE, LICM, forwarding e efeitos | Limites de temporário via fatos de índice e CBV estável. Encurtar vivos antes da emissão. |
+| [fold.rs](../../crates/victory-shader/src/fold.rs), [lower/analysis.rs](../../crates/victory-shader/src/emit/lower/analysis.rs), [lds.rs](../../crates/victory-shader/src/emit/lds.rs) | Folded, análise `wave_local` e `lds_order` | Provar mesma metade em mais padrões e agregar exchanges exatos sem clobber. |
+| [resource.rs](../../crates/victory-shader/src/resource.rs), [descriptor_data.rs](../../crates/victory-shader/src/emit/descriptor_data.rs) | Origem dos descritores e vínculos de acesso | Exportar faixa certificada e restrições de alias quando suportadas pela análise. |
+| [mesh_link.rs](../../crates/victory-shader/src/emit/mesh_link.rs), [io.rs](../../crates/victory-shader/src/io.rs) | Ligação e levantamento das interfaces | Liveness de export e payload por interface ligada, preservando semânticas fixas. |
+| [intersect.rs](../../crates/victory-shader/src/emit/intersect.rs) | Caminhos de interseção e alternativa do fork | Limitar vida de query e intermediários. Medir suporte e equivalência antes de mudar traversal. |
+| [draw.rs](../../crates/victory-gpu/src/draw.rs) | `prepare_for`, `bind`, `barstat_access`, `dispatch_mesh`, `execute_indirect` | Máscara por PSO de bindings ativos e bypass nativo de adaptação para registros equivalentes. |
+| [list.rs](../../crates/victory-gpu/src/list.rs) | Validação de intervalos indiretos, pack de grupos e classificação de barreiras | Separar barreira interna e obrigação do título no rastreio e medir alcance efetivo. |
+| [indirect.rs](../../crates/victory-gpu/src/indirect.rs), [batch.rs](../../crates/victory-gpu/src/indirect/batch.rs), [merge.rs](../../crates/victory-gpu/src/indirect/merge.rs) | Adaptadores, `Table::place/note/touches`, `verdict` e `Run` | Contabilizar bytes do patch, fallback e efeito de predicação. Estender janela de patch somente quando a época do produtor autoriza. |
+| [host.rs](../../crates/victory-gpu/src/host.rs) | Relay, `submit`, espera de fence, cópias de twins, prologues | A/B do caminho crítico do produtor e ordem de auxiliares. Identificar ganhos de CPU distintos de GPU. |
+| [card_steps.rs](../../crates/victory-gpu/src/host/card_steps.rs) | `writers`, `copied_reads`, `plan_with`, `lay_out`, reconstrução de writes | Geração de autoridade com alcance parcial e observador, preservando limites dos planos atuais. |
+| [descriptor/slots.rs](../../crates/victory-gpu/src/descriptor/slots.rs), [descriptor/host.rs](../../crates/victory-gpu/src/descriptor/host.rs) | Mapeamento de slots e descritores host | Época de slot/heap e aposentadoria por fence para deduplicar materialização. |
+| [pipeline.rs](../../crates/victory-gpu/src/pipeline.rs), [shader_cache.rs](../../crates/victory-gpu/src/shader_cache.rs) | Tradução por conteúdo, PSO e cache de variantes, inclusive identidade de máscara ligada | Versionar novos metadados e seleção de variante exata. Conferir divergência cold/warm e equivalência de metadados em cache hit. |
+
+A auditoria local de 30 FPS cobre modos lentos, memória, CPU, GPU e critérios de validação. Revisitar primeiro o efeito do modo lento e o comportamento de upload. O tamanho de uma categoria histórica serve para justificar instrumentação e não estima quanto dela é removível. [Pesquisa RTX 4070](../research/rtx4070-30fps/README.md) · [Política de ativos](../asset-policy.md)

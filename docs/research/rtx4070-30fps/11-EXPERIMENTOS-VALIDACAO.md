@@ -1,0 +1,18 @@
+# Future experiments and validation
+
+This is a plan. Use game-free synthetic fixtures for correctness and keep runtime artifacts outside the repository per [asset policy](../../asset-policy.md). Alternate paired A/B blocks and report distributions with paired uncertainty bounds. Keep driver, profile, cache state, scene and hardware fixed except for the tested factor. Separate diagnostic and performance runs.
+
+| ID | Method and observables | Evidence required |
+| --- | --- | --- |
+| E0 baseline | Stable hardware first. Identify warm process and active console/resolution/DLSS, FG off. Repeat matched stationary and driving windows across processes. Record CPU service, starvation, GPU intervals, waits and actual displayed presents. | Measured unique throughput ≥30 fps in agreed windows to claim 30 fps. Report P50/P95/P99 pacing and misses. Sustained pacing target P95 ≤33.33 ms. |
+| E1 CPU | Record ordered stage time, queries and returned pages, candidates vs unique ranges, checks without copies, conflicts, locks, allocations and descriptor writes. | Measure total CPU and feed interval, including faults. Concurrent remap/alias byte oracle matches. |
+| E2 GPU | Tag title/helper origins and dependencies. Capture ready stalls, active cycles, occupancy, geometry counts, gaps, waits and per-PSO timestamps. Replay hot mesh/helper work with stable inputs. | Explain exclusive critical intervals. Reproduce clamp results and state across partial writes, UAV aliases and async dependencies. |
+| E3 ownership | Synthetic two-view, remap, backing reuse, partial CPU/I/O writes, GPU chains, queued/completed fences, failed enqueue and fallback. Inject delayed fences and exercise overlapped resources. | Exact bytes at each observable boundary, no unsent waits or needed lock held across waits, one reconciliation. Fixed dirty set with growing mapped size must not cause a page sweep. Measure eliminated versus deferred fetches. |
+| E4 bus | Compare system upload with supported mapped VRAM, isolating pack and bounce. Log link under load, read reuse and budget. | Measure packed and bus bytes, command counts, CPU writes, GPU copy service, eviction and overall benefit. Verify byte sentinels and lease lifetime. |
+| E5 shaders | Classify current refusals, masks, cross-half and LDS dependencies. Differential against synthetic/reference semantics for partial waves, divergence and atomics. | Preserve exact integer and ordering results, use documented floating tolerances where applicable and check image output. Profile equivalent variants with cache warm. |
+| E6 slow mode | Continuous queue/engine and WDDM sampling with triggered counter capture before/during/after onset. Isolate optional handoffs, pressure, link and scene factors separately. | A proposed cause must track transitions and respond to isolating changes. Record command work and independent counterfactuals. |
+| E7 I/O and memory | Measure read/decode/publication and allocation lifetimes. Compare aligned uncached and ordinary rereads with hashes, and independently check hardware. | Match bytes and preserve completion order. Separate private commit and shared GPU usage. Cached/uncached mismatch alone cannot identify defective RAM. |
+
+Record null results with the same metadata as wins. Count armed, queued and completed fences separately from CPU visibility and resource retirement.
+
+[Microsoft multi-engine synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization) · [Microsoft video memory budgets](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo)
