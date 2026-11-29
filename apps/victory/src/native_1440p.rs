@@ -83,14 +83,19 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     if usable(size) { size } else { DEFAULT }
 }
 
-/// The main monitor's size in pixels.
+/// The main monitor's physical size in pixels.
 #[cfg(windows)]
 fn monitor_size() -> Option<(u32, u32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    // SAFETY: plain queries. (The process is not DPI aware yet, so a scaled
-    // desktop reports its scaled size; the shape is what counts here.)
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: `dmSize` is initialized before passing `dm` to `EnumDisplaySettingsW`.
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+            return Some((dm.dmPelsWidth, dm.dmPelsHeight));
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]
@@ -195,7 +200,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // the legacy surfaces (the title's allocator asserted, `int3` at
     // `0x56A2AFD`).
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;
@@ -354,7 +359,7 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+        for (render_1080p, scene) in [(false, size()), (true, (1920, 1080))] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
             assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
