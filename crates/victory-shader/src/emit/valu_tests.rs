@@ -1701,6 +1701,102 @@ const DS_MIN_RTN_F32: u8 = 0x32;
 const DS_MAX_RTN_F32: u8 = 0x33;
 const DS_READ_B32: u8 = 0x36;
 
+/// [`ds`] with an offset in the instruction (`offset0`, and `offset1` above it).
+const fn ds_at(op: u8, offset: u16, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
+    let [w0, w1] = ds(op, vdst, addr, data0);
+    [w0 | offset as u32, w1]
+}
+
+#[test]
+fn ds_bytes_and_halves_keep_their_neighbours_and_extend() {
+    // A dword of LDS = v1. Writes: a byte or a half of v2 (its high half
+    // for `_d16_hi`) goes in at the byte address v3 plus the instruction's
+    // offset, and the dword is read back whole: the bytes beside it stay.
+    // Reads: v0 = v4, then the byte or half at that address is read into v0,
+    // zero- or sign-extended, or (`_d16`) into one half of v0, the other
+    // kept. Naturally aligned places only, as the lowering takes them to be.
+    // (opcode, bits, the data's high half)
+    let writes: [(u8, u32, bool); 4] =
+        [(0x1E, 8, false), (0x1F, 16, false), (0xA0, 8, true), (0xA1, 16, true)];
+    // (opcode, bits, signed, the half of the register for `_d16`: high?)
+    let reads: [(u8, u32, bool, Option<bool>); 10] = [
+        (0x3A, 8, false, None),
+        (0x39, 8, true, None),
+        (0x3C, 16, false, None),
+        (0x3B, 16, true, None),
+        (0xA2, 8, false, Some(false)),
+        (0xA3, 8, false, Some(true)),
+        (0xA4, 8, true, Some(false)),
+        (0xA5, 8, true, Some(true)),
+        (0xA6, 16, false, Some(false)),
+        (0xA7, 16, false, Some(true)),
+    ];
+    const OLD: u32 = 0xCAFE_BABE;
+    let values = [(0xA1B2_C3D4u32, 0x1234_85F6u32), (0x7F80_0180, 0xFEDC_007F)];
+    // The offset in the instruction and the addresses in v3: dword 0 by the
+    // address alone, dword 1 by an offset that is not a whole dword.
+    let places = |bits: u32| -> [(u16, &'static [u32]); 2] {
+        if bits == 8 { [(0, &[0, 1, 2, 3]), (5, &[0, 1, 2])] } else { [(0, &[0, 2]), (6, &[0])] }
+    };
+    let cases = |addresses: &[u32]| -> Vec<[u32; 4]> {
+        let of = |&at: &u32| values.map(|(dword, data)| [dword, data, at, OLD]);
+        addresses.iter().flat_map(of).collect()
+    };
+    type Want<'a> = &'a dyn Fn([u32; 4], u32) -> u32;
+    let run = |op: u8, offset: u16, addresses: &[u32], read: bool, want: Want| {
+        let dword = offset & !3;
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+        body.extend(ds_at(DS_WRITE_B32, dword, 0, 5, 1));
+        if read {
+            body.push(vop1(0x001, 0, vgpr(4))); // v_mov_b32 v0, v4
+            body.extend(ds_at(op, offset, 0, 3, 0));
+        } else {
+            body.extend(ds_at(op, offset, 0, 3, 2));
+            body.extend(ds_at(DS_READ_B32, dword, 0, 5, 0));
+        }
+        // One thread with LDS declares WaveSize(32), which WARP refuses.
+        let shader = build_cs(&body, 1, 512);
+        run_cases_on(&shader, &cases(addresses), &[("hardware", false)], |backend, _, inp, got| {
+            let shift = 8 * ((inp[2] + u32::from(offset)) & 3);
+            assert_eq!(
+                got,
+                want(inp, shift),
+                "{backend}: ds {op:#x} +{offset} at byte {} of {:#010x}, data {:#010x}",
+                inp[2],
+                inp[0],
+                inp[1],
+            );
+        });
+    };
+    for (op, bits, high) in writes {
+        let mask = (1u32 << bits) - 1;
+        for (offset, addresses) in places(bits) {
+            run(op, offset, addresses, false, &|inp, shift| {
+                let data = if high { inp[1] >> 16 } else { inp[1] };
+                inp[0] & !(mask << shift) | (data & mask) << shift
+            });
+        }
+    }
+    for (op, bits, signed, half) in reads {
+        let mask = (1u32 << bits) - 1;
+        for (offset, addresses) in places(bits) {
+            run(op, offset, addresses, true, &|inp, shift| {
+                let x = inp[0] >> shift;
+                let x = if signed {
+                    ((x << (32 - bits)) as i32 >> (32 - bits)) as u32
+                } else {
+                    x & mask
+                };
+                match half {
+                    None => x,
+                    Some(false) => inp[3] & 0xFFFF_0000 | x & 0xFFFF,
+                    Some(true) => inp[3] & 0xFFFF | (x & 0xFFFF) << 16,
+                }
+            });
+        }
+    }
+}
+
 /// What RDNA2 writes for `ds_max_f32` / `ds_min_f32` over a dword holding
 /// `old` with `data` (bits), as measured on gfx1036 with f32 denormals kept:
 /// an sNaN, data first, then memory, is written quieted; otherwise a NaN
