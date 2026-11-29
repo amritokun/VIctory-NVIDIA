@@ -3570,7 +3570,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for at in oldest_covering(copies, need) {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
-        let (reset, _) = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let outcome = {
             let all = textures();

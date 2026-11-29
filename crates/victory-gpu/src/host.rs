@@ -16146,7 +16146,7 @@ impl Host {
                 .device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                 .ok()?;
-            crate::barstat::rb(list, &[transition(
+            crate::barstat::rb(&list, &[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
