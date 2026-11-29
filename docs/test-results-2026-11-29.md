@@ -232,3 +232,28 @@ compte donc beaucoup.
   hôte qui ne font que répéter la mémoire du titre (estimation de l'agent multithreading : 0,5 à 0,7 Go récupérables).
 - `main` (v2026.11.29.01) a déjà, pour les PC de 16 Go, `VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1` dans
   `scripts/play-foxhound.ps1`. D'après son commentaire, les fenêtres des copies hôte passent de 3 400 à 2 598 Mo. À mesurer ici.
+
+## Partie H (29/11, 12:58) : v2026.11.29.01 + cette PR
+
+Exe de la branche `pr/rtx5060-8gb-perf`, 12 min 17, fermée proprement. Les réglages sont ceux de G, avec
+`VICTORY_TEXTURE_ROOM_MARGIN_MB=768` et sans `PIPELINE_ASKED` ni `CARD_ROOM_FOR_TARGETS_MB`. Le log (gzip) et le relevé de
+mémoire sont dans `docs/logs/`.
+
+| | G (.03 + nos branches) | **H (v2026.11.29.01 + cette PR)** |
+|---|---|---|
+| Fin | coupée par nous | **fermée proprement** |
+| Manques de VRAM / échecs DLSS / copies périmées | 0 / 0 / 0 | **0 / 0 / 0** |
+| Lignes `ERROR` | 231 (Streamline à la fermeture) | 6 |
+| Thread d'envoi ms/image | 33,1 | **88,5** |
+| dont remises à jour | 15,1 | **44,8** |
+| Textures dues, moyenne | 5 109 | **11 506** |
+| Privé max (`mem-watch.ps1`) | ~17,5 Go | **21,5 Go** |
+| RAM libre min | — | 152 Mo |
+
+- **Ce n'est pas un gain sur cette base, c'est même un recul.** Le thread d'envoi et les remises à jour coûtent deux à trois fois plus
+  que sur la .03. Il faut le comparer à la release v2026.11.29.01 seule, avec les mêmes options, avant de conclure ce qui en est la
+  cause : nos réglages sur ce nouveau chemin (#614 absent), ou la release elle-même.
+- **`scripts/bench.py` ne lit plus les lignes fps ni les lignes room de v2026.11.29.01** : le format a changé. Le tableau ne donne
+  donc ni les fps, ni la mémoire de la carte, ni la file des textures. Il faut l'adapter.
+- Le privé monte jusqu'à 21,5 Go malgré `VICTORY_WINDOW_KB=1024`, et la RAM libre tombe à 152 Mo. Le paging reste la limite sur un PC
+  de 16 Go.
