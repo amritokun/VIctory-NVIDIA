@@ -562,7 +562,14 @@ uint pack(float3 c) {
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
+    // `width` and `height` are the depth's; the image written can be smaller
+    // (with DLSS Performance the depth follows the title's upscaler context,
+    // 1280x720, while the image is the 960x540 render), and a write past it
+    // faults the card under Vulkan (Xid 13), where D3D12 drops it. So both
+    // bounds, as `reflect_light`, `bound_light` and `clear_air` already do.
+    uint lw, lh;
+    light.GetDimensions(lw, lh);
+    if (at.x >= width || at.y >= height || at.x >= lw || at.y >= lh) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
