@@ -289,7 +289,9 @@ const ITEMS: &[Item] = &[
     // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
     // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
     // (23.6 frames a second against 21.1, warm cache). Frame generation needs the line of submissions:
-    // without THIN, ASYNC SUBMIT gives it.
+    // without THIN, ASYNC SUBMIT gives it. Either way the line needs the relay: with RELAY at 0,
+    // `queue::behind::started` refuses to start it (`host::late_free_present` is false) and frame
+    // generation stays off (#2425).
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
@@ -457,8 +459,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_RELAY" => [
             "SENDS THE DRAWING OF THE GAME TO THE CARD FROM A THREAD",
-            "OF OURS. HIGHER STAGES ARE FASTER, AND MAY SHOW BROKEN",
-            "TRIANGLES ON SOME PCS: LOWER IT IF THEY DO.",
+            "OF OURS. HIGHER IS FASTER: LOWER IT IF TRIANGLES BREAK.",
+            "0 ALSO TURNS FRAME GENERATION OFF: IT NEEDS THE RELAY.",
         ],
         "VICTORY_CARD_STEPS" => [
             "STEPS THAT WAITED FOR THE CARD ON THE CPU ARE DONE ON THE",
@@ -493,7 +495,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "VICTORY_THIN" => [
             "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",
             "THREADS. USUALLY FASTER. FRAME GENERATION NEEDS IT, OR",
-            "ASYNC SUBMIT.",
+            "ASYNC SUBMIT, AND RELAY ABOVE 0 EITHER WAY.",
         ],
         "VICTORY_JOIN_PARTS" => [
             "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
@@ -503,7 +505,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "VICTORY_ASYNC_SUBMIT" => [
             "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
             "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
-            "",
+            "IT NEEDS RELAY ABOVE 0, LIKE FRAME GENERATION ITSELF.",
         ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
