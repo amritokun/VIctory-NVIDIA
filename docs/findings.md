@@ -668,3 +668,32 @@ build's 23.2 and 23.3 (37 ms), at 5,000-5,150 draws.
 ours sends the one before), diagnostics A/B at the save point, 5 phases of each of four combinations:
 frame 44.6 -> 42.0 ms (median 42.7 -> 40.2), the submitting thread 41.6 -> 38.2 ms, screenshots alike;
 `VICTORY_GUARD_AHEAD` again nothing (44.6 / 44.5). On in the launcher.
+
+## Glitter in windows after the merge (`VICTORY_RAYMISS_CLEAR`)
+
+At the new save point the merged build drew car and shop windows with a red, green and purple glitter
+(Series S profile), which the branch before the merge did not (screenshots of the same spot, 2026-11-29).
+The cause came with main: e2d7854e (2026-11-27) leaves the reflections' miss program (`CS_RayMiss`) out for
+opaque and transparent surfaces, against the white grain it put on floors. Without the ray-tracing
+structures that program is what writes the texels of every reflection ray the screen-space passes resolve
+nothing for (it fills the half-size reflections image with the sky's light, and `CS_ResolveScreenSpace`
+writes over it where it finds something). Left out, those texels kept whatever the memory held, and with
+the transient render targets sharing memory (`VICTORY_ALIAS_TARGETS`, on by default) that is another
+target's bytes. Glass, which is smooth, shows that image sharpest. Upstream has the same reports (#2464,
+"Series S: red, green and purple speckle on all glass", Series X a white frost; #2139, #2233, #2440,
+#1976), with two workarounds: `VICTORY_ALIAS_TARGETS=0` (uploads 39 MB / 13 ms a frame -> 55 MB / 21.5 ms
+on an RTX 4080 SUPER) and `VICTORY_RAYMISS_KEEP=1` (the grain back on the floors).
+
+Now the image is cleared in the program's place where it is left out (`draw.rs`, `clear_sky_miss`;
+`ambient.rs`, `clear_miss`): those texels get no reflected light instead of old bytes. One run with
+`VICTORY_AB=8,VICTORY_RAYMISS_CLEAR` (diagnostics, a street corner at dusk, sixteen shots 5 s apart, the
+player standing): in the shots of the phases without it a shop window has a magenta patch and a glass door
+green and yellow speckle; in those with it the glass is clean, the rest of the picture alike. Frame times
+71.3 against 71.0 ms (means of the phases' medians, two outlying phases left out; within the noise).
+`VICTORY_RAYMISS_CLEAR=0` leaves the image as it was.
+
+Ruled out on the way, each in screenshots with the glitter: `VICTORY_WIDE_PIECES=0`; the texture switches
+as before the merge (`POOL_SMALL=0`, `LEVELS_ON_DEMAND=0`, `TEXTURE_STAGE_MS=16`, `CARD_AWAKE=1`,
+`RELAY=2`); the reflection estimate off (`VICTORY_AMBIENT_SPECULAR=0`); no wave-wide form
+(`VICTORY_WAVE_WIDE_FALLBACK=0`); rays missing every node (`VICTORY_BVH_MISS=1`), alone and with the NaN
+scrub (`VICTORY_NAN_SCRUB=1`).
