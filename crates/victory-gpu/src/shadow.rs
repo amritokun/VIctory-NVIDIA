@@ -4576,6 +4576,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::host::gpu_dirty::forget(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5925,6 +5926,8 @@ impl Shadow {
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_back(bytes);
+            // The next snapshot is of the copy as it is: nothing is owed.
+            crate::host::gpu_dirty::forget(self.id);
         }
     }
 

@@ -6262,7 +6262,7 @@ mod fill_wait;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
-mod gpu_dirty;
+pub(crate) mod gpu_dirty;
 mod lazy;
 pub(crate) mod gaps;
 mod menu;
@@ -9025,8 +9025,9 @@ impl Host {
         // With `VICTORY_GPU_DIRTY`: what shaders change in copies in the PC's
         // memory is found on the card, by a pass in front of the lists (in a
         // queue call of its own, `gpu_dirty::send_pre`, sent right before them)
-        // and one behind them ([`gpu_dirty`]). Published submissions keep the
-        // CPU's compare.
+        // and one behind them (a call of its own too, `gpu_dirty::send_post`,
+        // before the flight's signal; [`gpu_dirty`]). Published submissions
+        // keep the CPU's compare.
         let dirty = if !gpu_dirty::on() || declared.is_empty() && picked.written.is_empty() {
             None
         } else if publish {
@@ -9035,9 +9036,6 @@ impl Host {
         } else {
             gpu_dirty::plan(self, &crate::picked::with(declared.clone(), &picked.written))
         };
-        if let Some(dirty) = &dirty {
-            lists.push(Some(dirty.post.clone()));
-        }
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -9132,6 +9130,11 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
+                // The second pass, in a queue call of its own behind the
+                // lists, before the flight's signal ([`gpu_dirty::send_post`]).
+                if let Some(dirty) = &dirty {
+                    gpu_dirty::send_post(&self.queue, dirty);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
@@ -9191,6 +9194,12 @@ impl Host {
             unsafe {
                 before_send(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                // Behind the last group, before its signal and the wait.
+                if i + 1 == groups.len()
+                    && let Some(dirty) = &dirty
+                {
+                    gpu_dirty::send_post(&self.queue, dirty);
+                }
                 self.card_sent();
                 let waited = self
                     .queue

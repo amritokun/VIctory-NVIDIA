@@ -74,7 +74,8 @@
 //! two passes of [`GPU_DIRTY`] on the card: one in front of the submission's
 //! lists, in a queue call of its own ([`send_pre`] says why), that hashes each 64 KiB piece of
 //! its declared ranges (as `CARD_COMPARE` hashes, 64 threads a piece), and
-//! one behind them that hashes the pieces again and sets a bit for each
+//! one behind them, in a queue call of its own too ([`send_post`]), before
+//! the flight's signal, that hashes the pieces again and sets a bit for each
 //! piece whose hash changed: one bit per piece in memory the CPU maps, 348
 //! bytes for the 174 MB heap. When the flight has landed, the CPU compares
 //! with the snapshot only the pieces with their bit set ([`find`],
@@ -96,7 +97,7 @@
 //!   (the steps done on the card, `card_steps`, are one of those lists). The
 //!   first pass is a queue call of its own and ends in a UAV barrier, so the
 //!   title's first write is not overlapped with its reads ([`send_pre`]);
-//!   the second begins with one, as the card's own compare does.
+//!   the second is a call of its own behind the lists and begins with one.
 //!   Writes of earlier flights are behind their own second pass, which comes
 //!   before this one's first; later flights' writes are theirs to find when
 //!   they land, and land after this one, before the title is told of them.
@@ -642,6 +643,17 @@ pub(super) fn send_pre(queue: &ID3D12CommandQueue, plan: &Plan) {
     unsafe { queue.ExecuteCommandLists(&[Some(plan.pre.clone())]) };
 }
 
+/// Sends a plan's second pass on `queue`, in a queue call of its own, right
+/// after the submission's lists and before the signal of its flight (whose
+/// fence then covers both). For the same reason as [`send_pre`], the other
+/// way round: the title's lists leave the copies promoted to unordered
+/// access until their call ends, and the pass reads them as shader
+/// resources, promoted from the common state they decay to then.
+pub(super) fn send_post(queue: &ID3D12CommandQueue, plan: &Plan) {
+    // SAFETY: a closed list of ours, its buffers alive with the plan.
+    unsafe { queue.ExecuteCommandLists(&[Some(plan.post.clone())]) };
+}
+
 /// Of a copy's 64 KiB block of title memory in a [`Cover`]: changed.
 const DIRTY: u8 = 1;
 /// Of a copy's block in a [`Cover`]: a flight declared it without passes.
@@ -694,6 +706,7 @@ pub(super) fn cover<'a>(flights: impl IntoIterator<Item = (&'a [Declared], Optio
     }
     let began = std::time::Instant::now();
     let mut cover = Cover::default();
+    let mut ids = std::collections::BTreeSet::new();
     for (back, plan) in flights {
         // Without its bits a plan vouches for nothing: its pieces are the CPU's.
         let bits = plan.and_then(Plan::read_bits);
@@ -706,9 +719,10 @@ pub(super) fn cover<'a>(flights: impl IntoIterator<Item = (&'a [Declared], Optio
             }
             let found = plan.and_then(|p| p.copy(shadow.id())).zip(bits.as_deref());
             cover.note(shadow.id(), ranges, found);
+            ids.insert(shadow.id());
         }
     }
-    cover.owed = owed_now();
+    cover.owed = owed_of(&ids);
     STATS[9].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     Some(cover)
 }
@@ -718,30 +732,89 @@ type Blocks = HashMap<u64, std::collections::BTreeSet<usize>>;
 
 /// Per copy, the 64 KiB blocks of title memory that a compare at a landing
 /// found differing from the reference (the snapshot) and that no compare
-/// since has found the same again. The CPU's way finds such a block again
-/// at every landing that looks at it, until its merge took: one whose title
-/// memory could not be read is left as it is for the next flight that
+/// since has found the same again, whole. The CPU's way finds such a block
+/// again at every landing that looks at it, until its merge took: one whose
+/// title memory could not be read is left as it is for the next flight that
 /// declared the range (`Shadow::relay_merge`, `land::piece`). With passes on
 /// the card that next flight may not have written it, and then does not flag
 /// it: such blocks are compared on the CPU, flagged or not, until found the
 /// same.
+///
+/// A block is noted when found differing, also when its merge then takes
+/// (the merge does not say which of its paths failed); a merged block is
+/// found the same at the next compare that holds it whole and is let go
+/// then. Entries of a copy go when its snapshot is given back
+/// (`Shadow::copy_back_done`: the next snapshot is taken from the copy as it
+/// is, so the CPU's way would not find the difference either) and when the
+/// copy is dropped ([`forget`]). shortcut: a block compared only in parts, at
+/// every landing, stays owed until one compare holds it whole or the
+/// snapshot goes: some extra compares of 64 KiB, never one too few.
 static OWED: Mutex<Option<Blocks>> = Mutex::new(None);
 
-/// [`OWED`] as it is now.
-fn owed_now() -> Blocks {
-    OWED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+/// Whether [`OWED`] may hold anything: [`forget`] looks at the lock only then
+/// (with the switch off it never does).
+static ANY_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`OWED`]'s entries of the copies `ids` (those of the landing at hand).
+fn owed_of(ids: &std::collections::BTreeSet<u64>) -> Blocks {
+    let owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owed) = owed.as_ref() else {
+        return Blocks::new();
+    };
+    ids.iter().filter_map(|id| Some((*id, owed.get(id)?.clone()))).collect()
 }
 
-/// After a compare of copy `id`: its blocks found differing are owed, the
-/// others compared are not any more.
-fn settle_owed(owed: &mut Blocks, id: u64, compared: &[usize], differing: &[usize]) {
-    let blocks = owed.entry(id).or_default();
-    for b in compared {
-        blocks.remove(b);
+/// Copy `id`'s snapshot was given back, or the copy is gone: nothing of it
+/// is owed any more.
+pub(crate) fn forget(id: u64) {
+    if !ANY_OWED.load(Relaxed) {
+        return;
     }
-    blocks.extend(differing.iter().copied());
-    if blocks.is_empty() {
+    let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owed) = owed.as_mut() {
         owed.remove(&id);
+        ANY_OWED.store(!owed.is_empty(), Relaxed);
+    }
+}
+
+/// What one landing's compares of a copy found, over all its ranges: blocks
+/// compared whole and blocks found differing.
+#[derive(Default, Debug)]
+struct Tally {
+    whole: std::collections::BTreeSet<usize>,
+    differing: std::collections::BTreeSet<usize>,
+}
+
+/// Notes in `tally` one range `[lo, hi)` of a copy of title memory
+/// `[start, end)` that was compared where `keep` says, and the blocks found
+/// differing in it. A block counts as compared whole only if this one range
+/// holds all of it that lies in the copy.
+fn tally_range(tally: &mut Tally, (start, end): (usize, usize), (lo, hi): (usize, usize), keep: impl Fn(usize) -> bool, differing: impl IntoIterator<Item = usize>) {
+    if lo >= hi {
+        return;
+    }
+    for block in lo / PIECE..=(hi - 1) / PIECE {
+        let (a, b) = ((block * PIECE).max(start), ((block + 1) * PIECE).min(end));
+        if lo <= a && b <= hi && keep(block) {
+            tally.whole.insert(block);
+        }
+    }
+    tally.differing.extend(differing);
+}
+
+/// After a landing's compares: per copy, blocks found differing by any of its
+/// ranges are owed; blocks compared whole and found differing by none are
+/// not any more.
+fn settle(owed: &mut Blocks, tallies: HashMap<u64, Tally>) {
+    for (id, tally) in tallies {
+        let blocks = owed.entry(id).or_default();
+        for b in tally.whole.difference(&tally.differing) {
+            blocks.remove(b);
+        }
+        blocks.extend(tally.differing);
+        if blocks.is_empty() {
+            owed.remove(&id);
+        }
     }
 }
 
@@ -753,19 +826,21 @@ pub(super) fn find(work: &[(Arc<Shadow>, usize, usize)], cover: &Cover) -> Vec<V
     // What was compared, and what of it differs, for [`OWED`]. (A copy without
     // a snapshot was not compared: it neither owes nor pays.)
     {
-        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
-        let owed = owed.get_or_insert_with(HashMap::new);
+        let mut tallies: HashMap<u64, Tally> = HashMap::new();
         for ((shadow, address, end), found) in work.iter().zip(&found) {
             let (start, len) = shadow.span();
             let (start, end_of) = (start as usize, (start + len) as usize);
-            let (lo, hi) = ((*address).max(start), (*end).min(end_of));
-            if lo >= hi || !shadow.has_snapshot() {
+            if !shadow.has_snapshot() {
                 continue;
             }
-            let kept: Vec<usize> = (lo / PIECE..=(hi - 1) / PIECE).filter(|&b| cover.keep(shadow.id(), b)).collect();
-            let differing: Vec<usize> = found.iter().map(|&(at, _)| (start + at) / PIECE).collect();
-            settle_owed(owed, shadow.id(), &kept, &differing);
+            let id = shadow.id();
+            let differing = found.iter().map(|&(at, _)| (start + at) / PIECE);
+            tally_range(tallies.entry(id).or_default(), (start, end_of), ((*address).max(start), (*end).min(end_of)), |b| cover.keep(id, b), differing);
         }
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        let owed = owed.get_or_insert_with(HashMap::new);
+        settle(owed, tallies);
+        ANY_OWED.store(!owed.is_empty(), Relaxed);
     }
     STATS[5].fetch_add(all, Relaxed);
     STATS[6].fetch_add(compared, Relaxed);
@@ -859,6 +934,27 @@ mod tests {
         assert!(bit(&bits, 64), "past the end: counts as set, compared on the CPU");
     }
 
+    /// A copy's entries go when it is forgotten (its snapshot given back, or
+    /// the copy dropped), and only its own.
+    #[test]
+    fn forgetting_a_copy_clears_what_it_owed() {
+        let (a, b) = (u64::MAX - 1, u64::MAX - 2);
+        {
+            let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+            let owed = owed.get_or_insert_with(HashMap::new);
+            owed.insert(a, [1, 2].into());
+            owed.insert(b, [3].into());
+            ANY_OWED.store(true, Relaxed);
+        }
+        forget(a);
+        let ids = [a, b].into();
+        let left = owed_of(&ids);
+        assert!(!left.contains_key(&a));
+        assert_eq!(left.get(&b), Some(&[3].into()));
+        forget(b);
+        assert!(owed_of(&ids).is_empty());
+    }
+
     /// With no flight carrying a plan (the switch off) no cover is made.
     #[test]
     fn no_plan_no_cover() {
@@ -876,15 +972,34 @@ mod tests {
         let c = Covered { id: 9, base, spans: vec![Span { first: 0, pieces: 2, at: 0 }] };
         let range = [(START, (base + 2) * PIECE)];
         let mut owed = Blocks::new();
+        let copy = (START, (base + 2) * PIECE);
+        let landing = |keep: &dyn Fn(usize) -> bool, ranges: &[((usize, usize), Vec<usize>)]| {
+            let mut tally = Tally::default();
+            for (range, differing) in ranges {
+                tally_range(&mut tally, copy, *range, keep, differing.clone());
+            }
+            HashMap::from([(9u64, tally)])
+        };
         // Landing 1 compared both blocks; block 1 differs (its merge may not take).
-        settle_owed(&mut owed, 9, &[base, base + 1], &[base + 1]);
+        settle(&mut owed, landing(&|_| true, &[(copy, vec![base + 1])]));
         // Landing 2: the bits say nothing changed.
         let mut cover = Cover { owed: owed.clone(), ..Default::default() };
         cover.note(9, &range, Some((&c, &[0])));
         assert!(!cover.keep(9, base));
         assert!(cover.keep(9, base + 1), "owed: compared though not flagged");
-        // Compared and found the same: paid.
-        settle_owed(&mut owed, 9, &[base + 1], &[]);
+        // Two ranges of one landing in block 1: the first finds it differing,
+        // the second, in the same block, the same. Still owed.
+        let block1 = (base + 1) * PIECE;
+        settle(&mut owed, landing(&|_| true, &[((block1, block1 + 100), vec![base + 1]), ((block1 + 200, block1 + 300), vec![])]));
+        assert!(owed[&9].contains(&(base + 1)));
+        // Compared only in part and found the same: still owed.
+        settle(&mut owed, landing(&|_| true, &[((block1 + 8, block1 + PIECE), vec![])]));
+        assert!(owed[&9].contains(&(base + 1)));
+        // Not kept (not compared): still owed.
+        settle(&mut owed, landing(&|_| false, &[(copy, vec![])]));
+        assert!(owed[&9].contains(&(base + 1)));
+        // Compared whole and found the same: paid.
+        settle(&mut owed, landing(&|_| true, &[((block1, block1 + PIECE), vec![])]));
         assert!(owed.is_empty());
         let mut cover = Cover { owed, ..Default::default() };
         cover.note(9, &range, Some((&c, &[0])));
