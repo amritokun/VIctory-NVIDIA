@@ -77,6 +77,22 @@ const RESET: usize = 4;
 /// of them while they are picked.
 const EXPORT: usize = 5;
 const IMPORT: usize = 6;
+/// The actions that write every setting the menu shows into profile 1
+/// (`victory-profile-1.txt` beside the settings file) and read them back from it.
+const SAVE_PROFILE: usize = 7;
+const LOAD_PROFILE: usize = 8;
+const ABOUT_SAVE_PROFILE: [&str; 3] = [
+    "WRITES EVERY SETTING SHOWN HERE INTO PROFILE 1, IN",
+    "VICTORY-PROFILE-1.TXT BESIDE THE SETTINGS FILE.",
+    "YOUR SAVED SETTINGS AND GAME SAVES ARE KEPT.",
+];
+const ABOUT_LOAD_PROFILE: [&str; 3] = [
+    "SETS EVERY SETTING TO WHAT PROFILE 1 HOLDS AND SAVES IT.",
+    "SETTINGS NOT LIVE APPLY AT THE NEXT START.",
+    "",
+];
+/// The launcher's render path (scripts\play-foxhound.ps1: `standard` or `feeder`).
+const RENDER_PATH: &str = "VICTORY_MENU_RENDER_PATH";
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
     "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
@@ -258,6 +274,13 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // Which way scripts\play-foxhound.ps1 starts the game: DLSS Super Resolution in the layer, or
+    // the experimental DLSS 5 feeder (a ReShade host in experiment-feeder\runtime, not part of
+    // this repository). Read by the launcher only, at the next start.
+    Item { var: RENDER_PATH, label: "RENDER PATH (RESTART)", values: &[("standard", "DLSS SR"), ("feeder", "DLSS5 FEEDER EXPERIMENTAL")], live: false },
+    // How often the controller is read (victory-hle, gameinput.rs `poll_interval`): 2 ms with
+    // it, 8 ms without. Read when the game starts; scripts\play-foxhound.ps1 starts with it on.
+    Item { var: "VICTORY_FAST_INPUT", label: "FAST INPUT (RESTART)", values: &[("1", "ON (2 MS)"), ("0", "OFF (8 MS)")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -299,6 +322,16 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        RENDER_PATH => [
+            "DLSS SR: THE USUAL START. DLSS5 FEEDER: AN EXPERIMENTAL",
+            "START THROUGH A RESHADE HOST (ITS FILES ARE NOT IN THIS",
+            "BUILD). APPLIES AT THE NEXT START OF PLAY-FOXHOUND.PS1.",
+        ],
+        "VICTORY_FAST_INPUT" => [
+            "ON: THE CONTROLLER IS READ EVERY 2 MS IN PLACE OF 8 MS:",
+            "LESS DELAY ON YOUR INPUT, A LITTLE MORE CPU TIME.",
+            "APPLIES AT THE NEXT START.",
+        ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -534,7 +567,7 @@ const ABOUT_CLOSE: [&str; 3] = [
     "",
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 10] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
@@ -542,6 +575,8 @@ const ACTIONS: [&str; 8] = [
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
+    "SAVE PROFILE 1",
+    "LOAD PROFILE 1",
     "CLOSE",
 ];
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
@@ -1015,6 +1050,10 @@ impl Menu {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
             ABOUT_IMPORT
+        } else if self.at == ITEMS.len() + SAVE_PROFILE {
+            ABOUT_SAVE_PROFILE
+        } else if self.at == ITEMS.len() + LOAD_PROFILE {
+            ABOUT_LOAD_PROFILE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -1398,6 +1437,72 @@ impl Menu {
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
 
+    /// SAVE PROFILE 1 (`load` false) writes every setting the menu shows, as it holds it now,
+    /// into `victory-profile-1.txt` beside the settings file; LOAD PROFILE 1 sets the menu to
+    /// what that file holds ([`Menu::read_profile`]) and saves it as any change is saved
+    /// ([`Menu::save`]), so the launcher applies it at the next start.
+    fn profile(&mut self, load: bool) {
+        let Some(settings) = settings_file() else {
+            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            return;
+        };
+        let path = settings.with_file_name("victory-profile-1.txt");
+        if load {
+            if !self.read_profile(&path) {
+                self.note = "PROFILE 1 NOT FOUND OR UNREADABLE".to_owned();
+                return;
+            }
+            if self.save() {
+                tracing::info!(path = %path.display(), "settings menu: profile 1 loaded");
+                self.note = "PROFILE 1 LOADED. RESTART TO APPLY ALL".to_owned();
+            }
+        } else {
+            self.note = match self.write_profile(&path) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "settings menu: profile 1 saved");
+                    "PROFILE 1 SAVED"
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, path = %path.display(), "settings menu: profile 1 not saved");
+                    "COULD NOT SAVE PROFILE 1"
+                }
+            }
+            .to_owned();
+        }
+    }
+
+    /// Every setting the menu holds, one `VAR=value` a line. KEY BINDINGS is a line that opens
+    /// a list, not a setting, and is left out.
+    fn write_profile(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut text = String::from("# Profile 1 of the F1 menu (SAVE PROFILE 1); LOAD PROFILE 1 reads it back.\r\n");
+        for (item, value) in ITEMS.iter().zip(&self.values).filter(|(item, _)| item.var != BINDS) {
+            text.push_str(&format!("{}={value}\r\n", item.var));
+        }
+        std::fs::write(path, text)
+    }
+
+    /// Sets the menu's values to those of a profile file; lines of settings it does not have, and
+    /// values it does not offer (a card no longer in this PC), are left out. False: no file.
+    fn read_profile(&mut self, path: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let (key, value) = (key.trim(), value.trim());
+            let Some(i) = ITEMS.iter().position(|item| item.var == key && item.var != BINDS) else { continue };
+            if !ITEMS[i].values().iter().any(|(v, _)| *v == value) {
+                continue;
+            }
+            self.values[i] = value.to_owned();
+            if live(&ITEMS[i]) {
+                self.apply_live(i);
+            }
+        }
+        true
+    }
+
     /// Changes a setting and saves it at once: many players changed settings and closed the
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
@@ -1544,6 +1649,8 @@ impl Menu {
                         self.import_at = 0;
                         self.picking = true;
                     }
+                    SAVE_PROFILE => self.profile(false),
+                    LOAD_PROFILE => self.profile(true),
                     _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
                 },
                 _ => {}
@@ -1868,6 +1975,39 @@ mod tests {
         assert!(!mark_written(&blocked.join("mark")));
     }
 
+    /// Profile 1 holds every setting but KEY BINDINGS, and reading it back sets the menu to
+    /// it, leaving out what the menu does not offer.
+    #[test]
+    fn profile_one_round_trips_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-profile-1.txt");
+        let blank = || Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        let (fast, render, fps) = (row("VICTORY_FAST_INPUT"), row(super::RENDER_PATH), row("VICTORY_MENU_FPS"));
+        let mut saved = blank();
+        saved.values[fast] = "1".to_owned();
+        saved.values[render] = "feeder".to_owned();
+        saved.values[fps] = "60".to_owned();
+        saved.write_profile(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("VICTORY_FAST_INPUT=1\r\n"), "{text}");
+        assert!(text.contains("VICTORY_MENU_RENDER_PATH=feeder\r\n"), "{text}");
+        assert!(!text.contains(BINDS), "{text}");
+
+        let mut loaded = blank();
+        assert!(loaded.read_profile(&path));
+        assert_eq!(loaded.values[fast], "1");
+        assert_eq!(loaded.values[render], "feeder");
+        assert_eq!(loaded.values[fps], "60");
+
+        // A value the menu does not offer, and a name it does not have, change nothing.
+        std::fs::write(&path, "VICTORY_MENU_FPS=7\r\nVICTORY_NOT_IN_THE_MENU=1\r\nVICTORY_FAST_INPUT=0\r\n").unwrap();
+        assert!(loaded.read_profile(&path));
+        assert_eq!(loaded.values[fps], "60");
+        assert_eq!(loaded.values[fast], "0");
+        assert!(!blank().read_profile(&dir.path().join("none.txt")));
+    }
+
     #[test]
     fn preload_restart_preserves_paths_and_working_directory() {
         // A successful menu restart exits its process. Only the child takes that path.
@@ -2012,6 +2152,10 @@ mod tests {
                     assert_eq!(about, ABOUT_EXPORT);
                 } else if at == ITEMS.len() + IMPORT {
                     assert_eq!(about, ABOUT_IMPORT);
+                } else if at == ITEMS.len() + SAVE_PROFILE {
+                    assert_eq!(about, ABOUT_SAVE_PROFILE);
+                } else if at == ITEMS.len() + LOAD_PROFILE {
+                    assert_eq!(about, ABOUT_LOAD_PROFILE);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
@@ -2042,6 +2186,19 @@ mod tests {
         assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
         assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
+        assert_eq!(ACTIONS[SAVE_PROFILE], "SAVE PROFILE 1");
+        assert_eq!(ACTIONS[LOAD_PROFILE], "LOAD PROFILE 1");
+        assert_eq!(ACTIONS[ACTIONS.len() - 1], "CLOSE");
+        let profile_notes = [
+            "PROFILE 1 SAVED",
+            "COULD NOT SAVE PROFILE 1",
+            "PROFILE 1 NOT FOUND OR UNREADABLE",
+            "PROFILE 1 LOADED. RESTART TO APPLY ALL",
+        ];
+        for line in ABOUT_SAVE_PROFILE.iter().chain(&ABOUT_LOAD_PROFILE).chain(&profile_notes) {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
         for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
