@@ -11,7 +11,9 @@
 //! repository). Winter's lists hold clear, overcast, light rain and mist, no storm, and its rain
 //! modifier (`MODULE_weather_rainProb_winter`) is 0 all day. The season is never changed by the
 //! game's own code: only by its scripts (the native at `0x143e91ed0`), by a network event and by a
-//! loaded save (`0x142880d50`), each through the setter `0x142370890` (season and list by hash).
+//! loaded save (`0x142880d50`), each through the setter `0x142370890` (season and list by hash);
+//! two more natives set the season alone (`0x14236fb30`, where the load of the weather's data
+//! ends too, for the default) and the list alone (`0x14236ff50`). Nothing else writes the two.
 //! Stuck in winter, the weather stays fair for days: VI-Patch's note, "the weather getting stuck
 //! in winter", and Rockstar's 1.0.2.2 note, "weather not changing for extended periods". That
 //! Rockstar's fix is this one is not known.
@@ -41,12 +43,29 @@
 //! setter (PS5 `0x53bacd0`; here `0x142370890`) and its lock (PS5 `0xe6b6f10`, also taken by
 //! VI-Patch's other patches; here the script lock `0x14aad44e0`, a recursive one).
 //!
+//! Why the setter may be called from the update, and under that lock (read in the image,
+//! 2026-11-30). The update has one caller (`0x140b0c990`, which leaves it out while the game is
+//! paused, and is itself called from the weather's step of the game's update, `0x140b0bec0`); no
+//! lock is taken on the way from that step's entry to the hook, and the setter does not call the
+//! update. What the setter writes the update's own thread writes anyway: season and list are the
+//! weather's, the day of the year (`0x14337c590`) is set by the update too when it picks, and
+//! the two events for a changed season and list are sent as the update's caller sends the one
+//! for a changed weather type. The script lock is taken by the natives alone (some 6700 of them,
+//! each for the length of its own call): the hook takes it as one more native would. Whether a
+//! native can wait for the weather's step while it holds the lock was not read out of the image;
+//! that is for a run to show (VI-Patch does the same on the PS5). The network event takes the
+//! weather's own lock instead (`0x14ab45e60`), the loaded save none: that lock is not taken
+//! here, as VI-Patch does not take it.
+//!
 //! Not done: VI-Patch's "Weather fix Classic" (its first one: the next state picked from all 181
 //! of them, whatever the season; on the Xbox in `0x1415812e0`). Both together are not meant.
 //!
 //! Every place is checked against the bytes it was found with first, inside the image; another
 //! build is left as it is and the menu says NOT ACTIVE. Off (the default), the hook does nothing
-//! but, once a minute, log the weather's season and list (for a run that measures it).
+//! but, once a minute, log the weather's season and list (for a run that measures it), and it
+//! forgets what it aimed at: switched on again it starts as VI-Patch starts, not from a season
+//! settled before the switch (which would not be set again, whatever a script or a loaded save
+//! did to the weather in between).
 //! Missions and scripts that set the weather themselves come first: while one holds it, nothing
 //! is done; the story's season may follow when it lets go.
 
@@ -362,6 +381,14 @@ unsafe fn put(base: usize, story: Story) {
     }
 }
 
+/// The switch is off: what was aimed at is forgotten, so that switched on again the fix starts
+/// as VI-Patch starts. A season settled before the switch would else not be set again (nothing
+/// is watched once the 600 runs are over), whatever a script or a loaded save did to the weather
+/// while the switch was off.
+fn forget() {
+    *AIM.lock().unwrap_or_else(|e| e.into_inner()) = Aim::default();
+}
+
 /// Milliseconds since the first call.
 fn millis() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -412,6 +439,7 @@ unsafe extern "C" fn updating(_regs: *mut Regs) {
     // SAFETY: the image the places were found in, on the update's thread.
     unsafe { log_now(base, on) };
     if !on {
+        forget();
         return;
     }
     // SAFETY: as above; the game's own conditions for changing the weather, VI-Patch's.
@@ -585,6 +613,30 @@ mod tests {
         // Not readable: nothing.
         let mut fresh = Aim::default();
         assert!(!step(&mut fresh, Some(STORY[0]), || None, |_| panic!("no set without a list")));
+    }
+
+    /// The switch off forgets the aim: a season settled before it is set again once the switch
+    /// is on again, if the weather was put elsewhere meanwhile (settled, the logic leaves it).
+    #[test]
+    fn off_forgets_a_settled_aim_and_on_again_sets_the_season_again() {
+        let w = Weather::new(STORY[4].list, true);
+        let mut aim = Aim::default();
+        w.run(&mut aim, Some(STORY[1]));
+        for _ in 0..KEEP {
+            w.run(&mut aim, Some(STORY[1]));
+        }
+        // Settled: a loaded save puts the weather back to winter, and it stays there.
+        w.list.set(STORY[4].list);
+        assert!(!w.run(&mut aim, Some(STORY[1])), "settled: left as it is");
+        assert_eq!(w.list.get(), STORY[4].list);
+        // The switch off: what the hook aimed at is forgotten. On again, the season is set.
+        *AIM.lock().unwrap() = aim;
+        forget();
+        let mut aim = *AIM.lock().unwrap();
+        assert_eq!(aim, Aim::default());
+        assert!(w.run(&mut aim, Some(STORY[1])));
+        assert_eq!(w.list.get(), STORY[1].list);
+        assert_eq!(w.sets.borrow().len(), 2);
     }
 
     /// A rip-relative operand is read as the CPU reads it, and nothing outside the image.
