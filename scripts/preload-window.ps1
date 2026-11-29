@@ -162,6 +162,8 @@ public static class VictoryPreloadNative {
         function Get-Fraction {
             if ($sync.Phase -ne 'preload') { return -1 }
             $total = [double]$sync.Total
+            # Shaders past last time's count: the share of the files' bytes already behind the preload.
+            if ($total -le 0 -and [int]$sync.Step -eq 1 -and [int]$sync.Bytes -ge 0) { return [Math]::Min(1.0, [int]$sync.Bytes / 100.0) }
             if ($total -le 0) { return -1 }
             [Math]::Min(1.0, [double]$sync.Done / $total)
         }
@@ -217,6 +219,7 @@ public static class VictoryPreloadNative {
                         2 { if ($sync.Counted -and $total -eq 0) { 'none new to build' } elseif ($total -gt 0) { '{0:N0} of {1:N0} pipelines' -f $done, $total } else { 'counting the pipelines' } }
                         default { if ($total -gt 0) { '{0:N0} of {1:N0} pipelines stored' -f $done, $total } else { 'counting the pipelines' } }
                     }
+                    if ($step -eq 1 -and [int]$sync.Files -gt 0) { $parts += 'file {0:N0} of {1:N0}' -f [int]$sync.File, [int]$sync.Files }
                     if ($step -eq 2 -and [int]$sync.Failed -gt 0) { $parts += '{0:N0} failed' -f [int]$sync.Failed }
                     $inStep = ($now - $sync.StepBegan).TotalSeconds
                     if ($fraction -ge 0.01 -and $fraction -lt 1 -and $inStep -ge 8) { $parts += (Format-Left ($inStep * (1 - $fraction) / $fraction)) + ' in this step' }
@@ -351,6 +354,7 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
         $sync = [hashtable]::Synchronized(@{
                 Splash = $Splash; Icon = $Icon; StateFile = $StateFile; HostPid = $PID
                 Began = $now; StepBegan = $now; Phase = 'preload'; Step = 1; Done = 0; Total = 0; Counted = $false
+                File = 0; Files = 0; Bytes = -1
                 Failed = 0; Last = ''; Note = ''; Ok = $false; Skipped = $false; Close = $false; Error = ''
             })
         if ($StateFile -and (Test-Path -LiteralPath $StateFile) -and (Get-Content -LiteralPath $StateFile -Raw) -match 'shaders=(\d+)') {
@@ -386,8 +390,12 @@ function Update-PreloadWindow($sync, [string]$Line) {
             if ($sync.StateFile) { try { Set-Content -LiteralPath $sync.StateFile -Value "shaders=$n" -Encoding ascii } catch { } }
             break
         }
-        '^(\d+) shaders in the cache, \d+ s$' {
+        # translate.rs `progress_line` also says which file the preload is at and how many of all the files'
+        # bytes are behind it: "N shaders in the cache, file F of T (P %, B % of bytes), S s". The older
+        # "N shaders in the cache, S s" still matches.
+        '^(\d+) shaders in the cache, (?:file (\d+) of (\d+) \(\d+ %, (\d+) % of bytes\), )?\d+ s$' {
             $n = [int]$Matches[1]; $sync.Done = $n
+            if ($Matches[2]) { $sync.File = [int]$Matches[2]; $sync.Files = [int]$Matches[3]; $sync.Bytes = [int]$Matches[4] }
             if ($n -gt [int]$sync.Total) { $sync.Total = 0 }   # more than last time: no telling how many more
             break
         }
