@@ -7408,9 +7408,10 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            // (Renderer port 5: read constant buffers as raw bytes — through the
+            // raw twin on hosts with `raw_views() != 0`, or directly from the slot
+            // on capped hosts like NVIDIA where `raw_views() == 0`.)
+            let as_raw = super::shader::constants_raw();
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -7632,9 +7633,6 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
-            return Ok(None);
-        }
         let x = self.x;
         let scalar = &self.scalar;
         let through_heap = src.leaves().iter().all(|leaf| match leaf {
@@ -7647,7 +7645,9 @@ impl<'a> Lower<'a> {
         if !through_heap {
             return Ok(None);
         }
-        // (Raw, so `raw_twin` gives the twin's index.)
+        // With `raw_views() != 0`, `raw_twin` maps this to the twin slot;
+        // on capped hosts (`raw_views() == 0`, e.g. NVIDIA), constant buffer
+        // descriptors hold the raw SRV directly in slot `index`.
         Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 
@@ -12901,7 +12901,14 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                let is_raw = raw.is_some();
+                let x = self.load_subword(byte, bits, signed, |l, at| {
+                    if is_raw {
+                        l.raw_dwords(h, at, 1)[0]
+                    } else {
+                        l.cbuffer_dword(h, at)
+                    }
+                });
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
