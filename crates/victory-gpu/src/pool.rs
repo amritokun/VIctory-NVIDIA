@@ -501,7 +501,6 @@ impl<B: Clone> Pool<B> {
         }
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -719,6 +718,17 @@ pub(crate) fn texture_room() -> u64 {
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+}
+
+/// The texture blocks' size in all, in MiB (the memory line in every build:
+/// `resource.rs` `log_slot_evict`).
+pub(crate) fn texture_blocks_mb() -> u64 {
+    lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20)
+}
+
+/// The staging blocks' size in all, in MiB (the same line).
+pub(crate) fn staging_blocks_mb() -> u64 {
+    lock(&STAGING).blocks() as u64 * (BLOCK >> 20)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

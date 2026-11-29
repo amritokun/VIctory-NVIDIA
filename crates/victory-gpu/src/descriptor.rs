@@ -1994,6 +1994,8 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    // Read by a compute program at some time: never let go (`crate::sampled::read_by_compute`).
+    let mut computed = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2008,6 +2010,9 @@ pub(crate) fn evictable_slots(
                 }
                 if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
                     sampled.insert(raw);
+                }
+                if crate::sampled::read_by_compute(index).unwrap_or(false) {
+                    computed.insert(raw);
                 }
                 if ok || indexed {
                     by_texture.entry(raw).or_default().push((at, index, indexed));
@@ -2028,8 +2033,9 @@ pub(crate) fn evictable_slots(
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
     let trusted = crate::sampled::evict_on();
+    crate::sampled::COMPUTE_KEPT.store(computed.len() as u64, std::sync::atomic::Ordering::Relaxed);
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        !seen.contains(raw) && !computed.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),

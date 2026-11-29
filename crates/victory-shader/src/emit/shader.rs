@@ -74,6 +74,10 @@ pub const SLOT_SAMPLED: u8 = 251;
 /// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
 /// (the largest host view heap, raw twins included).
 pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// The first dword of the [`SLOT_SAMPLED`] buffer's upper half, where
+/// compute programs mark the slots they read (a slot's bit at this many
+/// dwords further on): those textures are never let go by slot eviction.
+pub const SAMPLED_COMPUTE: u32 = SAMPLED_MARKS / 2;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
