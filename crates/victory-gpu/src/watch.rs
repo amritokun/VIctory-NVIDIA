@@ -1183,14 +1183,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
+    let held_at = std::time::Instant::now();
     let _range = Asking::hold(first, last);
+    ask_part(0, held_at);
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let kernel_at = std::time::Instant::now();
+    let kernel = if refused { None } else { kernel_written(first, last) };
+    ask_part(1, kernel_at);
+    let pages = match kernel {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -1199,7 +1204,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
+            let guard_at = std::time::Instant::now();
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            ask_part(2, guard_at);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1234,6 +1241,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+thread_local! {
+    /// [`take_ask_parts`]: microseconds of [`writes`] on this thread waiting
+    /// for another thread's asking of the range, in the kernel's write watch,
+    /// and in the guards.
+    static ASK_PARTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn ask_part(i: usize, since: std::time::Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    ASK_PARTS.with(|c| {
+        let mut v = c.get();
+        v[i] += us;
+        c.set(v);
+    });
+}
+
+/// The microseconds [`writes`] spent on this thread since the last call:
+/// waiting for another thread's asking of the range, in the kernel's write
+/// watch (which refuses view memory), and in the guards (for the refresh
+/// census, `crate::host`).
+pub(crate) fn take_ask_parts() -> [u64; 3] {
+    ASK_PARTS.with(|c| c.replace([0; 3]))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes

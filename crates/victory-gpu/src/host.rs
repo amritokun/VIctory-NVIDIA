@@ -12526,6 +12526,7 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         let ask_us = crate::shadow::Shadow::last_ask_us();
+        let ask_parts = crate::watch::take_ask_parts();
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -12550,6 +12551,9 @@ impl Batch {
             c[2].fetch_add(copied as u64, Ordering::Relaxed);
             c[3].fetch_add(us, Ordering::Relaxed);
             c[4].fetch_add(ask_us, Ordering::Relaxed);
+            for (i, us) in ask_parts.iter().enumerate() {
+                c[5 + i].fetch_add(*us, Ordering::Relaxed);
+            }
         }
     }
 
@@ -12914,7 +12918,7 @@ static REFRESH_CENSUS: Mutex<std::collections::BTreeMap<u64, (u64, bool, u64, u6
 /// The refresh census by kind: [watched, watched in the card, guarded, guarded
 /// in the card] x [updates, updates that copied, bytes, microseconds, of them
 /// asking the write watch and the guards].
-static REFRESH_KINDS: [[std::sync::atomic::AtomicU64; 5]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 4];
+static REFRESH_KINDS: [[std::sync::atomic::AtomicU64; 8]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 4];
 
 fn refresh_census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12936,12 +12940,15 @@ fn refresh_census_line(frames: u64) {
             let v: Vec<u64> = c.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
             (v[0] != 0).then(|| {
                 format!(
-                    "{name}: {:.0} updates ({:.0} copied) {:.1} MB {:.2} ms, of it asking {:.2} ms",
+                    "{name}: {:.0} updates ({:.0} copied) {:.1} MB {:.2} ms, of it asking {:.2} ms (waiting for another thread's asking {:.2}, the kernel's write watch {:.2}, the guards {:.2})",
                     v[0] as f64 / frames,
                     v[1] as f64 / frames,
                     v[2] as f64 / 1048576.0 / frames,
                     v[3] as f64 / 1000.0 / frames,
-                    v[4] as f64 / 1000.0 / frames
+                    v[4] as f64 / 1000.0 / frames,
+                    v[5] as f64 / 1000.0 / frames,
+                    v[6] as f64 / 1000.0 / frames,
+                    v[7] as f64 / 1000.0 / frames
                 )
             })
         })
