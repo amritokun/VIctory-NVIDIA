@@ -972,6 +972,12 @@ fn check_shader_model() -> Result<()> {
     let asked = shader_model();
     let on = asked.as_ref().and_then(|(_, card)| card.as_deref()).map(|c| format!(" on {c}")).unwrap_or_default();
     let found = asked.map(|(model, _)| model);
+    // Windows 11's own runtime runs 6.6, so no device there means a card in trouble (a hang just
+    // before, a driver reset), not an old runtime: a download would not help, and with stdin
+    // closed it would be fetched and run without asking. The start goes on as it always did.
+    if found.is_none() && crate::windows_build().is_some_and(|build| build >= 22000) {
+        return Ok(());
+    }
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
