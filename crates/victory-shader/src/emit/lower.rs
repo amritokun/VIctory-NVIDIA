@@ -2186,15 +2186,6 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        // A group of at most 32 threads fits one host wave; first-lane reads alone
-        // do not require a fixed wave size there.
-        // Descriptor waterfall reads are deliberately lowered to each lane's
-        // own descriptor, so they need no wave layout or cross-half exchange.
-        let first_lane_crosses = |i: &Inst| {
-            i.name() == "v_readfirstlane_b32"
-                && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32)
-                && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
-        };
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -2228,8 +2219,6 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
-            // A first-lane read also needs the guest wave: two host halves may have
-            // different first values even when no readlane or mask-as-data is present.
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2240,7 +2229,6 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || first_lane_crosses(i)
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
                     || selects_on_mask_data(x.st, i)
@@ -2263,7 +2251,6 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || first_lane_crosses(i)
                         || n.starts_with("ds_permute")
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
