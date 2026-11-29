@@ -1,4 +1,4 @@
-﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -132,14 +132,11 @@ function Resolve-FoxhoundSettings {
         VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
         # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
         VICTORY_SOFT_VIEWS = 'copies'
-        # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
-        VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-        VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'
-        # VICTORY_POOL_SMALL at its default (textures of 64 KiB and less at 4 KiB multiples in the pool): the 64 KiB
-        # placement was for device losses on an AMD card. On the RTX 5070 Ti the same ~18,000 textures took 1.52 GB
-        # instead of 2.24 and the pool's blocks 2.8 GB instead of 3.9; no device loss in six minutes.
-        # Small textures at 4 KiB. RTX 2060, Series S, one switch: about 10 fps to 13, about 800 MB less on the card (2026-11-28)
-        VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
+        # Textures: pool with no blocks made ahead, 24 ms a pass, catch-up on; levels-on-demand and pool-small
+        # off while foliage/tree flickering is investigated (matching apps/victory/src/play.rs, #2323, #1922).
+        VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
+        VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'
+        VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
         VICTORY_QUEUE_HOST_TEXTURES = '0'
         # Descriptor heaps' records
         VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
@@ -147,8 +144,12 @@ function Resolve-FoxhoundSettings {
         # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
         # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
         VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
-        # Light without the title's ray tracing: an estimate of indirect light and of reflections
-        VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+        # Light without the title's ray tracing: an estimate of indirect light (VICTORY_AMBIENT_SPECULAR left off to
+        # match play.rs: stand-in reflections produced green/purple vehicles; F1 REFLECTION ESTIMATE turns it on).
+        VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
+        VICTORY_BVH_MISS = '1'
+        # NaN and infinity in written colours become 0 (prevents spreading black blobs, matching play.rs).
+        VICTORY_NAN_SCRUB = '1'
         # Pixel programs keep the console's early depth test
         VICTORY_EARLY_DEPTH = '1'
         # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
@@ -162,6 +163,9 @@ function Resolve-FoxhoundSettings {
         VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
         # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
         VICTORY_SLOT_EVICT = '1'
+        VICTORY_SAMPLED_MARKS = '1'
+        # Off (matching play.rs): textures it let go flickered on foliage in play.
+        VICTORY_SAMPLED_EVICT = '0'
         VICTORY_ALLOCATOR_TRIM = '1'
         VICTORY_BUDGET_PACK = '1'
     }
