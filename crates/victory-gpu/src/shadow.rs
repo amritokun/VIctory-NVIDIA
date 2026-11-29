@@ -4686,6 +4686,31 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 }
 
 #[cfg(test)]
+mod refresh_kind_tests {
+    use super::Shadow;
+    use std::sync::atomic::Ordering;
+
+    /// The split of the refreshes names a copy by its sides, and a copy in
+    /// the PC's memory by what is known of its title memory so far.
+    #[test]
+    fn a_copy_is_named_by_its_sides_and_its_memory() {
+        let mut side = vec![0u8; 4096];
+        let two = Shadow::unbacked(0x10_0000, side.as_mut_ptr(), side.len() as u64, true);
+        assert_eq!(two.refresh_kind(), 2);
+        let one = Shadow::unbacked(0x20_0000, side.as_mut_ptr(), side.len() as u64, false);
+        assert_eq!(one.refresh_kind(), 5);
+        // Known not write-combined: still another buffer.
+        one.wc.store(1, Ordering::Relaxed);
+        assert_eq!(one.refresh_kind(), 5);
+        one.wc.store(2, Ordering::Relaxed);
+        assert_eq!(one.refresh_kind(), 4);
+        // Two sides come first, whatever the title memory is.
+        two.wc.store(2, Ordering::Relaxed);
+        assert_eq!(two.refresh_kind(), 2);
+    }
+}
+
+#[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
@@ -6759,6 +6784,27 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Where the copy lies, for the split of the refreshes in the frame
+    /// line's "copies" (`crate::host::copy_split_line`): 0 a window in card
+    /// memory the CPU maps (`VICTORY_WINDOWS_BAR_MB`), 1 a buffer there
+    /// (`VICTORY_WC_BAR`), 2 two sides (the card's and the CPU's), 3 a window
+    /// in the PC's memory, 4 write-combined title memory with one side in
+    /// the PC's memory, 5 any other. It only looks: whether the title memory
+    /// is write-combined is taken as found so far (`wc`), never asked.
+    pub(crate) fn refresh_kind(&self) -> usize {
+        if self.mapped {
+            usize::from(!self.window)
+        } else if self.card.is_some() {
+            2
+        } else if self.window {
+            3
+        } else if self.wc.load(Ordering::Relaxed) == 2 {
+            4
+        } else {
+            5
+        }
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords

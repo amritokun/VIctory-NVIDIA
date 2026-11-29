@@ -1112,6 +1112,88 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// The frame line's "copies" (`PREPARING[0]`, `[1]`) by what they were, in
+/// nanoseconds, for [`copy_split_line`]; since the last frame-rate line, in
+/// every build. The line said "copies 17.6 ms 68.6 MB" and nothing of what
+/// made it (RTX 5070, 2026-11-29): an A/B of a switch that moves one kind
+/// could not be read from it. Per kind of copy refreshed
+/// ([`crate::shadow::Shadow::refresh_kind`], six): refreshes, nanoseconds
+/// summed over the threads that did them, bytes copied ([`copy_at::REFRESHES`]
+/// on). Then the title's copies, the placed copies and the fills done one at
+/// a time: how many, nanoseconds of the copy itself, bytes; the fills done
+/// together: batches, nanoseconds, fills; the asking of the write watch ahead
+/// of a flush, and the looks for copies that would copy nothing; and the
+/// fills and refreshes a title copy or a placed copy does first, which its
+/// own time held as well as theirs: counted twice in the frame line's figure
+/// ([`copy_at::TWICE`]). The title copies' and fills' parts are summed on the
+/// submitting thread and added once a list.
+static COPY_SPLIT: [std::sync::atomic::AtomicU64; copy_at::LEN] = [const { std::sync::atomic::AtomicU64::new(0) }; copy_at::LEN];
+
+/// Places in [`COPY_SPLIT`].
+mod copy_at {
+    /// Kinds of copies refreshed, three places each (count, ns, bytes).
+    pub(super) const KINDS: usize = 6;
+    pub(super) const REFRESHES: usize = 0;
+    /// The title's copies (`Step::Copy`): count, ns, bytes.
+    pub(super) const COPIES: usize = REFRESHES + 3 * KINDS;
+    /// Placed copies (`Step::Placed`): count, ns, bytes.
+    pub(super) const PLACED: usize = COPIES + 3;
+    /// Fills one at a time (`Step::Fill` not put together): count, ns, bytes.
+    pub(super) const FILLS: usize = PLACED + 3;
+    /// Fills done together (`Batch::fill`): batches, ns, fills.
+    pub(super) const FILLED: usize = FILLS + 3;
+    /// Asking the write watch ahead of a flush's refreshes, ns.
+    pub(super) const ASK: usize = FILLED + 3;
+    /// Looking for refreshes that would copy nothing, ns.
+    pub(super) const SIFT: usize = ASK + 1;
+    /// Fills and refreshes inside a title or placed copy's time, ns.
+    pub(super) const TWICE: usize = SIFT + 1;
+    pub(super) const LEN: usize = TWICE + 1;
+}
+
+/// Adds `value` to [`COPY_SPLIT`] at `at`.
+fn split_add(at: usize, value: u64) {
+    COPY_SPLIT[at].fetch_add(value, Ordering::Relaxed);
+}
+
+/// For the frame-rate line: [`COPY_SPLIT`] per frame.
+fn copy_split_line(frames: f64) {
+    let s: [f64; copy_at::LEN] = std::array::from_fn(|i| COPY_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if !s.iter().any(|&v| v > 0.0) {
+        return;
+    }
+    let ms = |ns: f64| ns / 1e6;
+    let mb = |bytes: f64| bytes / 1e6;
+    let three = |at: usize| format!("{:.0} {:.2} ms {:.1} MB", s[at], ms(s[at + 1]), mb(s[at + 2]));
+    let kinds: Vec<String> = (0..copy_at::KINDS).map(|k| three(copy_at::REFRESHES + 3 * k)).collect();
+    let [count, ns, bytes] = [0, 1, 2].map(|i| (0..copy_at::KINDS).map(|k| s[copy_at::REFRESHES + 3 * k + i]).sum::<f64>());
+    tracing::info!(
+        "the frame line's copies per frame, by kind (refreshes summed over the threads that did them; MB as the frame line's): \
+         refreshes {count:.0} in {:.2} ms {:.1} MB, of copies: windows in card memory the CPU maps {}, buffers there {}, \
+         with two sides {}, windows in the PC's memory {}, write-combined with one side {}, others {}; asking the write \
+         watch ahead {:.2} ms, looking for those that copy nothing {:.2} ms; title copies {}, placed copies {}, fills one \
+         at a time {}, fills together {:.0} in {:.0} batches {:.2} ms; {:.2} ms of fills and refreshes that title and \
+         placed copies did first are in the frame line's copies twice (it less this is their time)",
+        ms(ns),
+        mb(bytes),
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3],
+        kinds[4],
+        kinds[5],
+        ms(s[copy_at::ASK]),
+        ms(s[copy_at::SIFT]),
+        three(copy_at::COPIES),
+        three(copy_at::PLACED),
+        three(copy_at::FILLS),
+        s[copy_at::FILLED + 2],
+        s[copy_at::FILLED],
+        ms(s[copy_at::FILLED + 1]),
+        ms(s[copy_at::TWICE]),
+    );
+}
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -11376,13 +11458,19 @@ impl HostList {
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        // For [`copy_split_line`]: of the title copies, placed copies and
+        // fills one at a time, how many, ns of the copy itself, bytes; and
+        // the ns of fills and refreshes inside the first two.
+        let (mut parts, mut twice) = ([[0u64; 3]; 3], 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
-            let (started, copied) = match step {
+            // `flushed`: the fills and refreshes it did first; `part`: its
+            // place in `parts`.
+            let (started, copied, flushed, part) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
@@ -11391,6 +11479,7 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
+                    let flushed = started.elapsed();
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -11405,7 +11494,7 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
-                    (started, len)
+                    (started, len, flushed, 0)
                 }
                 &Step::Fill(dst, src, len, _) => {
                     #[cfg(feature = "diagnostics")]
@@ -11421,7 +11510,7 @@ impl HostList {
                         // bytes lie inside the copy's.
                         unsafe { std::ptr::copy_nonoverlapping(from[f.at..f.at + len].as_ptr(), dst as *mut u8, len) };
                         place::STATS[4].fetch_add(1, Ordering::Relaxed);
-                        (started, len)
+                        (started, len, std::time::Duration::ZERO, 2)
                     } else if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -11429,7 +11518,7 @@ impl HostList {
                     } else {
                         let started = std::time::Instant::now();
                         copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                        (started, len)
+                        (started, len, std::time::Duration::ZERO, 2)
                     }
                 }
                 Step::Placed(p) => {
@@ -11438,10 +11527,12 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    let flushing = std::time::Instant::now();
                     batch.fill();
                     if free {
                         batch.title_written();
                     }
+                    let flushed = flushing.elapsed();
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
                         Some((bytes, true)) => {
@@ -11453,7 +11544,7 @@ impl HostList {
                         Some((bytes, false)) if kept => batch.kept.push(((n, i), bytes)),
                         _ => {}
                     }
-                    (started, p.len)
+                    (started, p.len, flushed, 1)
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -11524,13 +11615,29 @@ impl HostList {
                     continue;
                 }
             };
-            us += started.elapsed();
+            let took = started.elapsed();
+            us += took;
             bytes += copied as u64;
+            twice += flushed.as_nanos() as u64;
+            let part: &mut [u64; 3] = &mut parts[part];
+            part[0] += 1;
+            part[1] += took.saturating_sub(flushed).as_nanos() as u64;
+            part[2] += copied as u64;
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us.as_micros() as u64);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
+        for (at, part) in [copy_at::COPIES, copy_at::PLACED, copy_at::FILLS].into_iter().zip(parts) {
+            if part[0] != 0 {
+                for (j, value) in part.into_iter().enumerate() {
+                    split_add(at + j, value);
+                }
+            }
+        }
+        if twice != 0 {
+            split_add(copy_at::TWICE, twice);
+        }
         #[cfg(feature = "diagnostics")]
         {
             add(C::Copies, copies);
@@ -12407,12 +12514,19 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        let us = took.as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us);
+        // By kind, in nanoseconds: refreshes of a microsecond and less are
+        // most of them, and count as nothing in `us`.
+        let at = copy_at::REFRESHES + 3 * shadow.refresh_kind().min(copy_at::KINDS - 1);
+        split_add(at, 1);
+        split_add(at + 1, took.as_nanos() as u64);
+        split_add(at + 2, copied as u64);
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -12506,7 +12620,9 @@ impl Batch {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
-        FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let sifting = lap.elapsed().as_nanos() as u64;
+        FRONT[0].fetch_add(sifting, Ordering::Relaxed);
+        split_add(copy_at::SIFT, sifting);
         lap = std::time::Instant::now();
         let ahead = !kept && spans.len() > 1;
         if ahead {
@@ -12516,12 +12632,14 @@ impl Batch {
                 crate::watch::ask_ahead(&ranges);
             }
         }
-        FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let asking = lap.elapsed().as_nanos() as u64;
+        FRONT[1].fetch_add(asking, Ordering::Relaxed);
+        split_add(copy_at::ASK, asking);
         lap = std::time::Instant::now();
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
+        if ahead && !skip_ahead_snap() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         let ahead_snap = &self.ahead_snap;
@@ -12608,6 +12726,7 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
+        let fills = self.fills.len() as u64;
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -12623,6 +12742,9 @@ impl Batch {
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        split_add(copy_at::FILLED, 1);
+        split_add(copy_at::FILLED + 1, took.as_nanos() as u64);
+        split_add(copy_at::FILLED + 2, fills);
     }
 
     /// The textures due are brought up to date.
@@ -12671,7 +12793,9 @@ impl Batch {
         let kept = crate::watch::is_kept();
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            if !skip_ahead_snap() {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            }
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
@@ -12681,6 +12805,7 @@ impl Batch {
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            split_add(copy_at::SIFT, started.elapsed().as_nanos() as u64);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         let many = light && self.refreshes.len() > FEW;
@@ -12690,6 +12815,7 @@ impl Batch {
             let started = std::time::Instant::now();
             self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            split_add(copy_at::SIFT, started.elapsed().as_nanos() as u64);
         }
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -12711,6 +12837,7 @@ impl Batch {
             }
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            split_add(copy_at::ASK, started.elapsed().as_nanos() as u64);
         }
         if many {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -12772,6 +12899,26 @@ impl Batch {
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+}
+
+/// Whether the flushes of refreshes leave out their copy of the write
+/// watch's ranges asked ahead (`VICTORY_SKIP_AHEAD_SNAP=1`; off by default,
+/// so as before).
+///
+/// `Batch::ahead_snap` is filled at every flush with few refreshes in light
+/// mode, and in [`Batch::refresh_front`] when it asks ahead: the journal's
+/// read lock is taken (a note of the title's writes waits behind it) and its
+/// whole list of ranges asked ahead copied out.
+/// Nothing has read the copy since its only reader,
+/// `Shadow::nothing_new_with`, lost its callers (on 829188e9 it has none; the
+/// refreshes ask `Shadow::nothing_new`, which reads the journal itself). So
+/// leaving it out changes no copy and no answer: what it saves is that lock
+/// and a copy of a list that grows with the submission's askings, once a
+/// flush. How much that is was
+/// not measured; the frame line's "looking for those that copy nothing"
+/// ([`copy_split_line`]) holds it, light flushes' part of it at least.
+fn skip_ahead_snap() -> bool {
+    crate::asked_for!("VICTORY_SKIP_AHEAD_SNAP")
 }
 
 /// [`flush_sift`]: the refreshes that may copy something, in their order.
@@ -13845,6 +13992,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        copy_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
