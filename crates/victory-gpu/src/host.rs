@@ -1405,7 +1405,8 @@ pub(crate) struct HostList {
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    /// The D3D12 list, optionally joining adjacent barriers (`rec`).
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4494,6 +4495,7 @@ mod font;
 mod menu;
 mod panel;
 pub(crate) mod place;
+pub(crate) mod rec;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4906,7 +4908,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -10466,6 +10468,7 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
+        rec::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
