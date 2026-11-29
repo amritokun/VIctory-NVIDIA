@@ -26,10 +26,18 @@
 //! reservation: two threads that ask together can both be let through. The
 //! floors are large against any one compile, which covers that.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const PHYSICAL_FLOOR_MB: u64 = 1024;
 const COMMIT_FLOOR_MB: u64 = 4096;
+/// Hard commit floor below which compiles are refused to prevent unrecoverable
+/// `ptxas` OOM. Between `COMMIT_CRITICAL_MB` and `COMMIT_FLOOR_MB`, compiles
+/// serialize one-at-a-time (`Verdict::Throttle`) so loading progresses on
+/// 16–24 GB hosts (#2319, #2308).
+const COMMIT_CRITICAL_MB: u64 = 1024;
+/// Minimum interval between non-blocking reclaim signals sent to `host::sweep`.
+const RECLAIM_COOLDOWN_MS: u64 = 1000;
+const RECLAIM_NEVER: u64 = u64::MAX;
 
 /// What the system says is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,22 +54,28 @@ pub(crate) struct Figures {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Floors {
     pub(crate) physical: u64,
+    /// Soft commit floor: below this (and >= `commit_critical`), compiles
+    /// serialize one-at-a-time (`Verdict::Throttle`). `0` disables both commit floors.
     pub(crate) commit: u64,
+    /// Hard commit floor (clamped `<= commit`): below this, compiles are refused
+    /// (`Verdict::Commit`) to avoid unrecoverable driver OOM.
+    pub(crate) commit_critical: u64,
 }
 
 /// The answer for one compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Allow,
-    /// Free physical memory would fall under its (soft) floor: nothing is
-    /// refused for that alone ([`Verdict::refuses`]).
+    /// Free physical memory or commit would fall under its soft floor: nothing
+    /// is refused for that alone ([`Verdict::refuses`]); compiles serialize
+    /// one-at-a-time.
     Throttle,
-    /// The commit left would fall under its floor.
+    /// The commit left would fall under its critical floor.
     Commit,
 }
 
 impl Verdict {
-    /// Whether the compile is turned down: only for commit.
+    /// Whether the compile is turned down: only for critical commit.
     pub(crate) fn refuses(self) -> bool {
         self == Verdict::Commit
     }
@@ -69,18 +83,69 @@ impl Verdict {
     fn text(self) -> &'static str {
         match self {
             Verdict::Allow => "allowed",
-            Verdict::Throttle => "free physical memory would fall under its soft floor",
-            Verdict::Commit => "the commit left would fall under its floor",
+            Verdict::Throttle => "free physical memory or commit is under its soft floor (serializing 1-at-a-time)",
+            Verdict::Commit => {
+                "free commit would fall under the critical floor; increase Windows pagefile or close background apps"
+            }
         }
     }
 }
 
-/// The floors the switches name; a value that is not a number is the default.
-pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
-    let mb = |v: Option<&str>, default: u64| {
-        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
+fn parse_mb_var(name: &str, value: Option<&str>, default_mb: u64) -> u64 {
+    let Some(raw) = value else {
+        return default_mb.saturating_mul(1 << 20);
     };
-    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
+    match raw.trim().parse::<u64>() {
+        Ok(n) => n.saturating_mul(1 << 20),
+        Err(_) => {
+            tracing::warn!(
+                var = name,
+                value = raw,
+                default_mb,
+                "memory guard: invalid numeric value; falling back to default"
+            );
+            default_mb.saturating_mul(1 << 20)
+        }
+    }
+}
+
+/// The floors the switches name (3-tier policy when `tiers_enabled` is true;
+/// `VICTORY_MEMGUARD_TIERS=0` restores the legacy binary commit floor).
+///
+/// Under 3-tier admission, `VICTORY_COMMIT_FLOOR_MB=0` disables only the soft
+/// throttle floor; disabling the critical hard floor requires a two-key
+/// override (`VICTORY_COMMIT_FLOOR_MB=0` AND `VICTORY_COMMIT_CRITICAL_MB=0`).
+pub(crate) fn floors_of_tiered(
+    physical_mb: Option<&str>,
+    commit_mb: Option<&str>,
+    commit_critical_mb: Option<&str>,
+    tiers_enabled: bool,
+) -> Floors {
+    let physical = parse_mb_var("VICTORY_MEMORY_FLOOR_MB", physical_mb, PHYSICAL_FLOOR_MB);
+    let commit = parse_mb_var("VICTORY_COMMIT_FLOOR_MB", commit_mb, COMMIT_FLOOR_MB);
+    let commit_critical = if !tiers_enabled {
+        commit
+    } else {
+        let parsed_critical =
+            parse_mb_var("VICTORY_COMMIT_CRITICAL_MB", commit_critical_mb, COMMIT_CRITICAL_MB);
+        if commit == 0 {
+            if parsed_critical == 0 {
+                tracing::warn!(
+                    "memory guard: both VICTORY_COMMIT_FLOOR_MB=0 and VICTORY_COMMIT_CRITICAL_MB=0 set; commit OOM guard is completely disabled"
+                );
+            }
+            parsed_critical
+        } else {
+            parsed_critical.min(commit)
+        }
+    };
+    Floors { physical, commit, commit_critical }
+}
+
+/// Convenience helper using default critical floor with 3-tier admission enabled.
+#[cfg(test)]
+pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
+    floors_of_tiered(physical_mb, commit_mb, None, true)
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -89,8 +154,12 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     let Some(f) = figures else {
         return Verdict::Allow;
     };
-    if floors.commit > 0 && f.free_commit.saturating_sub(size) < floors.commit {
+    let rem_commit = f.free_commit.saturating_sub(size);
+    if floors.commit_critical > 0 && rem_commit < floors.commit_critical {
         return Verdict::Commit;
+    }
+    if floors.commit > 0 && rem_commit < floors.commit {
+        return Verdict::Throttle;
     }
     if floors.physical > 0 && f.free_physical.saturating_sub(size) < floors.physical {
         return Verdict::Throttle;
@@ -98,27 +167,80 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     Verdict::Allow
 }
 
-/// The system's figures now (`crate::residency`'s own query).
+/// The system's figures now (`crate::residency`'s own query, including
+/// Windows managed-pagefile growth headroom via `available_commit` so the
+/// guard does not sever the OS pagefile-growth feedback loop, #2319 / #339).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: crate::residency::available_commit(&m),
+    })
 }
 
 /// The floors of this run.
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let floors = floors_of(
+        let tiers_enabled = match std::env::var("VICTORY_MEMGUARD_TIERS") {
+            Ok(ref v) if v.trim() == "0" => false,
+            Ok(ref v) if v.trim() == "1" => true,
+            Ok(ref v) => {
+                tracing::warn!(
+                    var = "VICTORY_MEMGUARD_TIERS",
+                    value = v.as_str(),
+                    "memory guard: invalid boolean (expected 0 or 1); keeping 3-tier policy enabled"
+                );
+                true
+            }
+            Err(_) => true,
+        };
+        let floors = floors_of_tiered(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
+            std::env::var("VICTORY_COMMIT_CRITICAL_MB").ok().as_deref(),
+            tiers_enabled,
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,
-            commit_mb = floors.commit >> 20,
-            "memory guard: a driver compile starts one at a time while free physical memory is under the first floor, and is put off while it would leave commit under the second (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
+            commit_soft_mb = floors.commit >> 20,
+            commit_critical_mb = floors.commit_critical >> 20,
+            tiers_enabled,
+            "memory guard: compiles run one at a time below the soft physical/commit floors, and are put off only below the critical commit floor (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB, VICTORY_COMMIT_CRITICAL_MB, VICTORY_MEMGUARD_TIERS=0)"
         );
         floors
     })
+}
+
+/// Non-blocking reclaim signal consumed by `host::sweep` on the sweep owner
+/// thread (never invokes sweep synchronously from compile threads, avoiding
+/// lock-order inversion with `compilemem` / `pipeline::make`).
+static RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LAST_RECLAIM_MS: AtomicU64 = AtomicU64::new(RECLAIM_NEVER);
+
+/// Requests an asynchronous idle-memory trim on the next `host::sweep()` tick,
+/// rate-limited to at most once per second. Returns `true` if a new request
+/// was posted.
+pub(crate) fn request_reclaim(now_ms: u64) -> bool {
+    loop {
+        let prev = LAST_RECLAIM_MS.load(Ordering::Relaxed);
+        if prev != RECLAIM_NEVER && now_ms.saturating_sub(prev) < RECLAIM_COOLDOWN_MS {
+            return false;
+        }
+        if LAST_RECLAIM_MS
+            .compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            RECLAIM_REQUESTED.store(true, Ordering::Release);
+            return true;
+        }
+    }
+}
+
+/// Consumes any pending reclaim request on the sweep owner thread.
+pub(crate) fn take_reclaim_requested() -> bool {
+    RECLAIM_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
 /// Compiles refused (put off), since the start.
@@ -167,6 +289,10 @@ pub(crate) fn refusal() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
 }
 
+// Mutation probes (2026-11-29):
+//   (a) Reverting soft commit band (`rem_commit < floors.commit`) from `Verdict::Throttle`
+//       back to `Verdict::Commit` fails `issue_2319_soft_commit_band_throttles_instead_of_hard_refusing`
+//       (`left: Commit, right: Throttle`).
 #[cfg(test)]
 mod tests {
     use super::{Figures, Floors, Verdict, decide, floors_of};
@@ -183,10 +309,29 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_one_gb_of_memory_and_four_of_commit() {
-        assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB });
-        assert_eq!(floors_of(Some(" 1024 "), Some("0")), Floors { physical: GB, commit: 0 });
+    fn the_defaults_are_one_gb_of_memory_four_gb_soft_and_one_gb_critical_commit() {
+        assert_eq!(floors(), Floors { physical: GB, commit: 4 * GB, commit_critical: GB });
+        // Single-key VICTORY_COMMIT_FLOOR_MB=0 disables soft floor only; critical floor stays active.
+        assert_eq!(
+            floors_of(Some(" 1024 "), Some("0")),
+            Floors { physical: GB, commit: 0, commit_critical: GB }
+        );
+        // Two-key override (both = 0) disables both soft and critical commit floors.
+        assert_eq!(
+            super::floors_of_tiered(Some("1024"), Some("0"), Some("0"), true),
+            Floors { physical: GB, commit: 0, commit_critical: 0 }
+        );
         assert_eq!(floors_of(Some("many"), Some("")), floors(), "what is not a number is the default");
+        // Kill switch VICTORY_MEMGUARD_TIERS=0 restores legacy binary 4 GiB hard refuse.
+        assert_eq!(
+            super::floors_of_tiered(None, None, None, false),
+            Floors { physical: GB, commit: 4 * GB, commit_critical: 4 * GB }
+        );
+        // Critical floor is clamped <= soft floor when soft > 0.
+        assert_eq!(
+            super::floors_of_tiered(None, Some("2048"), Some("4096"), true),
+            Floors { physical: GB, commit: 2 * GB, commit_critical: 2 * GB }
+        );
     }
 
     #[test]
@@ -211,17 +356,63 @@ mod tests {
     }
 
     #[test]
-    fn commit_under_its_floor_refuses_even_with_free_memory() {
-        assert_eq!(decide(0, figures(20 * GB, 4 * GB - 1), floors()), Verdict::Commit);
-        assert_eq!(decide(GB, figures(20 * GB, 4 * GB + GB - 1), floors()), Verdict::Commit);
+    fn commit_under_its_floor_throttles_in_soft_band_and_refuses_below_critical() {
+        // Exact boundary bytes around soft (4 GiB) and critical (1 GiB).
+        assert_eq!(decide(0, figures(20 * GB, 4 * GB), floors()), Verdict::Allow);
+        assert_eq!(decide(0, figures(20 * GB, 4 * GB - 1), floors()), Verdict::Throttle);
         assert_eq!(decide(GB, figures(20 * GB, 5 * GB), floors()), Verdict::Allow);
+        assert_eq!(decide(GB, figures(20 * GB, 5 * GB - 1), floors()), Verdict::Throttle);
+        assert_eq!(decide(0, figures(20 * GB, GB), floors()), Verdict::Throttle);
+        assert_eq!(decide(0, figures(20 * GB, GB - 1), floors()), Verdict::Commit);
+        assert_eq!(decide(GB, figures(20 * GB, 2 * GB - 1), floors()), Verdict::Commit);
+        // Saturating subtraction when size > free_commit must never underflow.
+        assert_eq!(decide(10 * GB, figures(20 * GB, 2 * GB), floors()), Verdict::Commit);
+    }
+
+    #[test]
+    fn decide_is_monotonic_as_free_commit_decreases() {
+        let rank = |v: Verdict| match v {
+            Verdict::Allow => 0u8,
+            Verdict::Throttle => 1,
+            Verdict::Commit => 2,
+        };
+        let fl = floors();
+        let mut prev = 0u8;
+        for step in (0..=24u64).rev() {
+            let mb = step * 256;
+            let cur = rank(decide(0, figures(20 * GB, mb * MB), fl));
+            assert!(cur >= prev, "non-monotonic verdict at {mb} MiB");
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn legacy_kill_switch_restores_binary_4gb_hard_refuse() {
+        let legacy = super::floors_of_tiered(None, None, None, false);
+        assert_eq!(decide(0, figures(20 * GB, 2100 * MB), legacy), Verdict::Commit);
+    }
+
+    #[test]
+    fn request_reclaim_is_rate_limited_and_consumed_once() {
+        super::LAST_RECLAIM_MS.store(super::RECLAIM_NEVER, std::sync::atomic::Ordering::SeqCst);
+        super::take_reclaim_requested();
+        assert!(super::request_reclaim(1000));
+        assert!(!super::request_reclaim(1500), "within 1s cooldown");
+        assert!(super::take_reclaim_requested());
+        assert!(!super::take_reclaim_requested(), "consumed once");
+        assert!(super::request_reclaim(2000), "after 1s cooldown");
+        assert!(super::take_reclaim_requested());
     }
 
     #[test]
     fn a_floor_of_zero_is_not_checked_and_unknown_figures_let_it_through() {
-        let off = floors_of(Some("0"), Some("0"));
+        let off = super::floors_of_tiered(Some("0"), Some("0"), Some("0"), true);
         assert_eq!(decide(40 * GB, figures(0, 0), off), Verdict::Allow);
         assert_eq!(decide(40 * GB, None, floors()), Verdict::Allow);
+        // Single-key VICTORY_COMMIT_FLOOR_MB=0 turns off soft throttle but keeps critical floor.
+        let soft_off = floors_of(Some("0"), Some("0"));
+        assert_eq!(decide(0, figures(0, 2 * GB), soft_off), Verdict::Allow);
+        assert_eq!(decide(0, figures(0, 800 * MB), soft_off), Verdict::Commit);
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
@@ -235,5 +426,18 @@ mod tests {
         assert!(super::deferred(), "looking does not take it");
         assert!(super::take_deferred(), "refused: told");
         assert!(!super::take_deferred(), "and taken");
+    }
+
+    #[test]
+    fn issue_2319_soft_commit_band_throttles_instead_of_hard_refusing() {
+        // #2319 exact state: 24 GB PC, 32.8 GB commit limit, 30.7 GB committed -> ~2.1 GiB free commit.
+        // With 0 compiles running (size = 0) and with 1 compile running (size = 1 GiB):
+        // old binary 4 GiB hard floor returned Verdict::Commit forever (0.1 FPS stall);
+        // 3-tier policy returns Verdict::Throttle in [1 GiB, 4 GiB) so compiles serialize 1-at-a-time.
+        let f_2319 = figures(3 * GB, 2100 * MB);
+        assert_eq!(decide(0, f_2319, floors()), Verdict::Throttle);
+        assert_eq!(decide(GB, f_2319, floors()), Verdict::Throttle);
+        // Below critical floor (1 GiB): still hard-refuses to prevent unrecoverable ptxas OOM.
+        assert_eq!(decide(0, figures(20 * GB, 800 * MB), floors()), Verdict::Commit);
     }
 }
