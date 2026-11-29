@@ -1147,6 +1147,7 @@ mod tests {
         assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
         assert!(cpu[1].starts_with("LIMIT: CPU SUBMISSION") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        assert!(cpu[2].contains("RELAY WITH THIN OR ASYNC"), "{cpu:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
