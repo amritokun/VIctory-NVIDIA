@@ -10,12 +10,47 @@ Fixes #
 
 ## How it was tested
 
-- GPU and profile (Series X or S, resolution, DLSS, frame generation, ray tracing):
-- Before:
-- After:
-- For shader changes, the wave sizes tested (32 and/or 64 lanes):
-- `cargo test` passed for the crates it touches: yes / no
+- Tested revision and commands run, with results and any skipped checks
+- Before and after results
+- For synthetic tests, name the adapter used, including WARP if applicable
+
+### GPU evidence
+
+<!-- Fill in for changes to shader lowering, pipelines, lighting or ray tracing, or
+when reporting gameplay performance. See the applicable checks in CONTRIBUTING.md.
+If a real GPU run is pending, say so. Share a sanitised summary and keep title data,
+captures and raw logs local. -->
+
+- GPU and driver, Series X or S profile, resolution, upscaling, frame generation and ray tracing settings
+- Wave sizes tested (32 and/or 64 lanes), if relevant, and cache state
+- Matched save and scene, and the results for each tested revision
+
+### Performance comparison
+
+<!-- Keep this section for performance claims. Choose a scenario relevant to the
+change and repeat it on base and candidate with frame generation off. Use one
+table per scenario. Record any frame rate cap and significant drops. Mark median
+and p99 frame times as unavailable if you only have periodic samples. -->
+
+- Scenario and steps to repeat it (for example, stand at a fixed viewpoint, run a route or drive a route)
+
+| Metric | Base | Candidate | Measurement conditions |
+| --- | --- | --- | --- |
+| Tested revision (SHA) | | | |
+| Rendered FPS | | | |
+| Median frame time (ms) | | | |
+| p99 frame time (ms) | | | |
+| Gameplay measurement window (s) | | | |
+| Number of runs | | | |
 
 ## Checked for overlap
 
 - [ ] I searched the open pull requests for the same issue and for the files this touches. Related: #
+
+## Review checklist
+
+<!-- Complete the applicable items and note any follow-up that is still needed. -->
+
+- [ ] After rebasing, I compared the old and new patch series with `git range-diff`.
+- [ ] After resolving conflicts, I reviewed the final diff against `main` and verified that the intended changes from both sides survived.
+- [ ] I reported the validation results required for this type of change in `CONTRIBUTING.md`.
