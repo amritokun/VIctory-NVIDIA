@@ -426,3 +426,64 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+# What was learned on an RTX 4060 Ti 8 GB (2026-11-28 to 2026-11-29)
+
+One PC: Ryzen 5 7600X (6 cores, 12 threads), 32 GB, RTX 4060 Ti 8 GB, Windows 11. Series S
+profile, 1080p scene shown at 1440p, DLSS Quality, DLSS Frame Generation 2X. Every run is
+the opening cutscene from the start screen, entered by a script at the same moment, and
+its figure is the median of some 40 ten-second frame-rate lines ("real" frames, not the
+generated ones). Late textures are the run's "changed after its upload" warnings. Two runs
+of the same build and settings differed by up to 2.4 fps, so differences under about 5 %
+are noise here.
+
+## The present on a thread of its own
+
+`VICTORY_PRESENT_THREAD=1` (this change, off by default): the swap chain's Present and
+frame generation's work around it leave the submitting thread. On a profile of the
+cutscene a present with frame generation was 13 % of that thread (3,642 of 27,607
+samples), 5.5 % of it asleep in the driver.
+
+| Build | Off | On |
+|---|---|---|
+| v2026.11.28.03 base | 22.0 fps | 23.6 fps |
+| v2026.11.29.01 (`829188e`), one build, two runs each | 20.8, 21.4 fps; 200, 61 late | 21.2, 21.9 fps; 39, 200 late |
+
+On the older base it was worth +7 %; on `829188e` about +2 %, inside the noise, with no
+crash in either. It stays off by default.
+
+## The card kept awake
+
+`VICTORY_CARD_AWAKE=1` (in the launchers before #771) ran its count beside the title's
+work, not only in the gaps: on v2026.11.28.03, 21.2 and 21.2 fps with it, 24.0, 23.5 and
+24.9 without; the card busy by our count 89 % with it, 73 % without. #771 already leaves
+it off.
+
+## v2026.11.29.01 against the build before it, on this card
+
+| Build | Real fps | Late textures |
+|---|---|---|
+| v2026.11.28.03 + the present thread, card not kept awake | 23.5, 24.0, 24.9 | 23, 10, 10 |
+| v2026.11.29.01 as released, warmed | 21.5, 22.7 | 117, 200 |
+
+The first two starts of v2026.11.29.01 converted shaders and ran at 0.1 and 3.5 fps with
+the title waiting some 257 ms a frame at presents; from the third start on it ran as
+above. In those runs, pictures of the cutscene showed green and red streaks on a pair of
+glasses and purple specks along the edge of a boat, not seen with the build before.
+
+## Measured and not worth it here
+
+| Switch (on v2026.11.28.03) | Real fps (base 23.5-24.9) |
+|---|---|
+| `VICTORY_PASSES_HOT=1` (helpers sleep at once) | 24.6, 25.7 |
+| `VICTORY_UPLOAD_AHEAD=0` | 25.0, 25.5 |
+| `VICTORY_SLOT_EVICT=0`, `VICTORY_ALLOCATOR_TRIM=0`, `VICTORY_BUDGET_PACK=0` | 25.3, 23.6 |
+| `VICTORY_HELPER_PRIORITY=0` | 20.8, 21.0 (base 21.2, 21.2, card kept awake) |
+| `VICTORY_FAULT_UNLOCKED=1` | 22.7, 22.5 (base 22.7, 22.6) |
+| `VICTORY_GUARD_HOT=50` | 22.1, 21.7 (base 22.7, 22.6) |
+
+A frame-generation-off run gave 26.4 fps and a 540p scene 25.1 against about 24: on this
+PC the frame is held neither by pixels nor by frame generation. A timeline of three frames
+had the card running 10.2 ms and idle 6.4 ms a frame, the chain behind each present
+running mostly through the title's own threads; a CPU profile had about 10 of the 12
+logical processors busy, half of them on threads of ours.
