@@ -303,6 +303,9 @@ pub extern "system" fn XMemVirtualAlloc(
             // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
             // sub-regions of a shared placed buffer).
             if !base.is_null() {
+                if asked & 0x400 != 0 {
+                    victory_gpu::title_memory_write_combined(base as usize, size);
+                }
                 note_gpu_protection(base as usize, size, asked);
             }
             return base;
@@ -3692,6 +3695,9 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(address as usize, size);
+        }
         note_gpu_protection(address as usize, size, protect);
     }
     ok
