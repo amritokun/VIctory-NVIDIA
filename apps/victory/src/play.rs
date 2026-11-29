@@ -409,14 +409,37 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
-    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    // `--set` over the file, as the doc comment says: its `VICTORY_MENU_...` entries are
+    // choices too (the menu's own saved console, resolution and so on), so they are read
+    // here rather than left to the switch loop, where the setters below would overwrite them.
+    // The last `--set` entry of `k` the filters take wins, else what the menu saved; a value
+    // they would not take is as if absent, masking neither an earlier `--set` of the same
+    // key nor the file's choice (the filters below still judge both).
+    fn saved<'a>(
+        more: &'a [String],
+        menu: &'a [(String, String)],
+        k: &str,
+        takes: impl Fn(&str) -> bool,
+    ) -> Option<&'a str> {
+        more.iter()
+            .rev()
+            .filter_map(|m| m.split_once('='))
+            .filter(|(n, _)| n.trim() == k)
+            .map(|(_, v)| v.trim())
+            .find(|v| takes(v))
+            .or_else(|| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str()))
+    }
+    let series_s = saved(&o.more, menu, "VICTORY_MENU_CONSOLE", |_| true)
+        .map_or(o.series_s, |c| c == "series-s");
+    let res = saved(&o.more, menu, "VICTORY_MENU_RES", |r| RESOLUTIONS.contains(&r))
+        .filter(|r| RESOLUTIONS.contains(r))
+        .unwrap_or(&o.res);
+    let saved_dlss = saved(&o.more, menu, "VICTORY_MENU_DLSS", |d| DLSS_MODES.contains(&d))
+        .filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = saved("VICTORY_MENU_S_RES")
+    let s_res = saved(&o.more, menu, "VICTORY_MENU_S_RES", |r| S_SIZES.iter().any(|(h, _)| *h == r))
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
@@ -428,16 +451,22 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
+    if let Some(saved) =
+        saved(&o.more, menu, "VICTORY_MENU_FRAMEGEN", |f| f.parse::<u32>().ok().is_some_and(|n| (1..=6).contains(&n)))
+    {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
             times = n;
         }
     }
-    let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
+    let fg_type = saved(&o.more, menu, "VICTORY_MENU_FG_TYPE", |t| FG_TYPES.contains(&t))
+        .filter(|t| FG_TYPES.contains(t))
+        .unwrap_or(&o.fg_type);
     let pc_fsr = fg_type == "fsr4";
-    let fps = saved("VICTORY_MENU_FPS")
+    let fps = saved(&o.more, menu, "VICTORY_MENU_FPS", |f| {
+        f.parse::<u32>().ok().is_some_and(|n| (1..=1000).contains(&n))
+    })
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
         .unwrap_or(o.fps);
@@ -1772,6 +1801,67 @@ VICTORY_MENU_S_RES=360
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    /// `--set` goes over the menu file, its `VICTORY_MENU_...` choices included: the fps it
+    /// names is the one the frame interval is made from and the one the menu shows after.
+    /// A later `--set` wins over an earlier one, spaces around the key and value aside.
+    #[test]
+    fn set_overrides_the_fps_the_menu_saved() {
+        let mut o = options();
+        o.more = vec!["VICTORY_MENU_FPS=60".to_owned(), " VICTORY_MENU_FPS = 30 ".to_owned()];
+        let menu = parse_menu("VICTORY_MENU_FPS=120\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new(r"C:\nvidia")));
+        assert_eq!(s["VICTORY_FRAME_INTERVAL_US"], "33333");
+        assert_eq!(s["VICTORY_MENU_FPS"], "30");
+    }
+
+    /// A console `--set` goes over the profile the options chose, and over the file's
+    /// choice: Series X on a `--series-s` start is the Series X picture.
+    #[test]
+    fn set_console_overrides_the_series_s_profile() {
+        let mut o = options();
+        (o.series_s, o.more) = (true, vec!["VICTORY_MENU_CONSOLE=series-x".to_owned()]);
+        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-s\r\n");
+        let (s, series_s) = settings(&o, &menu, Some(Path::new("x")));
+        assert!(!series_s);
+        assert_eq!(s["VICTORY_MENU_CONSOLE"], "series-x");
+        // The Series X scene knobs, which the Series S profile leaves out.
+        assert_eq!(s["VICTORY_NATIVE_1440P"], "1");
+    }
+
+    /// A `--set` the filters would not take changes nothing: the start is the one without it.
+    #[test]
+    fn an_invalid_set_menu_value_falls_back_as_before() {
+        let dir = Path::new(r"C:\nvidia");
+        let (plain, _) = settings(&options(), &[], Some(dir));
+        let mut o = options();
+        o.more = vec!["VICTORY_MENU_RES=bogus".to_owned()];
+        let (s, _) = settings(&o, &[], Some(dir));
+        assert_eq!(s, plain);
+    }
+
+    /// A `--set` value the filters would not take is as if absent: it does not mask the
+    /// menu file's choice, nor an earlier `--set` of the same key.
+    #[test]
+    fn an_invalid_set_value_does_not_mask_the_saved_one() {
+        let dir = Path::new(r"C:\nvidia");
+        // The file's 4k, not the option's 1440: `4k` turns no knob, `1440` sets this one.
+        let menu = parse_menu("VICTORY_MENU_RES=4k\r\n");
+        let (from_file, _) = settings(&options(), &menu, Some(dir));
+        assert_eq!(from_file.get("VICTORY_NATIVE_1440P"), None);
+        let mut o = options();
+        o.more = vec!["VICTORY_MENU_RES=bogus".to_owned()];
+        let (s, _) = settings(&o, &menu, Some(dir));
+        assert_eq!(s, from_file, "a rejected --set must leave the file's value in force");
+        // The last `--set` the filters take stays in force over the file.
+        o.more = vec![
+            "VICTORY_MENU_RES=1080to1440".to_owned(),
+            "VICTORY_MENU_RES=bogus".to_owned(),
+        ];
+        let (s, _) = settings(&o, &menu, Some(dir));
+        assert_eq!(s["VICTORY_RENDER_1080P"], "1");
+        assert_eq!(s.get("VICTORY_NATIVE_1440P"), None);
     }
 
     #[test]
