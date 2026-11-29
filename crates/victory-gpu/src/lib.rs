@@ -133,6 +133,11 @@ mod sampler;
 mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
+/// Successful reads of cached shader translations in this process.
+#[cfg(windows)]
+pub fn shader_cache_hits() -> u64 {
+    shader_cache::counts().0
+}
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

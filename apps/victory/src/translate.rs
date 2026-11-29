@@ -550,6 +550,13 @@ fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> Str
     )
 }
 
+fn shader_reuse_line(done: usize, hits_before: u64, hits_after: u64) -> String {
+    let done = done as u64;
+    let reused = hits_after.saturating_sub(hits_before).min(done);
+    let translated = done - reused;
+    format!("Shader preload: {reused} read from the cache, {translated} translated this run.")
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -560,6 +567,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
+    // Snapshot once per batch. Comparing global counters around each shader
+    // would misclassify hits whenever another worker translates in parallel.
+    let hits_before = victory_hle::modules::d3d12x::shader_cache_hits();
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     // Counted first, from metadata alone, so progress has a total to print against.
     let mut files = Vec::new();
@@ -604,9 +614,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let done = done.load(Ordering::Relaxed);
+    let hits_after = victory_hle::modules::d3d12x::shader_cache_hits();
+    println!("{}", shader_reuse_line(done, hits_before, hits_after));
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        done,
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
@@ -1139,6 +1152,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_reuse_reports_only_hits_from_this_batch() {
+        assert_eq!(
+            super::shader_reuse_line(12, 30, 39),
+            "Shader preload: 9 read from the cache, 3 translated this run."
+        );
+        assert_eq!(
+            super::shader_reuse_line(3, 30, 30),
+            "Shader preload: 0 read from the cache, 3 translated this run."
+        );
+    }
+
     /// One shader's panic is a failed shader; the next job still runs.
     #[test]
     fn a_shader_panic_does_not_escape_the_precompile_job() {
