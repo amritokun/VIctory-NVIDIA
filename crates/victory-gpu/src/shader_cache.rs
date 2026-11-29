@@ -340,22 +340,36 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
-            // (The programs still held to their header's LDS size, to find the face ones
-            // missing from the exempt list.)
-            #[cfg(feature = "diagnostics")]
-            if emit::lds_clamped() > 0 {
-                tracing::info!(
-                    shader = %&hash[..16],
-                    accesses = emit::lds_clamped(),
-                    mesh = emit::lds_clamped_mesh(),
-                    "LDS bounds kept"
-                );
-            }
-            out
+        // A panic of the translator is a refusal: on a thread that cannot unwind (a device or
+        // list method) it ended the game ("thread caused non-unwinding panic"; a wave64 program
+        // in the wave-wide form, "forward reference outside a phi"). Worded as the CLI's
+        // `contain_panic` words one, with the panic's own text, so both read alike.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            emit::with_program(&hash[..16], || {
+                let out = if masked { emit::with_pixel_mask(run) } else { run() };
+                // (The programs still held to their header's LDS size, to find the face ones
+                // missing from the exempt list.)
+                #[cfg(feature = "diagnostics")]
+                if emit::lds_clamped() > 0 {
+                    tracing::info!(
+                        shader = %&hash[..16],
+                        accesses = emit::lds_clamped(),
+                        mesh = emit::lds_clamped_mesh(),
+                        "LDS bounds kept"
+                    );
+                }
+                out
+            })
+            .map_err(|e| e.to_string())
+        }))
+        .unwrap_or_else(|payload| {
+            let text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            Err(format!("translation panicked: {text}"))
         })
-        .map_err(|e| e.to_string())
     };
     let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {

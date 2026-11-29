@@ -176,10 +176,7 @@ thread_local! {
 /// has it: what a wave64 compute program falls back to on a 32-lane host when the proof the
 /// analysis asks for is missing and the program would otherwise be dropped (issue #1435).
 pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
-    let before = LAST_RESORT.replace(true);
-    let out = f();
-    LAST_RESORT.set(before);
-    out
+    super::lower::with_flag(&LAST_RESORT, f)
 }
 
 /// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the

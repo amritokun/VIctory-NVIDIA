@@ -744,10 +744,7 @@ thread_local! {
 /// Runs `f` (a translation) with the wave-wide form on, as `VICTORY_WAVE_WIDE=1` has it for
 /// every program.
 fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
-    let before = WIDE_FALLBACK.replace(true);
-    let out = f();
-    WIDE_FALLBACK.set(before);
-    out
+    lower::with_flag(&WIDE_FALLBACK, f)
 }
 
 /// `VICTORY_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
