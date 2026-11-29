@@ -105,6 +105,10 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
         .ok()
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
     let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
+    // Saved shaders are game-derived (rule #1).
+    if let Some(dir) = &save {
+        victory_core::ensure_outside_repo(dir)?;
+    }
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
