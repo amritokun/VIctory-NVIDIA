@@ -62,6 +62,11 @@ mod heap_marks;
 pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
+#[cfg(any(windows, test))]
+mod settings_profiles;
+#[cfg(any(windows, test))]
+mod menu_navigation;
+
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.
@@ -266,6 +271,7 @@ pub use watch::{
 };
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod world_tests {
     #[test]
     fn a_frame_of_500_draws_is_the_world() {

@@ -178,6 +178,10 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   B cancels a pending assignment or returns to Settings.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **F1 > LANGUAGE** changes only VIctory's own F1/F2/F3 and start-notice text;
+  the game's language is untouched. English and Simplified Chinese are built
+  in, and additional TOML catalogs can be dropped into
+  `%LOCALAPPDATA%\victory\ui-locales` (see [docs/localization.md](docs/localization.md)).
 - **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
   pads (DirectInput pads), such as the no-name USB pads sold as "PC
   Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",

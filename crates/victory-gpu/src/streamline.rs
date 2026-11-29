@@ -43,6 +43,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
+use victory_core::i18n;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -594,6 +595,19 @@ pub(crate) fn framegen_available() -> bool {
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
+    notice_of_english(f, dlss_live, fsr_live)
+        .into_iter()
+        .map(|line| {
+            if let Some(name) = line.strip_prefix("GPU: ") {
+                i18n::format("GPU: {name}", &[("name", name)])
+            } else {
+                i18n::tr(&line).into_owned()
+            }
+        })
+        .collect()
+}
+
+fn notice_of_english(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if !f.dlss_fg_asked && !f.fsr_asked {
         return Vec::new();
     }
@@ -1001,7 +1015,7 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
     // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
-    let (adapter, _) = game_adapter()?;
+    let _ = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
@@ -3686,10 +3700,12 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
+        const {
         assert!(
             crate::host::BUFFERS >= 8,
             "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
         );
+        }
     }
 
     #[test]

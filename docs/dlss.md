@@ -385,3 +385,35 @@ focus.
 
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
+
+## Named F1 settings profiles
+
+Choose **SETTINGS PROFILES (SAVE, LOAD, RESTORE)** near the bottom of F1.
+**SAVE CURRENT AS A NEW PROFILE** saves the current F1 values without changing
+the active settings. Type a unique name (1-32 ASCII letters, numbers, spaces,
+hyphens or underscores), then Enter. Names are shown in uppercase; Backspace
+erases and Esc cancels. Existing profiles are never overwritten.
+
+Select **LOAD: name** and press Enter twice to load it. The first Enter asks
+for confirmation. A successful load saves the previous F1 values for
+**RESTORE SETTINGS FROM BEFORE THE LAST LOAD**, which also needs confirmation.
+Live settings change after the file has been written; other settings need
+**SAVE AND RESTART NOW** or a manual restart. There is no automatic restart.
+
+Profiles live in a sibling folder named after the active settings file, e.g.
+`victory-settings.txt.profiles` beside `victory-settings.txt`. A custom
+`VICTORY_MENU_FILE` gets its own folder. Only F1 setting values are saved: no
+game saves, key-binding files, shader caches, launcher commands or paths.
+Unrelated lines in the active settings file are retained when loading. A
+missing, malformed or unwritable profile reports an error without applying
+its live settings. The recovery snapshot stores one previous load, not a
+history of every individual setting change.
+
+## F1 keyboard page navigation
+
+In the F1 settings, key bindings and save-import lists, **PageUp/PageDown**
+move by one page and **Home/End** select the first/last visible entry. The
+page counter appears below the controls. Page keys stop at the ends; the
+existing Up/Down arrows still wrap. Hidden settings are skipped. While
+recording a key binding, these keys remain available as bindings rather
+than moving the selection.
