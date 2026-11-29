@@ -6894,7 +6894,8 @@ impl Shadow {
             return None;
         };
         if self.watched.load(Ordering::Relaxed) == 0 {
-            self.watched.store(1, Ordering::Relaxed);
+            let next = if crate::watch::guarded(from, to) { GUARDED } else { 1 };
+            self.watched.store(next, Ordering::Relaxed);
         }
         let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
         for &i in &stamp {
