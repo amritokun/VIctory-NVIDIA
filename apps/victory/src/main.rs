@@ -475,6 +475,17 @@ enum Command {
     /// menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
+    /// VIctory Studio, a window: the games with their pictures and profiles,
+    /// a shader preload before play, what a running game does and the
+    /// switches it follows meanwhile, the runs recorded and the log. Also
+    /// `victory --gui`.
+    #[cfg(windows)]
+    Studio {
+        /// `--page <library|live|sessions|logs>`, `--set NAME=value`,
+        /// `--play`, `--preload`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
@@ -609,7 +620,33 @@ fn main() -> Result<()> {
     }
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    // Studio is asked for: `victory studio`, or `--gui` first.
+    let gui = std::env::args().nth(1).is_some_and(|a| a == "--gui" || a == "--studio");
+    let cli = if bare && cfg!(windows) {
+        Cli::parse_from(["victory", "play"])
+    } else if gui {
+        Cli::parse_from(["victory".to_owned(), "studio".to_owned()].into_iter().chain(std::env::args().skip(2)))
+    } else {
+        Cli::parse()
+    };
+    #[cfg(windows)]
+    if let Command::Studio { args } = &cli.command {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FreeConsole() -> i32;
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        }
+        // No console window behind the app where the console is this
+        // program's alone (a shortcut): one shared with a command prompt stays.
+        let mut list = [0u32; 4];
+        // SAFETY: a list of that length; then a plain call.
+        unsafe {
+            if GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) == 1 {
+                FreeConsole();
+            }
+        }
+        return victory_studio::run(args.clone()).map_err(|e| anyhow::anyhow!(e));
+    }
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
@@ -720,6 +757,8 @@ fn main() -> Result<()> {
         Command::ClearShaders => play::clear_shaders(),
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::Studio { .. } => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
         #[cfg(windows)]

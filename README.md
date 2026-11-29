@@ -60,6 +60,24 @@ default. Animated hold prompts retain their original icons.
 Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
 The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 
+**VIctory Studio: the same file, with a window**
+
+`victory studio` (or `victory --gui`) opens a control centre instead of starting
+the title; a start without it does what it always did.
+
+- **Library**: your titles with their cover art (read from the dump's own
+  `MicrosoftGame.Config`), profiles of arguments and switches for each, and a
+  shader preload before play, with its progress.
+- **Live**: frame rate, frame times and the card's load while the title runs,
+  and the `VICTORY_*` switches that can change without a restart
+  (`VICTORY_HOT_AB`, which Studio sets up for the run).
+- **Sessions** and **Logs**: each run's numbers kept for comparison, and the
+  layer's log.
+
+`victory studio --play` starts the selected title at once, `--page live` opens
+on that page and `--set VICTORY_NAME=value` sets a live switch from the start.
+Studio keeps its files in `%LOCALAPPDATA%\VIctory\studio`.
+
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
   and are not part of this program; say no and the game still runs, with its
