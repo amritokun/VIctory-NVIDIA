@@ -129,3 +129,18 @@ that.
   `pack\` and its subfolders included. The check before the start knows only
   some of these files, so it can pass with others missing.
 - **Reports:** #790, #1100.
+
+## `+0x4da6315`: a damaged archive while a scene loads
+
+- **What you see:** an `0x80000003` on the main loop's thread (the stack ends in
+  `+0x2215eca`), as a scene loads. In #3335 it came four milliseconds after
+  `dstorage: request failed: zlib … path="G:\levels.rpf" hr=0x8007000d`.
+- **What it is:** in #3335, `levels.rpf` had the right size but, over part of
+  it, held the bytes 16 further on: the package's extraction had gone wrong.
+  The title's table names a zlib block there (it starts with `0x78`), the bytes
+  did not unpack, and the title stopped on the data it went without. Five runs
+  stopped at the same place.
+- **What to do:** look in the play log for `hr=0x8007000d` just before the stop.
+  If an archive is named there, take that file from a complete copy; its size
+  alone does not show the damage.
+- **Reports:** #3335; the same address in #3334, where the cause is not known.
