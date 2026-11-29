@@ -686,8 +686,17 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
-        show_keys_in_prompts(&image, build);
+    // Key caps over the gamepad pictures unless VICTORY_PROMPTS says otherwise;
+    // with CONTROLS GAMEPAD or DUALSENSE the title sees no keyboard at all, so
+    // unless `keys` is asked for it keeps its own controller pictures (they
+    // were key caps with a controller in hand, 2026-11-29).
+    let prompts = std::env::var_os("VICTORY_PROMPTS");
+    if execute && prompts.as_deref().is_none_or(|mode| mode == "keys") {
+        if prompts.is_none() && victory_hle::modules::gameinput::controllers_only() {
+            println!("prompts        gamepad pictures: CONTROLS is GAMEPAD or DUALSENSE (VICTORY_PROMPTS=keys for key caps)");
+        } else {
+            show_keys_in_prompts(&image, build);
+        }
     }
     if execute {
         let size = image.info().size_of_image as usize;

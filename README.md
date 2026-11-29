@@ -57,7 +57,9 @@
 
 The supported Xbox Series build shows the stock Victory keyboard prompts by
 default. Animated hold prompts retain their original icons.
-Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
+Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts;
+CONTROLS set to GAMEPAD or DUALSENSE in the F1 menu (`VICTORY_CONTROLS`) shows
+them too, unless `VICTORY_PROMPTS=keys` asks for key caps.
 The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame

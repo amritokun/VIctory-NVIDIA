@@ -943,6 +943,13 @@ pub(super) fn controls() -> Controls {
     *MODE
 }
 
+/// Whether CONTROLS (`VICTORY_CONTROLS`) is GAMEPAD or DUALSENSE: controllers only, so the
+/// launcher keeps the title's controller pictures in its prompts (no key caps over them).
+#[cfg(windows)]
+pub fn controllers_only() -> bool {
+    matches!(controls(), Controls::Gamepad | Controls::DualSense)
+}
+
 /// Whether the title sees pads only, with no keyboard nor mouse device, so it shows its
 /// controller prompts from the start. True unless MOUSE AND KEYBOARD is on in F1
 /// (`VICTORY_MNK=1`) or CONTROLS is KEYBOARD; GAMEPAD and DUALSENSE are pads only always.
