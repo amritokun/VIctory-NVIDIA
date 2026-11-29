@@ -591,7 +591,51 @@ enum Console {
     SeriesS,
 }
 
+/// Environment variable set by a direct (no-PowerShell) restart so the new process waits for the
+/// previous instance to finish exiting and release GPU/file locks before initializing.
+#[cfg(windows)]
+const RESTART_DELAY_VAR: &str = "VICTORY_RESTART_DELAY_SECS";
+
+/// Upper bound on `VICTORY_RESTART_DELAY_SECS` so a bad value cannot stall startup indefinitely.
+#[cfg(windows)]
+const MAX_RESTART_DELAY_SECS: u64 = 30;
+
+/// Parses a positive restart delay in seconds, clamped to [`MAX_RESTART_DELAY_SECS`].
+#[cfg(windows)]
+fn parse_restart_delay(raw: Option<&std::ffi::OsStr>) -> Option<u64> {
+    raw?.to_str()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.min(MAX_RESTART_DELAY_SECS))
+}
+
+/// Reads and immediately clears `VICTORY_RESTART_DELAY_SECS` so child processes (such as
+/// `victory shader-model` or `victory preload`) never inherit the delay.
+#[cfg(windows)]
+fn take_restart_delay() -> Option<u64> {
+    let raw = std::env::var_os(RESTART_DELAY_VAR);
+    if raw.is_some() {
+        // SAFETY: called at the start of `main` before any other thread is spawned.
+        unsafe { std::env::remove_var(RESTART_DELAY_VAR) };
+    }
+    parse_restart_delay(raw.as_deref())
+}
+
+/// Waits for the previous process to exit when this run was launched directly by a restart.
+#[cfg(windows)]
+fn wait_for_restart_delay() -> bool {
+    let Some(secs) = take_restart_delay() else {
+        return false;
+    };
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+    true
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    let restarted = wait_for_restart_delay();
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -638,7 +682,7 @@ fn main() -> Result<()> {
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
-            && bare
+            && (bare || restarted)
         {
             eprintln!("Error: {e:#}");
             play::hold_window();
@@ -1071,6 +1115,42 @@ mod tests {
         use clap::Parser;
 
         assert!(super::Cli::try_parse_from(["victory", "preload", "--used", "--all"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_delay_parses_clamps_and_rejects_invalid_values() {
+        use std::ffi::OsStr;
+
+        assert_eq!(super::parse_restart_delay(None), None);
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new(""))), None);
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new("0"))), None);
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new("-1"))), None);
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new("abc"))), None);
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new("3"))), Some(3));
+        assert_eq!(super::parse_restart_delay(Some(OsStr::new("  5  "))), Some(5));
+        assert_eq!(
+            super::parse_restart_delay(Some(OsStr::new("999"))),
+            Some(super::MAX_RESTART_DELAY_SECS)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn take_restart_delay_clears_env_so_children_do_not_inherit_it() {
+        let prev = std::env::var_os(super::RESTART_DELAY_VAR);
+        // SAFETY: isolated unit test restoring the variable immediately after.
+        unsafe { std::env::set_var(super::RESTART_DELAY_VAR, "3") };
+        assert_eq!(super::take_restart_delay(), Some(3));
+        assert_eq!(std::env::var_os(super::RESTART_DELAY_VAR), None);
+        assert_eq!(super::take_restart_delay(), None);
+        // SAFETY: restore original environment state.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(super::RESTART_DELAY_VAR, v),
+                None => std::env::remove_var(super::RESTART_DELAY_VAR),
+            }
+        }
     }
 
 }
