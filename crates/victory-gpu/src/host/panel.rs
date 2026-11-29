@@ -634,7 +634,9 @@ impl Notice {
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
             // (Its buffers stay: the card may still read them.)
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+		super::retire(old);
+	    }
             self.done = true;
             return;
         }
