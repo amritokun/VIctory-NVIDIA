@@ -220,9 +220,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // Submissions vary in size. Round for reuse only when the rounded
+    // buffer can stay in SPARE after the submission retires (#1383).
+    let size = upload_class(size, 8 << 20, kept()).unwrap_or(size);
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -556,6 +556,17 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::{COPY_TASK_BYTES, pack_copy_tasks};
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter with room for a submission larger than its spare pool"]
+    fn oversized_submission_allocates_only_its_payload() {
+        let host = super::host().expect("requires a D3D12 adapter");
+        let requested = super::kept() + (1 << 20);
+        let memory = super::memory(host, requested).unwrap();
+        // SAFETY: the submission owns the resource.
+        assert_eq!(unsafe { memory.buffer.GetDesc() }.Width, requested);
+        assert_eq!(memory.size, requested);
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {

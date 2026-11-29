@@ -1564,6 +1564,31 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upload_classes_fit_within_the_pool_limit() {
+        use super::upload_class;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(upload_class(1, 8 * MIB, 64 * MIB), Some(8 * MIB));
+        assert_eq!(upload_class(33 * MIB, 8 * MIB, 64 * MIB), Some(64 * MIB));
+        assert_eq!(upload_class(513 * MIB, 8 * MIB, 768 * MIB), None);
+        assert_eq!(upload_class(2304 * MIB, 64 << 10, 1024 * MIB), None);
+        assert_eq!(upload_class(u64::MAX, 64 << 10, u64::MAX), None);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter and VICTORY_UPLOAD_POOL_MB=3 in a fresh process"]
+    fn list_uploads_only_round_to_reusable_sizes() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::upload_pool_most(), 3 * MIB);
+        let host = super::host().expect("requires a D3D12 adapter");
+        let list = host.new_list().unwrap();
+        for (requested, expected) in [(MIB + 1, 2 * MIB), (3 * MIB, 3 * MIB), (5 * MIB, 5 * MIB)] {
+            let (buffer, _) = list.upload(host, requested).unwrap();
+            // SAFETY: the list and this reference both hold the buffer.
+            assert_eq!(unsafe { buffer.GetDesc() }.Width, expected);
+        }
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -3185,6 +3210,12 @@ fn upload_pool_most() -> u64 {
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
     UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
+}
+
+/// A rounded capacity buys reuse only if the pool can retain it. Past
+/// its limit a 2.25 GiB copy would otherwise request 4 GiB of mapped memory.
+fn upload_class(size: u64, minimum: u64, limit: u64) -> Option<u64> {
+    size.max(minimum).checked_next_power_of_two().filter(|&class| class <= limit)
 }
 
 /// The copy sources of a list whose submissions have run.
@@ -10979,12 +11010,13 @@ impl HostList {
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
         let shared = card_steps::stage() > 1;
-        if upload_pool_most() > 0 {
-            let class = size.max(64 << 10).next_power_of_two();
+        let make = |bytes| if shared { host.shared_buffer(bytes) } else { host.upload_buffer(bytes) };
+        let limit = upload_pool_most();
+        if let Some(class) = upload_class(size, 64 << 10, limit) {
             let chunk = match take_upload(shared, class) {
                 Some(chunk) => chunk,
                 None => {
-                    let (buffer, data) = if shared { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+                    let (buffer, data) = make(class)?;
                     name(&buffer, || format!("list upload, pooled {class:#x}"));
                     {
                         // SAFETY: a live buffer.
@@ -10998,10 +11030,11 @@ impl HostList {
             return Some(out);
         }
         // (Every caller writes all `size` bytes: one taken again may be.)
-        let (buffer, data) = if shared {
-            recycled(recycle::Kind::Shared, size, |size| host.shared_buffer(size))?
+        let (buffer, data) = if limit == 0 {
+            let kind = if shared { recycle::Kind::Shared } else { recycle::Kind::Upload };
+            recycled(kind, size, make)?
         } else {
-            recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
+            make(size)?
         };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
