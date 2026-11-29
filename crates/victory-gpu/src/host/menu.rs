@@ -1853,6 +1853,7 @@ mod tests {
                 }
             }
         }
+        let _env_guard = MENU_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -1966,8 +1967,11 @@ mod tests {
         }
     }
 
+    static MENU_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _env_guard = MENU_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         // SAFETY: no other test in this crate reads these two.

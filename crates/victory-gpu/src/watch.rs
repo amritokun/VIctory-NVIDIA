@@ -1503,6 +1503,7 @@ fn writes_with<T>(
 /// whole, or 0) does not hold, using a pre-snapshotted `ahead` list and
 /// [`WRITTEN_EPOCHS`]. Acquires zero locks; `false` if something would have to
 /// be asked.
+#[allow(dead_code)]
 pub(crate) fn nothing_new_with(
     ahead: &[(usize, usize)],
     start: usize,
