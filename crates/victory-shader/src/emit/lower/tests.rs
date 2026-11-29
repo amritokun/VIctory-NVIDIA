@@ -1141,3 +1141,42 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn ds_rejects_internal_only_lds_when_title_lds_is_zero() {
+    let op = u32::from(crate::gfx10::opcode(crate::gfx10::Encoding::Ds, "ds_read_b32").unwrap());
+    let mut code = Vec::new();
+    // ds_read_b32 v1, v0
+    code.extend_from_slice(&(0b11_0110 << 26 | op << 18).to_le_bytes());
+    code.extend_from_slice(&(1u32 << 24).to_le_bytes());
+    code.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 4).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = super::Lower::new(&parts, &bad);
+    l.s.title_lds_dwords = 0;
+    l.s.lds_dwords = 4;
+    assert_eq!(l.ds(&p.blocks[0].insts[0], 0, 0), Err("LDS the program does not allocate"));
+}
