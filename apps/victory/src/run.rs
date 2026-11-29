@@ -383,8 +383,8 @@ pub fn run(
         && !available.dlss
         && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
         && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
-    let pc_fg4 = pc_fsr && asked.fsr_framegen
-        && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
+    let pc_fg = pc_fsr && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_fsr_framegen(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison (Series S only: see `upscaler_mode`).
@@ -395,13 +395,14 @@ pub fn run(
     // existing startup scale patch only when the host upscaler passed preflight.
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
+        available.dlss || available.framegen || available.fsr_framegen || pc_mode || pc_fg || fsr_path,
         available.dlss,
         asked.series_s,
         asked.mode,
     );
     if pc_fsr {
-        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        let kind = if victory_hle::streamline::fsr4_requested() { "experimental FSR 4" } else { "FSR 3" };
+        println!("upscaling      PC FidelityFX; {kind} frame generation {}", if pc_fg { "requested" } else { "off" });
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");

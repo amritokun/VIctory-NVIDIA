@@ -456,7 +456,11 @@ pub fn init(asked: &Asked) -> Available {
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
     // `Asked::fit_console` keeps Series S at quality.
-    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
+    // The PC FidelityFX upscaler (`VICTORY_PC_FSR=1`) takes DLSS's place: without AMD's files
+    // there it is those files that are missing, not DLSS.
+    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss)
+        && !fsr::ml_requested()
+        && !crate::asked_for!("VICTORY_PC_FSR");
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
@@ -657,7 +661,11 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         } else {
             "FRAME GEN: AMD FSR 3 (CHOSEN IN F1), 2X AT MOST".into()
         });
-        lines.push("FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into());
+        lines.push(if f.no_dlss.is_none() {
+            "FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)"
+        } else {
+            "UPSCALING: PC FIDELITYFX IN PLACE OF DLSS"
+        }.into());
     } else if f.fsr_needs_dlss {
         lines.push("FRAME GEN OFF: FSR 3 NEEDS DLSS UPSCALING ON".into());
         lines.push(match f.no_dlss {
@@ -1178,10 +1186,11 @@ pub fn fsr4_requested() -> bool {
     fsr::ml_requested()
 }
 
-/// Prepares the AMD presentation path after the host FidelityFX upscaler
-/// has been validated on the selected device.
-pub fn enable_host_fsr4(dir: &Path) -> bool {
-    fsr::ml_requested() && fsr::init(dir)
+/// Loads FSR frame generation (FSR 3, or FSR 4 where asked) without DLSS, once
+/// the host FidelityFX upscaler has been validated on the selected device: it
+/// takes DLSS's place for the upscaling, so the title's own upscaler stays off.
+pub fn enable_host_fsr_framegen(dir: &Path) -> bool {
+    fsr::init(dir)
 }
 
 pub fn serving() -> bool {
