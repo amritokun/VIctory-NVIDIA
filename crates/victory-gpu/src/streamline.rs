@@ -1488,10 +1488,13 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            // (Noted after DLSS ran: its inputs are prepared then, for the copies of them that
+            // frame generation may be given, `framegen_input`.)
+            let evaluated = dlss && evaluate(host, &up, id);
             if framegen {
                 note(host, &up, id);
             }
-            dlss && evaluate(host, &up, id)
+            evaluated
         }),
     );
     if !asked {
@@ -1602,11 +1605,182 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
                 view_space_to_meters = up.view_space_to_meters, "FSR 4: recorded upscale inputs");
         });
     }
+    let depth = framegen_input(host, up.resources[DEPTH].0, depth, &INPUT_COPIES[0], id);
+    let motion = framegen_input(host, up.resources[MOTION].0, motion, &INPUT_COPIES[1], id);
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
+    pending.push(Noted { id, depth, motion, camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
     drop(pending);
     host.mark_upscale(id);
+}
+
+/// Which of an upscaling's depth and motion vectors DLSS Frame Generation is
+/// given as copies of ours ([`framegen_input`]), `VICTORY_FRAMEGEN_INPUT_COPY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputCopy {
+    /// `0`: none, the title's textures as before.
+    Never,
+    /// Unset: those in aliased memory ([`reserved`]).
+    Aliased,
+    /// `all`: both, always (for comparing).
+    Always,
+}
+
+fn input_copy_of(value: Option<&str>) -> InputCopy {
+    match value.map(str::trim) {
+        Some("0") => InputCopy::Never,
+        Some("all") => InputCopy::Always,
+        _ => InputCopy::Aliased,
+    }
+}
+
+fn input_copy() -> InputCopy {
+    static ASKED: OnceLock<InputCopy> = OnceLock::new();
+    *ASKED.get_or_init(|| input_copy_of(std::env::var("VICTORY_FRAMEGEN_INPUT_COPY").ok().as_deref()))
+}
+
+/// Whether `texture` is a reserved resource, its memory mapped tile by tile:
+/// how `crate::alias_rt` makes the title's targets that share physical pages
+/// with others, as the console's do. `GetHeapProperties` answers only for
+/// committed and placed resources.
+fn reserved(texture: &ID3D12Resource) -> bool {
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    let mut flags = D3D12_HEAP_FLAGS::default();
+    // SAFETY: a live resource, and room for both answers.
+    unsafe { texture.GetHeapProperties(Some(&raw mut properties), Some(&raw mut flags)) }.is_err()
+}
+
+/// The planes of a texture of DXGI `format`: two for the depth-stencil
+/// families (depth and stencil), one otherwise.
+fn planes_of(format: i32) -> u32 {
+    // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
+    // X32_TYPELESS_G8X24_UINT, R24G8_TYPELESS, D24_UNORM_S8_UINT,
+    // R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT.
+    if matches!(format, 19..=22 | 44..=47) { 2 } else { 1 }
+}
+
+/// The subresources of a 2D texture of `levels` mip levels, `layers` array
+/// layers and `planes` planes (D3D12's numbering: level, then layer, then plane).
+fn subresource_count(levels: u16, layers: u16, planes: u32) -> u32 {
+    u32::from(levels.max(1)) * u32::from(layers.max(1)) * planes
+}
+
+/// The two textures of ours an input is copied into in turn, of the source's
+/// description they were made for (`key`).
+struct InputCopies {
+    key: (i32, u64, u32, u16, u16, i32),
+    textures: [ID3D12Resource; 2],
+}
+
+/// Depth's and the motion vectors' ([`framegen_input`]).
+static INPUT_COPIES: [Mutex<Option<InputCopies>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// One of the two textures copy `id` of a texture of `desc` goes into: made
+/// as `desc` says, but committed (laid out by the driver) and with no use but
+/// depth's, a copy's destination from the start.
+fn input_copy_texture(slot: &Mutex<Option<InputCopies>>, desc: &D3D12_RESOURCE_DESC, id: u64) -> Option<ID3D12Resource> {
+    let mut d = *desc;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Alignment = 0;
+    d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let key = (d.Format.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Flags.0);
+    let mut copies = lock(slot);
+    if copies.as_ref().is_none_or(|c| c.key != key) {
+        let device = &crate::host::host()?.device;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = || -> windows::core::Result<ID3D12Resource> {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain texture creation from a live texture's description.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATES(COPY_DEST as i32), None, &mut made)?;
+            }
+            made.ok_or_else(windows::core::Error::empty)
+        };
+        match (make(), make()) {
+            (Ok(a), Ok(b)) => *copies = Some(InputCopies { key, textures: [a, b] }),
+            (Err(e), _) | (_, Err(e)) => {
+                once!(warn, error = %e, format = d.Format.0, "DLSS Frame Generation: no texture to copy an upscaling's input into; the title's is tagged");
+                return None;
+            }
+        }
+    }
+    copies.as_ref().map(|c| c.textures[(id % 2) as usize].clone())
+}
+
+/// What DLSS Frame Generation is given of upscaling `id`'s depth or motion
+/// vectors, the title's `resource` with its host texture `texture`: that
+/// texture, or a copy of it made here, at the upscaling, in a texture of ours
+/// ([`input_copy`]).
+///
+/// Why: frame generation reads what was tagged at the present, after the rest
+/// of the title's frame, and the title lays its passes' targets over the same
+/// physical pages (`crate::alias_rt`, as on the console): once the upscaling
+/// has read its depth and motion vectors, later passes may write theirs where
+/// those lay. DLSS Super Resolution reads them at the upscaling and is not
+/// touched; generated frames, which a screenshot never takes, would come out
+/// of other passes' bytes. Copied, they are what the upscaling saw. Two in
+/// turn: the copy of the next upscaling goes into the other while the present
+/// before it may still read this one. The colour without the interface is
+/// taken the same way ([`before_target_draw`]).
+///
+/// Not with FSR 3 frame generation, which reads them as before.
+fn framegen_input(
+    host: &crate::host::HostList,
+    resource: *const Object,
+    texture: Arc<crate::resource::HostTexture>,
+    slot: &Mutex<Option<InputCopies>>,
+    id: u64,
+) -> Source {
+    if !FG_READY.load(Acquire) {
+        return Source::Host(texture);
+    }
+    let aliased = reserved(&texture.texture);
+    let wanted = match input_copy() {
+        InputCopy::Never => false,
+        InputCopy::Aliased => aliased,
+        InputCopy::Always => true,
+    };
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.texture.GetDesc() };
+    if !wanted {
+        if !aliased {
+            once!(info, format = desc.Format.0, "DLSS Frame Generation: an upscaling input is in memory of its own (not aliased): tagged as it is");
+        }
+        return Source::Host(texture);
+    }
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
+        once!(warn, format = desc.Format.0, samples = desc.SampleDesc.Count, "DLSS Frame Generation: an aliased upscaling input that is no plain 2D texture is tagged as it is");
+        return Source::Host(texture);
+    }
+    let Some(copy) = input_copy_texture(slot, &desc, id) else {
+        return Source::Host(texture);
+    };
+    // The title's texture as a copy's source; later work moves it on as it needs.
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::ensure_state(host, resource, COPY_SOURCE);
+    let location = |t: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(t) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    };
+    for sub in 0..subresource_count(desc.MipLevels, desc.DepthOrArraySize, planes_of(desc.Format.0)) {
+        // SAFETY: an open list; the source in the copy source state in it, ours a copy's
+        // destination; the same format, size and subresources, whole ones.
+        unsafe { host.list.CopyTextureRegion(&location(&copy, sub), 0, 0, 0, &location(&texture.texture, sub), None) };
+    }
+    host.keep(&copy);
+    host.keep(&texture.texture);
+    once!(
+        info,
+        id,
+        format = desc.Format.0,
+        width = desc.Width,
+        height = desc.Height,
+        aliased,
+        "DLSS Frame Generation: an upscaling input is copied at the upscaling into a texture of ours (VICTORY_FRAMEGEN_INPUT_COPY=0: not)"
+    );
+    Source::Fixed(copy, COPY_DEST)
 }
 
 /// The inputs of an upscaling for frame generation.
@@ -3899,6 +4073,28 @@ mod framegen_tests {
             "DLSS-G options back buffer count must match host swap chain buffer count"
         );
         assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn aliased_upscaling_inputs_are_copied_by_default() {
+        assert_eq!(input_copy_of(None), InputCopy::Aliased);
+        assert_eq!(input_copy_of(Some("")), InputCopy::Aliased);
+        assert_eq!(input_copy_of(Some(" 0 ")), InputCopy::Never);
+        assert_eq!(input_copy_of(Some("all")), InputCopy::Always);
+    }
+
+    #[test]
+    fn a_depth_stencil_input_is_copied_plane_by_plane() {
+        // The title's depth (R32G8X24_TYPELESS, 19): depth and stencil.
+        assert_eq!(planes_of(19), 2);
+        assert_eq!(planes_of(45), 2);
+        // Motion vectors (R16G16_FLOAT, 34), a plain depth (D32_FLOAT, 40), colour (10).
+        assert_eq!([planes_of(34), planes_of(40), planes_of(10)], [1, 1, 1]);
+        assert_eq!(subresource_count(1, 1, 2), 2);
+        assert_eq!(subresource_count(1, 1, 1), 1);
+        assert_eq!(subresource_count(4, 2, 2), 16);
+        // (A description never says 0 levels or layers of a made texture; taken as one.)
+        assert_eq!(subresource_count(0, 0, 1), 1);
     }
 
     #[test]
