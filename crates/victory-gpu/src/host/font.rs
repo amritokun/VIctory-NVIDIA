@@ -273,6 +273,23 @@ struct ScaledGlyph {
 }
 
 #[cfg(windows)]
+fn glyph_utf16(c: char) -> ([u16; 2], usize) {
+    let code = u32::from(c);
+    if code <= 0xffff {
+        ([code as u16, 0], 1)
+    } else {
+        let value = code - 0x10000;
+        (
+            [
+                0xd800 | ((value >> 10) as u16),
+                0xdc00 | ((value & 0x3ff) as u16),
+            ],
+            2,
+        )
+    }
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn paint_unicode(
     out: &mut [u8],
@@ -400,8 +417,8 @@ fn scaled_unicode(c: char, wide: bool, scale: u32) -> ScaledGlyph {
             // surface remain alive for the call.
             unsafe {
                 std::ptr::write_bytes(self.bits, 0, (self.width * self.height) as usize);
-                let text = [c as u32 as u16];
-                TextOutW(self.dc, 0, 0, text.as_ptr(), 1);
+                let (text, length) = glyph_utf16(c);
+                TextOutW(self.dc, 0, 0, text.as_ptr(), length as i32);
                 GdiFlush();
                 let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
                 for y in 0..self.height as usize {
@@ -640,6 +657,8 @@ mod tests {
         assert_eq!(unicode_face('\u{d7b0}'), "Malgun Gothic");
         assert_eq!(unicode_face('\u{20000}'), han_face());
         assert_eq!(unicode_face('\u{0416}'), "Segoe UI");
+        assert_eq!(glyph_utf16('\u{56fd}'), ([0x56fd, 0], 1));
+        assert_eq!(glyph_utf16('\u{20000}'), ([0xd840, 0xdc00], 2));
         assert!(
             scaled_unicode('\u{00e9}', false, 1)
                 .pixels
