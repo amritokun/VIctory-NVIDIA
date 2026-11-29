@@ -4593,13 +4593,20 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(c, Bin::LShr, cl, five);
         let half = self.s.m.bin(c, Bin::Shl, half, one);
         let own = self.s.m.bin(c, Bin::Add, at, half);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (write_bb, join_bb) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(first, write_bb, join_bb));
         let lds = self.s.lds();
         for (w, &x) in mine.iter().enumerate() {
             let k = self.s.m.i32(w as u32);
-            let dword = self.s.m.bin(c, Bin::Add, own, k);
-            let ptr = self.s.m.element(c, lds, dword);
-            self.s.m.store(c, ptr, x);
+            let dword = self.s.m.bin(write_bb, Bin::Add, own, k);
+            let ptr = self.s.m.element(write_bb, lds, dword);
+            self.s.m.store(write_bb, ptr, x);
         }
+        self.s.m.terminate(write_bb, Term::Br(join_bb));
+        self.cur = join_bb;
+        self.s.m.continues(c, join_bb);
         let absent = self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
@@ -4747,7 +4754,8 @@ impl<'a> Lower<'a> {
         let generation = self.s.m.bin(join, Bin::Add, shared, one);
         let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(join, Term::Br(wait));
-        let polls = self.s.m.phi(wait, i32t);
+        let track_tally = self.meet_uav.is_some();
+        let polls = track_tally.then(|| self.s.m.phi(wait, i32t));
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
         let theirs = self.s.m.element(lyes, lds, other);
@@ -4758,17 +4766,21 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(seen_lane, vec![(seen_yes, lyes), (zero, lno)]);
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
         let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
-        let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
+        let polled = polls.map(|p| self.s.m.bin(ljoin, Bin::Add, p, one));
         self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
-        let start = self.s.m.i32(0);
-        self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
-        self.cur = done;
-        let who = self.tally_lane(done);
-        let guarded = self.begin_guarded(Some(who));
-        let here = self.cur;
-        self.lds_tally(here, 0, one);
-        self.lds_tally(here, 1, polled);
-        self.end_guarded(guarded, &[]);
+        if let (Some(polls), Some(polled)) = (polls, polled) {
+            let start = self.s.m.i32(0);
+            self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
+            self.cur = done;
+            let who = self.tally_lane(done);
+            let guarded = self.begin_guarded(Some(who));
+            let here = self.cur;
+            self.lds_tally(here, 0, one);
+            self.lds_tally(here, 1, polled);
+            self.end_guarded(guarded, &[]);
+        } else {
+            self.cur = done;
+        }
         let after = self.cur;
         // The rest of this instruction was aimed at the block the meet closed.
         self.s.m.continues(block, after);
@@ -4822,28 +4834,39 @@ impl<'a> Lower<'a> {
         self.end_guarded(guarded, &[]);
     }
 
-    /// Zeroes the meet table. Every thread runs it, then one group barrier, before any meet.
+    /// Zeroes the meet table. Each thread strides by the group size, then one group barrier, before any meet.
     fn zero_meet_slots(&mut self) {
         if self.meet_cap == 0 {
             return;
         }
         let n = self.meet_cap * 2 * self.meet_waves.max(1) + 3;
+        let group = self.s.threads.map_or(1, |t| t.iter().product::<u32>()).max(1);
         let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let start = if group > 1 {
+            self.s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        } else {
+            self.s.m.i32(0)
+        };
+        let last = self.s.m.i32(n);
         let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(entry, Term::Br(head));
-        let i = self.s.m.phi(head, self.s.t.i32);
+        if group > 1 {
+            let enter = self.s.m.cmp(entry, pred::IULT, start, last);
+            self.s.m.terminate(entry, Term::CondBr(enter, head, done));
+        } else {
+            self.s.m.terminate(entry, Term::Br(head));
+        }
+        let i = self.s.m.phi(head, i32t);
         let base = self.s.m.i32(self.meet_base);
         let idx = self.s.m.bin(head, Bin::Add, base, i);
         let lds = self.s.lds();
         let ptr = self.s.m.element(head, lds, idx);
         let zero = self.s.m.i32(0);
         self.s.m.store(head, ptr, zero);
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(head, Bin::Add, i, one);
-        let last = self.s.m.i32(n);
+        let stride = self.s.m.i32(group);
+        let next = self.s.m.bin(head, Bin::Add, i, stride);
         let more = self.s.m.cmp(head, pred::IULT, next, last);
         self.s.m.terminate(head, Term::CondBr(more, head, done));
-        let start = self.s.m.i32(0);
         self.s.m.set_phi(i, vec![(start, entry), (next, head)]);
         self.group_sync(done);
         self.s.entry = done;
@@ -4894,8 +4917,22 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        let at = if at == self.cur {
+            let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+            self.s.flags |= flags::WAVE_OPS;
+            let (write_bb, join_bb) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(at, Term::CondBr(first, write_bb, join_bb));
+            let ptr = self.s.m.element(write_bb, lds, index);
+            self.s.m.store(write_bb, ptr, mine);
+            self.s.m.terminate(write_bb, Term::Br(join_bb));
+            self.cur = join_bb;
+            self.s.m.continues(at, join_bb);
+            join_bb
+        } else {
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, mine);
+            at
+        };
         let at = self.order_waves(at, self.reached_by_group());
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
@@ -4906,6 +4943,74 @@ impl<'a> Lower<'a> {
         // the slots are written again only after every thread read them
         let _at = self.order_waves(at, self.reached_by_group());
         Ok((lo, hi))
+    }
+
+    /// Exchanges two uniform values `(a, b)` between a console wave's two halves
+    /// in a single pair of barriers when private exchange LDS fits 4 words/wave,
+    /// falling back to two [`Self::exchange_halves`] calls otherwise.
+    fn exchange_halves_two(&mut self, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        let c = self.cur;
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm, ())) else {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        };
+        if small || self.local || self.pairs.is_some() {
+            let ra = self.exchange_halves(c, a)?;
+            let c = self.cur;
+            let rb = self.exchange_halves(c, b)?;
+            return Ok((ra, rb));
+        }
+        let threads = self.s.threads.expect("compute exchange").iter().product::<u32>();
+        let words = 4 * threads.div_ceil(64);
+        if self.s.lds_dwords + self.private_exchange_dwords + words > HOST_LDS_DWORDS {
+            let ra = self.exchange_halves(c, a)?;
+            let c = self.cur;
+            let rb = self.exchange_halves(c, b)?;
+            return Ok((ra, rb));
+        }
+        self.sync_block = c;
+        let pair = self.exchange_pair(slot);
+        let ty = self.s.m.array(words, self.s.t.i32);
+        let lds = self.s.m.global(&format!("wave_exchange_{}", self.private_exchange_dwords), ty, 3);
+        self.private_exchange_dwords += words;
+        let base = self.s.m.i32(slot);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let five = self.s.m.i32(5);
+        // `pair - base = 2 * wave`, so shifting left by 1 gives `4 * wave`.
+        let quad = self.s.m.bin(c, Bin::Sub, pair, base);
+        let quad = self.s.m.bin(c, Bin::Shl, quad, one);
+        let cl = self.console_lane();
+        let half = self.s.m.bin(c, Bin::LShr, cl, five);
+        let half_off = self.s.m.bin(c, Bin::Shl, half, one);
+        let own0 = self.s.m.bin(c, Bin::Add, quad, half_off);
+        let own1 = self.s.m.bin(c, Bin::Add, own0, one);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (write_bb, join_bb) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(first, write_bb, join_bb));
+        let p0 = self.s.m.element(write_bb, lds, own0);
+        let p1 = self.s.m.element(write_bb, lds, own1);
+        self.s.m.store(write_bb, p0, a);
+        self.s.m.store(write_bb, p1, b);
+        self.s.m.terminate(write_bb, Term::Br(join_bb));
+        self.cur = join_bb;
+        self.s.m.continues(c, join_bb);
+        let at = self.order_waves(join_bb, self.reached_by_group());
+        let k1 = self.s.m.bin(at, Bin::Add, quad, one);
+        let k2 = self.s.m.bin(at, Bin::Add, quad, two);
+        let k3 = self.s.m.bin(at, Bin::Add, quad, three);
+        let (r0, r1, r2, r3) = (
+            self.s.m.element(at, lds, quad),
+            self.s.m.element(at, lds, k1),
+            self.s.m.element(at, lds, k2),
+            self.s.m.element(at, lds, k3),
+        );
+        let (lo_a, lo_b) = (self.s.m.load(at, r0), self.s.m.load(at, r1));
+        let (hi_a, hi_b) = (self.s.m.load(at, r2), self.s.m.load(at, r3));
+        let _at = self.order_waves(at, self.reached_by_group());
+        Ok(((lo_a, hi_a), (lo_b, hi_b)))
     }
 
     /// Keep lane reads and reductions at distinct static sites from overwriting one another.
@@ -5617,16 +5722,25 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
-        let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (any, lane) = if self.s.wave_size == Some(32) {
+            // Wave32 ballots have zero upper lanes: skip hi extraction and selection.
+            let any = self.s.m.cmp(c, pred::NE, lo, z);
+            (any, flo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            let lane = self.s.m.select(c, in_lo, flo, fhi);
+            (any, lane)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let lane = self.s.m.select(c, any, lane, me);
@@ -5643,8 +5757,14 @@ impl<'a> Lower<'a> {
             self.s.m.i32(0),
         );
         let low = self.s.m.cmp(at, pred::IULT, lane, k32);
-        let word = self.s.m.select(at, low, lo, hi);
         let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        if self.s.wave_size == Some(32) {
+            let t = self.s.m.bin(at, Bin::LShr, lo, sh);
+            let t = self.s.m.bin(at, Bin::And, t, one);
+            let bit = self.s.m.cmp(at, pred::NE, t, z);
+            return self.s.m.bin(at, Bin::And, low, bit);
+        }
+        let word = self.s.m.select(at, low, lo, hi);
         let t = self.s.m.bin(at, Bin::LShr, word, sh);
         let t = self.s.m.bin(at, Bin::And, t, one);
         self.s.m.cmp(at, pred::NE, t, z)
@@ -9933,9 +10053,7 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            self.exchange_halves_two(has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);
