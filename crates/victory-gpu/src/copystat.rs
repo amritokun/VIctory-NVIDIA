@@ -1317,6 +1317,16 @@ pub(crate) fn log(frames: f64) {
             );
         }
     }
+    {
+        let ce = crate::directgpu::take_census();
+        if ce[4] > 0 {
+            tracing::info!(
+                "DIRECT_GPU_ALLOC census per frame: {} buffers <=4K, {} <=64K, {} <=1M, {} >1M; {} total, {:.1} MB                  [VICTORY_DIRECT_GPU_ALLOC_CENSUS=1]",
+                ce[0] as f64 / frames, ce[1] as f64 / frames, ce[2] as f64 / frames, ce[3] as f64 / frames,
+                ce[4] as f64 / frames, ce[5] as f64 / 1e6 / frames,
+            );
+        }
+    }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
          {:.1} MB; [VICTORY_GUARD_FASTPATH=1 to actually return early]",

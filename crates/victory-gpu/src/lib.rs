@@ -27,6 +27,8 @@ pub mod console;
 mod copystat;
 #[cfg(feature = "diagnostics")]
 mod submit_split;
+#[cfg(feature = "diagnostics")]
+mod directgpu;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
