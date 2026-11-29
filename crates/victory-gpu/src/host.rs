@@ -9023,9 +9023,10 @@ impl Host {
             lists.push(Some(check));
         }
         // With `VICTORY_GPU_DIRTY`: what shaders change in copies in the PC's
-        // memory is found on the card, by a pass in front of the lists (in the
-        // first run's group, ahead of its prelude) and one behind them
-        // ([`gpu_dirty`]). Published submissions keep the CPU's compare.
+        // memory is found on the card, by a pass in front of the lists (in a
+        // queue call of its own, `gpu_dirty::send_pre`, sent right before them)
+        // and one behind them ([`gpu_dirty`]). Published submissions keep the
+        // CPU's compare.
         let dirty = if !gpu_dirty::on() || declared.is_empty() && picked.written.is_empty() {
             None
         } else if publish {
@@ -9035,8 +9036,6 @@ impl Host {
             gpu_dirty::plan(self, &crate::picked::with(declared.clone(), &picked.written))
         };
         if let Some(dirty) = &dirty {
-            lists.insert(0, Some(dirty.pre.clone()));
-            firsts.iter_mut().skip(1).for_each(|first| *first += 1);
             lists.push(Some(dirty.post.clone()));
         }
         split.part(4);
@@ -9122,6 +9121,9 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            if let Some(dirty) = &dirty {
+                gpu_dirty::send_pre(&self.queue, dirty);
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -9179,6 +9181,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        if let Some(dirty) = &dirty {
+            gpu_dirty::send_pre(&self.queue, dirty);
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();

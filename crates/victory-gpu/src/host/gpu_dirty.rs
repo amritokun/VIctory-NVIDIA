@@ -71,8 +71,8 @@
 //! For a submission that is not published (`split_send` sends published ones
 //! from another thread: they keep the CPU's compare), every copy in the PC's
 //! memory with declared shader writes of at least [`MIN_BYTES`] in all gets
-//! two passes of [`GPU_DIRTY`] on the card, in the same queue call as the
-//! submission's lists: one in front of them that hashes each 64 KiB piece of
+//! two passes of [`GPU_DIRTY`] on the card: one in front of the submission's
+//! lists, in a queue call of its own ([`send_pre`] says why), that hashes each 64 KiB piece of
 //! its declared ranges (as `CARD_COMPARE` hashes, 64 threads a piece), and
 //! one behind them that hashes the pieces again and sets a bit for each
 //! piece whose hash changed: one bit per piece in memory the CPU maps, 348
@@ -93,7 +93,10 @@
 //!   published, no memory) has its pieces compared on the CPU, as before.
 //! - Every shader write of a declared range is made by a list of one flight,
 //!   and that flight's lists lie on the one queue between its two passes
-//!   (the steps done on the card, `card_steps`, are one of those lists).
+//!   (the steps done on the card, `card_steps`, are one of those lists). The
+//!   first pass is a queue call of its own and ends in a UAV barrier, so the
+//!   title's first write is not overlapped with its reads ([`send_pre`]);
+//!   the second begins with one, as the card's own compare does.
 //!   Writes of earlier flights are behind their own second pass, which comes
 //!   before this one's first; later flights' writes are theirs to find when
 //!   they land, and land after this one, before the title is told of them.
@@ -104,6 +107,11 @@
 //! - Hashes are 128 bits a piece; a change that keeps all four words, like
 //!   the card's own compare, is what is not caught. Writes outside declared
 //!   ranges are not caught either, as with copies on the card (`cards`).
+//! - A piece found differing at a landing whose merge does not take (title
+//!   memory not there) is compared again at every later landing that looks
+//!   at it, flagged or not, until found the same ([`OWED`]): as the CPU's way
+//!   finds it again then.
+//! - Missing bits, or a bit past them, count as changed: compared on the CPU.
 //! - Each plan has its own hashes and bits, from a pool, given back only when
 //!   its flight has landed (the plan is dropped after its results are read).
 //!
@@ -292,9 +300,10 @@ impl Covered {
     }
 }
 
-/// Whether bit `at` of `bits` is set.
+/// Whether bit `at` of `bits` is set; a bit past the end counts as set (the
+/// piece is compared on the CPU), never as found the same.
 fn bit(bits: &[u32], at: u32) -> bool {
-    bits.get(at as usize / 32).is_some_and(|w| w >> (at % 32) & 1 != 0)
+    bits.get(at as usize / 32).is_none_or(|w| w >> (at % 32) & 1 != 0)
 }
 
 /// The copies of `back` (each with its declared ranges) that get passes, and
@@ -358,20 +367,26 @@ pub(crate) struct Plan {
     pieces: u32,
 }
 
-// SAFETY: D3D12 objects (free-threaded) and the bits' persistent mapping,
-// read only after the flight that wrote them has landed.
+// SAFETY: a plan is owned by one thread at a time (the submitting thread,
+// then the flight that carries it to the thread that lands it) and is never
+// shared: nothing of it is reached through a `&Plan` on two threads at once.
+// Its mapping is a plain address of memory it owns, read only after the
+// flight that wrote it has landed; the COM objects are only moved with it.
 unsafe impl Send for Plan {}
 
 impl Plan {
-    /// The bits as the card left them. Called once the flight has landed.
-    fn read_bits(&self) -> Vec<u32> {
-        let Some((_, data, _)) = &self.bits else {
-            return Vec::new();
-        };
+    /// The bits as the card left them, `None` without them (then nothing of
+    /// the plan's counts as found the same). Called once the flight has
+    /// landed.
+    fn read_bits(&self) -> Option<Vec<u32>> {
+        let (_, data, bytes) = self.bits.as_ref()?;
         let words = (self.pieces as usize).div_ceil(32);
-        // SAFETY: the mapping holds at least `words` dwords (`plan`), and
+        if (words * 4) as u64 > *bytes {
+            return None;
+        }
+        // SAFETY: the mapping holds at least `words` dwords (checked), and
         // the card wrote them before the flight's fence.
-        (0..words).map(|i| unsafe { (*data as *const u32).add(i).read_volatile() }).collect()
+        Some((0..words).map(|i| unsafe { (*data as *const u32).add(i).read_volatile() }).collect())
     }
 
     fn copy(&self, id: u64) -> Option<&Covered> {
@@ -412,7 +427,9 @@ struct Pool {
     bits: Vec<(ID3D12Resource, usize, u64)>,
 }
 
-// SAFETY: as [`Plan`]'s: nothing in the pool is in use on the card.
+// SAFETY: the pool is reached only under `POOL`'s lock, which gives one
+// thread at a time sole use of what it holds; nothing in it is in use on the
+// card (plans give back only after their flight has landed).
 unsafe impl Send for Pool {}
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { lists: Vec::new(), hashes: Vec::new(), bits: Vec::new() });
@@ -432,7 +449,9 @@ fn rounded(bytes: u64) -> u64 {
 /// The root signature and pipeline of [`GPU_DIRTY`], made once.
 fn pipeline(host: &Host) -> Option<(&'static ID3D12RootSignature, &'static ID3D12PipelineState)> {
     struct Made(ID3D12RootSignature, ID3D12PipelineState);
-    // SAFETY: D3D12 objects are free-threaded; made once, only read after.
+    // SAFETY: made once inside the `OnceLock`, then only handed by reference
+    // to `SetComputeRootSignature` and `SetPipelineState` while recording;
+    // both objects are immutable once made, and nothing here changes them.
     unsafe impl Send for Made {}
     // SAFETY: as above.
     unsafe impl Sync for Made {}
@@ -588,9 +607,39 @@ unsafe fn record(
                 }
             }
         }
+        // And what the pass read and wrote, before what follows on the queue
+        // (the first pass also goes in a queue call of its own, [`send_pre`]).
+        crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        }]);
         crate::cardmeter::end(list, timed);
         list.Close()
     }
+}
+
+/// Sends a plan's first pass on `queue`, in a queue call of its own, right
+/// before the submission's lists, not among them. The pass reads the copies
+/// as shader resources, promoted from the common state; the title's lists
+/// write them as unordered access, promoted from the common state too, and
+/// no barrier of ours can name those copies (the title's lists never move
+/// them by barriers either). Within one queue call a buffer promoted to a
+/// read state stays in it until the call ends, and only then decays to the
+/// common state (D3D12, "Implicit State Transitions": decay happens when the
+/// call has finished on the card); from there the next call's promotion to
+/// unordered access is the ordinary one. A UAV barrier at the pass's end
+/// (there is one) does not by itself order a shader read against another
+/// list's write. The debug layer with GPU-based validation says nothing of
+/// either order, on the software adapter and on an RTX 5090 (2026-11-29,
+/// `debug_layer_on_the_first_pass` below): it neither shows the hazard of
+/// one call nor rules it out, so the order the rules above give is used.
+pub(super) fn send_pre(queue: &ID3D12CommandQueue, plan: &Plan) {
+    super::before_send(queue);
+    // SAFETY: a closed list of ours, its buffers alive with the plan.
+    unsafe { queue.ExecuteCommandLists(&[Some(plan.pre.clone())]) };
 }
 
 /// Of a copy's 64 KiB block of title memory in a [`Cover`]: changed.
@@ -603,6 +652,8 @@ const SCAN: u8 = 2;
 #[derive(Default, Debug)]
 pub(crate) struct Cover {
     by_copy: HashMap<u64, HashMap<usize, u8>>,
+    /// [`OWED`] when the cover was made: compared whatever the bits say.
+    owed: Blocks,
 }
 
 impl Cover {
@@ -627,6 +678,7 @@ impl Cover {
     /// changed, declared by a flight without passes, or not known here.
     pub(crate) fn keep(&self, id: u64, block: usize) -> bool {
         self.by_copy.get(&id).and_then(|b| b.get(&block)).is_none_or(|&s| s != 0)
+            || self.owed.get(&id).is_some_and(|o| o.contains(&block))
     }
 }
 
@@ -634,25 +686,63 @@ impl Cover {
 /// and its plan; `None` if none of them had passes (the CPU compares all, as
 /// before).
 pub(super) fn cover<'a>(flights: impl IntoIterator<Item = (&'a [Declared], Option<&'a Plan>)>) -> Option<Cover> {
+    // With the switch off no flight has a plan: nothing is built (a few
+    // pointers looked at per landing).
+    let flights: Vec<(&[Declared], Option<&Plan>)> = flights.into_iter().collect();
+    if flights.iter().all(|(_, plan)| plan.is_none()) {
+        return None;
+    }
     let began = std::time::Instant::now();
     let mut cover = Cover::default();
-    let mut any = false;
     for (back, plan) in flights {
-        let bits = plan.map(Plan::read_bits).unwrap_or_default();
-        if plan.is_some() {
-            any = true;
+        // Without its bits a plan vouches for nothing: its pieces are the CPU's.
+        let bits = plan.and_then(Plan::read_bits);
+        if let Some(bits) = &bits {
             STATS[4].fetch_add(bits.iter().map(|w| u64::from(w.count_ones())).sum(), Relaxed);
         }
         for (shadow, ranges) in back {
             if shadow.carded() {
                 continue;
             }
-            let found = plan.and_then(|p| p.copy(shadow.id())).map(|c| (c, bits.as_slice()));
+            let found = plan.and_then(|p| p.copy(shadow.id())).zip(bits.as_deref());
             cover.note(shadow.id(), ranges, found);
         }
     }
+    cover.owed = owed_now();
     STATS[9].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    any.then_some(cover)
+    Some(cover)
+}
+
+/// Blocks by copy: 64 KiB blocks of title memory.
+type Blocks = HashMap<u64, std::collections::BTreeSet<usize>>;
+
+/// Per copy, the 64 KiB blocks of title memory that a compare at a landing
+/// found differing from the reference (the snapshot) and that no compare
+/// since has found the same again. The CPU's way finds such a block again
+/// at every landing that looks at it, until its merge took: one whose title
+/// memory could not be read is left as it is for the next flight that
+/// declared the range (`Shadow::relay_merge`, `land::piece`). With passes on
+/// the card that next flight may not have written it, and then does not flag
+/// it: such blocks are compared on the CPU, flagged or not, until found the
+/// same.
+static OWED: Mutex<Option<Blocks>> = Mutex::new(None);
+
+/// [`OWED`] as it is now.
+fn owed_now() -> Blocks {
+    OWED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// After a compare of copy `id`: its blocks found differing are owed, the
+/// others compared are not any more.
+fn settle_owed(owed: &mut Blocks, id: u64, compared: &[usize], differing: &[usize]) {
+    let blocks = owed.entry(id).or_default();
+    for b in compared {
+        blocks.remove(b);
+    }
+    blocks.extend(differing.iter().copied());
+    if blocks.is_empty() {
+        owed.remove(&id);
+    }
 }
 
 /// [`crate::shadow::find_all`] of `work`, the CPU comparing only what `cover`
@@ -660,6 +750,23 @@ pub(super) fn cover<'a>(flights: impl IntoIterator<Item = (&'a [Declared], Optio
 pub(super) fn find(work: &[(Arc<Shadow>, usize, usize)], cover: &Cover) -> Vec<Vec<(usize, usize)>> {
     let began = std::time::Instant::now();
     let (found, [all, compared]) = crate::shadow::find_where(work, &|id, block| cover.keep(id, block));
+    // What was compared, and what of it differs, for [`OWED`]. (A copy without
+    // a snapshot was not compared: it neither owes nor pays.)
+    {
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        let owed = owed.get_or_insert_with(HashMap::new);
+        for ((shadow, address, end), found) in work.iter().zip(&found) {
+            let (start, len) = shadow.span();
+            let (start, end_of) = (start as usize, (start + len) as usize);
+            let (lo, hi) = ((*address).max(start), (*end).min(end_of));
+            if lo >= hi || !shadow.has_snapshot() {
+                continue;
+            }
+            let kept: Vec<usize> = (lo / PIECE..=(hi - 1) / PIECE).filter(|&b| cover.keep(shadow.id(), b)).collect();
+            let differing: Vec<usize> = found.iter().map(|&(at, _)| (start + at) / PIECE).collect();
+            settle_owed(owed, shadow.id(), &kept, &differing);
+        }
+    }
     STATS[5].fetch_add(all, Relaxed);
     STATS[6].fetch_add(compared, Relaxed);
     STATS[7].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -749,7 +856,179 @@ mod tests {
         assert!(bit(&bits, 3));
         assert!(bit(&bits, 63));
         assert!(!bit(&bits, 62));
-        assert!(!bit(&bits, 64), "past the end: not set");
+        assert!(bit(&bits, 64), "past the end: counts as set, compared on the CPU");
+    }
+
+    /// With no flight carrying a plan (the switch off) no cover is made.
+    #[test]
+    fn no_plan_no_cover() {
+        let back: Vec<Declared> = Vec::new();
+        assert!(cover([(back.as_slice(), None), (back.as_slice(), None)]).is_none());
+        assert!(cover(std::iter::empty()).is_none());
+    }
+
+    /// A block a compare found differing stays the CPU's at later landings,
+    /// whatever the bits say, until a compare finds it the same; a plan
+    /// without bits vouches for nothing.
+    #[test]
+    fn owed_blocks_are_compared_until_found_the_same() {
+        let base = START / PIECE;
+        let c = Covered { id: 9, base, spans: vec![Span { first: 0, pieces: 2, at: 0 }] };
+        let range = [(START, (base + 2) * PIECE)];
+        let mut owed = Blocks::new();
+        // Landing 1 compared both blocks; block 1 differs (its merge may not take).
+        settle_owed(&mut owed, 9, &[base, base + 1], &[base + 1]);
+        // Landing 2: the bits say nothing changed.
+        let mut cover = Cover { owed: owed.clone(), ..Default::default() };
+        cover.note(9, &range, Some((&c, &[0])));
+        assert!(!cover.keep(9, base));
+        assert!(cover.keep(9, base + 1), "owed: compared though not flagged");
+        // Compared and found the same: paid.
+        settle_owed(&mut owed, 9, &[base + 1], &[]);
+        assert!(owed.is_empty());
+        let mut cover = Cover { owed, ..Default::default() };
+        cover.note(9, &range, Some((&c, &[0])));
+        assert!(!cover.keep(9, base + 1));
+        // No bits: everything the CPU's.
+        let mut cover = Cover::default();
+        cover.note(9, &range, None);
+        assert!(cover.keep(9, base) && cover.keep(9, base + 1));
+    }
+
+    /// The D3D12 debug layer with GPU-based validation on the software
+    /// adapter, over the order the passes run in: the first pass reads a
+    /// copy as a root shader resource, then a list writes the same copy as a
+    /// root unordered-access view. Once in one queue call (as the first
+    /// commit had it) and once in two (as [`send_pre`] sends it); what the
+    /// layer says of each is printed, and the second must be clean. Run on
+    /// WARP and (`VICTORY_TEST_HARDWARE=1`) an RTX 5090 on 2026-11-29: no
+    /// message for either, after a check that the layer reports at all.
+    #[test]
+    #[ignore = "enables the D3D12 debug layer for the whole process: VICTORY_TEST_DEBUG_LAYER=1, alone"]
+    fn debug_layer_on_the_first_pass() {
+        if std::env::var_os("VICTORY_TEST_DEBUG_LAYER").is_none_or(|v| v != "1") {
+            return;
+        }
+        // SAFETY: enabling the layer before any device of this process is made.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_err() {
+                return;
+            }
+            let Some(debug) = debug else { return };
+            debug.EnableDebugLayer();
+            if let Ok(d1) = debug.cast::<ID3D12Debug1>() {
+                d1.SetEnableGPUBasedValidation(true);
+            }
+        }
+        // (`VICTORY_TEST_HARDWARE=1`: on the first hardware adapter instead.)
+        let hardware = std::env::var_os("VICTORY_TEST_HARDWARE").is_some_and(|v| v == "1");
+        let Some(warp) = crate::indirect::tests::WarpHarness::on(!hardware) else { return };
+        let device = warp.device.clone();
+        let code = crate::hlsl::compile_for("gpu change detection", GPU_DIRTY, "main", "cs_5_1").expect("the passes must compile");
+        // SAFETY: plain object creation; the blob's own bytes.
+        let (root, pso, queue, fence) = unsafe {
+            let bytes = code.as_slice();
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (root, pso, queue, fence)
+        };
+        let (_copy, _, copy_gpu) = warp.shared_buffer(PIECE as u64);
+        let (_other, _, other_gpu) = warp.shared_buffer(PIECE as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(64);
+        let (_bits, _, bits_gpu) = warp.shared_buffer(64);
+        let (spare, _, _) = warp.shared_buffer(64);
+        // A list of one pass: `read` as the shader resource, `write` as the
+        // hashes it stores.
+        let list_of = |read: u64, write: u64| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+            // SAFETY: plain recording into a new list; live buffers.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootShaderResourceView(1, read);
+                list.SetComputeRootUnorderedAccessView(2, write);
+                list.SetComputeRootUnorderedAccessView(3, bits_gpu);
+                let constants = [0u32, 0, PIECE as u32, 1, 0, 0];
+                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.Close().unwrap();
+                (allocator, list)
+            }
+        };
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        let mut value = 0;
+        let mut run = |calls: &[&[&ID3D12GraphicsCommandList]]| -> Vec<String> {
+            // SAFETY: closed lists, our queue and fence; the info queue's
+            // messages copied out in their own size.
+            unsafe {
+                for call in calls {
+                    let lists: Vec<Option<ID3D12CommandList>> = call.iter().map(|l| l.cast().ok()).collect();
+                    queue.ExecuteCommandLists(&lists);
+                }
+                value += 1;
+                queue.Signal(&fence, value).unwrap();
+                while fence.GetCompletedValue() < value {
+                    std::thread::yield_now();
+                }
+                let mut said = Vec::new();
+                if let Some(q) = &info {
+                    for i in 0..q.GetNumStoredMessages() {
+                        let mut size = 0;
+                        if q.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u64; size.div_ceil(8)];
+                        let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if q.GetMessage(i, Some(m), &mut size).is_ok() && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                            let text = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength);
+                            said.push(format!("sev {}: {}", (*m).Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0')));
+                        }
+                    }
+                    q.ClearStoredMessages();
+                }
+                said
+            }
+        };
+        // (What recording said before, for each case: kept with it.)
+        if let Some(q) = &info {
+            // SAFETY: a plain call.
+            unsafe { q.ClearStoredMessages() };
+        }
+        assert!(info.is_some(), "the debug layer's info queue");
+        // That the layer looks at all: a transition to the same state is an
+        // error it reports while recording (the list is never sent: the
+        // device would be removed).
+        // SAFETY: plain recording into a new list; a live buffer.
+        let _wrong = unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.ResourceBarrier(&[crate::host::transition(&spare, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            let _ = list.Close();
+            (allocator, list)
+        };
+        let sanity = run(&[]);
+        eprintln!("a wrong barrier: {} messages {sanity:#?}", sanity.len());
+        assert!(!sanity.is_empty(), "the debug layer says nothing of a wrong barrier: it is not on");
+        let (_a1, pre) = list_of(copy_gpu, hashes_gpu);
+        let (_b1, title) = list_of(other_gpu, copy_gpu);
+        let one_call = run(&[&[&pre, &title]]);
+        eprintln!("one queue call: {} messages {one_call:#?}", one_call.len());
+        let (_a2, pre) = list_of(copy_gpu, hashes_gpu);
+        let (_b2, title) = list_of(other_gpu, copy_gpu);
+        let two_calls = run(&[&[&pre], &[&title]]);
+        eprintln!("two queue calls: {} messages {two_calls:#?}", two_calls.len());
+        assert!(two_calls.is_empty(), "the first pass in a call of its own: {two_calls:?}");
     }
 
     #[test]

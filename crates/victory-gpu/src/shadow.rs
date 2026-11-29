@@ -5247,6 +5247,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy holds a snapshot of the ranges its shaders may write
+    /// (`Shadow::writing`).
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.before.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
