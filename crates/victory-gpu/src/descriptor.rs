@@ -2813,9 +2813,10 @@ mod tests {
     fn capped_mirror_acknowledges_the_boundary_page_without_consuming_another_readers_writes() {
         use crate::watch::{PAGE, track};
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_WRITE_WATCH, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
 
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
         // SAFETY: private test allocation with write tracking enabled.
         let base = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
