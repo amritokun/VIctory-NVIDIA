@@ -865,8 +865,9 @@ pub(crate) fn load_mfg_from_menu() {
 }
 
 /// Loads every mod DLL of `%LOCALAPPDATA%\victory\mods`, by name, after MFG Unlocker's own
-/// slot: mods that are not it, in their own place, each named in the log. A DLL that does not
-/// load says so and costs the run nothing.
+/// slot: mods that are not it, in their own place, each named in the log with the moments it
+/// asks to be called at (`victory_gpu::mods`). A DLL that does not load says so and costs the
+/// run nothing.
 pub(crate) fn load_mods() {
     let Some(dir) = home().ok().map(|h| h.join("mods")) else {
         return;
@@ -882,8 +883,9 @@ pub(crate) fn load_mods() {
     dlls.sort();
     for dll in dlls {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match victory_hle::streamline::load_mod(&format!("mod {name} (victory\\mods)"), &dll) {
-            Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
+        match victory_hle::mods::load(&dll) {
+            Ok(hooks) if hooks.is_empty() => println!("Mod {name} loaded ({}).", dll.display()),
+            Ok(hooks) => println!("Mod {name} loaded ({}): called at {}.", dll.display(), hooks.join(", ")),
             Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
         }
     }

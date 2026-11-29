@@ -693,6 +693,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The mods folder's mods that work on the title (`victory_mod_title_ready`).
+        // SAFETY: as above: mapped, bound, and not yet running.
+        unsafe { victory_hle::mods::title_ready(image.base(), size, hash.as_str()) };
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -817,6 +820,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_hle::mods::title_exited(code);
     println!("title exited with {code}");
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();

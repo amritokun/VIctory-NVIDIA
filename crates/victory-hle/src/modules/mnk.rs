@@ -374,9 +374,11 @@ pub(super) fn sample() -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    let taken = victory_gpu::mods::captured();
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ => (unsafe { GetAsyncKeyState(vk.into()) }) < 0,
+        // A key or mouse button a mod takes for itself (an open mod menu) is not the title's.
+        _ => !taken.key(vk) && (unsafe { GetAsyncKeyState(vk.into()) }) < 0,
     };
     let axes = b
         .axes
