@@ -175,6 +175,42 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     Ok(texture.size.next_multiple_of(64 * 1024))
 }
 
+/// Bytes of the UI memory pool at `0x247AD4A`: two `3840x2160` legacy UI
+/// surfaces (`0x3FC0000`) plus two `2560x1440` UI targets (`0x1E00000`),
+/// rounded up to 2 MiB (`0x5E00000`).
+///
+/// With `SDR_MODE` kept at stock `3840x2160` (`0c0d4662`), the title's UI
+/// setup (`0x247AD10`) always allocates `0x5DC0000` bytes from this pool
+/// regardless of the non-16:9 output size written later by `SETTINGS_COPY`
+/// (`#1808`), and asserts at `0x247AF25` that no more than `0x1FFFFF` bytes
+/// remain unused. Sizing the pool from `width() x height()` instead of
+/// `DEFAULT` left `0xC40000` unused on 21:9 (`3440x1440` -> `0x6A00000`,
+/// hitting `int3` at `0x247AF2D`, #2055) and under-allocated on narrower
+/// monitor shapes like 16:10 (`2304x1440` -> `0x5C00000 < 0x5DC0000`, hitting
+/// the pool allocator's `int3` at `0x56A2AFD`).
+///
+/// An output the stock mode does not hold (5120x1440: [`mode_for`]) takes the
+/// mode with it, and the UI setup then makes its two targets at the output's
+/// size: the pool holds two of those instead, as the 32:9 build that ran in
+/// play sized it (RTX 5080, Series X, 5120x1440, 2026-11-29).
+fn ui_pool_size(output: (u32, u32)) -> Result<u32> {
+    let targets = if mode_for(output).is_some() { output } else { DEFAULT };
+    u32::try_from(
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2
+            + ui_surface_bytes(targets.0, targets.1)? * 2)
+            .next_multiple_of(2 << 20),
+    )
+    .map_err(Into::into)
+}
+
+/// The display mode an output of `output` needs in place of the stock
+/// 3840x2160 one: its own size where it is wider or higher than that mode
+/// (5120x1440), `None` where the stock mode holds it (2560x1440, 3440x1440).
+/// The runner reports the same mode to the title (`VICTORY_DISPLAY_MODE`).
+pub(super) fn mode_for(output: (u32, u32)) -> Option<(u32, u32)> {
+    (output.0 > LEGACY_UI_WIDTH || output.1 > LEGACY_UI_HEIGHT).then_some(output)
+}
+
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
@@ -186,18 +222,19 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // The SDR mode stays at stock 3840x2160: the pause map's targets and the
     // title's screen size follow the layout size, which stays 4K as on
     // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    // Unless the output does not fit in it (`mode_for`): then the mode is the
+    // output's size, as Kemerd/VIctory-NVIDIA-RT 685f4c08 wrote it. With the
+    // mode left stock a 5120x1440 output was not taken: the UI setup made its
+    // two targets at 3840x2160 and the title's allocator asserted (`int3` at
+    // `0x56A2AFD`, RTX 5080, 2026-11-29).
+    let mode = field::<16>(image, SDR_MODE)?;
+    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    if let Some((mode_width, mode_height)) = mode_for((width(), height())) {
+        mode[..4].copy_from_slice(&mode_width.to_le_bytes());
+        mode[4..8].copy_from_slice(&mode_height.to_le_bytes());
+    }
 
-    // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    let pool_size = ui_pool_size((width(), height()))?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -346,6 +383,38 @@ mod tests {
         assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
         assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
+    }
+
+    #[test]
+    fn ui_pool_size_matches_legacy_and_default_targets() {
+        let legacy = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT).unwrap() * 2;
+        let targets = ui_surface_bytes(DEFAULT.0, DEFAULT.1).unwrap() * 2;
+        assert_eq!(legacy, 0x3fc_0000);
+        assert_eq!(targets, 0x1e0_0000);
+        let used = legacy + targets;
+        assert_eq!(used, 0x5dc_0000);
+
+        // Pool must stay 0x5E00000 (leftover 0x40000 <= 0x1FFFFF) regardless of
+        // the monitor's aspect ratio (#2055).
+        for output in [DEFAULT, (3440, 1440), (2304, 1440), (1920, 1200)] {
+            let pool = u64::from(ui_pool_size(output).unwrap());
+            assert_eq!(pool, 0x5e0_0000);
+            assert!(pool >= used && pool - used <= 0x1f_ffff);
+        }
+        // Wider than the stock mode: the mode follows the output and the two
+        // targets are the output's size.
+        let wide = (5120, 1440);
+        assert_eq!((mode_for((3440, 1440)), mode_for(DEFAULT), mode_for(wide)), (None, None, Some(wide)));
+        let wide_used = legacy + ui_surface_bytes(wide.0, wide.1).unwrap() * 2;
+        let pool = u64::from(ui_pool_size(wide).unwrap());
+        assert!(pool >= wide_used && pool - wide_used <= 0x1f_ffff);
+
+        // Confirm the old monitor-dependent formula over-allocated on 21:9
+        // (leftover 0xC40000 > 0x1FFFFF) and under-allocated on 16:10.
+        let wide_pool = (legacy + ui_surface_bytes(3440, 1440).unwrap() * 2).next_multiple_of(2 << 20);
+        assert_eq!(wide_pool - used, 0xc4_0000);
+        let narrow_pool = (legacy + ui_surface_bytes(2304, 1440).unwrap() * 2).next_multiple_of(2 << 20);
+        assert!(narrow_pool < used);
     }
 
     #[test]
