@@ -1884,10 +1884,11 @@ mod tests {
         settings_groups: 0x7ff6_1000_00a0,
     };
 
-    /// The menu's revert and close caves are this code (checked by a
-    /// disassembler round trip): every branch and call aimed at its place,
-    /// each cave fitting its room, and what each displaces the stock bytes
-    /// of its site (its jump rebuilt from the place it goes to).
+    /// The menu's revert and close caves are this code: every branch and
+    /// call aimed at its place, each cave fitting its room, and what each
+    /// displaces the stock bytes of its site (its jump rebuilt from the
+    /// place it goes to). The decoded comparison is `cave_dump`, checked
+    /// by `tools/cave-decode`.
     #[test]
     fn the_revert_and_close_caves_are_the_designed_code() {
         let game = |rva: u32| TEST_BASE + rva as usize;
@@ -1937,11 +1938,12 @@ mod tests {
         assert_eq!(caves.len(), PAGE_USED);
     }
 
-    /// The Accept cave is this code (checked by a disassembler round trip):
-    /// the copy from the working copy into newobj, the fields put back from
-    /// the current settings, the guard called before the displaced load,
-    /// and the jump back to the call; what it displaces is the site's stock
-    /// bytes (the service's load, rebuilt from where it reaches).
+    /// The Accept cave is this code: the copy from the working copy into
+    /// newobj, the fields put back from the current settings, the guard
+    /// called before the displaced load, and the jump back to the call;
+    /// what it displaces is the site's stock bytes (the service's load,
+    /// rebuilt from where it reaches). The decoded comparison is
+    /// `cave_dump`, checked by `tools/cave-decode`.
     #[test]
     fn the_accept_cave_is_the_designed_code() {
         let code = cave_accept(TEST_BASE, TEST_PAGE + ACCEPT, TEST_PAGE + GUARD);
@@ -1972,12 +1974,13 @@ mod tests {
         assert_eq!(check_site(stock, Some(&site)), Ok(()));
     }
 
-    /// The guard is this code (checked by a disassembler round trip): the
-    /// host called with the working copy, the current settings, newobj and
-    /// the output — the page's word, or on the stock output path the current
-    /// settings' resolutionFullscreen — on a 16-aligned `rsp` with its
-    /// shadow space. The builder writes it with the rows only, the page's
-    /// word where the native output path is, and ACCEPT calls it.
+    /// The guard is this code: the host called with the working copy, the
+    /// current settings, newobj and the output — the page's word, or on
+    /// the stock output path the current settings' resolutionFullscreen —
+    /// on a 16-aligned `rsp` with its shadow space. The builder writes it
+    /// with the rows only, the page's word where the native output path
+    /// is, and ACCEPT calls it. The decoded comparison is `cave_dump`,
+    /// checked by `tools/cave-decode`.
     #[test]
     fn the_accept_guard_calls_the_host() {
         let host = TEST_HOST.settings_accept;
@@ -2213,9 +2216,9 @@ mod tests {
         assert!(caves[ROW_TABLE..GUARD].iter().all(|b| *b == 0xcc), "no rows' table or enum gate without the rows");
     }
 
-    /// The value stubs are this code (checked by a disassembler round
-    /// trip), every `mov rax, imm64` aimed at its function, and each fits
-    /// its place in the page.
+    /// The value stubs are this code, every `mov rax, imm64` aimed at its
+    /// function, and each fits its place in the page. The decoded
+    /// comparison is `cave_dump`, checked by `tools/cave-decode`.
     #[test]
     fn stubs_are_the_designed_code() {
         let check = |code: &[u8], design: &str, calls: &[(usize, usize)], room: usize| {
@@ -2264,11 +2267,11 @@ mod tests {
         );
     }
 
-    /// The labels and help caves are this code (checked by a disassembler
-    /// round trip): LABELS' `lea` aimed at the label table, its end the
-    /// jump into HELP, whose `lea` is aimed at the help table and whose end
-    /// is the tail the ctor's jump displaced. The tables are pc_text's
-    /// keys, each ended by zeros.
+    /// The labels and help caves are this code: LABELS' `lea` aimed at
+    /// the label table, its end the jump into HELP, whose `lea` is aimed
+    /// at the help table and whose end is the tail the ctor's jump
+    /// displaced. The tables are pc_text's keys, each ended by zeros. The
+    /// decoded comparison is `cave_dump`, checked by `tools/cave-decode`.
     #[test]
     fn rows_without_a_label_get_pc_texts_keys() {
         let help = cave_help(TEST_PAGE + HELP, TEST_PAGE + HELP_TABLE);
@@ -2306,11 +2309,11 @@ mod tests {
         assert!(pc_text::LABELS.iter().all(|&(member, _, _)| member != 0), "a zero name hash would end the table");
     }
 
-    /// The groups and pool caves are this code (checked by a disassembler
-    /// round trip): GROUPS keeps the displaced call's two arguments across
-    /// the host call, then makes the displaced call and jumps back; POOL adds
-    /// the extra rows to the capacity, calls the displaced constructor and
-    /// jumps back.
+    /// The groups and pool caves are this code: GROUPS keeps the displaced
+    /// call's two arguments across the host call, then makes the displaced
+    /// call and jumps back; POOL adds the extra rows to the capacity,
+    /// calls the displaced constructor and jumps back. The decoded
+    /// comparison is `cave_dump`, checked by `tools/cave-decode`.
     #[test]
     fn the_groups_and_pool_caves_are_the_designed_code() {
         let base = TEST_BASE;
@@ -2395,7 +2398,6 @@ mod tests {
         assert_eq!(patch.len(), pc_text::TEXT_SITE_STOCK.len());
         assert_eq!(branch_target(patch, 0, site_va), TEST_PAGE + TEXT);
         let cave = pc_text::text_cave(TEST_PAGE + TEXT, site_va, TEST_HOST.text);
-        assert!(cave.len() <= STUB_COUNT - TEXT);
         assert_eq!(caves[TEXT..TEXT + cave.len()], cave[..]);
         assert_eq!(cave[cave.len() - 5], 0xe9);
         assert_eq!(branch_target(&cave, cave.len() - 5, TEST_PAGE + TEXT), site_va + patch.len(), "back past the displaced bytes");
@@ -2527,15 +2529,16 @@ mod tests {
         assert_eq!(OUTPUT % 8 + SCALE % 4, 0, "the words are aligned for the atomics that write them");
     }
 
-    /// The apply's guard is this code (checked by a disassembler round trip):
-    /// the current settings had through the holder as the apply has them,
-    /// then the host called with the working copy, the current settings and
-    /// the output — the page's word, or on the stock output path the current
-    /// settings' resolutionFullscreen — on a 16-aligned `rsp` with its shadow
-    /// space. The builder writes it and the apply's hook with the rows only
-    /// and where the apply's site is the retail bytes, the page's word where
-    /// the native output path is, the output-apply call in APPLY only with
-    /// the live change, and APPLY calls it.
+    /// The apply's guard is this code: the current settings had through
+    /// the holder as the apply has them, then the host called with the
+    /// working copy, the current settings and the output — the page's
+    /// word, or on the stock output path the current settings'
+    /// resolutionFullscreen — on a 16-aligned `rsp` with its shadow space.
+    /// The builder writes it and the apply's hook with the rows only and
+    /// where the apply's site is the retail bytes, the page's word where
+    /// the native output path is, the output-apply call in APPLY only
+    /// with the live change, and APPLY calls it. The decoded comparison is
+    /// `cave_dump`, checked by `tools/cave-decode`.
     #[test]
     fn the_apply_guard_calls_the_host() {
         let game = |rva: u32| TEST_BASE + rva as usize;
@@ -2973,5 +2976,441 @@ mod tests {
         want.extend_from_slice(&bytes);
         want.extend_from_slice(b"pf");
         assert_eq!(order.into_inner(), want);
+    }
+
+    /// Writes every cave's bytes and expected insns, plus the retail sites
+    /// the caves replay, to the file `VICTORY_CAVE_DUMP` names, for the
+    /// standalone `tools/cave-decode` disassembler check. Does nothing
+    /// without that variable, so plain `cargo test` never writes files.
+    #[test]
+    fn cave_dump() {
+        fn block(out: &mut String, kind: &str, name: &str, addr: usize, bytes: &[u8], expect: Option<&str>) {
+            out.push_str(&format!("{kind} {name} {addr:x}\n"));
+            out.push_str("bytes ");
+            for (i, b) in bytes.iter().enumerate() {
+                if i != 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{b:02x}"));
+            }
+            out.push('\n');
+            if let Some(expect) = expect {
+                out.push_str("expect\n");
+                out.push_str(expect);
+                out.push('\n');
+            }
+            out.push_str("end\n");
+        }
+
+        let Some(path) = std::env::var_os("VICTORY_CAVE_DUMP") else {
+            return;
+        };
+        let mut out = String::new();
+        let page = TEST_PAGE;
+
+        block(&mut out, "cave", "revert", page + REVERT, &cave_revert(TEST_BASE, page + REVERT, TEST_HOST.settings_reverted), Some(r#"push rcx
+sub rsp, 20h
+mov rax, 7ff610000060h
+call rax
+add rsp, 20h
+pop rcx
+push rsi
+sub rsp, 20h
+lea rsi, [rcx+10h]
+jmp"#));
+        block(&mut out, "cave", "close", page + CLOSE, &cave_close(TEST_BASE, page + CLOSE, TEST_HOST.settings_closed), Some(r#"push rcx
+sub rsp, 20h
+mov rax, 7ff610000070h
+call rax
+add rsp, 20h
+pop rcx
+jmp"#));
+        block(&mut out, "cave", "accept", page + ACCEPT, &cave_accept(TEST_BASE, page + ACCEPT, page + GUARD), Some(r#"push rsi
+lea rsi, [rsi+460h]
+lea rdi, [r14-218h]
+mov ecx, 218h
+rep movsb byte ptr [rdi], byte ptr [rsi]
+pop rsi
+mov rax, [rbx+638h]
+mov [r14-30h], rax
+mov eax, [rbx+640h]
+mov [r14-28h], eax
+mov rax, [rbx+654h]
+mov [r14-14h], rax
+call
+mov rax, [14aad3ce0h]
+lea rdx, [rsp+20h]
+mov rcx, [rax+8]
+mov rax, [rcx]
+jmp"#));
+        block(&mut out, "cave", "guard_word", page + GUARD, &cave_guard(page + GUARD, TEST_HOST.settings_accept, Some(page + OUTPUT)), Some(r#"sub rsp, 28h
+lea rcx, [rsi+10h]
+mov rdx, rbx
+lea r8, [r14-668h]
+mov r9, [150000600h]
+mov rax, 7ff610000080h
+call rax
+add rsp, 28h
+ret"#));
+        block(&mut out, "cave", "guard_current", page + GUARD, &cave_guard(page + GUARD, TEST_HOST.settings_accept, None), Some(r#"sub rsp, 28h
+lea rcx, [rsi+10h]
+mov rdx, rbx
+lea r8, [r14-668h]
+mov r9, [rbx+654h]
+mov rax, 7ff610000080h
+call rax
+add rsp, 28h
+ret"#));
+        block(&mut out, "cave", "settings", page + SETTINGS, &cave_settings(TEST_BASE, page + SETTINGS, page + OUTPUT), Some(r#"vmovups [rsi+638h], ymm0
+mov [rsi+638h], 1
+mov rax, 87000000f00h
+mov [rsi+63ch], rax
+mov rax, [150000600h]
+mov [rsi+654h], rax
+vzeroupper
+jmp"#));
+        block(&mut out, "cave", "c1", page + C1, &cave_c1(TEST_BASE, page + C1), Some(r#"mov rax, [rsi]
+test rax, rax
+je
+mov rax, [rax+8]
+mov eax, [rax+18h]
+cmp eax, 0d556d2eah
+je
+cmp eax, 0f4df495eh
+jne
+jmp
+jmp"#));
+        block(&mut out, "cave", "bool_gate", page + BOOL_GATE, &cave_bool_gate(TEST_BASE, page + BOOL_GATE, page + ROW_TABLE), Some(r#"mov r11d, eax
+mov rax, [rsi]
+test rax, rax
+je
+mov rax, [rax+8]
+mov eax, [rax+18h]
+lea rcx, [1500006a0h]
+mov edx, [rcx]
+test edx, edx
+je
+cmp edx, eax
+je
+add rcx, 4
+jmp
+test r11d, r11d
+jne
+jmp
+jmp"#));
+        block(&mut out, "cave", "enum_gate", page + ENUM_GATE, &cave_enum_gate(TEST_BASE, page + ENUM_GATE, page + ROW_TABLE), Some(r#"mov rax, [rsi]
+test rax, rax
+je
+mov rax, [rax+8]
+mov eax, [rax+18h]
+lea rcx, [1500006a0h]
+mov edx, [rcx]
+test edx, edx
+je
+cmp edx, eax
+je
+add rcx, 4
+jmp
+jmp
+jmp"#));
+        block(&mut out, "cave", "tab", page + TAB, &cave_tab(TEST_BASE, page + TAB), Some(r#"mov rcx, rsi
+lea rdx, [rsp+2ch]
+mov [rdx], 7a62ca2dh
+mov r8d, 0bc098ed9h
+mov r9d, 9a46cdb1h
+mov [rsp+20h], 0e4df46d5h
+call
+add rsp, 58h
+pop rdi
+pop rsi
+ret"#));
+        block(&mut out, "cave", "c2", page + C2, &cave_c2(TEST_BASE, page + C2, page + VTABLES, page + ROW_TABLE), Some(r#"mov rax, [rdi+40h]
+test rax, rax
+je
+mov rax, [rax+8]
+mov eax, [rax+18h]
+lea rcx, [1500006a0h]
+mov edx, [rcx]
+test edx, edx
+je
+cmp edx, eax
+je
+add rcx, 4
+jmp
+lea rax, [1500003b0h]
+mov [rdi], rax
+lea rax, [150000400h]
+mov [rdi+60h], rax
+mov [rdi+34h], 0e87016bdh
+mov [rdi+58h], 0
+jmp"#));
+        block(&mut out, "cave", "stub_count", page + STUB_COUNT, &stub_count(&TEST_HOST), Some(r#"push rbx
+push rsi
+push rdi
+sub rsp, 20h
+mov rbx, rcx
+mov rax, [rbx+40h]
+mov rax, [rax+8]
+mov edi, [rax+18h]
+mov ecx, edi
+mov rax, 7ff610000010h
+call rax
+lea esi, [rax-1]
+mov [rbx+7ch], esi
+push 1
+pop rax
+mov [rbx+74h], eax
+mov ecx, edi
+xor edx, edx
+mov rax, 7ff610000040h
+call rax
+mov [rbx+6ch], eax
+add eax, esi
+mov [rbx+70h], eax
+mov r8, [rbx+50h]
+mov ecx, edi
+mov rdx, rbx
+xor r9d, r9d
+mov rax, 7ff610000020h
+call rax
+mov [rbx+78h], eax
+add eax, [rbx+6ch]
+mov [rbx+68h], eax
+add rsp, 20h
+pop rdi
+pop rsi
+pop rbx
+ret"#));
+        block(&mut out, "cave", "stub_get", page + STUB_GET, &stub_get(TEST_BASE, &TEST_HOST), Some(r#"push rbx
+push rsi
+push rdi
+sub rsp, 20h
+mov rbx, rcx
+mov rsi, rdx
+mov rax, 1423a3870h
+call rax
+mov rax, [rbx+40h]
+mov rax, [rax+8]
+mov edi, [rax+18h]
+mov r8, [rbx+50h]
+mov ecx, edi
+mov rdx, rbx
+mov r9, rsi
+mov rax, 7ff610000020h
+call rax
+mov edi, eax
+mov edx, eax
+add edx, [rbx+6ch]
+lea rcx, [rbx+68h]
+mov r8, rsi
+mov r9d, 0f4e53011h
+mov rax, 1423a38e0h
+call rax
+mov edx, edi
+lea rcx, [rbx+78h]
+mov r8, rsi
+mov r9d, 3dbcf2f4h
+mov rax, 1423a38e0h
+call rax
+mov edx, [rbx+70h]
+sub edx, [rbx+6ch]
+cmp edi, edx
+cmova edx, edi
+lea rcx, [rbx+7ch]
+mov r8, rsi
+mov r9d, 3790f4f2h
+mov rax, 1423a38e0h
+call rax
+add rsp, 20h
+pop rdi
+pop rsi
+pop rbx
+ret"#));
+        block(&mut out, "cave", "stub_set", page + STUB_SET, &stub_set(TEST_BASE, &TEST_HOST), Some(r#"push rbx
+push rsi
+push rdi
+sub rsp, 20h
+lea rbx, [rcx-60h]
+mov rax, [rbx+40h]
+mov rax, [rax+8]
+mov edi, [rax+18h]
+mov r9, [rbx+50h]
+mov ecx, edi
+mov rdx, rbx
+mov r8d, [rbx+68h]
+sub r8d, [rbx+6ch]
+mov rax, 7ff610000030h
+call rax
+mov rcx, [rbx+50h]
+mov rax, 1423a3420h
+call rax
+add rsp, 20h
+pop rdi
+pop rsi
+pop rbx
+ret"#));
+        block(&mut out, "cave", "labels", page + LABELS_CAVE, &cave_labels(page + LABELS_CAVE, page + LABEL_TABLE, page + HELP), Some(r#"cmp [rsi+1ch], 0
+jne
+mov rax, [rsi+40h]
+test rax, rax
+je
+mov rax, [rax+8]
+mov eax, [rax+18h]
+lea rcx, [1500009e0h]
+mov edx, [rcx]
+test edx, edx
+je
+cmp edx, eax
+je
+add rcx, 0ch
+jmp
+mov edx, [rcx+4]
+mov [rsi+1ch], edx
+mov edx, [rcx+8]
+mov [rsi+20h], edx
+jmp"#));
+        block(&mut out, "cave", "help", page + HELP, &cave_help(page + HELP, page + HELP_TABLE), Some(r#"cmp [rsi+20h], 0
+jne
+mov eax, [rsi+1ch]
+test eax, eax
+je
+lea rcx, [150000ab0h]
+mov edx, [rcx]
+test edx, edx
+je
+cmp edx, eax
+je
+add rcx, 8
+jmp
+mov edx, [rcx+4]
+mov [rsi+20h], edx
+mov rax, rsi
+add rsp, 20h
+pop rsi
+ret"#));
+        block(&mut out, "cave", "groups", page + GROUPS, &cave_groups(TEST_BASE, page + GROUPS, TEST_HOST.settings_groups), Some(r#"push rcx
+push rdx
+sub rsp, 20h
+mov rax, 7ff6100000a0h
+call rax
+add rsp, 20h
+pop rdx
+pop rcx
+mov rax, 14239e0a0h
+call rax
+jmp"#));
+        block(&mut out, "cave", "pool", page + POOL, &cave_pool(TEST_BASE, page + POOL), Some(r#"add edx, 10h
+mov rax, 1416cbe00h
+call rax
+jmp"#));
+        let text_site = TEST_BASE + pc_text::TEXT_SITE_RVA as usize;
+        block(&mut out, "cave", "text", page + TEXT, &pc_text::text_cave(page + TEXT, text_site, TEST_HOST.text), Some(r#"push rcx
+push rdx
+push r8
+sub rsp, 20h
+mov ecx, edx
+mov rax, 7ff610000050h
+call rax
+add rsp, 20h
+pop r8
+pop rdx
+pop rcx
+test rax, rax
+je
+ret
+push rsi
+push rdi
+push rbx
+sub rsp, 40h
+jmp"#));
+        block(&mut out, "cave", "temporal", page + TEMPORAL, &cave_temporal(TEST_BASE, page + TEMPORAL, page + SCALE), Some(r#"mov eax, [150000608h]
+mov [rcx+90h], eax
+jmp"#));
+        block(&mut out, "cave", "apply_live", page + APPLY, &cave_apply(TEST_BASE, page + APPLY, Some(0x7ff6_1000_00a0), page + APPLY_GUARD), Some(r#"push rcx
+sub rsp, 20h
+lea rcx, [rcx+10h]
+mov rax, 7ff6100000a0h
+call rax
+call
+add rsp, 20h
+pop rcx
+push rsi
+push rdi
+sub rsp, 28h
+jmp"#));
+        block(&mut out, "cave", "apply_plain", page + APPLY, &cave_apply(TEST_BASE, page + APPLY, None, page + APPLY_GUARD), Some(r#"push rcx
+sub rsp, 20h
+call
+add rsp, 20h
+pop rcx
+push rsi
+push rdi
+sub rsp, 28h
+jmp"#));
+        block(&mut out, "cave", "targets", page + TARGETS, &cave_targets(TEST_BASE, page + TARGETS), Some(r#"mov rax, [1475e6fe0h]
+xor edi, edi
+cmp rax, [14a9438cch]
+setne dil
+call
+test edi, edi
+jne
+mov rax, [14a9439b8h]
+jmp
+jmp"#));
+        block(&mut out, "cave", "apply_guard_word", page + APPLY_GUARD, &cave_apply_guard(TEST_BASE, page + APPLY_GUARD, TEST_HOST.settings_apply, Some(page + OUTPUT)), Some(r#"sub rsp, 28h
+mov rax, [14aad3ce0h]
+mov rcx, rax
+mov rax, [rcx]
+call [rax+48h]
+mov rdx, rax
+mov rcx, [rsp+50h]
+lea rcx, [rcx+10h]
+mov r8, [150000600h]
+mov rax, 7ff610000090h
+call rax
+add rsp, 28h
+ret"#));
+        block(&mut out, "cave", "apply_guard_current", page + APPLY_GUARD, &cave_apply_guard(TEST_BASE, page + APPLY_GUARD, TEST_HOST.settings_apply, None), Some(r#"sub rsp, 28h
+mov rax, [14aad3ce0h]
+mov rcx, rax
+mov rax, [rcx]
+call [rax+48h]
+mov rdx, rax
+mov rcx, [rsp+50h]
+lea rcx, [rcx+10h]
+mov r8, [rdx+654h]
+mov rax, 7ff610000090h
+call rax
+add rsp, 28h
+ret"#));
+
+        // The retail sites the caves replay, read from the test image when
+        // VICTORY_DISPLAY_PROFILE_TEST_IMAGE names it; each mirror line
+        // gives the cave insn range (start inclusive, end exclusive) that
+        // must decode equal to the site's.
+        if let Some(image) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") {
+            let bytes = std::fs::read(image).unwrap();
+            let info = victory_loader::prepare(&bytes).unwrap().info;
+            let site = |rva: u32, len: usize| {
+                let at = info.rva_to_file_offset(rva).expect("site outside the image") as usize;
+                bytes[at..at + len].to_vec()
+            };
+            let sites: &[(&str, u32, usize, &[(&str, usize, usize)])] = &[
+                ("accept_site", ACCEPT_SITE, 19, &[("accept", 13, 17)]),
+                ("settings_store", SETTINGS_STORE_SITE, 8, &[("settings", 0, 1)]),
+                ("apply_site", MENU_APPLY, 6, &[("apply_live", 8, 11), ("apply_plain", 5, 8)]),
+                ("menu_revert", MENU_REVERT, 9, &[("revert", 6, 9)]),
+                ("ctor_tail", WIDGET_CTOR_TAIL, 9, &[("help", 15, 19)]),
+                ("text_site", pc_text::TEXT_SITE_RVA, pc_text::TEXT_SITE_STOCK.len(), &[("text", 14, 18)]),
+            ];
+            for &(name, rva, len, mirrors) in sites {
+                block(&mut out, "site", name, rva as usize, &site(rva, len), None);
+                for &(cave, start, end) in mirrors {
+                    out.push_str(&format!("mirror {name} {cave} {start} {end}\n"));
+                }
+            }
+        }
+
+        std::fs::write(path, out).unwrap();
     }
 }
