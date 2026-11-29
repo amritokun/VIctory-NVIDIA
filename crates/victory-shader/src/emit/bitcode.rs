@@ -967,6 +967,9 @@ impl Module {
         // An empty latch (only a branch back to its loop header) is folded
         // into its one predecessor, so the exiting block is the latch as in
         // DXC's loops; the AMD driver hangs on divergent loops otherwise.
+        // Not into one that is the latch of another loop already: that
+        // block would have two back edges, which `single_back_edges` took
+        // apart for vkd3d-proton's dxil-spirv.
         let mut preds = vec![Vec::new(); self.blocks.len()];
         let mut branches_back = vec![false; self.blocks.len()];
         for &b in &post {
@@ -1624,6 +1627,40 @@ mod tests {
         };
 
         assert_eq!(build(true), build(false));
+    }
+
+    #[test]
+    fn a_block_that_closes_two_loops_gets_one_back_edge() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, outer, inner, latch, exit] = [(); 5].map(|()| m.new_block());
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(outer));
+        let po = m.phi(outer, i32t);
+        let d = m.cmp(outer, pred::IULT, po, two);
+        m.terminate(outer, Term::CondBr(d, inner, exit));
+        let pi = m.phi(inner, i32t);
+        m.terminate(inner, Term::Br(latch));
+        let x = m.bin(latch, Bin::Add, pi, one);
+        let c = m.cmp(latch, pred::IULT, x, two);
+        m.terminate(latch, Term::CondBr(c, inner, outer));
+        m.terminate(exit, Term::Ret);
+        m.set_phi(po, vec![(zero, entry), (x, latch)]);
+        m.set_phi(pi, vec![(zero, outer), (x, latch)]);
+        m.single_latches();
+        let new = m.blocks.len() - 1;
+        assert_eq!(&*m.successors(latch), &[inner, new]);
+        assert_eq!(&*m.successors(new), &[outer]);
+        let V::Inst(id) = po else { panic!() };
+        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+        assert_eq!(incoming, &[(zero, entry), (x, new)]);
+        let with = m.write();
+        m.blocks[latch].term = Some(Term::CondBr(c, inner, outer));
+        m.set_phi(po, vec![(zero, entry), (x, latch)]);
+        assert_ne!(with, m.write());
     }
 
     #[test]
