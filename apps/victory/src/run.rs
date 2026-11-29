@@ -686,7 +686,7 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    if execute && key_prompts(std::env::var("VICTORY_PROMPTS").ok().as_deref(), std::env::var("VICTORY_CONTROLS").ok().as_deref()) {
         show_keys_in_prompts(&image, build);
     }
     if execute {
@@ -1529,4 +1529,15 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// Whether the title's gamepad prompts are redrawn as keyboard key caps.
+/// `VICTORY_PROMPTS=keys` asks for them and any other value turns them off;
+/// unset, they are drawn unless CONTROLS is GAMEPAD or DUALSENSE, where the
+/// title sees pads only and keeps its own controller pictures.
+fn key_prompts(prompts: Option<&str>, controls: Option<&str>) -> bool {
+    match prompts {
+        Some(mode) => mode == "keys",
+        None => !matches!(controls, Some("gamepad" | "dualsense")),
+    }
 }
