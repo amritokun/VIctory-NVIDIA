@@ -140,6 +140,13 @@ pub fn dump_stacks() {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    let (frames, info, _) = frames_and_registers_of(thread);
+    (frames, info)
+}
+
+/// As [`frames_of`], with the thread's `rdi` and `rsi` when its frames were
+/// taken (what a loop it stands in polls, for the profile's spins).
+pub(crate) fn frames_and_registers_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize), [u64; 2]) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     // The copy's buffer is made now, before the suspend below (a suspended
     // thread may hold the heap's lock).
@@ -156,7 +163,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the query and the read below.
     // SAFETY: a thread of this process that is not this one.
     if unsafe { SuspendThread(thread) } == u32::MAX {
-        return (frames, (0, 0, 0));
+        return (frames, (0, 0, 0), [0; 2]);
     }
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
@@ -171,7 +178,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     if status != 0 || info.teb.is_null() {
         // SAFETY: suspended above.
         unsafe { ResumeThread(thread) };
-        return (frames, (0, 0, 0));
+        return (frames, (0, 0, 0), [0; 2]);
     }
     // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
     // holds the stack base at +8 and the stack limit at +0x10.
@@ -185,6 +192,9 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // faulted. The read goes through the kernel, which fails where memory is
     // missing instead of faulting; the buffer was made before the suspend.
     let _ = (low, high);
+    // Two of its registers as it was stopped (a polling loop's address and
+    // value, `VICTORY_PROFILE_SPIN`).
+    let mut registers = [0; 2];
     let copied = COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
@@ -192,6 +202,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         // the resume allocates or takes a lock the thread could hold.
         unsafe {
             if GetThreadContext(thread, &mut context.0) != 0 {
+                registers = [context.0.Rdi, context.0.Rsi];
                 let rsp = context.0.Rsp as usize;
                 let want = high.saturating_sub(rsp).min(COPY_BYTES);
                 let mut read = 0usize;
@@ -209,7 +220,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         got.is_some()
     });
     let _ = copied;
-    (frames, (info.priority, info.base_priority, info.affinity))
+    (frames, (info.priority, info.base_priority, info.affinity), registers)
 }
 
 pub(crate) fn start_of(thread: HANDLE) -> usize {

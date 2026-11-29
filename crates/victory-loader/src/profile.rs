@@ -8,7 +8,10 @@
 //! The file: `thread <id> <start> <cpu ms> <samples> <name>`, then
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
-//! frame at that moment.
+//! frame at that moment. With `VICTORY_PROFILE_SPIN` ([`spin_range`]), then
+//! `spin <thread> <ms into the window> <rdi> <rsi> <what the caller says>`
+//! for each sample found in that loop. `VICTORY_PROFILE_EXIT=1` ends the
+//! process once the last profile is written.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,7 +23,34 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{frames_and_registers_of, name_of, other_threads, start_of};
+
+/// What a profile describes of a spin it found a thread in: the address it
+/// polls (`rdi`) and the value it waits for (`rsi`), as words.
+pub type Spin = fn(u64, u64) -> String;
+
+/// `VICTORY_PROFILE_SPIN=<module>+<from>-<to>` (offsets in that module, hex,
+/// as `locate` names them): a loop that polls memory (`rdi`) for a value
+/// (`rsi`) there. A sample of a thread whose instruction lies in it is
+/// written as a `spin` line too, with what the caller's [`Spin`] says of
+/// the two. The module is named: the title's own DLLs are mapped under
+/// names like its image's. Absolute addresses.
+fn spin_range() -> Option<(u64, u64)> {
+    let text = std::env::var("VICTORY_PROFILE_SPIN").ok()?;
+    let (module, range) = text.trim().rsplit_once('+')?;
+    let (a, b) = range.split_once('-')?;
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let wide: Vec<u16> = module.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated name; no reference is taken.
+    let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr()) } as u64;
+    if base == 0 {
+        eprintln!("VIctory: VICTORY_PROFILE_SPIN names {module}, which is not loaded: no spins are looked for");
+        return None;
+    }
+    let range = Some((base + hex(a)?, base + hex(b)?)).filter(|(a, b)| a < b);
+    eprintln!("VIctory: spins looked for in {module} at {range:x?}");
+    range
+}
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -60,7 +90,7 @@ fn cpu(thread: HANDLE) -> u64 {
 
 /// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.
 /// `phase` is asked at each round.
-pub fn profile_on_schedule(phase: fn() -> u32) {
+pub fn profile_on_schedule(phase: fn() -> u32, spin: Spin) {
     let Ok(list) = std::env::var("VICTORY_PROFILE") else {
         return;
     };
@@ -68,12 +98,20 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     let all: Vec<_> = list.split(';').filter_map(asked).collect();
     std::thread::spawn(move || {
         for one in all {
-            profile(one, start, phase);
+            profile(one, start, phase, spin);
+        }
+        // `VICTORY_PROFILE_EXIT=1`: the run ends when the last profile is written.
+        if std::env::var_os("VICTORY_PROFILE_EXIT").is_some_and(|v| v == "1") {
+            eprintln!("VIctory: the profiles are written; ending the process (VICTORY_PROFILE_EXIT=1)");
+            std::process::exit(0);
         }
     });
 }
 
-fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
+fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32, spin: Spin) {
+    let spins_at = spin_range();
+    // thread, milliseconds into the profile, rdi, rsi, what `spin` says.
+    let mut spins: Vec<(u32, f64, u64, u64, String)> = Vec::new();
     std::thread::sleep(from.saturating_sub(start.elapsed()));
     eprintln!("VIctory: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
@@ -92,7 +130,14 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let (frames, _, [rdi, rsi]) = frames_and_registers_of(t.handle);
+                if let (Some((lo, hi)), Some(&pc)) = (spins_at, frames.first()) {
+                    if (lo..hi).contains(&pc) {
+                        // (The thread runs again: the description may lock.)
+                        let since = (Instant::now() - (start + from)).as_secs_f64() * 1e3;
+                        spins.push((*id, since, rdi, rsi, spin(rdi, rsi)));
+                    }
+                }
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;
@@ -103,7 +148,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
-    if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+    if let Err(e) = write(&file, &threads, &counts, &phases, rounds, &spins) {
         eprintln!("VIctory: the profile was not written: {e}");
     } else {
         eprintln!("VIctory: the profile is in {file}");
@@ -146,6 +191,7 @@ fn write(
     counts: &HashMap<(u32, u32, Vec<u64>), u64>,
     phases: &HashMap<u32, u64>,
     rounds: u64,
+    spins: &[(u32, f64, u64, u64, String)],
 ) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
     writeln!(out, "rounds {rounds}")?;
@@ -167,6 +213,9 @@ fn write(
             write!(out, "{name};")?;
         }
         writeln!(out)?;
+    }
+    for (id, ms, rdi, rsi, said) in spins {
+        writeln!(out, "spin {id} {ms:.1} {rdi:#x} {rsi:#x} {said}")?;
     }
     out.flush()
 }

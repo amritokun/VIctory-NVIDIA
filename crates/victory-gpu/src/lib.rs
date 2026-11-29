@@ -221,6 +221,13 @@ pub fn off_the_frames_cores() -> usize {
     }
 }
 
+/// What a title thread polling a fence's value at `address` for `target`
+/// waits for (`fence::describe_wait`), for the sampling profiler.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn describe_fence_wait(address: u64, target: u64) -> String {
+    fence::describe_wait(address, target)
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

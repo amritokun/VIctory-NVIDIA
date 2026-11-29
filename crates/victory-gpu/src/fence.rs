@@ -262,10 +262,86 @@ fn block_until(_: This, value: u64) -> HRESULT {
     WAIT_FAILED
 }
 /// Moves the fence to `value` and sets the events that waited for it.
+/// Diagnostics: per fence (by the address of its value, which titles poll),
+/// the values the title asked it to reach (`Signal`, on a queue or on the
+/// fence) with the frame and time asked, and the values it was set to with
+/// the time: for [`describe_wait`].
+#[cfg(feature = "diagnostics")]
+mod asks {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    #[derive(Default)]
+    pub(super) struct Log {
+        pub(super) asked: VecDeque<(u64, u64, Instant)>,
+        pub(super) told: VecDeque<(u64, Instant)>,
+    }
+
+    pub(super) static LOGS: Mutex<Option<HashMap<u64, Log>>> = Mutex::new(None);
+    /// The most of each kind kept per fence.
+    pub(super) const KEPT: usize = 256;
+}
+
+/// Diagnostics: the title asks `fence` to reach `value` (its queue's
+/// `Signal`, or the fence's own).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asked(fence: This, value: u64) {
+    if fence.is_null() {
+        return;
+    }
+    let mut logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let log = logs.get_or_insert_with(Default::default).entry(gpu_address(fence)).or_default();
+    if log.asked.len() == asks::KEPT {
+        log.asked.pop_front();
+    }
+    log.asked.push_back((value, crate::frame::current(), std::time::Instant::now()));
+}
+
+/// Diagnostics: for a title thread found polling the value at `address`
+/// for `target` (`victory_loader`'s profile, `VICTORY_PROFILE_SPIN`): what
+/// that fence was asked and told, as `key=value` words. `asked`: how many
+/// frames and milliseconds ago the title first asked for a value that
+/// reaches `target` (`none`: not asked yet, the newest it asked follows);
+/// `told`: the newest value set, and how long ago.
+#[cfg(feature = "diagnostics")]
+pub fn describe_wait(address: u64, target: u64) -> String {
+    let logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(log) = logs.as_ref().and_then(|l| l.get(&address)) else {
+        return "fence=unknown".into();
+    };
+    let (frame, now) = (crate::frame::current(), std::time::Instant::now());
+    let ms = |at: std::time::Instant| format!("{:.2}", now.saturating_duration_since(at).as_secs_f64() * 1e3);
+    let asked = match log.asked.iter().find(|a| a.0 >= target) {
+        Some(&(value, f, at)) => format!("asked={value:#x} asked_frames_ago={} asked_ms_ago={}", frame.saturating_sub(f), ms(at)),
+        None => format!(
+            "asked=none newest_asked={}",
+            log.asked.back().map_or_else(|| "none".into(), |a| format!("{:#x}", a.0))
+        ),
+    };
+    let told = log
+        .told
+        .back()
+        .map_or_else(|| "told=none".into(), |&(value, at)| format!("told={value:#x} told_ms_ago={}", ms(at)));
+    // Asked and not yet told: how far behind the fence is, in asks.
+    let behind = log.asked.iter().filter(|a| log.told.back().is_none_or(|t| a.0 > t.0)).count();
+    format!("fence={address:#x} target={target:#x} {asked} {told} asks_not_told={behind}")
+}
+
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(log) = logs.as_mut().and_then(|l| l.get_mut(&gpu_address(this))) {
+            if log.told.len() == asks::KEPT {
+                log.told.pop_front();
+            }
+            log.told.push_back((value, std::time::Instant::now()));
+        }
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
@@ -309,6 +385,8 @@ pub(crate) fn written(at: usize, bytes: usize) {
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    #[cfg(feature = "diagnostics")]
+    asked(this, value);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
