@@ -20,6 +20,13 @@ use crate::host::host;
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
+/// Whether `HostHeap::slots_showing` uses the atomic sparse candidate index
+/// (`VICTORY_SLOT_EVICT_BITMAP=0` falls back to the full locked scan; #1644).
+fn slot_evict_bitmap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT_BITMAP").is_none_or(|v| v != "0"))
+}
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -4217,13 +4224,28 @@ impl HostHeap {
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool, bool)> {
         let mut out = Vec::new();
-        self.kept.for_each_matching_locked(raws, |i, raw| {
+        let push = |i: u32, raw: usize| {
             let title = i < self.count && !self.sampler;
             let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
             // The fifth: a title slot shaders pick by index (no
             // table showed it lately).
             out.push((i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok));
-        });
+        };
+        if slot_evict_bitmap() {
+            #[cfg(feature = "diagnostics")]
+            {
+                static AUDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if AUDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(64) {
+                    let mismatches = self.kept.audit_consistency();
+                    if mismatches > 0 {
+                        tracing::error!(mismatches, "KeptSlots advisory bitmap drifted from slot mutexes");
+                    }
+                }
+            }
+            self.kept.for_each_matching(raws, push);
+        } else {
+            self.kept.for_each_matching_locked(raws, push);
+        }
         out
     }
 
