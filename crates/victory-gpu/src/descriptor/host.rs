@@ -2321,7 +2321,7 @@ pub(crate) struct QueueBatch {
 }
 
 impl QueueBatch {
-    const LIMIT: usize = 64;
+    const LIMIT: usize = 256;
 
     fn has_slot(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
@@ -4539,7 +4539,7 @@ impl HostHeap {
         let lately = stamp != 0 && u64::from(now.wrapping_sub(stamp & !TABLED_READ)) <= TABLED_FRAMES;
         // Made now by a draw of this frame that read it through a table:
         // up to date.
-        let read_now = seen && stamp == now | TABLED_READ;
+        let read_now = seen && (FOR_TABLE_READ.get() || stamp == now | TABLED_READ);
         let keeps = texture && !read_now;
         // Nothing changes when a slot made (not written) is one the queue
         // holds: it stays as it is (`TextureQueue::written`); or when the
@@ -4635,6 +4635,17 @@ impl HostHeap {
         FOR_PASS.set(true);
         let view = self.mirror(index, handle, true);
         FOR_PASS.set(false);
+        view
+    }
+
+    /// [`HostHeap::mirror`] for a draw's descriptor table entry whose caller
+    /// immediately brings a texture view up to date and calls
+    /// [`HostHeap::texture_slot_tabled`]: skips inserting the slot into the
+    /// texture queue only to remove it a few lines later.
+    pub(crate) fn mirror_for_table(&self, index: u32, handle: u64) -> Option<View> {
+        let prev = FOR_TABLE_READ.replace(true);
+        let view = self.mirror(index, handle, true);
+        FOR_TABLE_READ.set(prev);
         view
     }
 
@@ -10771,4 +10782,6 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread is in [`HostHeap::mirror_for_table`].
+    static FOR_TABLE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

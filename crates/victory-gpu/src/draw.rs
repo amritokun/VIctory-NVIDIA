@@ -5580,7 +5580,7 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some(mut view) = host.mirror(index, handle, true) {
+        if let Some(mut view) = host.mirror_for_table(index, handle) {
             // A slot made on a window a longer one took the place of is made
             // again on the longer one here, as the pass over the heap does
             // for the slots it looks at (`crate::shadow::grow`): the pass
@@ -5591,7 +5591,7 @@ impl State {
             // after the copy back and a refresh: a frame late.
             if host.shows_taken_over(index) {
                 host.make_again(index);
-                match host.mirror(index, handle, true) {
+                match host.mirror_for_table(index, handle) {
                     Some(again) => view = again,
                     None => return,
                 }
