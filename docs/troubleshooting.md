@@ -101,6 +101,19 @@ certutil -hashfile victory.exe SHA256
 
 You can also build it yourself from the source (see the [README](../README.md)).
 
+## Repeated texture uploads on 8 GB cards
+
+The default texture path copies the mip levels the title's views need.
+On-demand tiled mip levels are opt-in. With the PowerShell launcher, set
+`VICTORY_LEVELS_ON_DEMAND=0` in `victory-settings.txt` if it still has an
+override from an earlier run. To test tiled levels, set it to `1`, or use
+`auto` to enable them only on supported adapters with a DXGI budget of at
+most 8 GiB.
+
+For a comparison, use the same save, scene and graphics settings and check
+the growth of `uploaded since the start` in the play log over the same
+length of time, along with VRAM use and dropped draws. See [issue #2658](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/2658).
+
 ## Controls
 
 ### The game doesn't react to the mouse

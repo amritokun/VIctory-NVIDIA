@@ -46,9 +46,9 @@
 //! Only for a texture the title places in memory and fills, two-dimensional,
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
-//! every other texture is made as before. Enabled automatically when the
-//! adapter's DXGI budget is at most 8 GiB; `VICTORY_LEVELS_ON_DEMAND=0`
-//! disables it and `=1` enables it on any supported adapter.
+//! every other texture is made as before. Opt in with
+//! `VICTORY_LEVELS_ON_DEMAND=1` on any supported adapter, or `auto` on
+//! adapters with a DXGI budget of at most 8 GiB.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -72,10 +72,10 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-/// Whether textures are made this way: automatic for adapters with a DXGI
-/// budget up to 8 GiB, unless `VICTORY_LEVELS_ON_DEMAND=0`; `=1` opts in on
-/// larger adapters too. Requires a card that reads zeros from, and drops
-/// writes to, levels without memory (tiled resources tier 2).
+/// Whether textures are made this way. Requires a card that reads zeros
+/// from, and drops writes to, levels without memory (tiled resources tier 2).
+/// Enabling this also disables the held-level path for ordinary host
+/// copies, so keep it opt-in to avoid the extra uploads seen in #2658.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -83,15 +83,7 @@ pub(crate) fn wanted() -> bool {
             return false;
         };
         let requested = std::env::var("VICTORY_LEVELS_ON_DEMAND").ok();
-        let wanted = match requested.as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            Some("auto") | None => host
-                .video_memory()
-                .is_some_and(|[budget, ..]| budget <= (8u64 << 30)),
-            Some(_) => false,
-        };
-        if !wanted {
+        if !requested_for_budget(requested.as_deref(), || host.video_memory().map(|[budget, ..]| budget)) {
             return false;
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
@@ -113,6 +105,14 @@ pub(crate) fn wanted() -> bool {
         );
         on
     })
+}
+
+fn requested_for_budget(request: Option<&str>, budget: impl FnOnce() -> Option<u64>) -> bool {
+    match request {
+        Some("1") => true,
+        Some("auto") => budget().is_some_and(|bytes| bytes <= (8u64 << 30)),
+        _ => false,
+    }
 }
 
 fn parse_floor(value: Option<&str>) -> u64 {
@@ -749,6 +749,18 @@ mod tests {
 
     use super::*;
     use crate::host::{compile, transition, warp_adapter};
+
+    #[test]
+    fn levels_on_demand_requires_an_explicit_opt_in() {
+        let small_budget = || Some(7u64 << 30);
+        assert!(!requested_for_budget(None, small_budget));
+        assert!(!requested_for_budget(Some("0"), small_budget));
+        assert!(!requested_for_budget(Some("invalid"), small_budget));
+        assert!(requested_for_budget(Some("1"), || None));
+        assert!(requested_for_budget(Some("auto"), || Some(8u64 << 30)));
+        assert!(!requested_for_budget(Some("auto"), || Some((8u64 << 30) + 1)));
+        assert!(!requested_for_budget(Some("auto"), || None));
+    }
 
     const SIDE: u32 = 1024;
     const LEVELS: u16 = 11;
