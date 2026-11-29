@@ -4343,7 +4343,7 @@ impl State {
                             // (`most`), or until the card has room; the pass
                             // goes on, within a count that bounds one pass.
                             tells.tell(index, write, Told::Held(frame + most));
-                            if refused > 1024 {
+                            if refused > held_cap() {
                                 break;
                             }
                         } else if refused > 256 {
@@ -8809,4 +8809,16 @@ mod zero_alloc_tests {
             base_ns / fast_ns
         );
     }
+}
+
+/// Slots a pass holds back for room before it stops (`VICTORY_TEXTURE_HELD_CAP`,
+/// default 128; 1024 before). Each such look costs the thread that records
+/// the frame some 15-20 us and makes nothing: in a cutscene with the card at
+/// its texture line, passes held 6,000-35,000 slots a second and took 150-550
+/// ms a second. The slots not reached stay due for the next pass. (#1095)
+fn held_cap() -> i32 {
+    static CAP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HELD_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128)
+    })
 }
