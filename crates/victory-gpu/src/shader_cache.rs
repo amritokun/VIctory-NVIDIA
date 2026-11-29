@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PromotedCbv, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -308,6 +308,15 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // (Only when there are some: entries made before keep their bytes.)
+    if !s.promoted_cbvs.is_empty() {
+        word(&mut out, s.promoted_cbvs.len() as u32);
+        for p in &s.promoted_cbvs {
+            for value in [u32::from(p.root_slot), u32::from(p.table_slot), p.table_offset_dwords, u32::from(p.exclusive)] {
+                word(&mut out, value);
+            }
+        }
+    }
     out
 }
 
@@ -376,6 +385,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut promoted_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(64) {
+            promoted_cbvs.push(PromotedCbv {
+                root_slot: u8::try_from(r.word()?).ok()?,
+                table_slot: u8::try_from(r.word()?).ok()?,
+                table_offset_dwords: r.word()?,
+                exclusive: r.word()? != 0,
+            });
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -386,6 +407,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        promoted_cbvs,
     })
 }
 
@@ -420,6 +442,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            promoted_cbvs: Vec::new(),
         }
     }
 
@@ -475,6 +498,22 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    /// Promoted constant buffers (`VICTORY_CBV_ROOT`) come back as they went,
+    /// and an entry without them has the bytes entries had before them.
+    #[test]
+    fn promoted_constant_buffers_round_trip() {
+        let mut s = shader();
+        let before = encode(&s);
+        s.promoted_cbvs = vec![
+            PromotedCbv { root_slot: 240, table_slot: 3, table_offset_dwords: 16, exclusive: true },
+            PromotedCbv { root_slot: 241, table_slot: 5, table_offset_dwords: 0, exclusive: false },
+        ];
+        let bytes = encode(&s);
+        assert_eq!(&bytes[..before.len()], before.as_slice());
+        assert_eq!(decode(&bytes), Some(s));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
     }
 
     /// Toggling `VICTORY_BVH_NO_HIT` or `VICTORY_BVH_BUILDER` separates the
