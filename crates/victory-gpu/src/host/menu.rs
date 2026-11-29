@@ -1647,6 +1647,15 @@ impl Menu {
         self.import_at = picked.and_then(|p| self.imports.iter().position(|n| *n == p)).unwrap_or(0);
     }
 
+    /// The box opens: what may have changed while the title had the keys is read again (the saves
+    /// in `Saves`; F8 switches the vehicle camera's auto-centre outside the menu).
+    fn read_while_closed(&mut self) {
+        self.read_imports();
+        if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
+            self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+        }
+    }
+
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
@@ -1788,7 +1797,9 @@ impl Menu {
     /// SHOW MENU NAMES asked: the box closes, the title has the keys back and the list stands
     /// instead, once Enter is let go and [`NAMES_AFTER`] has passed. Closed at once, the title
     /// would find Enter (or the pad's A, which the menu reads as Enter) still down and take it as
-    /// a press in its own menu. Anything else that left GAME SETTINGS or the box first drops it.
+    /// a press in its own menu. Anything else that left GAME SETTINGS or the box first drops it,
+    /// as any other key there does (`frame`, which asks this after the frame's keys: a key of the
+    /// wait's last frame is still the box's, not the title's or the list's).
     fn names_after_enter(&mut self) {
         let Some(asked) = self.names_asked else { return };
         if !Self::open() || self.game.is_none() {
@@ -1809,13 +1820,13 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
-        self.names_after_enter();
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
         };
         if pressed.is_empty() {
             self.hear_binding();
+            self.names_after_enter();
             return;
         }
         let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
@@ -1833,6 +1844,8 @@ impl Menu {
                     self.names = false;
                     crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
                     self.note.clear();
+                    // The title had the keys meanwhile, F8 among them.
+                    self.read_while_closed();
                     self.changed = true;
                 }
                 continue;
@@ -1866,10 +1879,10 @@ impl Menu {
                     self.game = None;
                 }
                 self.note = done.note.unwrap_or_default();
-                if done.names {
-                    // The box closes once Enter is up (`names_after_enter`).
-                    self.names_asked = Some(std::time::Instant::now());
-                }
+                // SHOW MENU NAMES: the box closes once Enter is up (`names_after_enter`); any
+                // other key before that drops it (the line picked may be another by then, or
+                // UNLOCK HIDDEN SETTINGS off).
+                self.names_asked = done.names.then(std::time::Instant::now);
                 self.changed = true;
                 continue;
             }
@@ -1881,10 +1894,7 @@ impl Menu {
                 self.game = None;
                 self.pages.close();
                 if !open {
-                    self.read_imports();
-                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
-                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
-                    }
+                    self.read_while_closed();
                 }
                 self.changed = true;
                 continue;
@@ -2004,6 +2014,7 @@ impl Menu {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
+        self.names_after_enter();
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -2755,11 +2766,16 @@ mod tests {
         // SAFETY: isolated env var check inside menu unit tests.
         let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
-        let menu = Menu::new();
+        let mut menu = Menu::new();
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
         assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        // F8 switched it while the box was closed (or SHOW MENU NAMES' list stood): the box that
+        // opens again shows it.
+        unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1") };
+        menu.read_while_closed();
+        assert_eq!(shown_value(item, &menu.values[idx]), "ON");
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),

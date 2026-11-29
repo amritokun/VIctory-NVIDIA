@@ -139,4 +139,35 @@ mod tests {
             assert!(y + h <= height);
         }
     }
+
+    /// On a picture of any size, one narrower or lower than the list too, every line's box lies
+    /// inside the picture and inside the box's own picture it is copied from (`menu::Buffers`,
+    /// `TALL` lines), and is never empty: a copy past either is not a valid one. 640 by 360 still
+    /// has the whole list, [`MARGIN`] from the right edge.
+    #[test]
+    fn no_line_is_drawn_outside_the_picture_or_the_boxs_own() {
+        for lang in [Lang::En, Lang::De] {
+            let widths: Vec<usize> = lines(lang).iter().map(|l| l.chars().count()).collect();
+            let widest = widths.iter().copied().max().unwrap();
+            let shown = widths.iter().filter(|n| **n > 0).count();
+            let sizes = [(0, 0), (1, 1), (20, 20), (21, 21), (100, 50), (224, 330), (243, 329), (244, 331), (320, 180), (640, 360), (960, 540), (600, 2160), (3840, 100), (1280, 720), (5120, 1440), (7680, 4320)];
+            for (width, height) in sizes {
+                let scale = (height / 540).max(1);
+                let (from_w, from_h) = super::super::size(scale, super::super::TALL);
+                let boxes: Vec<[u32; 5]> = widths.iter().enumerate().filter_map(|(i, &n)| line_box((width, height), scale, widest, i, n)).collect();
+                for [x, y, top, w, h] in boxes.iter().copied() {
+                    assert!(w > 0 && h > 0, "{width}x{height}: an empty box");
+                    assert!(x + w <= width && y + h <= height, "{width}x{height}: {x}+{w}, {y}+{h}");
+                    assert!(w <= from_w && top + h <= from_h, "{width}x{height}: {w} of {from_w}, {top}+{h} of {from_h}");
+                }
+                if (width, height) == (640, 360) {
+                    assert_eq!(boxes.len(), shown, "the whole list");
+                    assert_eq!(boxes.iter().map(|[x, _, _, w, _]| x + w).max(), Some(width - MARGIN));
+                }
+                if height <= MARGIN {
+                    assert!(boxes.is_empty(), "{width}x{height}");
+                }
+            }
+        }
+    }
 }
