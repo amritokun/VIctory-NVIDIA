@@ -1652,7 +1652,15 @@ mod tests {
     }
 
     /// A 32-byte metadata record.
-    fn record(tag: u8, kind: u8, root: u8, offset: u32, register: u32, dwords: u8, user: u8, slot: u8) -> [u8; 32] {
+    fn record(
+        tag: u8,
+        kind: u8,
+        root: u8,
+        offset: u32,
+        register: u32,
+        layout: [u8; 3],
+    ) -> [u8; 32] {
+        let [dwords, user, slot] = layout;
         let mut r = [0u8; 32];
         r[0] = tag;
         r[4] = kind;
@@ -1672,10 +1680,10 @@ mod tests {
     fn loose_v3() -> Vec<u8> {
         let mut m = vec![0u8; 0x38];
         m[0] = 3;
-        m.extend(record(0x41, 0, 3, 0, 266, 8, 4, 0));
-        m.extend(record(0x41, 3, 3, 8, 25, 8, 4, 0));
-        m.extend(record(0x42, 0, 0, 0, 266, 0, 0, 0));
-        m.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        m.extend(record(0x41, 0, 3, 0, 266, [8, 4, 0]));
+        m.extend(record(0x41, 3, 3, 8, 25, [8, 4, 0]));
+        m.extend(record(0x42, 0, 0, 0, 266, [0, 0, 0]));
+        m.extend(record(0x43, 0, 0, 0, 0, [0, 0, 0]));
         let size = (m.len() - 0x14) as u32;
         m[4..8].copy_from_slice(&size.to_le_bytes());
         m
@@ -1699,8 +1707,8 @@ mod tests {
         assert_eq!(m.used.iter().map(|u| (u.kind, u.lower_bound)).collect::<Vec<_>>(),
             [(ResourceType::Srv, 266), (ResourceType::Uav, 25)]);
         let mut v2 = vec![2, 0, 0, 0, 0, 0, 0, 0, 0x66, 0, 0, 0, 0x40, 8, 1, 0];
-        v2.extend(record(0x41, 2, 3, 0x10, 2, 4, 8, 2));
-        v2.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        v2.extend(record(0x41, 2, 3, 0x10, 2, [4, 8, 2]));
+        v2.extend(record(0x43, 0, 0, 0, 0, [0, 0, 0]));
         let size = (v2.len() - 0xc) as u32;
         v2[4..8].copy_from_slice(&size.to_le_bytes());
         let m = loose_metadata(&v2).unwrap();
