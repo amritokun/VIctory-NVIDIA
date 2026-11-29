@@ -1787,6 +1787,17 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Held by every test here that sets or removes an environment variable the menu reads
+    /// (`VICTORY_MENU_FILE`, `VICTORY_HOME`, a setting's own variable). The test harness runs
+    /// tests on several threads, and `gray_shadow_lift_is_live_and_saved_as_a_percentage`
+    /// sets `VICTORY_MENU_FILE` while `a_change_is_saved_at_once_however_the_game_was_started`
+    /// removes it: run together, one of them saved where the other had pointed the menu and
+    /// failed, a different one each run.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1812,6 +1823,7 @@ mod tests {
 
     #[test]
     fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        let _env = env_lock();
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1941,6 +1953,7 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _env = env_lock();
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         // SAFETY: no other test in this crate reads these two.
@@ -2190,6 +2203,7 @@ mod tests {
 
     #[test]
     fn vehicle_auto_center_zero_is_normalized_to_off() {
+        let _env = env_lock();
         let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
         assert_eq!(shown_value(item, ""), "OFF");
         assert_eq!(shown_value(item, "1"), "ON");
