@@ -6998,9 +6998,9 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
+            if shadow.card_make_before(|bytes| {
+                let before = self.uav_buffer(bytes)?;
+                name(&before, || "title buffers on the card, hashes of their pieces".into());
                 Some(before)
             }) {
                 whole.push(shadow.clone());
