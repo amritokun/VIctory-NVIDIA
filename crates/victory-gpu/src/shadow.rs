@@ -8427,7 +8427,17 @@ impl WindowAliases {
 /// their own replacement rules and do not use aliases. Off by default
 /// until comparable gameplay runs establish both correctness and cost.
 fn reuse_windows() -> bool {
-    crate::asked_for!("VICTORY_WINDOW_REUSE") && !grow() && !tails()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Existing descriptor slots must keep resolving their original
+        // buffer. Switching aliases off mid-run would break that identity.
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        if crate::ab::bit("VICTORY_WINDOW_REUSE").is_some() {
+            tracing::warn!("window reuse disabled: compare separate runs, not VICTORY_AB phases");
+            return false;
+        }
+        crate::asked_for!("VICTORY_WINDOW_REUSE") && !grow() && !tails()
+    })
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {

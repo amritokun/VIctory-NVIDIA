@@ -28,6 +28,12 @@ reach. The experiment is disabled with growing-window or tail modes, which
 have separate replacement rules. It does not enable omitted rendering
 passes, evict live descriptors, or change shader translation.
 
+The choice is fixed for the process lifetime. Builds with `diagnostics` or
+`ab` disable reuse when `VICTORY_AB` names this switch: changing it while descriptor
+slots still exist could redirect their refreshes to a different buffer.
+Compare separate processes instead. This guard was added after gameplay;
+the recorded release run did not use live A/B switching.
+
 For `victory play`, pass the switch explicitly with `--set`; that command
 clears environment settings outside its allowlist:
 
