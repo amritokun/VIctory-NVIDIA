@@ -116,6 +116,11 @@ impl Config {
             Some(_) => None,
             None => directory,
         };
+        check_path("the cache folder (VICTORY_CACHE_DIR, [paths].cache_dir or VICTORY_HOME)", &cache_dir)?;
+        check_path("the data folder (VICTORY_DATA_DIR, [paths].data_dir or VICTORY_HOME)", &data_dir)?;
+        if let Some(dir) = &physical_pages_dir {
+            check_path("the page-file folder ([paths].physical_pages_dir)", dir)?;
+        }
         if is_within(&data_dir, &cache_dir)? {
             anyhow::bail!(
                 "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
@@ -124,8 +129,12 @@ impl Config {
                 cache_dir.display()
             );
         }
+        let game_dir = env_path("VICTORY_GAME_DIR").or(file.game_dir);
+        if let Some(dir) = &game_dir {
+            check_path("the game folder (VICTORY_GAME_DIR or [paths].game_dir)", dir)?;
+        }
         Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
+            game_dir,
             physical_pages_dir,
             cache_dir,
             data_dir,
@@ -169,6 +178,33 @@ fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
     env("VICTORY_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Refuses a configured path with a character Windows never allows in one (`< > " | ? *`).
+///
+/// The usual cause is a placeholder copied with its brackets, as in
+/// `VICTORY_CACHE_DIR=<C:\Users\me\cache>`: without this check the start only fails later,
+/// at the first folder made under it, with "The filename, directory name, or volume label
+/// syntax is incorrect. (os error 123)", which does not say which setting is wrong (#2808).
+/// A `\?\` or `\.\` prefix keeps its `?` or `.`: only the rest is looked at.
+fn check_path(what: &str, path: &Path) -> Result<()> {
+    let text = path.to_string_lossy();
+    let rest = text
+        .strip_prefix(r"\?\")
+        .or_else(|| text.strip_prefix(r"\.\"))
+        .unwrap_or(&text);
+    let Some(bad) = rest.chars().find(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) else {
+        return Ok(());
+    };
+    let hint = if matches!(bad, '<' | '>') {
+        ": if it was copied from an example such as <your folder>, leave out the < and >"
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "{what} is {}, which has {bad:?} in it; Windows does not allow that in a path{hint}",
+        path.display()
+    )
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -439,6 +475,33 @@ mod tests {
     fn data_dir_equal_to_cache_dir_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(resolve_dirs(tmp.path(), tmp.path()).is_err());
+    }
+
+    #[test]
+    fn a_path_with_a_placeholders_brackets_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = OsString::from(format!("<{}>", tmp.path().join("cache").display()));
+        let data = tmp.path().join("data").into_os_string();
+        let env = |key: &str| match key {
+            "VICTORY_CACHE_DIR" => Some(cache.clone()),
+            "VICTORY_DATA_DIR" => Some(data.clone()),
+            _ => None,
+        };
+        let error = Config::resolve(FilePaths::default(), None, env).unwrap_err().to_string();
+        assert!(error.contains("VICTORY_CACHE_DIR"), "{error}");
+        assert!(error.contains("leave out the < and >"), "{error}");
+
+        let file = FilePaths { game_dir: Some(PathBuf::from(r"D:\games\what?")), ..FilePaths::default() };
+        let error = Config::resolve(file, None, isolated_paths(tmp.path())).unwrap_err().to_string();
+        assert!(error.contains("game folder") && error.contains("'?'"), "{error}");
+        assert!(!error.contains("< and >"), "{error}");
+    }
+
+    #[test]
+    fn a_verbatim_prefix_is_not_a_bad_character() {
+        assert!(check_path("x", Path::new(r"\?\C:\victory\cache")).is_ok());
+        assert!(check_path("x", Path::new(r"\.\C:\victory\cache")).is_ok());
+        assert!(check_path("x", Path::new(r"C:\victory\ca*he")).is_err());
     }
 
     #[test]
