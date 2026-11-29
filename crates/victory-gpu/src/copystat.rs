@@ -1842,7 +1842,15 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let mut sizes = COMMAND_SIZES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    for (i, (what, (n, us, longest))) in by.into_iter().take(40).enumerate() {
+    // `VICTORY_GPU_TIMING_ALSO=<hash>,...`: these programs' commands too, however light.
+    static ALSO: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let also = ALSO.get_or_init(|| {
+        std::env::var("VICTORY_GPU_TIMING_ALSO").unwrap_or_default().split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()
+    });
+    for (i, (what, (n, us, longest))) in by.into_iter().enumerate() {
+        if i >= 40 && !also.iter().any(|h| what.contains(h.as_str())) {
+            continue;
+        }
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
