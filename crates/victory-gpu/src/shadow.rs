@@ -59,6 +59,10 @@ pub(crate) struct Shadow {
     pending: Mutex<Vec<(usize, usize)>>,
     /// Lock-free fast-path mirror of `!pending.is_empty()`, updated under `pending`'s lock.
     has_pending: std::sync::atomic::AtomicBool,
+    /// Lock-free bounding interval `[min_a, max_e)` of `pending`, updated under `pending`'s lock.
+    /// Allows `nothing_new_with`/`update_ranges` outside `[min_a, max_e)` (e.g. the 27 MiB
+    /// GPU-RO constant ring on the 174 MiB heap) to skip locking `pending` completely.
+    pending_bounds: [AtomicUsize; 2],
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -1224,7 +1228,7 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     if !ranges.is_sorted() {
-        ranges.sort();
+        ranges.sort_unstable();
     }
     let mut out = 0;
     for i in 1..ranges.len() {
@@ -5312,6 +5316,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
+            pending_bounds: [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -5490,7 +5495,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
-            self.has_pending.store(true, Ordering::Release);
+            self.note_pending_range(range);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -5515,7 +5520,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
-        self.has_pending.store(true, Ordering::Release);
+        self.note_pending_range(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -5843,7 +5848,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        self.sync_pending_bounds(&pending);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5919,6 +5924,37 @@ impl Shadow {
 
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
+    #[inline]
+    fn note_pending_range(&self, range: (usize, usize)) {
+        self.pending_bounds[0].fetch_min(range.0, Ordering::Release);
+        self.pending_bounds[1].fetch_max(range.1, Ordering::Release);
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    fn sync_pending_bounds(&self, pending: &[(usize, usize)]) {
+        if pending.is_empty() {
+            self.has_pending.store(false, Ordering::Release);
+            self.pending_bounds[0].store(usize::MAX, Ordering::Release);
+            self.pending_bounds[1].store(0, Ordering::Release);
+        } else {
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for &(a, e) in pending {
+                lo = lo.min(a);
+                hi = hi.max(e);
+            }
+            self.pending_bounds[0].store(lo, Ordering::Release);
+            self.pending_bounds[1].store(hi, Ordering::Release);
+            self.has_pending.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn pending_may_overlap(&self, from: usize, to: usize) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+            && to > self.pending_bounds[0].load(Ordering::Acquire)
+            && from < self.pending_bounds[1].load(Ordering::Acquire)
+    }
+
     pub(crate) fn writes_pending(&self) -> bool {
         self.has_pending.load(Ordering::Acquire)
     }
@@ -5926,7 +5962,7 @@ impl Shadow {
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.has_pending.load(Ordering::Acquire)
+        self.pending_may_overlap(from, to)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
@@ -5944,7 +5980,7 @@ impl Shadow {
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || !self.pending_may_overlap(from, to) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -5988,7 +6024,7 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || !self.pending_may_overlap(from, to) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -6261,7 +6297,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        if self.has_pending.load(Ordering::Acquire) {
+        if self.pending_may_overlap(from, to) {
             let mut busy: Vec<(usize, usize)> = self
                 .pending
                 .lock()
@@ -6306,7 +6342,7 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        if self.has_pending.load(Ordering::Acquire)
+        if self.pending_may_overlap(from, to)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
@@ -6338,7 +6374,7 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return Err(false);
         }
-        if self.has_pending.load(Ordering::Acquire)
+        if self.pending_may_overlap(from, to)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return Err(false);
@@ -6367,7 +6403,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
+        if self.pending_may_overlap(from, to)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
@@ -7561,7 +7597,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
-        shadow.has_pending.store(true, Ordering::Release);
+        shadow.note_pending_range((title, title + LEN));
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -9213,6 +9249,46 @@ mod gpu_readonly_tests {
         // Clean up both halves.
         gpu_readonly_freed(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    #[test]
+    fn pending_bounds_tracks_widening_and_narrowing() {
+        use super::Shadow;
+        let mut buf = vec![0u8; 0x4_0000];
+        let start = 0x1000_0000u64;
+        let shadow = Shadow::unbacked(start, buf.as_mut_ptr(), buf.len() as u64, true);
+
+        assert!(!shadow.pending_may_overlap(start as usize, start as usize + 0x4_0000));
+        shadow.pending.lock().unwrap().push((start as usize + 0x2_0000, start as usize + 0x3_0000));
+        shadow.note_pending_range((start as usize + 0x2_0000, start as usize + 0x3_0000));
+
+        // Disjoint prefix and suffix skip pending lock via atomic bounds.
+        assert!(!shadow.pending_may_overlap(start as usize, start as usize + 0x2_0000));
+        assert!(!shadow.pending_may_overlap(start as usize + 0x3_0000, start as usize + 0x4_0000));
+        assert!(shadow.pending_may_overlap(start as usize + 0x1_8000, start as usize + 0x2_1000));
+        assert!(shadow.pending_may_overlap(start as usize + 0x2_0000, start as usize + 0x2_4000));
+
+        // Widening to a second range updates both bounds.
+        shadow.pending.lock().unwrap().push((start as usize + 0x1_0000, start as usize + 0x1_4000));
+        shadow.note_pending_range((start as usize + 0x1_0000, start as usize + 0x1_4000));
+        assert!(!shadow.pending_may_overlap(start as usize, start as usize + 0x1_0000));
+        assert!(shadow.pending_may_overlap(start as usize + 0x1_0000, start as usize + 0x1_1000));
+
+        // Narrowing back restores tight bounds, and emptying clears `has_pending`.
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.retain(|&(a, _)| a >= start as usize + 0x2_0000);
+            shadow.sync_pending_bounds(&p);
+        }
+        assert!(!shadow.pending_may_overlap(start as usize + 0x1_0000, start as usize + 0x2_0000));
+        assert!(shadow.pending_may_overlap(start as usize + 0x2_0000, start as usize + 0x2_1000));
+
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.clear();
+            shadow.sync_pending_bounds(&p);
+        }
+        assert!(!shadow.pending_may_overlap(start as usize, start as usize + 0x4_0000));
     }
 
     /// A zero-length `MEM_RELEASE` at a reservation's base (`title_memory_freed(base, 0)`)

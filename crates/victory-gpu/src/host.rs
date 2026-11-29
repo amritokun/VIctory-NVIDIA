@@ -12153,12 +12153,14 @@ fn front_sift() -> bool {
 
 /// [`front_sift`]: the spans that may copy something, in their order.
 fn sift_front(
-    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     ahead_snap: &[(usize, usize)],
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
-    let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(spans.len(), 8, &|lo, hi| {
+    let total = spans.len();
+    let keep: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+    let chunk = (total / 32).clamp(8, 64);
+    crate::shadow::wide_each_scoped(total, chunk, &|lo, hi| {
         for i in lo..hi {
             let (shadow, from, to) = &spans[i];
             if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
@@ -12166,9 +12168,14 @@ fn sift_front(
             }
         }
     });
-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let mut i = 0usize;
+    spans.retain(|_| {
+        let kept = keep[i].load(Ordering::Relaxed);
+        i += 1;
+        kept
+    });
+    FLUSHES[2].fetch_add((total - spans.len()) as u64, Ordering::Relaxed);
+    spans
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12935,12 +12942,14 @@ fn flush_sift() -> bool {
 
 /// [`flush_sift`]: the refreshes that may copy something, in their order.
 fn sift_refreshes(
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    mut refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     ahead_snap: &[(usize, usize)],
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
-    let keep: Vec<AtomicBool> = (0..refreshes.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(refreshes.len(), 8, &|lo, hi| {
+    let total = refreshes.len();
+    let keep: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+    let chunk = (total / 32).clamp(8, 64);
+    crate::shadow::wide_each_scoped(total, chunk, &|lo, hi| {
         for i in lo..hi {
             let (shadow, from, to) = &refreshes[i];
             if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
@@ -12948,9 +12957,14 @@ fn sift_refreshes(
             }
         }
     });
-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let mut i = 0usize;
+    refreshes.retain(|_| {
+        let kept = keep[i].load(Ordering::Relaxed);
+        i += 1;
+        kept
+    });
+    FLUSHES[2].fetch_add((total - refreshes.len()) as u64, Ordering::Relaxed);
+    refreshes
 }
 
 /// Copies title memory at submission. The ranges were checked against their
