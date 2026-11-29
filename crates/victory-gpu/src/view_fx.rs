@@ -19,6 +19,12 @@
 //!   distance anywhere, cutscenes and scopes too. Not live: a change applies at the next start
 //!   (the title decides it once, and its resources follow that; see `viewhook`).
 //!
+//! - UNLOCK HIDDEN SETTINGS (`VICTORY_HIDDEN_SETTINGS=1`: on; else off, the game's): the rows of
+//!   the game's own settings menu that the console build hides (Camera, first person; Controller,
+//!   first person aim and look) are shown, by the place in the title's data that hides them
+//!   (`victory_hle::hiddenrows`). The game keeps what is set there itself; nothing of ours is
+//!   written into its settings.
+//!
 //! Whether each hook is in (`State`) is said by the menu, so a line that cannot work says so
 //! instead of seeming to.
 
@@ -33,6 +39,8 @@ pub const LENS_FLARE_VAR: &str = "VICTORY_LENS_FLARE";
 /// The vignette's switch, and the depth of field's (`0`: off; else the game's).
 pub const VIGNETTE_VAR: &str = "VICTORY_VIGNETTE";
 pub const DOF_VAR: &str = "VICTORY_DOF";
+/// The hidden settings rows' switch (`1`: shown).
+pub const HIDDEN_VAR: &str = "VICTORY_HIDDEN_SETTINGS";
 /// The factor's range, the slider's step, and the game's own (no change).
 pub const FOV_MIN: f64 = 0.70;
 pub const FOV_MAX: f64 = 1.50;
@@ -78,7 +86,13 @@ struct Live {
     lens_state: AtomicU8,
     vignette_state: AtomicU8,
     dof_state: AtomicU8,
+    hidden_on: AtomicBool,
+    hidden_state: AtomicU8,
 }
+
+/// What puts the hidden rows' switch into the title (`victory_hle::hiddenrows`), once it has
+/// found the place: called with each change from the menu.
+static HIDDEN_APPLY: OnceLock<fn(bool)> = OnceLock::new();
 
 fn live() -> &'static Live {
     static LIVE: OnceLock<Live> = OnceLock::new();
@@ -100,6 +114,8 @@ fn live() -> &'static Live {
             lens_state: AtomicU8::new(State::NotInstalled as u8),
             vignette_state: AtomicU8::new(State::NotInstalled as u8),
             dof_state: AtomicU8::new(State::NotInstalled as u8),
+            hidden_on: AtomicBool::new(std::env::var(HIDDEN_VAR).as_deref() == Ok("1")),
+            hidden_state: AtomicU8::new(State::NotInstalled as u8),
         }
     })
 }
@@ -107,6 +123,32 @@ fn live() -> &'static Live {
 /// Whether a switch of ours that is on unless `0` is `0` (off).
 fn off(var: &str) -> bool {
     std::env::var(var).as_deref() == Ok("0")
+}
+
+/// Whether the hidden settings rows are asked shown.
+pub fn hidden_on() -> bool {
+    live().hidden_on.load(Ordering::Relaxed)
+}
+
+/// The hidden rows shown or not from now on, and put into the title if the place was found.
+pub fn set_hidden(on: bool) {
+    live().hidden_on.store(on, Ordering::Relaxed);
+    if let Some(apply) = HIDDEN_APPLY.get() {
+        apply(on);
+    }
+}
+
+/// `apply` puts each change of the switch into the title (the first one given stays).
+pub fn on_hidden_change(apply: fn(bool)) {
+    let _ = HIDDEN_APPLY.set(apply);
+}
+
+pub fn hidden_state() -> State {
+    State::of(live().hidden_state.load(Ordering::Relaxed))
+}
+
+pub fn set_hidden_state(s: State) {
+    live().hidden_state.store(s as u8, Ordering::Relaxed);
 }
 
 /// A factor typed or saved (empty: the game's own), checked as the GAME SETTINGS input checks a
