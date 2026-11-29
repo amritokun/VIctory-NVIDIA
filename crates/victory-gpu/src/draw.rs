@@ -5582,10 +5582,13 @@ impl State {
             list.keep(&buffer);
             return Some(gpu);
         }
-        let (buffer, gpu, to) = list.scratch_held(need as u64)?;
+        let (_, gpu, to) = list.scratch_held(need as u64)?;
         // SAFETY: `need` bytes of this list's scratch, written by no one else.
         unsafe { std::ptr::write_bytes(to.add(size), 0, need - size) };
-        list.defer_fill_buffer(&buffer, to, address as *const u8, size);
+        // (Not `defer_fill_buffer`: with `VICTORY_CARD_STEPS` it fills the
+        // buffer from its start, and this lies in the middle of a chunk: the
+        // constants went over others' bytes and the device hung, 29.11.)
+        list.defer_fill(to, address as *const u8, size);
         Some(gpu)
     }
 
