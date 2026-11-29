@@ -237,7 +237,7 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 }
 
 pub(crate) fn enabled() -> bool {
-    config().is_some()
+    super::mnk_allowed_for(super::controls()) && config().is_some()
 }
 
 #[derive(Default)]
@@ -334,6 +334,9 @@ impl Mouse {
     }
 }
 pub(super) fn sample() -> Option<PadState> {
+    if !super::mnk_allowed_for(super::controls()) {
+        return None;
+    }
     let b = config()?;
     let mut m = mouse();
     // F1 open or window being dragged/resized: leave the cursor free.

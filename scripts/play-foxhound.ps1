@@ -275,7 +275,8 @@ if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('VICTOR
 # repository's defaults the first time, and the game started with it. Without that file named, the game
 # had no mouse and keyboard however the menu was set, and KEY BINDINGS asked to turn them on (#1369).
 # A VICTORY_MNK_BINDINGS given with -More names another file.
-if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
+# Controller-only modes (gamepad / dualsense) never attach M&K bindings.
+if ($settings.VICTORY_MNK -eq '1' -and $settings.VICTORY_CONTROLS -notin @('gamepad', 'dualsense') -and -not $settings.VICTORY_MNK_BINDINGS) {
     $mnkHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
     $bindings = Join-Path $mnkHome 'bindings.ini'
     if (-not (Test-Path -LiteralPath $bindings)) {

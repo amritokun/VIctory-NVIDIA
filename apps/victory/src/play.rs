@@ -1164,6 +1164,19 @@ fn set_restart(
     settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
+/// Whether `prepare` attaches the default `bindings.ini` as `VICTORY_MNK_BINDINGS`:
+/// only when `VICTORY_MNK=1`, no custom `VICTORY_MNK_BINDINGS` is already set, and
+/// `VICTORY_CONTROLS` is not a controller-only mode (`gamepad` or `dualsense`).
+fn should_emit_mnk_bindings(s: &BTreeMap<String, String>) -> bool {
+    let controller_only = matches!(
+        s.get("VICTORY_CONTROLS").map(String::as_str),
+        Some("gamepad" | "dualsense")
+    );
+    !controller_only
+        && s.get("VICTORY_MNK").is_some_and(|v| v == "1")
+        && !s.contains_key("VICTORY_MNK_BINDINGS")
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -1215,8 +1228,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
-    // VICTORY_MNK_BINDINGS already set (--set) names another file.
-    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+    // VICTORY_MNK_BINDINGS already set (--set) names another file. Controller-only modes
+    // (`VICTORY_CONTROLS=gamepad|dualsense`) never attach M&K bindings.
+    if should_emit_mnk_bindings(&s) {
         let file = home.join("bindings.ini");
         if !file.is_file() {
             let _ = std::fs::write(&file, MNK_BINDINGS);
@@ -1924,5 +1938,43 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    #[test]
+    fn mnk_bindings_are_not_emitted_in_controller_only_modes() {
+        let dir = Path::new(r"C:\nvidia");
+        // VICTORY_MNK=1 in AUTO (unset) or KEYBOARD emits default bindings.ini.
+        for menu_text in [
+            "VICTORY_MNK=1\r\n",
+            "VICTORY_MNK=1\r\nVICTORY_CONTROLS=\r\n",
+            "VICTORY_MNK=1\r\nVICTORY_CONTROLS=keyboard\r\n",
+        ] {
+            let (s, _) = settings(&options(), &parse_menu(menu_text), Some(dir));
+            assert!(
+                should_emit_mnk_bindings(&s),
+                "expected bindings emitted for {menu_text:?}"
+            );
+        }
+        // Controller-only modes (gamepad / dualsense) suppress bindings.ini even if VICTORY_MNK=1.
+        for menu_text in [
+            "VICTORY_MNK=1\r\nVICTORY_CONTROLS=gamepad\r\n",
+            "VICTORY_MNK=1\r\nVICTORY_CONTROLS=dualsense\r\n",
+        ] {
+            let (s, _) = settings(&options(), &parse_menu(menu_text), Some(dir));
+            assert!(
+                !should_emit_mnk_bindings(&s),
+                "expected no bindings emitted for {menu_text:?}"
+            );
+        }
+        // VICTORY_MNK off or explicit VICTORY_MNK_BINDINGS already set: do not emit default.
+        let (off, _) = settings(&options(), &[], Some(dir));
+        assert!(!should_emit_mnk_bindings(&off));
+        let mut custom = options();
+        custom.more = vec![
+            "VICTORY_MNK=1".to_owned(),
+            r"VICTORY_MNK_BINDINGS=C:\custom\bindings.ini".to_owned(),
+        ];
+        let (s, _) = settings(&custom, &[], Some(dir));
+        assert!(!should_emit_mnk_bindings(&s));
     }
 }

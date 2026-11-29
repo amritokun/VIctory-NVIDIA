@@ -363,12 +363,7 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn mouse_capture_enabled() -> bool {
-    use super::gameinput::{Controls, controls};
-
-    match controls() {
-        Controls::Auto | Controls::Keyboard => enabled("VICTORY_MOUSE_CAPTURE"),
-        Controls::Gamepad | Controls::DualSense => false,
-    }
+    !super::gameinput::pads_only() && enabled("VICTORY_MOUSE_CAPTURE")
 }
 
 static MOUSE_DRAGGING: AtomicBool = AtomicBool::new(false);
