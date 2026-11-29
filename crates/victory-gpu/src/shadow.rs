@@ -6189,3 +6189,51 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+/// `VICTORY_HOST_COPY_SWEEP_V2` (default-off): reclaim title-buffer host copies
+/// in BUFFERS that are provably clean and pinned by nothing — the case today's
+/// `let_go_idle` never sweeps at all (BUFFERS entries are removed only when the
+/// title releases the buffer). Safe predicate: the LOOSE map holds the only Arc
+/// (`strong_count==1`), no list/slot references the D3D12 buffer
+/// (`references(&buffer)==1`), no GPU write is pending (`!writes_pending()` — S3
+/// would lose GPU output), and it is not an in-place window (`!in_place()`). The
+/// historical `written` flag is ignored: after copy_back merges GPU bytes to
+/// title memory the copy is reconstructible from title memory. Under memory
+/// pressure the idle term is dropped (a wrongly-freed clean copy costs only a
+/// re-copy). Render-target/UAV textures are NOT touched here (their bytes live
+/// only on the host copy).
+pub(crate) fn let_go_clean() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_COPY_SWEEP_V2").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let idle_ms = if crate::residency::pressured() { 0 } else { crate::host::ram_idle_ms(crate::host::available_physical_ram()) };
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        let keys: Vec<(u64, usize)> = map
+            .iter()
+            .filter(|(_, e)| {
+                e.shadow.as_ref().is_some_and(|s| {
+                    Arc::strong_count(s) == 1
+                        && !s.in_place()
+                        && !s.writes_pending()
+                        && crate::host::references(&s.buffer) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 4)
+                })
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter().filter_map(|k| map.get_mut(&k).and_then(|e| e.shadow.take())).collect()
+    };
+    if !gone.is_empty() {
+        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        crate::host::trail(|| {
+            format!("sweep v2: {went} clean title-buffer copies let go ({} KiB), held by no list and no GPU write pending", bytes >> 10)
+        });
+        for shadow in gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+}
