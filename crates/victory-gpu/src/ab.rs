@@ -53,6 +53,23 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+    /// The process's processor time when the phase began (100 ns units).
+    cpu: u64,
+}
+
+/// The processor time this process has used, all threads, kernel and user
+/// (100 ns units): a phase's share of it says how many cores it kept busy.
+fn process_cpu() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut t;
+    // SAFETY: our own process and four out values of the right type.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) } == 0 {
+        return 0;
+    }
+    let ticks = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+    ticks(&t[2]) + ticks(&t[3])
 }
 
 /// The frames' mean, median and nine tenths.
@@ -84,6 +101,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         drawn,
         frames: Vec::new(),
         draws: 0,
+        cpu: process_cpu(),
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -98,8 +116,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    let cpu = process_cpu();
+    let cores = cpu.saturating_sub(p.cpu) as f64 / 1e7 / (now - p.began).as_secs_f64().max(1e-3);
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; the next begins after frame {}",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, {cores:.2} cores busy; the next begins after frame {}",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -110,7 +130,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
     BITS.store(will, Relaxed);
-    (p.number, p.began, p.draws) = (number, now, 0);
+    (p.number, p.began, p.draws, p.cpu) = (number, now, 0, cpu);
     p.frames.clear();
 }
 
