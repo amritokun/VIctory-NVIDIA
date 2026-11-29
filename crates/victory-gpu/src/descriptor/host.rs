@@ -7071,10 +7071,9 @@ impl Copied<'_> {
     }
 }
 
-/// The records (`step` bytes each, the first is slot `first`) that differ
-/// between `last` and `records` (of one length) go into `out` and `last`.
-/// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+/// The complete records that differ between `last` and `records` go into
+/// `out` and `last`, starting at slot `first`. Most of a changed page is
+/// as it was, so equal blocks of sixteen records are skipped.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
@@ -7082,11 +7081,26 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         if old == new {
             continue;
         }
-        for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
-            if old != new {
-                old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
-            }
+        let first = first + (b * AT_A_TIME) as u32;
+        // Only views (32 bytes) and samplers (16 bytes) are shader-visible.
+        if step == 32 {
+            update_changed_records::<32>(old, new, first, out);
+        } else {
+            debug_assert_eq!(step, 16);
+            update_changed_records::<16>(old, new, first, out);
+        }
+    }
+}
+
+/// The fixed slot width lets the individual compares and copies work on
+/// arrays, after the block comparison already found a difference.
+fn update_changed_records<const STEP: usize>(old: &mut [u8], new: &[u8], first: u32, out: &mut Vec<u32>) {
+    let (old, _) = old.as_chunks_mut::<STEP>();
+    let (new, _) = new.as_chunks::<STEP>();
+    for (n, (old, new)) in old.iter_mut().zip(new).enumerate() {
+        if old != new {
+            *old = *new;
+            out.push(first + n as u32);
         }
     }
 }
@@ -7120,6 +7134,21 @@ mod changed_records_tests {
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
         }
+    }
+
+    #[test]
+    fn incomplete_tail_is_left_alone() {
+        let mut last = [0u8; 16 * 17 + 1];
+        let mut records = last;
+        records[16 * 16] = 1;
+        records[16 * 17] = 2;
+        let mut out = vec![7];
+
+        changed_records(&mut last, &records, 16, 8, &mut out);
+
+        assert_eq!(out, [7, 24]);
+        assert_eq!(last[..16 * 17], records[..16 * 17]);
+        assert_eq!(last[16 * 17], 0);
     }
 }
 
