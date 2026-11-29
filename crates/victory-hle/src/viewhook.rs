@@ -67,17 +67,27 @@
 //!
 //! DEPTH OF FIELD (read so too): the title's depth of field is one object (`*0x149e24e70`) whose
 //! kind (`+0x1b8`) is decided once, when it is made (`0x145745070`: the kind asked, `+0xa4`, set to
-//! 2 by `0x14123aeb0`, or 0 when its setup fails), and read every frame: 0 skips the depth of
-//! field's work on both threads (`0x140983660`, `0x1428fe780`) and gives the picture its fallback
-//! (`0x141fb3c60`); of the code around it, only the title's own end (`0x1428e8390`) sets it again,
+//! 2 by `0x14123aeb0`, or 0 when its setup fails), and read every frame. The code names the object
+//! in sixteen places (every RIP-relative use of its address; none absolute), and each that reads
+//! the kind for a frame's work asks "not 0" first (`0x140006170`): the frame's own function
+//! (`0x1417bd7f0`, three times), the update (`0x140983660`), the frame's values (`0x1428ea780`),
+//! the passes (`0x140c99d70`, `0x1428ea9b0`, `0x1428ead60`, and `0x1428e8500` through those
+//! alone), the resize (`0x1428e8050`) and three more (`0x1428eae60`, `0x1428eb4a0`,
+//! `0x1428eb500`). With 0 none of it runs, and the pass that asks `0x1428ead60` (`0x1428fe780`)
+//! takes its variant without a depth of field, as in a frame whose values were not taken
+//! (`+0x278`). The title's stand-in texture (in `0x141fb3c60`, for a kind other than 2 and 4) is
+//! not what 0 gets: that function is called from `0x1428e8500` only (`0x1428e8732`), so never
+//! with 0. Of the code around it, only the title's own end (`0x1428e8390`) sets the kind again,
 //! to 0. The timecycle's `postfx_dof_*` only override the camera's values (`*_blend`), so zeroing
 //! them would not do. With the depth of field off at the start, the kind asked is made 0 (the low
-//! byte of the immediate in `0x14123aeb0`), so the title sets it up as it does after a failed
-//! setup: no depth of field through that object, whoever asks for it (cutscenes, scopes and the
-//! like, as far as they use it: not tried). Not live: changing the kind while the title runs
-//! would leave its targets unresized on a change of resolution (`0x1428e8050` resizes them only
-//! for a kind other than 0), so the menu says a change applies at the next start. VI-Patch's PS5
-//! "No depth of field" writes one byte 0 too (not compared: another build's address).
+//! byte of the immediate in `0x14123aeb0`), so the kind is the one after a failed setup, while
+//! the setup itself runs as ever and makes what it makes (it reads `+0xa8` and `+0xb0`, not the
+//! kind asked: nothing is missing that a reader could reach): no depth of field through that
+//! object, whoever asks for it (cutscenes, scopes and the like, as far as they use it: not
+//! tried, nor with DLSS or frame generation on). Not live: changing the kind while the title
+//! runs would leave its targets unresized on a change of resolution (`0x1428e8050` resizes them
+//! only for a kind other than 0), so the menu says a change applies at the next start. VI-Patch's
+//! PS5 "No depth of field" writes one byte 0 too (not compared: another build's address).
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
