@@ -1072,3 +1072,39 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// A basic-block leader preceded in layout by a block with `dirty == false` must still
+/// settle `EXEC_LO` when another predecessor arrives with `EXEC_LO` holding only one half.
+#[test]
+fn exec_branch_at_join_leader_settles_exec_from_other_predecessors() {
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 5, int(2), 0); // 4 t
+    c.a.vop1("v_mov_b32", 2, int(0));
+    // Only lower half active (E.lo = 0xFFFF_FFFF, E.hi = 0).
+    c.a.sop1("s_mov_b32", 14, int(-1));
+    c.a.sop1("s_mov_b32", 15, int(0));
+    c.a.sop1("s_mov_b64", EXEC, sgpr(14));
+    // Vector op followed by a live-SCC branch: flush sets EXEC_LO = E.hi (0),
+    // and settle() skips restoring EXEC_LO because SCC is live across the jump.
+    c.a.sopc("s_cmp_eq_u32", sgpr(0), int(0));
+    c.a.vop1("v_mov_b32", 3, int(7));
+    c.branch("s_cbranch_scc1", "target");
+    // Layout-preceding block before `target`: `!live` s_cbranch_execz leaves `dirty == false`.
+    c.branch("s_cbranch_execz", "done");
+
+    c.label("target");
+    c.branch("s_cbranch_scc0", "done");
+    c.branch("s_cbranch_execnz", "taken");
+    c.branch("s_branch", "done");
+
+    c.label("taken");
+    c.a.vop1("v_mov_b32", 2, Src::Lit(42));
+
+    c.label("done");
+    c.a.sop1("s_mov_b64", EXEC, int(-1));
+    c.store(2, 5, 0);
+
+    let shader = folded_as_translated(&native(&c.words(), 64, 0));
+    let Some(out) = run(&shader, &[0], 64) else { return };
+    check(&out, 64, 1, |t, _| if t < 32 { 42 } else { 0 }, &["execnz at join leader"]);
+}
