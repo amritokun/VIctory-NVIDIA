@@ -754,7 +754,7 @@ fn near(at: usize) -> Option<usize> {
 /// protection change, restore or flush is an error, not a shrug: the
 /// caller's site check then names the place that could not be written.
 #[cfg(windows)]
-fn write_site(at: usize, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_site(at: usize, bytes: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

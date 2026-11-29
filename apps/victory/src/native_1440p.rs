@@ -535,12 +535,17 @@ pub(crate) unsafe fn victory_scene_apply(applied: *mut u8, current: *const u8, w
     match decision {
         SceneDecision::Ffx { mode, .. } => {
             // The scaled branch's scene share and the FidelityFX mode the
-            // sizing notes: the literals `prepare_upscaler` wrote.
-            // SAFETY: the fields are inside the mapped image, writable;
-            // `prepare_upscaler` patched them for this path.
-            unsafe {
-                ((base + SCALE_LITERAL as usize) as *mut f32).write(mode.scale());
-                ((base + FFX_MODE as usize) as *mut u8).write(mode.ffx_mode());
+            // sizing notes: the literals `prepare_upscaler` wrote. They sit
+            // in the image's code, which is read-execute: written as a
+            // patch site is, made writable and put back, the cache flushed.
+            #[cfg(windows)]
+            {
+                let wrote = crate::pc_settings::write_site(base + SCALE_LITERAL as usize, &mode.scale().to_le_bytes())
+                    .and_then(|()| crate::pc_settings::write_site(base + FFX_MODE as usize, &[mode.ffx_mode()]));
+                if let Err(e) = wrote {
+                    println!("settings rows: the scene could not be written into the image ({e}); nothing is applied live");
+                    return;
+                }
             }
             words.scale.store(mode.scale().to_bits(), Ordering::Relaxed);
         }
@@ -611,11 +616,19 @@ fn decide(
     same_object: bool,
 ) -> Option<SceneDecision> {
     let ScenePick::Live(scene) = pick else { return None };
-    // The scene the last live apply wrote: a pick equal to it is a no-op.
+    // The scene the last live apply wrote, or before any the session's own:
+    // a pick equal to it is a no-op. Without the second, every apply of the
+    // menu — leaving it with nothing changed too — would write the scene the
+    // session already draws and reset the device for it.
     {
         let applied_scene = APPLIED_SCENE.lock().unwrap_or_else(|e| e.into_inner());
-        if *applied_scene == Some(scene) {
-            println!("settings rows: the scene is already the one applied live; nothing is written");
+        let started_with = match (session, scene) {
+            (Scene::Upscaled(share), LiveScene::Ffx(mode)) => mode.scale() == share,
+            (Scene::Native { render_1080p }, LiveScene::Temporal(want)) => want == render_1080p,
+            _ => false,
+        };
+        if *applied_scene == Some(scene) || (applied_scene.is_none() && started_with) {
+            println!("settings rows: the scene is already the one drawn; nothing is written");
             return None;
         }
     }
@@ -928,6 +941,10 @@ mod tests {
         // Not a live pick: nothing.
         assert!(decide(ScenePick::NextStart, Scene::Upscaled(Mode::Quality.scale()), committed, false).is_none());
         assert!(decide(ScenePick::None, Scene::Upscaled(Mode::Quality.scale()), committed, false).is_none());
+        // Before any live apply, the scene the session started with: leaving
+        // the menu with nothing changed writes nothing and resets nothing.
+        assert!(decide(ScenePick::Live(LiveScene::Ffx(Mode::Quality)), Scene::Upscaled(Mode::Quality.scale()), committed, true).is_none());
+        assert!(decide(ScenePick::Live(LiveScene::Temporal(false)), Scene::Native { render_1080p: false }, committed, true).is_none());
         let _ = working;
     }
 
