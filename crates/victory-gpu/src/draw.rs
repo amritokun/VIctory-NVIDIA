@@ -4252,6 +4252,7 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = false;
+            let mut pc_room = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
             if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
@@ -4335,7 +4336,10 @@ impl State {
                         // while hundreds of MiB were still under the hard
                         // ceiling. The window bounds the total per 5 s.
                         && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                    if !made && !first_upload && visible && frame_pass && partly.is_none() && there.is_some() {
+                        pc_room = rest(6, || crate::resource::pc_texture_room(memory, reserve));
+                    }
+                    if !first_upload && pc_room.is_none() {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4351,14 +4355,16 @@ impl State {
                         }
                         continue;
                     }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
+                    if first_upload {
+                        let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n.is_multiple_of(250) {
+                            tracing::info!(
+                                so_far = n,
+                                slot = index,
+                                bytes = reserve,
+                                "a first host texture was admitted just over the room line (black face fix)"
+                            );
+                        }
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4378,6 +4384,7 @@ impl State {
                 served = false;
                 break;
             }
+            let _pc_scope = pc_room.map(crate::resource::PcTextureScope::new);
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -4391,8 +4398,8 @@ impl State {
             let late = !shows_other
                 && !baking
                 && !sync_bake
-                && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+                && (pc_room.is_some() || (crate::descriptor::host::show_after()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)))));
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
@@ -4423,6 +4430,10 @@ impl State {
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
+                _ if pc_room.is_some() => {
+                    tells.tell(index, write, Told::Held(frame + most));
+                    continue;
+                }
                 _ => {
                     at_once(true);
                     outcome(slot_outcome::NOTHING);
@@ -4438,6 +4449,17 @@ impl State {
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if pc_room.is_some() && texture.is_none() {
+                tells.tell(index, write, Told::Held(frame + most));
+                continue;
+            }
+            if pc_room.is_some() {
+                // Account for the heap even if staging below is deferred.
+                (memory, room) = rest(6, || {
+                    let current = crate::host::host().and_then(|h| h.video_memory());
+                    (current, crate::resource::room(current))
+                });
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {

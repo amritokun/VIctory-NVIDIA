@@ -1333,9 +1333,11 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
-    /// Whether its contents come from title memory ([`fills`]): counted in
-    /// [`KINDS`] while it lives.
+    /// Whether its contents come from title memory ([`fills`]). Local copies
+    /// are counted in [`KINDS`] while they live.
     filled: bool,
+    /// Its host allocation uses system memory, outside the local VRAM limit.
+    in_pc: bool,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1910,7 +1912,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && r.host.placed.load(Relaxed) && PC_TEXTURE_ROOM.get().is_none() && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1921,7 +1923,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None, None).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1945,15 +1947,20 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
+        let pc_room = PC_TEXTURE_ROOM.get().filter(|_| texture.is_none() && fills(&r.desc));
         let (texture, aliased_rt) = match texture {
             Some(texture) => (Some(texture), None),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
+            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias, pc_room) {
                 Some((t, aliased_rt)) => (Some(t), aliased_rt),
                 None => (None, None),
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A full shared budget or refused system-memory allocation is
+            // transient. Keep the original local-memory path available later.
+            if pc_room.is_none() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
@@ -1964,6 +1971,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.in_pc = pc_room.is_some();
+        if host.in_pc {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| tracing::info!("texture uploads are spilling into system memory (VICTORY_TEXTURES_IN_PC)"));
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -1971,7 +1983,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
-        if host.filled {
+        if host.filled && !host.in_pc {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -2001,6 +2013,49 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.used.store(now, Relaxed);
     }
     made.clone()
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PC_TEXTURE_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opt-in fallback for sampled textures (foxhound v0.8, GPL-3.0-or-later).
+/// Keep a quarter of the DXGI shared budget free for staging and other work.
+#[cfg(windows)]
+pub(crate) fn pc_texture_room(memory: Option<[u64; 4]>, bytes: u64) -> Option<u64> {
+    if !crate::asked_for!("VICTORY_TEXTURES_IN_PC")
+        || texture_budget_limit().is_some()
+        || crate::residency::critical_commit()
+    {
+        return None;
+    }
+    shared_texture_room(memory, bytes)
+}
+
+#[cfg(windows)]
+fn shared_texture_room(memory: Option<[u64; 4]>, bytes: u64) -> Option<u64> {
+    let [_, _, budget, used] = memory?;
+    let room = (budget / 4 * 3).saturating_sub(used);
+    (bytes != 0 && bytes <= room).then_some(room)
+}
+
+/// Limit the placement preference to one descriptor slot's upload.
+#[cfg(windows)]
+pub(crate) struct PcTextureScope(Option<u64>);
+
+#[cfg(windows)]
+impl PcTextureScope {
+    pub(crate) fn new(room: u64) -> Self {
+        Self(PC_TEXTURE_ROOM.replace(Some(room)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PcTextureScope {
+    fn drop(&mut self) {
+        PC_TEXTURE_ROOM.set(self.0);
+    }
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -3916,6 +3971,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            in_pc: false,
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -3943,6 +3999,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            in_pc: false,
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -3969,6 +4026,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            in_pc: false,
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -3987,7 +4045,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
-        if self.filled {
+        if self.filled && !self.in_pc {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
@@ -4067,7 +4125,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None, None).map(|(t, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -4079,6 +4137,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
+    pc_room: Option<u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -4129,14 +4188,35 @@ fn host_texture_as(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    let heap = if let Some(room) = pc_room {
+        if reserved || d.flags != 0 || d.sample_count != 1 || clear_value.is_some() {
+            return None;
+        }
+        // SAFETY: the PC layout above matches D3D12_RESOURCE_DESC.
+        let desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) };
+        if info.SizeInBytes == 0 || info.SizeInBytes == u64::MAX || info.SizeInBytes > room {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        if let Some(t) = crate::pool::texture_pc(&host.device, desc, state, heap, room) {
+            crate::host::name(&t, || format!("texture {}x{} f{} (in a system-memory block)", d.width, d.height, d.format));
+            return Some((t, None));
+        }
+        heap
+    } else {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
-    if !reserved
+    if pc_room.is_none() && !reserved
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -4233,7 +4313,8 @@ fn host_texture_as(
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            let where_made = if pc_room.is_some() { " (system memory)" } else { "" };
+            format!("texture {}x{} f{} flags {:#x}{where_made}", d.width, d.height, d.format, d.flags)
         });
         if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
@@ -5326,6 +5407,60 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn system_texture_admission_keeps_shared_budget_headroom() {
+        assert_eq!(shared_texture_room(Some([0, 0, 400, 250]), 50), Some(50));
+        assert_eq!(shared_texture_room(Some([0, 0, 400, 250]), 51), None);
+        assert_eq!(shared_texture_room(Some([0, 0, 400, 350]), 1), None);
+        assert_eq!(shared_texture_room(Some([0, 0, 0, 0]), 1), None);
+        assert_eq!(shared_texture_room(None, 1), None);
+        assert_eq!(PC_TEXTURE_ROOM.get(), None);
+        let _first = PcTextureScope::new(50);
+        {
+            let _second = PcTextureScope::new(100);
+            assert_eq!(PC_TEXTURE_ROOM.get(), Some(100));
+        }
+        assert_eq!(PC_TEXTURE_ROOM.get(), Some(50));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn system_texture_uses_a_nonlocal_heap_when_the_adapter_supports_it() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else { return };
+        let Some(room) = shared_texture_room(host.video_memory(), 16 << 20) else { return };
+        let mut desc = texture(128, 128, 28, 1);
+        desc.sample_count = 1;
+        let texture = host_texture_as(&desc, 0, std::ptr::null(), false, None, Some(room))
+            .expect("a sampled texture fits in the shared budget").0;
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: the texture is live and the heap properties are written to our struct.
+        unsafe { texture.GetHeapProperties(Some(&raw mut heap), None) }.unwrap();
+        assert_eq!(heap.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(heap.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        if crate::pool::on() && !crate::residency::critical_commit() {
+            assert!(crate::pool::is_pooled(&texture));
+        }
+
+        let mut large = desc;
+        large.width = 2048;
+        large.height = 2048;
+        let committed = host_texture_as(&large, 0, std::ptr::null(), false, None, Some(room))
+            .expect("a texture too large for a pool piece can be allocated directly").0;
+        assert!(!crate::pool::is_pooled(&committed));
+        // SAFETY: same query on a second live texture.
+        unsafe { committed.GetHeapProperties(Some(&raw mut heap), None) }.unwrap();
+        assert_eq!(heap.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+
+        eprintln!("created and queried system-memory textures on a D3D12 device");
+
+        assert!(host_texture_as(&desc, 0, std::ptr::null(), false, None, Some(1)).is_none());
+        desc.flags = 4;
+        assert!(host_texture_as(&desc, 0, std::ptr::null(), false, None, Some(room)).is_none());
     }
 
     #[test]
@@ -7280,7 +7415,7 @@ float4 lit() : SV_Target { return 1.0; }
         const LEVELS: u16 = 11;
         let desc = texture(1024, 1024, 98, LEVELS);
         assert!(fills(&desc));
-        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true, None).expect("a reserved texture").0;
+        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true, None, None).expect("a reserved texture").0;
         assert!(
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
