@@ -95,9 +95,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Includes xtask's repository_passes_policy, the asset-policy check.
+      # Keep running test binaries after a failure so xtask's asset-policy test still runs.
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   clippy:
     name: Clippy

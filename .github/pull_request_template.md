@@ -29,14 +29,19 @@ captures and raw logs local. -->
 
 <!-- Keep this section for performance claims. Choose a scenario relevant to the
 change and repeat it on base and candidate with frame generation off. Use one
-table per scenario. Record any frame rate cap and significant drops. Mark median
-and p99 frame times as unavailable if you only have periodic samples. -->
+table per scenario. List individual results or a summary and min–max for each
+revision. Record any frame rate cap and significant drops. Give the source and
+method for each metric, including whether FPS comes from periodic samples.
+Mark median and p99 frame times as unavailable if you only have periodic
+samples. The median in the scripts/bench.ps1 summary table comes from periodic
+samples. -->
 
 - Scenario and steps to repeat it (for example, stand at a fixed viewpoint, run a route or drive a route)
+- Player control and scene rendering verified on base and candidate
 
 | Metric | Base | Candidate | Measurement conditions |
 | --- | --- | --- | --- |
-| Tested revision (SHA) | | | |
+| Executable build commit, profile and SHA-256 | | | |
 | Rendered FPS | | | |
 | Median frame time (ms) | | | |
 | p99 frame time (ms) | | | |
