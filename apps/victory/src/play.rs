@@ -394,6 +394,10 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+fn needs_fidelityfx_sdk(settings: &BTreeMap<String, String>, uses_pc_fsr: bool) -> bool {
+    uses_pc_fsr || settings.get("VICTORY_FSR_FRAMEGEN").is_some_and(|v| matches!(v.trim(), "1" | "4"))
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -1228,7 +1232,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
-    if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
+    if needs_fidelityfx_sdk(&s, uses_pc_fsr) {
         if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
@@ -1671,6 +1675,36 @@ mod tests {
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
+    }
+
+    #[test]
+    fn amd_sdk_is_only_needed_for_requested_features() {
+        let mut o = options();
+        o.fg_type = "fsr".to_owned();
+        let nvidia = Some(Path::new("sdk"));
+        for (value, needed) in [(None, false), (Some("0"), false), (Some("invalid"), false), (Some("1"), true), (Some("4"), true)] {
+            o.more = value.into_iter().map(|v| format!("VICTORY_FSR_FRAMEGEN={v}")).collect();
+            let (s, _) = settings(&o, &[], nvidia);
+            assert_eq!(needs_fidelityfx_sdk(&s, false), needed, "{value:?}");
+        }
+        o.more.clear();
+        o.framegen_ready = true;
+        let (ready, _) = settings(&o, &[], nvidia);
+        assert_eq!(ready["VICTORY_FSR_FRAMEGEN"], "1");
+        assert_eq!(ready["VICTORY_FRAMEGEN_X"], "0");
+        assert!(needs_fidelityfx_sdk(&ready, false));
+
+        let (disabled, _) = settings(&o, &parse_menu("VICTORY_FSR_FRAMEGEN=0\n"), nvidia);
+        assert!(!needs_fidelityfx_sdk(&disabled, false));
+        o.no_framegen_ready = true;
+        let (not_ready, _) = settings(&o, &[], nvidia);
+        assert!(!needs_fidelityfx_sdk(&not_ready, false));
+
+        o.fg_type = "fsr4".to_owned();
+        let (pc_fsr, _) = settings(&o, &[], None);
+        assert_eq!(pc_fsr["VICTORY_PC_FSR"], "1");
+        assert!(!pc_fsr.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(needs_fidelityfx_sdk(&pc_fsr, true));
     }
 
     #[test]
