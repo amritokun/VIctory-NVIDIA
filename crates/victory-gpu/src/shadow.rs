@@ -4541,6 +4541,35 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For `VICTORY_REFRESH_CHECK` ([`Shadow::refresh_check`]): the refreshes in a
+/// row that found a block of a copy differing from title memory, the block
+/// found so again with `before` before, of the same copy or not, and whether
+/// the copy's bytes there moved since.
+///
+/// Copies can overlap at the same address: a new copy starts its own count.
+/// And a copy whose bytes moved was brought up to date by the refresh: title
+/// memory was written again between it and the look (in play log
+/// 20261129-150547, 65 warnings of one 50 MB copy, every one with the copy
+/// and title memory moved, as the intro's transitions rewrote it). A block
+/// that stays stale keeps its bytes while title memory has others.
+fn mismatches_in_a_row(before: u32, same_copy: bool, copy_moved: bool) -> u32 {
+    if same_copy && !copy_moved { before.saturating_add(1) } else { 1 }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::mismatches_in_a_row as next;
+
+    /// Only a block whose copy holds still while title memory differs counts
+    /// up to the warning; another copy, or one the refresh moved, starts over.
+    #[test]
+    fn only_a_copy_that_holds_still_counts_up() {
+        assert_eq!(next(next(next(0, true, false), true, false), true, false), 3);
+        assert_eq!(next(2, true, true), 1, "the refresh took new bytes: a write after it");
+        assert_eq!(next(2, false, false), 1, "another copy at the same address");
+    }
+}
+
 /// Bytes of the snapshots copies in the PC's memory hold now (the copy's
 /// bytes from before shaders write it, to compare with once they have).
 static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -6649,9 +6678,7 @@ impl Shadow {
                     // no refresh: the card, in place or through an undeclared
                     // view) or title memory (a write nothing told of).
                     let (same_copy, copy_moved, title_moved) = (seen.1 == self.id, seen.2 != copy_hash, seen.3 != title_hash);
-                    // Copies can overlap at the same address. A new copy
-                    // starts its own sequence of mismatches.
-                    let times = if same_copy { seen.0.saturating_add(1) } else { 1 };
+                    let times = mismatches_in_a_row(seen.0, same_copy, copy_moved);
                     *seen = (times, self.id, copy_hash, title_hash);
                     if times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
