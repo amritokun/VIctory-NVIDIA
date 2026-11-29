@@ -101,6 +101,21 @@ pub(crate) fn guarded() -> bool {
     *ON.get_or_init(|| on() && crate::switch::on("VICTORY_REFRESH_GUARDED"))
 }
 
+/// Whether the refreshes at the title's submit take windows of title memory
+/// outside buffers too (`VICTORY_REFRESH_WINDOWS=1`; off by default).
+///
+/// The three copies found stale (`VICTORY_REFRESH_CHECK`) in play logs
+/// 20261128-232925 and 20261129-103901 were all such windows, 4 MB at
+/// 0x98bc00000 and 0x98cc00000, two of them at 0x98beb0000; the last was
+/// write-watched by the kernel and refreshed by a thread of this module.
+/// Nothing found so far says why. Left to the submission, the warning's
+/// `thread` and `copy_moved`/`title_moved` will say whether they are stale
+/// there too (a fault of old) or only when refreshed here.
+pub(crate) fn windows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_WINDOWS"))
+}
+
 /// Whether the walk goes over all of a submission's steps
 /// (`VICTORY_REFRESH_WHOLE=1`; off by default: up to the first that writes
 /// title memory).
@@ -164,6 +179,7 @@ const SKIP_BUSY: usize = 9;
 const SKIP_CARD: usize = 10;
 const SKIP_GUARDED: usize = 11;
 const SKIP_UNWATCHED: usize = 12;
+const SKIP_WINDOW: usize = 18;
 /// Of those copied, in the card's memory.
 const CARD_COPIES: usize = 13;
 /// Microseconds summed over the threads: looking whether anything is new,
@@ -173,7 +189,7 @@ const US_UPDATE: usize = 15;
 const US_LONGEST: usize = 16;
 /// Microseconds walking the lists' steps.
 const US_WALK: usize = 17;
-static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -314,6 +330,7 @@ fn one(shadow: &Shadow, from: usize, to: usize, cards: bool) {
             NotAhead::Card => SKIP_CARD,
             NotAhead::Guarded => SKIP_GUARDED,
             NotAhead::Unwatched => SKIP_UNWATCHED,
+            NotAhead::Window => SKIP_WINDOW,
         }]
         .fetch_add(1, Relaxed);
         return;
@@ -490,14 +507,14 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let longest = STATS[US_LONGEST].swap(0, Relaxed) as f64 / 1000.0;
-    let s: [f64; 18] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    let s: [f64; 19] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "host copies refreshed at the title's submit per frame (VICTORY_REFRESH_AT_SUBMIT={}, {} threads): {:.1} submissions \
          posted, {:.1} begun, {:.1} reached by the line before they were begun, {:.1} stopped by it midway; {:.0} copies \
          refreshed ({:.0} of them in the card's memory), {:.1} MB, {:.1} ms from a submission's start to its end ({:.1} walking \
          its steps; on all threads {:.1} looking whether anything is new, {:.1} refreshing, the longest refresh {:.1} ms); {:.0} \
          found with nothing new; left to the submission: {:.0} written by shaders, {:.0} in the card's memory, {:.0} guarded \
-         views, {:.0} not write-watched, {:.0} busy or found so under their lock",
+         views, {:.0} not write-watched, {:.0} windows outside buffers (VICTORY_REFRESH_WINDOWS=1 takes them), {:.0} busy or          found so under their lock",
         mode(),
         threads(),
         s[POSTS],
@@ -517,6 +534,7 @@ pub(crate) fn line(frames: f64) {
         s[SKIP_CARD],
         s[SKIP_GUARDED],
         s[SKIP_UNWATCHED],
+        s[SKIP_WINDOW],
         s[SKIP_BUSY],
     );
 }
