@@ -347,7 +347,22 @@ mod tests {
 
     #[test]
     fn host_list_uav_pool_lifecycle_retire_trim_and_info_queue() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const CHILD: &str = "VICTORY_UAV_POOL_LIFECYCLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Other HostList tests can consume shared spares and reset the debug queue.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::uav_pool::tests::host_list_uav_pool_lifecycle_retire_trim_and_info_queue",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the lifecycle test in its own process");
+            assert!(out.status.success(), "lifecycle test failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let Some(host) = host() else {
             return;
         };
@@ -358,9 +373,7 @@ mod tests {
         assert_eq!(unsafe { fresh64.GetDesc() }.Width, crate::ahead::SIZE);
         drop(fresh64);
 
-        // Source and destination buffers for `between` + `card_budget` + `indirect_scratch` + `batch_place`.
-        // Use 1 MiB / 2 MiB buckets alongside 64 KiB `card_budget` & `batch_place` so parallel tests
-        // sharing the 64 KiB bucket cannot steal the pointer-tracked buffers mid-assertion.
+        // Source and destination buffers for the round-trip copies through `between`.
         let src = host.uav_buffer_now(128 << 10).expect("src uav");
         let dst = host.uav_buffer_now(128 << 10).expect("dst uav");
         assert_eq!(unsafe { src.GetDesc() }.Width, 128 << 10);
@@ -419,7 +432,7 @@ mod tests {
             assert!(spare_has(ptrs[2], 4 << 20));
             assert!(!spare_has(ptrs[1], 2 << 20));
 
-            // Dropping `list` recycles `card_budget`, `ind2m` (2 MiB), and `batch_buf` into `UAV_SPARE`.
+            // Dropping `list` recycles `card_budget` and `ind2m` (2 MiB) into `UAV_SPARE`.
             wait_submissions_idle();
             drop(list);
             assert!(spare_has(ptrs[1], 2 << 20));

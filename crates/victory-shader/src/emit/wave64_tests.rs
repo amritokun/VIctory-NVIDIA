@@ -434,13 +434,15 @@ fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Opti
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
     };
-    let (root, pso) = match host.compute_pipeline(shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 64?): {e}; not run");
-            return None;
-        }
-    };
+    dispatched_words_on(&host, shader, constants, dwords).map_err(|e| {
+        eprintln!("the hardware device does not take this program (waves of 64?): {e}; not run");
+    }).ok()
+}
+
+fn dispatched_words_on(
+    host: &Host, shader: &HostShader, constants: &[u32], dwords: u32,
+) -> Result<Vec<u32>, String> {
+    let (root, pso) = host.compute_pipeline(shader)?;
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         if u.root == RootType::Constants {
@@ -459,7 +461,7 @@ fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Opti
             },
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out[0][..dwords as usize].to_vec())
+    Ok(out[0][..dwords as usize].to_vec())
 }
 
 /// The same sum inside `if (t >= s0) { ... }` on a host of 64-lane waves: the lanes below s0
@@ -2621,6 +2623,27 @@ fn nv05d1_lane_read_program(
 
 #[test]
 fn nv05d1_native_readlane_gpu_reference() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).ok().filter(|host| {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the feature, output type and size agree.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            ).expect("D3D12 wave capabilities");
+        }
+        waves.WaveOps.as_bool() && (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32)
+    });
+    if host.is_none() {
+        eprintln!("no SM 6.6 device with 32-lane waves; running lowering checks only");
+    }
+
     for (wave64, threads, lane) in [
         (false, 32, 0),
         (false, 32, 15),
@@ -2662,9 +2685,11 @@ fn nv05d1_native_readlane_gpu_reference() {
                 .expect("DXIL validation");
         }
 
-        let Some(got) = dispatched_words(&shader, &[0; 4], threads) else {
-            return;
+        let Some(host) = &host else {
+            continue;
         };
+        let got = dispatched_words_on(host, &shader, &[0; 4], threads)
+            .expect("create the lane-read pipeline on a device supporting 32-lane waves");
 
         assert_eq!(
             got,
