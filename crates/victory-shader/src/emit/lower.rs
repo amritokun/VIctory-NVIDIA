@@ -720,6 +720,7 @@ fn tight_lds(cs: &crate::native::ComputeIo, own: u32) -> bool {
     LOCAL_WAVES.get()
         && cs.threads[1] == 1
         && cs.threads[2] == 1
+        && cs.threads[0].is_multiple_of(64)
         && own + 2 * cs.threads[0].div_ceil(64) + 1 > HOST_LDS_DWORDS
 }
 
@@ -727,16 +728,15 @@ fn tight_lds(cs: &crate::native::ComputeIo, own: u32) -> bool {
 /// returned), for [`wave_local`]'s reservations: `None` for any other DS instruction.
 fn lds_atomic(name: &str) -> Option<super::wave::Op> {
     use super::wave::Op;
-    let base = name.strip_prefix("ds_")?.replace("_rtn", "");
-    Some(match base.as_str() {
-        "add_u32" => Op::AddU,
-        "min_u32" => Op::MinU,
-        "max_u32" => Op::MaxU,
-        "min_i32" => Op::MinI,
-        "max_i32" => Op::MaxI,
-        "or_b32" => Op::Or,
-        "and_b32" => Op::And,
-        "xor_b32" => Op::Xor,
+    Some(match name {
+        "ds_add_u32" | "ds_add_rtn_u32" => Op::AddU,
+        "ds_min_u32" | "ds_min_rtn_u32" => Op::MinU,
+        "ds_max_u32" | "ds_max_rtn_u32" => Op::MaxU,
+        "ds_min_i32" | "ds_min_rtn_i32" => Op::MinI,
+        "ds_max_i32" | "ds_max_rtn_i32" => Op::MaxI,
+        "ds_or_b32" | "ds_or_rtn_b32" => Op::Or,
+        "ds_and_b32" | "ds_and_rtn_b32" => Op::And,
+        "ds_xor_b32" | "ds_xor_rtn_b32" => Op::Xor,
         _ => return None,
     })
 }
@@ -1033,6 +1033,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     };
                     // a guarded write leaves the old value in the lanes outside EXEC: the
                     // value is mixed, but not to a later read under the same guard
+                    // Reclassify this SSA definition on every pass: a loop-carried input
+                    // may have acquired a wave dependency since the previous visit.
+                    stale.remove(&w);
                     if let Some(g) = guard
                         && matches!(r, Reg::V(_))
                         && kw == Wave::Plain
@@ -1805,6 +1808,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut local_without_scratch = false;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
         let mut ticket: Option<u32> = None;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
@@ -1820,7 +1824,7 @@ impl<'a> Lower<'a> {
                 matches!(i.fields, Fields::Ds { .. })
                     && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
             };
-            cs.lds_bytes() > 0
+            tight_lds(&cs, cs.lds_bytes() / 4)
                 && cs.threads.iter().product::<u32>() > 32
                 && all_lane_blocks(x.st).is_some_and(|all| {
                     let spread = p.blocks.iter().enumerate().any(|(b, blk)| {
@@ -1926,7 +1930,11 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 // (each host wave on its own never exchanges: no room for it
                                 // where the program's own LDS fills the host's, [`tight_lds`])
-                                if !tight_lds(&cs, s.lds_dwords) {
+                                // Only the proven allocation idiom can take this shortcut.
+                                // An approximate lowering may still need cross-half values.
+                                local_without_scratch = tight_lds(&cs, s.lds_dwords)
+                                    && wave_local(p, x.st).is_ok();
+                                if !local_without_scratch {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
                             }
@@ -1974,9 +1982,7 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                if tight_lds(&cs, s.lds_dwords) && exchange.is_some() {
-                    // the flat id's runs are the host waves' (`thread_id`): no counter
-                } else {
+                if !local_without_scratch {
                     halves = Some(s.lds_dwords);
                     s.lds_dwords += 1;
                 }
@@ -2811,6 +2817,9 @@ impl<'a> Lower<'a> {
         }
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
+        }
+        if self.local && self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS for local wave scratch past the host's 32 KiB"));
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
