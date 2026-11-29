@@ -3071,7 +3071,7 @@ mod tests {
             "COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT", "NOT SAVED: BACK AGAIN DROPS THE CHANGES",
             "SAVED, APPLIES AT ONCE", "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE",
             "NO SETTINGS.XML YET: THE GAME WRITES IT WHEN IT SAVES", "ONLY 0.7 TO 1.5",
-            "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT",
+            "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT", "SAVED, BUT NOT ACTIVE: NOTHING CHANGES IN THE GAME",
         ];
         for note in refusals.iter().map(String::as_str).chain(game_notes) {
             seen.extend(page.lines(Lang::De, false, note, ROWS));

@@ -47,6 +47,9 @@ const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
 /// Said after the hidden rows are switched: the game lists its rows when its menu opens.
 const HIDDEN_SAVED: &str = "SAVED, APPLIES WHEN THE GAME'S MENU OPENS NEXT";
+/// Said instead while the rows were not found (the line says NOT ACTIVE): the switch is kept,
+/// and nothing of the game is changed, so no word of its menu.
+const HIDDEN_SAVED_NOT_ACTIVE: &str = "SAVED, BUT NOT ACTIVE: NOTHING CHANGES IN THE GAME";
 #[rustfmt::skip]
 const HELP_FOV: [&str; 2] = [
     "Wie weit die Kamera sieht, als Faktor: 1 ist das Spiel selbst, über 1 zeigt mehr Umgebung (wie ein Weitwinkelobjektiv), unter 1 weniger (wie ein leichtes Tele). 0.70 bis 1.50, mit Punkt tippen. Wirkt sofort auf jede Kamera mit der Bildform der Ausgabe, auch Ego-Sicht und Zwischensequenzen. Sehr weit: Ränder verzerren, entfernte Dinge können später nachladen (nicht gemessen).",
@@ -80,6 +83,16 @@ pub(super) const ABOUT_NOT_ACTIVE: [&str; 3] = [
     "EXPECTED (ANOTHER BUILD?), SO NOTHING WAS CHANGED THERE.",
     "THE LOG SAYS WHY. THE VALUE IS STILL SAVED.",
 ];
+
+/// The note after the hidden rows' switch, `saved` being what the save said: saved and the rows
+/// found, where it applies; saved and not found, that nothing changes; else the save's own.
+fn hidden_note(state: State, saved: &'static str) -> &'static str {
+    match (saved == OWN_SAVED, state) {
+        (true, State::Active) => HIDDEN_SAVED,
+        (true, _) => HIDDEN_SAVED_NOT_ACTIVE,
+        (false, _) => saved,
+    }
+}
 
 /// The mark after one of our lines: what its hook does.
 fn state_mark(s: State) -> &'static str {
@@ -327,7 +340,7 @@ impl Page {
         self.hidden_on = !self.hidden_on;
         vfx::set_hidden(self.hidden_on);
         let saved = self.saved(vfx::HIDDEN_VAR, if self.hidden_on { "1" } else { "0" });
-        Done::say(if saved == OWN_SAVED { HIDDEN_SAVED } else { saved })
+        Done::say(hidden_note(vfx::hidden_state(), saved))
     }
 
     /// `var` set to `value` in this run's environment and in the settings file; the note.
@@ -913,7 +926,13 @@ pub(super) mod tests {
         let was = p.hidden_on;
         assert!(p.row(Lang::En, HIDDEN).starts_with("> UNLOCK HIDDEN SETTINGS"), "{}", p.row(Lang::En, HIDDEN));
         assert!(p.row(Lang::De, HIDDEN).starts_with("> VERSTECKTE EINSTELLUNGEN"), "{}", p.row(Lang::De, HIDDEN));
-        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(HIDDEN_SAVED));
+        // (Which of the two: by the rows' state, which the tests beside this one change.)
+        assert!(matches!(p.key(VK_RIGHT).note.as_deref(), Some(HIDDEN_SAVED | HIDDEN_SAVED_NOT_ACTIVE)));
+        assert_eq!(hidden_note(State::Active, OWN_SAVED), HIDDEN_SAVED);
+        for not_in in [State::NotInstalled, State::Refused, State::Missing] {
+            assert_eq!(hidden_note(not_in, OWN_SAVED), HIDDEN_SAVED_NOT_ACTIVE, "{not_in:?}: no word of the game's menu");
+        }
+        assert_eq!(hidden_note(State::Active, OWN_NOT_SAVED), OWN_NOT_SAVED);
         assert_eq!((p.hidden_on, vfx::hidden_on()), (!was, !was));
         assert!(p.row(Lang::En, HIDDEN).contains(if was { "< OFF >" } else { "< ON >" }), "{}", p.row(Lang::En, HIDDEN));
         p.key(VK_RETURN);

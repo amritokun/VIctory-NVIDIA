@@ -5,11 +5,15 @@
 //! How the title hides a row. Each settings row is a static descriptor in `.data`, its members
 //! found by name hash through a generated accessor (`cmp [rip+member], edx; lea rax, [rip+field]`).
 //! One member, the row's condition (its name hash at `0x1498cbba0`), is four bytes
-//! `[feature2, want2, feature, want]`. The rows' visibility (`0x1423a36d0`, a virtual every row
-//! class shares) asks the title's feature query (`0x142243190`, through the object at
+//! `[feature2, want2, feature, want]`. The rows' visibility (`0x1423a36d0`, the virtual of every
+//! row class made from a descriptor, 40 vtables; the rows the title makes in code have a twin,
+//! `0x14239ee60`, with the record in the row itself, and none of those asks for 0x1d) asks the
+//! title's feature query (`0x142243190`, through the object at
 //! `0x14aad3ce0`, whose `+0xf8` forwards to it) for `feature`: unequal to `want`, the row's state
 //! is 2, hidden; else its state is `want2 != query(feature2)` (0 shown, 1 shown greyed out). A
-//! row without the member is shown.
+//! row without the member is shown. The query has no other caller than these two, and the title
+//! works a row's state out again each time it lists a settings page (`0x14239d470`) and on each
+//! walk over the listed rows, so a change of the record shows from the next listing.
 //!
 //! The hidden ones. 21 rows have `[0, 0, 0x1d, 1]`. Feature 0x1d has no case in the query's
 //! switch (`dec eax; cmp eax, 0x35; ja`, and its jump table's entry 0x1c is that `ja`'s target),
