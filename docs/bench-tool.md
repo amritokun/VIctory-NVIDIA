@@ -1,27 +1,27 @@
-# Outils de benchmark VIctory
+# VIctory benchmark tools
 
-Les scripts comparent des sessions de `victory play` sous Windows. Ils utilisent PowerShell et Python 3.10 ou plus récent. Conservez l’exécutable du jeu, les journaux et les relevés CSV hors du dépôt.
+These scripts compare `victory play` sessions on Windows. They use PowerShell and Python 3.10 or later. Keep the game executable, logs and CSV captures outside the repository.
 
-## Comparer des sessions existantes
+## Compare existing sessions
 
 ```powershell
 python -I scripts/bench.py --last 2
-python -I scripts/bench.py 'C:\Bench\reference.log' 'C:\Bench\variante.log'
+python -I scripts/bench.py 'C:\Bench\baseline.log' 'C:\Bench\variant.log'
 python -I scripts/bench.py --self-test
 ```
 
-`--last` sélectionne les journaux les plus récents dans `%LOCALAPPDATA%\victory\logs`. Le tableau résume notamment les FPS, le coût du thread d’envoi, la VRAM et les erreurs selon les champs présents dans les journaux. Le parseur prend en charge les lignes de la version v2026.11.29.01 et les formats antérieurs couverts par son autotest.
+`--last` selects the newest logs in `%LOCALAPPDATA%\victory\logs`. The table reports FPS, submit-thread time, VRAM use and errors when those fields are present. The parser supports the v2026.11.29.01 log format and the earlier formats covered by its self-test.
 
-## Lancer deux variantes
+## Run two variants
 
 ```powershell
 $victory = 'C:\Bench\victory.exe'
-$jeu = 'C:\Jeu\game.exe'
-.\scripts\bench-run.ps1 -Exe $victory -Game $jeu -Minutes 8 -Variants 'reference=', 'helpers=VICTORY_HELPER_PRIORITY=on'
+$game = 'C:\Game\game.exe'
+.\scripts\bench-run.ps1 -Exe $victory -Game $game -Minutes 8 -Variants 'baseline=', 'helpers=VICTORY_HELPER_PRIORITY=on'
 ```
 
-Le script lance, chronomètre et ferme chaque session avant d’en comparer les journaux. Chargez la même sauvegarde et jouez le même parcours pour chaque variante. `-Play` permet de changer les options communes de lancement. Fermez les sessions VIctory ouvertes avant de démarrer.
+The script starts, times and closes each session, then compares the logs. Load the same save and follow the same route for each variant. Use `-Play` to set the launch options shared by all variants. Close existing VIctory sessions before starting.
 
-## Relever la mémoire du processus
+## Sample process memory
 
-Lancez `.\scripts\mem-watch.ps1` dans une autre fenêtre PowerShell avant le jeu. Le script relève la mémoire privée, le jeu de travail et la RAM libre toutes les cinq secondes. Il écrit le CSV dans `%LOCALAPPDATA%\victory\logs` et s’arrête environ trente secondes après la fermeture du dernier processus VIctory.
+Run `.\scripts\mem-watch.ps1` in a separate PowerShell window before starting the game. The script samples private memory, working set and free system RAM every five seconds. It writes a CSV under `%LOCALAPPDATA%\victory\logs` and stops about thirty seconds after the last VIctory process exits.
