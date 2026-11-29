@@ -155,6 +155,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        // So is whether inverted boxes are missed (`VICTORY_BVH_INVERTED_MISS`),
+        // only when on.
+        if victory_shader::bvh::inverted_miss() {
+            tracing::warn!("VICTORY_BVH_INVERTED_MISS: ray tests miss boxes whose minimum is above their maximum");
+            bytes.extend_from_slice(b"VICTORY_BVH_INVERTED_MISS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
@@ -939,6 +946,8 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // Keyed only when set, as above (bvh::inverted_miss).
+            "VICTORY_BVH_INVERTED_MISS",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
