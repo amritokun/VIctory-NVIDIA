@@ -765,6 +765,9 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     let (Some(p), Some(name)) = (get(provider), text(name)) else {
         return E_INVALIDARG;
     };
@@ -889,6 +892,9 @@ extern "system" fn create_update(
     display: *const c_char,
     out: *mut *mut Update,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
@@ -1888,6 +1894,32 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn null_out_returns_invalidarg_without_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Provider { root: dir.path().into() };
+        let name = std::ffi::CString::new("Slot").unwrap();
+        assert_eq!(
+            create_container(
+                std::ptr::null_mut(),
+                &provider,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+        let container = provider.container("Slot");
+        assert_eq!(
+            create_update(
+                std::ptr::null_mut(),
+                &container,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
     }
 }
 

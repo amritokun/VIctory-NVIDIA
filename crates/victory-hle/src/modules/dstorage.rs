@@ -219,6 +219,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -292,6 +295,9 @@ extern "system" fn create_queue(
 }
 
 fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     let name = text(desc.name);
     let auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
     tracing::info!(
@@ -3856,6 +3862,31 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn null_out_returns_invalidarg_without_leaking() {
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 8,
+            priority: 0,
+            name: std::ptr::null(),
+            options: 0,
+        };
+        assert_eq!(
+            super::new_queue(desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 }
 
