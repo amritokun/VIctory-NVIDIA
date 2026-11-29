@@ -610,6 +610,12 @@ impl<B: Clone> Pool<B> {
         // With blocks made ahead or when growth is gated, allow pieces up to `bs`
         // so large textures do not bypass the gate into committed allocations.
         if len == 0 || len > if ripe.ahead > 0 || ripe.grow == Grow::No { bs } else { bs / 2 } {
+            if len > 0 && ripe.grow == Grow::No {
+                if WAITING.get() == 1 {
+                    WAITING.set(2);
+                }
+                BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         self.rested(now);

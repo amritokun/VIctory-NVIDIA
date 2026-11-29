@@ -4384,7 +4384,10 @@ impl State {
             // When the texture pool gate is closed (`crate::pool::full`), try
             // to place the host copy inside existing free holes first; if no
             // existing block fits, defer the slot cleanly without growing VRAM.
-            if room && crate::pool::full() && !baking && sync.is_none() && !required {
+            // First uploads over the room line must also obey this gate so they
+            // only consume existing free holes and never allocate new heaps past
+            // the card's DXGI budget.
+            if (room || first_upload) && crate::pool::full() && !baking && sync.is_none() && !required {
                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
                 if let Some(View::Shader(wanted, _)) = wanted
                     && crate::resource::title_fills(wanted as This)
