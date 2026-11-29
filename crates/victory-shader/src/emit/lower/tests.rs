@@ -832,6 +832,93 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
     lower_with(&words, layout(), used()).unwrap();
 }
 
+/// One table descriptor at s[8:11] (the table root's own dword 0), read
+/// through by the index v1 and stored to LDS so the load is needed.
+fn indexed_table_read() -> Vec<u32> {
+    vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xE030_2000,
+        0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 idxen
+        0xD834_0000,
+        0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ]
+}
+
+#[test]
+fn an_indexed_read_through_a_table_slot_no_record_names_is_refused() {
+    // The host's stride table holds a word for every slot in the table,
+    // constant buffer views included, and theirs is zero: without a record
+    // naming the slot's kind, the stride the read would run at could be
+    // one of those zeros and every index would read the buffer's first
+    // bytes (the missing glyphs the sixteen-byte stride fix removed). A
+    // slot the records do not name is refused rather than collapsed.
+    let record = UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 8,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let why = lower_with(&indexed_table_read(), vec![root(RootType::Table, 0, 0)], vec![record])
+        .map(|_| ())
+        .expect_err("no record names the slot the read runs at");
+    assert!(
+        matches!(
+            &why,
+            crate::ShaderError::Unsupported { what: "a structured buffer of unknown stride", .. }
+        ),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn an_indexed_read_at_a_stride_0_structured_record_keeps_the_table_stride() {
+    // The record names the slot a structured view of an undeclared stride:
+    // the host's table gives the stride and the read runs at the element's
+    // byte (Renderer port 6).
+    let record = UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let l = lower_with(&indexed_table_read(), vec![root(RootType::Table, 0, 0)], vec![record])
+        .expect("the record names the slot");
+    assert!(l.root_srvs.contains(&super::super::SLOT_TABLE_STRIDES));
+}
+
+#[test]
+fn an_indexed_read_through_a_constant_buffer_record_keeps_the_sixteen_byte_rows() {
+    // A record of a constant buffer view stays out of the table path: the
+    // console's CBV descriptor strides by its 16-byte rows, which the
+    // constant-buffer path keeps.
+    let record = UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let l = lower_with(&indexed_table_read(), vec![root(RootType::Table, 0, 0)], vec![record])
+        .expect("a constant buffer read by index keeps its rows");
+    assert!(!l.root_srvs.contains(&super::super::SLOT_TABLE_STRIDES));
+}
+
 /// Tables of 2D textures at s0 and samplers at s1.
 fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let range = |kind, user_data, slot| UsedResource {

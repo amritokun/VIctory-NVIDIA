@@ -8743,6 +8743,21 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// Whether the buffer view `src` names is read from the shader-visible
+    /// table (`RootType::Table`) rather than the view heap (`ResourceHeap`):
+    /// the host's stride table then holds a word for every slot in it,
+    /// constant buffer views included, where the heap holds buffer views
+    /// only.
+    fn slot_is_table(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table)
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`] for `ResourceHeap`,
     /// [`super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
@@ -13088,7 +13103,23 @@ impl<'a> Lower<'a> {
         let mut index = index;
         if let Some(element) = index
             && !typed
-            && used.is_none_or(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            && (if self.slot_is_table(src) {
+                // In the table a record names the slot's kind and stride, and
+                // the host's stride table holds a word for every slot in it —
+                // constant buffer views included (`View::Constant` names an
+                // address and a size, no elements), so without a record the
+                // word could be one of those zeros and every index would
+                // read the buffer's first bytes. A record of a stride-0
+                // structured view keeps the table path; a record of a
+                // constant buffer view stays out (the console's CBV
+                // descriptor strides by its 16-byte rows, as the path below
+                // takes it).
+                used.is_some_and(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            } else {
+                // The heap holds buffer views only, as upstream's own gate
+                // takes it.
+                used.is_none_or(|u| u.stride == 0 && u.kind != ResourceType::Cbv)
+            })
             && self.x.res.exact.binary_search(&site).is_ok()
             && let Some(stride) = self.slot_stride(src)?
         {
