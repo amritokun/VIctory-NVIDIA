@@ -5,8 +5,8 @@
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control, or, for a player holding a DualSense,
 //! the button of that pad at the control's own place: A the cross, B the
-//! circle, X the square and Y the triangle, LB `L1`, LT `L2`, View `Create`,
-//! Menu `Options`, and a stick's click `L3` or `R3`. Both pads draw the
+//! circle, X the square and Y the triangle, LB `L1`, LT `L2`, View the
+//! touchpad, Menu `Options`, and a stick's click `L3` or `R3`. Both pads draw the
 //! direction pad's arrows and the sticks' directions the same way, so those
 //! icons keep the title's pictures. [`Style`] is what `VICTORY_PROMPTS`
 //! picks, once, before the title runs. [`hook`] hands the redrawn movie to
@@ -215,7 +215,6 @@ fn pad_label(control: PadControl) -> Option<&'static str> {
         PadControl::RightTrigger => "R2",
         PadControl::LeftStick => "L3",
         PadControl::RightStick => "R3",
-        PadControl::View => "Create",
         PadControl::Menu => "Options",
         _ => return None,
     })
@@ -293,8 +292,64 @@ fn pad_symbol(control: PadControl) -> Option<Vec<Contour>> {
         PadControl::B => [circle(middle, outer, true), circle(middle, inner, false)].to_vec(),
         PadControl::X => square(middle, outer, inner),
         PadControl::Y => triangle(middle, f64::from(outer), f64::from(inner)),
+        // View is the touchpad on this pad, not Create: Create is the
+        // console's capture button, and the title asks for View where it opens
+        // the map ("Press [View] to open the map"). A word would not fit the
+        // cell, and a wide pad is what the eye looks for.
+        PadControl::View => touchpad(middle, outer, inner),
         _ => return None,
     })
+}
+
+/// The DualSense's touchpad: a wide rounded rectangle in two outlines, the
+/// pad's edge and the inner edge a stroke in, the inner wound the other way
+/// so it cuts the hole. `outer` and `inner` are half widths; the pad is
+/// `outer * 5 / 12` half high, about the DualSense's own 2.4 to 1.
+fn touchpad(middle: i32, outer: i32, inner: i32) -> Vec<Contour> {
+    let edge = |half_width: i32, half_height: i32, clockwise: bool| -> Contour {
+        let (left, right) = (middle - half_width, middle + half_width);
+        let (top, bottom) = (middle - half_height, middle + half_height);
+        let radius = (half_height / 3).max(1);
+        let (near_left, near_right) = (left + radius, right - radius);
+        let (near_top, near_bottom) = (top + radius, bottom - radius);
+        let point = |x, y| Point { x, y };
+        let corner = |cx, cy, x, y| Edge::Curve {
+            control: point(cx, cy),
+            to: point(x, y),
+        };
+        if clockwise {
+            Contour {
+                start: point(near_left, top),
+                edges: vec![
+                    Edge::Line(point(near_right, top)),
+                    corner(right, top, right, near_top),
+                    Edge::Line(point(right, near_bottom)),
+                    corner(right, bottom, near_right, bottom),
+                    Edge::Line(point(near_left, bottom)),
+                    corner(left, bottom, left, near_bottom),
+                    Edge::Line(point(left, near_top)),
+                    corner(left, top, near_left, top),
+                ],
+            }
+        } else {
+            Contour {
+                start: point(near_left, top),
+                edges: vec![
+                    corner(left, top, left, near_top),
+                    Edge::Line(point(left, near_bottom)),
+                    corner(left, bottom, near_left, bottom),
+                    Edge::Line(point(near_right, bottom)),
+                    corner(right, bottom, right, near_bottom),
+                    Edge::Line(point(right, near_top)),
+                    corner(right, top, near_right, top),
+                    Edge::Line(point(near_left, top)),
+                ],
+            }
+        }
+    };
+    let tall = outer * 5 / 12;
+    let inner_tall = inner * 5 / 12;
+    vec![edge(outer, tall, true), edge(inner, inner_tall, false)]
 }
 
 /// A closed outline: `start`, a line to each of `rest`, and a line back to
@@ -1231,12 +1286,11 @@ mod tests {
             (PadControl::RightTrigger, "R2"),
             (PadControl::LeftStick, "L3"),
             (PadControl::RightStick, "R3"),
-            (PadControl::View, "Create"),
             (PadControl::Menu, "Options"),
         ] {
             assert_eq!(pad_label(control), Some(name), "{control:?}");
         }
-        for control in FACE_BUTTONS {
+        for control in FACE_BUTTONS.into_iter().chain([PadControl::View]) {
             assert!(pad_symbol(control).is_some(), "{control:?}");
             assert_eq!(pad_label(control), None, "{control:?}");
         }
@@ -1259,7 +1313,7 @@ mod tests {
     fn each_face_button_is_drawn_as_a_closed_symbol_inside_the_label_box() {
         let lowest = LABEL_MARGIN_TWIPS;
         let highest = CELL_TWIPS - LABEL_MARGIN_TWIPS;
-        for control in FACE_BUTTONS {
+        for control in FACE_BUTTONS.into_iter().chain([PadControl::View]) {
             let symbol = pad_symbol(control).unwrap();
             assert!(!symbol.is_empty(), "{control:?}");
             for contour in &symbol {
@@ -1381,11 +1435,13 @@ mod tests {
     #[test]
     fn a_playstation_cap_whose_word_has_no_glyph_keeps_its_picture() {
         // A host font with no glyph at all: the face buttons are symbols and
-        // still drawn, and L1, L2, Create and the rest keep the title's own
+        // still drawn, and L1, L2, Options and the rest keep the title's own
         // pictures.
         let redrawn = draw_prompts(&icon_movie(&known_icons()), Style::PlayStation, &|_| None);
 
-        redrawn_only(&redrawn.unwrap(), |id| (30..=33).contains(&(id / 100)));
+        redrawn_only(&redrawn.unwrap(), |id| {
+            (30..=33).contains(&(id / 100)) || id / 100 == 39
+        });
     }
 
     #[test]
