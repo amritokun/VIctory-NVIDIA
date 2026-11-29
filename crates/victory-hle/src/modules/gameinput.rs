@@ -1062,6 +1062,55 @@ pub(super) enum Controls {
     DualSense,
 }
 
+/// The button-prompt artwork the runtime serves to the title.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PromptFamily {
+    Xbox = 0,
+    PlayStation = 1,
+}
+
+#[cfg(windows)]
+impl PromptFamily {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PromptFamily::Xbox => "Xbox",
+            PromptFamily::PlayStation => "PlayStation",
+        }
+    }
+}
+
+/// The family used for the title's one button-prompt movie read. An explicit
+/// `VICTORY_PROMPTS` choice wins; otherwise native DualSense controls and a
+/// connected Sony HID pad select the PlayStation set.
+#[cfg(windows)]
+pub(crate) fn prompt_family() -> PromptFamily {
+    static FORCED: LazyLock<Option<PromptFamily>> = LazyLock::new(|| {
+        let Ok(value) = std::env::var("VICTORY_PROMPTS") else { return None };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => None,
+            "xbox" => Some(PromptFamily::Xbox),
+            "playstation" | "ps" | "ps5" | "ps4" | "dualsense" | "dualshock" => {
+                Some(PromptFamily::PlayStation)
+            }
+            _ => {
+                tracing::warn!(value, "VICTORY_PROMPTS: unknown family (auto, xbox or playstation)");
+                None
+            }
+        }
+    });
+    if let Some(family) = *FORCED {
+        return family;
+    }
+    match controls() {
+        Controls::DualSense => PromptFamily::PlayStation,
+        Controls::Gamepad | Controls::Keyboard => PromptFamily::Xbox,
+        Controls::Auto if playstation::connected() => PromptFamily::PlayStation,
+        Controls::Auto => PromptFamily::Xbox,
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn controls() -> Controls {
     static MODE: LazyLock<Controls> = LazyLock::new(|| match std::env::var("VICTORY_CONTROLS").as_deref() {
