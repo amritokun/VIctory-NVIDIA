@@ -928,7 +928,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
+/// fastest processors first (with X3D OPTION on and a V-Cache CCD found, that
+/// CCD's processors first: `victory_gpu::cpu_affinity::title_order`), `free` leaves the title's threads to the host's
 /// scheduler, `keep` applies them as asked.
 ///
 /// The title pins its threads by processor number, as on the console's eight
@@ -1074,8 +1075,10 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a valid affinity to read.
     let mut asked = unsafe { *affinity };
+    // X3D OPTION (`victory_gpu::cpu_affinity`): the CCD with 3D V-Cache first, where it is asked
+    // for and found; else the fastest processors first.
     if asked.Group == 0
-        && let Some(order) = fast_first()
+        && let Some(order) = victory_gpu::cpu_affinity::title_order().or_else(fast_first)
     {
         let mapped = remap_mask(asked.Mask, order);
         if mapped != 0 {
