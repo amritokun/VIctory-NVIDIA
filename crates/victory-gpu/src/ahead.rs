@@ -140,13 +140,35 @@ fn shared_trim_limit(pressured: bool, critical: bool, keeps_under_pressure: bool
     }
 }
 
-fn next_backoff_ms(current_ms: u64, failed: bool) -> u64 {
-    if !failed {
-        0
-    } else if current_ms == 0 {
-        FAIL_BACKOFF_START_MS
-    } else {
-        current_ms.saturating_mul(2).min(FAIL_BACKOFF_MAX_MS)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillEvent {
+    /// Host memory is pressured or commit headroom is critical (including the
+    /// 500 ms `residency::allocation_error` window after an OOM).
+    PressurePause,
+    /// Neither store needs more buffers right now.
+    Idle,
+    /// Allocation attempt succeeded.
+    Allocated,
+    /// Allocation attempt failed while the device is still live.
+    Failed,
+}
+
+/// Updates `backoff_ms` and returns `(next_backoff_ms, sleep_ms)` for a step
+/// of [`fill`]. `PressurePause` preserves `backoff_ms` so sustained OOMs still
+/// escalate `100 -> 200 -> 400 -> 800 -> 1000 ms` across intervening 500 ms
+/// `critical_commit()` windows; only `Allocated` or `Idle` resets it to `0`.
+fn step_backoff_ms(current_ms: u64, event: FillEvent) -> (u64, u64) {
+    match event {
+        FillEvent::PressurePause => (current_ms, PRESSURE_PAUSE_MS.max(current_ms)),
+        FillEvent::Idle | FillEvent::Allocated => (0, 0),
+        FillEvent::Failed => {
+            let next = if current_ms == 0 {
+                FAIL_BACKOFF_START_MS
+            } else {
+                current_ms.saturating_mul(2).min(FAIL_BACKOFF_MAX_MS)
+            };
+            (next, next)
+        }
     }
 }
 
@@ -228,8 +250,9 @@ fn fill() {
     let mut backoff_ms = 0u64;
     loop {
         if crate::residency::pressured() || crate::residency::critical_commit() {
-            backoff_ms = 0;
-            std::thread::sleep(std::time::Duration::from_millis(PRESSURE_PAUSE_MS));
+            let (next, sleep_ms) = step_backoff_ms(backoff_ms, FillEvent::PressurePause);
+            backoff_ms = next;
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             continue;
         }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -240,7 +263,7 @@ fn fill() {
         let card_room = card_wanted && card_has_room(host.video_memory());
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
-            backoff_ms = 0;
+            (backoff_ms, _) = step_backoff_ms(backoff_ms, FillEvent::Idle);
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
@@ -283,10 +306,11 @@ fn fill() {
                 tracing::info!("buffers of 64 KiB made ahead stopped: host device removed");
                 return;
             }
-            backoff_ms = next_backoff_ms(backoff_ms, true);
-            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            let (next, sleep_ms) = step_backoff_ms(backoff_ms, FillEvent::Failed);
+            backoff_ms = next;
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         } else {
-            backoff_ms = next_backoff_ms(backoff_ms, false);
+            (backoff_ms, _) = step_backoff_ms(backoff_ms, FillEvent::Allocated);
         }
     }
 }
@@ -342,11 +366,47 @@ mod tests {
         let mut backoff = 0;
         let mut seen = Vec::new();
         for _ in 0..6 {
-            backoff = next_backoff_ms(backoff, true);
+            let (next, sleep) = step_backoff_ms(backoff, FillEvent::Failed);
+            assert_eq!(next, sleep);
+            backoff = next;
             seen.push(backoff);
         }
         assert_eq!(seen, [100, 200, 400, 800, 1_000, 1_000]);
-        assert_eq!(next_backoff_ms(backoff, false), 0);
+        assert_eq!(step_backoff_ms(backoff, FillEvent::Allocated), (0, 0));
+        assert_eq!(step_backoff_ms(backoff, FillEvent::Idle), (0, 0));
+    }
+
+    #[test]
+    fn sustained_oom_escalates_across_critical_commit_pauses_and_resets_on_recovery() {
+        // Without prior failure, a pressure pause sleeps PRESSURE_PAUSE_MS and keeps backoff at 0.
+        assert_eq!(step_backoff_ms(0, FillEvent::PressurePause), (0, PRESSURE_PAUSE_MS));
+
+        // Simulate repeated OOM failures interspersed with 500 ms `critical_commit()` pauses:
+        // backoff must still climb 100 -> 200 -> 400 -> 800 -> 1000 ms rather than resetting.
+        let mut backoff = 0;
+        let mut failure_sleeps = Vec::new();
+        let mut pause_sleeps = Vec::new();
+        for _ in 0..6 {
+            let (next, fail_sleep) = step_backoff_ms(backoff, FillEvent::Failed);
+            backoff = next;
+            failure_sleeps.push(fail_sleep);
+
+            // Two pressure-pause iterations during the 500 ms OOM window preserve `backoff`.
+            for _ in 0..2 {
+                let (kept, pause_sleep) = step_backoff_ms(backoff, FillEvent::PressurePause);
+                assert_eq!(kept, backoff);
+                backoff = kept;
+                pause_sleeps.push(pause_sleep);
+            }
+        }
+        assert_eq!(failure_sleeps, [100, 200, 400, 800, 1_000, 1_000]);
+        assert_eq!(
+            pause_sleeps,
+            [200, 200, 200, 200, 400, 400, 800, 800, 1_000, 1_000, 1_000, 1_000]
+        );
+
+        // Once memory recovers and an allocation succeeds, backoff resets immediately.
+        assert_eq!(step_backoff_ms(backoff, FillEvent::Allocated), (0, 0));
     }
 
     #[test]
@@ -390,10 +450,10 @@ mod tests {
     #[test]
     fn trim_vec_drops_real_d3d12_buffers_cleanly() {
         let Some(host) = crate::host::host() else { return };
-        let Some((s0, p0)) = host.shared_buffer_own(SIZE) else { return };
-        let Some((s1, p1)) = host.shared_buffer_own(SIZE) else { return };
-        let Some(c0) = host.uav_buffer(SIZE) else { return };
-        let Some(c1) = host.uav_buffer(SIZE) else { return };
+        let (s0, p0) = host.shared_buffer_own(SIZE).expect("first shared ahead buffer");
+        let (s1, p1) = host.shared_buffer_own(SIZE).expect("second shared ahead buffer");
+        let c0 = host.uav_buffer(SIZE).expect("first card ahead buffer");
+        let c1 = host.uav_buffer(SIZE).expect("second card ahead buffer");
 
         let shared = Mutex::new(vec![Shared(s0, p0 as usize), Shared(s1, p1 as usize)]);
         let card = Mutex::new(vec![Card(c0), Card(c1)]);
@@ -408,5 +468,6 @@ mod tests {
 
         // SAFETY: plain query on a live D3D12 device.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
     }
 }
