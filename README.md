@@ -582,6 +582,10 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   repository.
 - [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
   by their address in `crashes.log`, with what is known of each.
+- [docs/victory-probe-mod.md](docs/victory-probe-mod.md): a mod menu (F4) and
+  automated test runs that need nobody at the PC: teleports to saved places
+  with their camera, the world clock, test plans with screenshots and a
+  report of frame times.
 
 ## Credits
 
