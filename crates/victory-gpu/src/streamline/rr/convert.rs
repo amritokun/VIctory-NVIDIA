@@ -15,6 +15,15 @@
 //!   `x²(2 - x²)` first), `alpha = roughness²` and `N·V`, or the slot as it is when it holds
 //!   specular albedo already.
 //!
+//! A texel no G-buffer shader wrote keeps the zero its targets were cleared to: the sky. In the
+//! target pictures of 2026-11-29 (frame 9446, every other texel of 1706x960) that was 78% of the
+//! frame, zero in the albedo, the normal and the F0 slot alike, and no texel was zero in the
+//! normal slot without being zero in the other two. Decoded like the rest it is black albedo and
+//! roughness one (gloss zero) with whatever normal zero decodes to; NVIDIA asks for other values
+//! there (the Ray Reconstruction integration guide, 3.4.1 to 3.4.4: albedo 0.5, since "a common
+//! integration error is to leave sky pixels un-cleared", specular albedo 0, normal 0, roughness
+//! 0). The pass writes those ([`UNWRITTEN`]) where the colours of all three slots are zero.
+//!
 //! shortcut: `N·V` is [`NOV`] for every pixel. The view direction needs the camera's rotation,
 //! and the title's normals are in world space while what the upscaler is told of the camera
 //! (`plan::Camera`) has its projection only; the title's view matrix is in its constant buffers,
@@ -46,6 +55,11 @@ pub(super) const STATE: u32 = 0xc0;
 
 /// What `N·V` is taken as ([shortcut](self)).
 pub(super) const NOV: f32 = 0.5;
+
+/// The diffuse albedo a texel no G-buffer shader wrote gets (the sky), as NVIDIA's guide asks
+/// for it there; its specular albedo, normal and roughness are zero. The shader takes the number
+/// from here ([`Kinds::defines`]).
+pub(super) const UNWRITTEN: f32 = 0.5;
 
 /// The format of the three textures.
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -80,7 +94,7 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {UNWRITTEN:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
@@ -149,6 +163,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    // A texel no G-buffer shader wrote (the sky; the targets are cleared to zero): the values
+    // NVIDIA asks for there, not what zero decodes to.
+    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
 #if OCT24
     float3 n = oct24(normal_texel.gba);
 #else
@@ -160,7 +184,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
-    float3 specular = specular_in[id.xy].rgb;
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
@@ -168,7 +191,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, nov);
 #endif
-    albedo_out[id.xy] = float4(albedo_in[id.xy].rgb, 1.0);
+    albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
 }
@@ -365,7 +388,15 @@ pub(super) fn record(host: &crate::host::HostList, render: [u32; 2], kinds: Kind
     Ok(outputs)
 }
 
-/// What the pass makes of one texel: the CPU's reading of the shader, for the tests.
+/// Whether the pass takes a texel as one no G-buffer shader wrote: the colours of its albedo,
+/// normal and specular slots are all zero (the CPU's reading of the shader, for the tests).
+#[cfg(test)]
+pub(super) fn unwritten(albedo_texel: [u8; 4], normal_texel: [u8; 4], specular_texel: [u8; 4]) -> bool {
+    [albedo_texel, normal_texel, specular_texel].iter().all(|t| t[..3] == [0, 0, 0])
+}
+
+/// What the pass makes of one texel that is not [`unwritten`]: the CPU's reading of the
+/// shader, for the tests.
 #[cfg(test)]
 pub(super) fn reference(kinds: Kinds, normal_texel: [u8; 4], rough_texel: [u8; 4], specular_texel: [u8; 4]) -> ([f32; 3], f32, [f32; 3]) {
     let f = |b: u8| f32::from(b) / 255.0;
@@ -497,13 +528,33 @@ mod tests {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let kinds = Kinds::of(&map);
         assert_eq!(kinds, GTA);
-        assert_eq!(kinds.defines(), "#define OCT24 1\n#define ROUGH_CHANNEL 0\n#define GLOSS 1\n#define SPECULAR 2\n");
+        assert_eq!(
+            kinds.defines(),
+            "#define OCT24 1\n#define ROUGH_CHANNEL 0\n#define GLOSS 1\n#define SPECULAR 2\n#define UNWRITTEN 0.5\n"
+        );
         let packed = Kinds::of(&Map::parse("pass:29/10,albedo:0,specular:0f0,normals:1,roughness:1a").unwrap());
         assert_eq!(packed, Kinds { oct24: false, rough_channel: 3, gloss: false, specular: 1 });
     }
 
+    /// The sky is what all three slots left at zero: black geometry has its normal and gloss
+    /// (straight down is `0xfff` twice in the title's encoding, not zero), a texel written by a
+    /// pass without the F0 slot has them too, and the alpha channels are not asked.
+    #[test]
+    fn only_a_texel_zero_in_all_three_slots_is_unwritten() {
+        assert!(unwritten([0; 4], [0; 4], [0; 4]));
+        assert!(unwritten([0, 0, 0, 255], [0, 0, 0, 255], [0, 0, 0, 255]), "alpha is not asked");
+        let down = encode_like_the_title([0.0, 0.0, -1.0], 0);
+        assert_eq!(down, [0, 0xff, 0xff, 0xff]);
+        assert!(!unwritten([0; 4], down, [0; 4]), "black, rough geometry facing down");
+        assert!(!unwritten([0; 4], [0, 28, 11, 0], [0; 4]), "a texel of frame 9446 without albedo and F0");
+        assert!(!unwritten([1, 0, 0, 0], [0; 4], [0; 4]));
+        assert!(!unwritten([0; 4], [0; 4], [0, 0, 24, 0]));
+        assert!(!unwritten([0; 4], [7, 0, 0, 0], [0; 4]), "gloss alone");
+    }
+
     /// The pass on the software adapter: GTA VI-encoded texels in, the guides out as the CPU
-    /// reads them ([`reference`]). Returns early without a WARP adapter.
+    /// reads them ([`reference`]), and NVIDIA's values for a texel nothing wrote. Returns early
+    /// without a WARP adapter.
     #[test]
     fn the_pass_makes_the_guides_on_warp() {
         use crate::indirect::tests::WarpHarness;
@@ -515,11 +566,13 @@ mod tests {
                 return;
             }
         };
-        const W: u32 = 4;
+        const W: u32 = 5;
         let normals = [normalized([0.2, 0.5, 0.8]), normalized([-0.6, 0.1, -0.7]), normalized([0.0, -0.9, 0.1]), normalized([0.7, -0.7, -0.2])];
-        let gbuffer: Vec<[u8; 4]> = normals.iter().zip([10u8, 128, 200, 255]).map(|(&n, g)| encode_like_the_title(n, g)).collect();
-        let albedo = [[255u8, 128, 0, 255], [10, 20, 30, 255], [0, 0, 0, 255], [255, 255, 255, 255]];
-        let specular = [[36u8, 36, 36, 0], [250, 200, 150, 0], [0, 0, 0, 0], [128, 128, 128, 0]];
+        // Four texels of geometry (the third black, without F0), then one nothing wrote.
+        let mut gbuffer: Vec<[u8; 4]> = normals.iter().zip([10u8, 128, 200, 255]).map(|(&n, g)| encode_like_the_title(n, g)).collect();
+        gbuffer.push([0; 4]);
+        let albedo = [[255u8, 128, 0, 255], [10, 20, 30, 255], [0, 0, 0, 255], [255, 255, 255, 255], [0; 4]];
+        let specular = [[36u8, 36, 36, 0], [250, 200, 150, 0], [0, 0, 0, 0], [128, 128, 128, 0], [0; 4]];
         let (readback, mapped, _) = gpu.shared_buffer(3 * 256);
         // SAFETY: every resource and descriptor stays alive until the harness has waited for
         // the list; the transitions and view formats agree with the resources.
@@ -624,13 +677,19 @@ mod tests {
                 let c = f32::from(b) / 255.0;
                 if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
             };
+            assert_eq!(
+                (0..W as usize).map(|x| unwritten(albedo[x], gbuffer[x], specular[x])).collect::<Vec<_>>(),
+                [false, false, false, false, true]
+            );
             for x in 0..W as usize {
-                let (n, roughness, spec) = reference(GTA, gbuffer[x], gbuffer[x], specular[x]);
+                let sky = unwritten(albedo[x], gbuffer[x], specular[x]);
+                let (n, roughness, spec) =
+                    if sky { ([0.0; 3], 0.0, [0.0; 3]) } else { reference(GTA, gbuffer[x], gbuffer[x], specular[x]) };
                 let a = texel(0, x);
                 let s = texel(1, x);
                 let nr = texel(2, x);
                 for c in 0..3 {
-                    let linear = srgb_to_linear(albedo[x][c]);
+                    let linear = if sky { UNWRITTEN } else { srgb_to_linear(albedo[x][c]) };
                     assert!((a[c] - linear).abs() < 4e-3 + linear * 2e-3, "albedo {x}.{c}: {a:?}, wanted {linear}");
                     assert!((nr[c] - n[c]).abs() < 2e-3, "normal {x}.{c}: {nr:?}, wanted {n:?}");
                     assert!((s[c] - spec[c]).abs() < 2e-3 + spec[c] * 2e-3, "specular {x}.{c}: {s:?}, wanted {spec:?}");

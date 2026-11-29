@@ -146,7 +146,16 @@ pub(crate) struct Map {
 /// `PS_Octa`, `PS_PropFoliageDeferredTo_GBuffer`) write slot 1 with an 8-bit octahedral normal
 /// in red and green instead. The lighting reads every pixel as 24 bits, so either their
 /// pixels are told apart elsewhere (stencil) or they come out wrong there too; here they come
-/// out as the 24-bit reading says. Not measured in the game.
+/// out as the 24-bit reading says. Measured on the target pictures of 2026-11-29 (frame 9446,
+/// every other texel, red, green and blue only): of 90,155 written texels the 27,266 with
+/// vegetation's F0 (24 of 255) hold a 12-bit y that is an 8-bit number widened (times 4095/255,
+/// its top four bits again as the low four) in 99.9%, against 9.6% of the 50,800 with F0 36
+/// (6% by chance): 8-bit normals, but in the same 24-bit packing, which this reading takes
+/// rightly. Only 44 texels had a normal without albedo and F0 (written by a pass without those
+/// slots). A frame with impostors in view, and the alpha byte, are not measured yet.
+///
+/// A texel nothing wrote (the sky) is zero in every slot and gets NVIDIA's values for it
+/// ([`convert`]).
 pub(crate) const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 /// A slot number and what follows it (`2f0sq`: 2, `f0sq`).
