@@ -80,11 +80,11 @@ $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue 
 # Which frame generation is asked for: GTA6_FG_TYPE, then what was last chosen in the F1 menu, which wins
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
-if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
+if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr', 'fsr4') { $fgType = $env:GTA6_FG_TYPE }
 $menuFile = Join-Path $repo 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
+        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr', 'fsr4') { $fgType = $Matches[1] }
     }
 }
 # AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
@@ -209,8 +209,8 @@ if ($opts.FrameGen) {
     if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
     elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
-    if ($needsFsr) { $fgx = 2 }
-    $fgKind = if ($needsFsr) { 'AMD FSR 3' } else { 'DLSS' }
+    if ($needsFsr -or $fgType -eq 'fsr4') { $fgx = 2 }
+    $fgKind = if ($fgType -eq 'fsr4') { 'AMD FSR 4' } elseif ($needsFsr) { 'AMD FSR 3' } else { 'DLSS' }
     Write-Host ('GPU: {0}; frame generation: {1} {2}x' -f $gpuName, $fgKind, $fgx)
 }
 if ($Mode -in @('5', '6')) {

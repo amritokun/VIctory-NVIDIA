@@ -42,10 +42,11 @@ param(
     [switch]$FrameGenReady,
     # (The default now; still taken.)
     [switch]$NoFrameGenReady,
-    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
-    # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
-    # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them) and DLSS for the upscaling, on either console.
-    [ValidateSet('auto', 'dlss', 'fsr')][string]$FgType = 'auto',
+    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, fsr (FSR 3
+    # even on an RTX 40/50; 2X only), or experimental fsr4 (2X at most, using PC FidelityFX upscaling). FSR 3
+    # needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else amd-sdk\FidelityFX\bin here, where
+    # Get-AMD-FSR.cmd puts them) and DLSS for the upscaling, on either console.
+    [ValidateSet('auto', 'dlss', 'fsr', 'fsr4')][string]$FgType = 'auto',
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -97,13 +98,25 @@ if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CON
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 $hasSavedDlss = $menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
 if ($hasSavedDlss) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+# Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the two matched); not
+# saved yet, it is the DLSS mode's. DLAA has none on Series S: 720 (quality). Matches apps\victory\src\play.rs.
+$sSizes = [ordered]@{ '720' = 'quality'; '626' = 'balanced'; '540' = 'performance'; '360' = 'ultraperformance' }
+$sRes = if ($menu.Contains('VICTORY_MENU_S_RES') -and $sSizes.Contains($menu['VICTORY_MENU_S_RES'])) {
+    $menu['VICTORY_MENU_S_RES']
+} else {
+    ($sSizes.GetEnumerator() | Where-Object { $_.Value -eq $Dlss } | Select-Object -First 1).Key
+}
+if (-not $sRes) { $sRes = '720' }
+if ($SeriesS -and $Dlss -ne 'off' -and $sSizes.Contains($sRes)) {
+    $Dlss = $sSizes[$sRes]
+}
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     $FrameGen = $menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
-if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'fsr4') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 # F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
 # checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
 # layer keeps 2x if the card still reports one generated frame at most.
@@ -182,7 +195,12 @@ if (-not $SeriesS) {
 # its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
 # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
 $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-if ($Dlss -ne 'off') {
+$pcFsr = $FgType -eq 'fsr4'
+if ($pcFsr) {
+    $settings.VICTORY_PC_FSR = '1'
+    $settings.VICTORY_DLSS_MODE = 'quality'
+}
+if (-not $pcFsr -and $Dlss -ne 'off') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
@@ -208,9 +226,11 @@ if ($Dlss -ne 'off') {
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
-# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
-# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+# AMD FSR 3 / experimental FSR 4 frame generation: made ready as DLSS Frame Generation is (on, or ready and
+# off for the F1 menu). auto: the layer uses FSR 3 only where DLSS Frame Generation does not run; fsr/fsr4:
+# DLSS Frame Generation is not asked.
+$wantsFg = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
+if ($pcFsr -or ($FgType -ne 'dlss' -and $wantsFg)) {
     $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
         @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
             Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
@@ -218,18 +238,21 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
     # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
-    # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
+    # its first 30 s, and in this window) says what runs and why not. Without DLSS, FSR 3 stays off on either
     # console: it needs DLSS for the upscaling.
-    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
-        Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
-        Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
-    }
-    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
-    if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+    $settings.VICTORY_FIDELITYFX_DIR = $fx
+    if ($wantsFg) {
+        $settings.VICTORY_FSR_FRAMEGEN = if ($pcFsr) { '4' } else { '1' }
+        if (-not $pcFsr -and -not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+            Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
+            Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
+        }
+        if ($FgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
+        if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
+        if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
+            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+        }
     }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
@@ -239,10 +262,11 @@ elseif ($fpsWanted -ge 1000) {
     $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
 }
 else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+$unset = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
+    if ($menu[$k]) { $settings[$k] = $menu[$k]; [void]$unset.Remove($k) } else { $settings.Remove($k); [void]$unset.Add($k) }
 }
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over
@@ -266,7 +290,7 @@ foreach ($item in $More) {
 }
 foreach ($k in $moreSettings.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
+    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k]; [void]$unset.Remove($k) } else { $settings.Remove($k); [void]$unset.Add($k) }
 }
 # A held mouse that is not put back in the middle stops at the window's edge, and with it the turning.
 if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('VICTORY_MOUSE_WARP')) { $settings.VICTORY_MOUSE_WARP = '1' }
@@ -292,6 +316,7 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (-More is not carried over a restart from the menu).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
+$settings.VICTORY_MENU_S_RES = if ($settings.VICTORY_DLSS -eq '1') { $sRes } else { '720' }
 $settings.VICTORY_MENU_DLSS = if ($hasSavedDlss -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
 if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
     $mfgDir = Join-Path $env:LOCALAPPDATA 'victory\mfg-unlocker'
@@ -303,7 +328,7 @@ if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
         Write-Warning 'MFG Unlocker did not arrive: frame generation stays at what the card gives (2x on RTX 40).'
     }
 }
-$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
@@ -366,7 +391,7 @@ if ($env:GTA6_ADA_MFG -eq '1') {
 # keeps them (apps\victory\src\play.rs; victory.toml gives the paths otherwise). Cleared, VICTORY_HOME sent
 # the preload's and the game's caches to %LOCALAPPDATA% (#751).
 $paths = 'VICTORY_MENU_PAD', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
-Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths -or $unset.Contains($_.Name) } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
