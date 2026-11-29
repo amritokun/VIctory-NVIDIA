@@ -336,7 +336,7 @@ if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $victory) 'D3D12
     if ($model -notmatch '^\d+\.\d+$' -or [version]$model -lt [version]'6.6') {
         Write-Host "Direct3D 12 here runs shader model $(if ($model -match '^\d+\.\d+$') { $model } else { 'none (no device)' }); the game's translated shaders need 6.6."
         & $victory get-d3d12
-        if ($LASTEXITCODE -ne 0 -and $model -match '^\d+\.\d+$') {
+        if ($LASTEXITCODE -ne 0) {
             Write-Host "Microsoft's Direct3D 12 runtime did not arrive: every shader would be refused. ``$victory get-d3d12`` tries again."
             exit 1
         }
