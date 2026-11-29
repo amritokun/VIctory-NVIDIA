@@ -288,6 +288,9 @@ const ITEMS: &[Item] = &[
     // The swap chain's back buffers and DLSS-G's numBackBuffers (host::buffers): unset is 8,
     // upstream's count since #1233, and neither launcher sets it; fewer are for tests only.
     Item { var: "VICTORY_SWAP_BUFFERS", label: "SWAP CHAIN BUFFERS (RESTART)", values: &[("", "8 (DEFAULT)"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6")], live: false },
+    // NVIDIA Reflex through Streamline (streamline/reflex.rs), also without frame generation; both
+    // launchers start with on. With DLSS frame generation on, OFF is raised to ON (it needs Reflex).
+    Item { var: "VICTORY_REFLEX", label: "NVIDIA REFLEX (RESTART)", values: &[("on", "ON"), ("boost", "ON + BOOST"), ("off", "OFF")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -343,6 +346,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE BUFFERS THE PICTURE IS SHOWN FROM, ALSO TOLD TO DLSS",
             "FRAME GEN. 8 IS THE DEFAULT SINCE UPSTREAM 1233. FEWER",
             "ONLY FOR TESTS. APPLIES AT THE NEXT START.",
+        ],
+        "VICTORY_REFLEX" => [
+            "NVIDIA REFLEX: THE GAME WAITS TO START A FRAME UNTIL THE",
+            "CARD IS NEARLY READY. BOOST ALSO KEEPS THE CARD CLOCKED UP.",
+            "DLSS FRAME GEN KEEPS IT ON. APPLIES AT THE NEXT START.",
         ],
         "VICTORY_ALIAS_TARGETS" => [
             "ON: RENDER TARGETS SHARE CARD MEMORY AS ON THE CONSOLE.",
@@ -2020,6 +2028,25 @@ mod tests {
         assert!(!live(item));
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
         assert!(row("VICTORY_SWAP_BUFFERS") > row(S_RES));
+    }
+
+    /// NVIDIA REFLEX: on (both launchers' start) first, then on + boost and off, the values
+    /// `streamline::Reflex` reads; applied at the next start, below the console's picture lines.
+    #[test]
+    fn nvidia_reflex_starts_on_and_offers_the_three_modes() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_REFLEX").expect("in the menu");
+        assert_eq!(item.values.iter().map(|(v, _)| *v).collect::<Vec<_>>(), ["on", "boost", "off"]);
+        assert_eq!(shown_value(item, "on"), "ON");
+        assert_eq!(shown_value(item, "boost"), "ON + BOOST");
+        assert_eq!(shown_value(item, "off"), "OFF");
+        for (v, _) in item.values {
+            assert!(crate::streamline::Reflex::parse(Some(v)).is_ok_and(|r| r != crate::streamline::Reflex::Auto), "{v}");
+        }
+        assert!(!live(item));
+        assert_eq!(item.label, "NVIDIA REFLEX (RESTART)");
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        assert!(row("VICTORY_REFLEX") > row(S_RES));
+        assert_eq!(ITEMS.iter().filter(|i| i.var == "VICTORY_REFLEX").count(), 1);
     }
 
     /// Profile 1 holds every setting but KEY BINDINGS, and reading it back sets the menu to

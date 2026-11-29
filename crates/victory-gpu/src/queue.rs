@@ -1249,6 +1249,11 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    // NVIDIA Reflex: the frame of the planes' token ends its simulation and begins its render
+    // submission here (`streamline::reflex`). The title presents from one thread: this present
+    // is the next number `FRAMES` gives below.
+    #[cfg(windows)]
+    crate::streamline::reflex::title_presents(FRAMES.load(Ordering::Relaxed) + 1, plane_token(planes, plane_parameters));
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -1426,6 +1431,17 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
     ab_frame_ends();
     S_OK
+}
+
+/// The frame token in the first plane a present passes (the one the title's frame-origin wait
+/// gave it, `frame::wait`); 0 without one.
+#[cfg(windows)]
+fn plane_token(planes: u32, parameters: *const Plane) -> u64 {
+    if planes == 0 {
+        return 0;
+    }
+    // SAFETY: the title passes `planes` plane descriptions, each starting with the common prefix.
+    unsafe { parameters.as_ref() }.map_or(0, |plane| plane.token)
 }
 
 /// In a build with `ab` and without diagnostics, the A/B

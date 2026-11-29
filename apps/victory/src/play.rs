@@ -136,6 +136,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // frame generation showed flicker and block artefacts (upstream #1917, #2247; gone with 0 in
     // a 4X game test, 2026-11-29). F1 ALIASED RENDER TARGETS, ON, turns it on again.
     ("VICTORY_ALIAS_TARGETS", "0"),
+    // NVIDIA Reflex on (low latency, also without frame generation; victory-gpu
+    // streamline/reflex.rs). F1 NVIDIA REFLEX picks on + boost or off.
+    ("VICTORY_REFLEX", "on"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -481,6 +484,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
             set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
+    }
+    // NVIDIA Reflex loads Streamline also with DLSS off: its folder, where there is one (without
+    // it the layer says so and runs without Reflex).
+    if !dlss_on
+        && saved("VICTORY_REFLEX").unwrap_or("on") != "off"
+        && let Some(dir) = streamline
+    {
+        set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
@@ -1671,6 +1682,23 @@ mod tests {
         assert_eq!(get(&s), None);
         let (s, _) = settings(&options(), &parse_menu("VICTORY_ALIAS_TARGETS=0\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn nvidia_reflex_starts_on_and_the_menu_picks_boost_or_off() {
+        let get = |s: &BTreeMap<String, String>| s.get("VICTORY_REFLEX").cloned();
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("on"));
+        for value in ["boost", "off", "on"] {
+            let (s, _) = settings(&options(), &parse_menu(&format!("VICTORY_REFLEX={value}\r\n")), Some(Path::new("x")));
+            assert_eq!(get(&s).as_deref(), Some(value));
+        }
+        // DLSS off: Reflex still finds NVIDIA's folder, unless it is off too.
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=off\r\n"), Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_STREAMLINE_DIR").map(String::as_str), Some("x"));
+        assert!(!s.contains_key("VICTORY_DLSS"));
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_REFLEX=off\r\n"), Some(Path::new("x")));
+        assert!(!s.contains_key("VICTORY_STREAMLINE_DIR"));
     }
 
     #[test]

@@ -392,6 +392,12 @@ back buffers, and the count DLSS frame generation is told, together. 8, the
 default, is upstream's count since #1233; fewer are for tests only. It
 applies after a restart.
 
+**F1 > NVIDIA REFLEX** (`VICTORY_REFLEX=off|on|boost`) turns NVIDIA Reflex
+on through Streamline, also without DLSS or frame generation. Both launchers
+start with ON; with DLSS frame generation on, OFF is kept at ON, as frame
+generation needs Reflex. It applies after a restart. We have not measured
+its effect on latency in the game yet.
+
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 

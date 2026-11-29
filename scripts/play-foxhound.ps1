@@ -153,6 +153,9 @@ $settings = @{
     # The title's render targets not aliased onto shared card pages: aliased, DLSS frame generation
     # flickered and showed blocks (upstream #1917, #2247). F1's ALIASED RENDER TARGETS, ON, unsets it.
     VICTORY_ALIAS_TARGETS = '0'
+    # NVIDIA Reflex on, also without frame generation (victory-gpu streamline\reflex.rs; F1's NVIDIA REFLEX picks
+    # on + boost or off)
+    VICTORY_REFLEX = 'on'
     # Submission and copy machinery
     # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
     # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
@@ -280,6 +283,17 @@ foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
+}
+# NVIDIA Reflex loads Streamline also with DLSS off: NVIDIA's folder then, looked for as for DLSS above (without it
+# the layer says so and runs without Reflex).
+if ($settings.VICTORY_REFLEX -and $settings.VICTORY_REFLEX -ne 'off' -and -not $settings.VICTORY_STREAMLINE_DIR) {
+    $reflexSl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
+        @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
+            Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+    }
+    if ($reflexSl -and (Test-Path (Join-Path $reflexSl 'sl.interposer.dll'))) {
+        $settings.VICTORY_STREAMLINE_DIR = (Resolve-Path -LiteralPath $reflexSl).ProviderPath
+    }
 }
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over

@@ -126,7 +126,7 @@ pub const DLSSG_OFF: u32 = 0;
 pub const DLSSG_ON: u32 = 1;
 pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
-// `sl::ReflexMode`.
+// `sl::ReflexMode` (`sl_reflex.h`: a C enum, `eOff`, `eLowLatency`, `eLowLatencyWithBoost`).
 pub const REFLEX_OFF: u32 = 0;
 pub const REFLEX_LOW_LATENCY: u32 = 1;
 pub const REFLEX_LOW_LATENCY_WITH_BOOST: u32 = 2;
@@ -529,7 +529,9 @@ impl Default for DlssgState {
     }
 }
 
-/// `sl::ReflexOptions`.
+/// `sl::ReflexOptions` (`sl_reflex.h` of 2.14.16, `kStructVersion1`, `{F03AF81A-6D0B-4902-A651-C4965E215434}`):
+/// `ReflexMode mode` (a C enum: 4 bytes), `uint32_t frameLimitUs`, `bool useMarkersToOptimize`,
+/// `uint16_t virtualKey`, `uint32_t idThread`, after the 32-byte `BaseStructure`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ReflexOptions {
@@ -540,6 +542,18 @@ pub struct ReflexOptions {
     pub virtual_key: u16,
     pub id_thread: u32,
 }
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<BaseStructure>() == 32);
+    assert!(offset_of!(ReflexOptions, mode) == 32);
+    assert!(offset_of!(ReflexOptions, frame_limit_us) == 36);
+    assert!(offset_of!(ReflexOptions, use_markers_to_optimize) == 40);
+    assert!(offset_of!(ReflexOptions, virtual_key) == 42);
+    assert!(offset_of!(ReflexOptions, id_thread) == 44);
+    assert!(size_of::<ReflexOptions>() == 48);
+    assert!(align_of::<ReflexOptions>() == 8);
+};
 
 /// An opaque `sl::FrameToken` (a structure with a virtual table).
 pub type FrameToken = c_void;
@@ -571,6 +585,8 @@ pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
+/// `PFun_slReflexSleep = sl::Result(const sl::FrameToken& frame)`: thread safe, per the header.
+pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
 pub const RESULT_OK: i32 = 0;
@@ -673,6 +689,37 @@ mod tests {
         assert_eq!(size_of::<ReflexOptions>(), 48);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
+    }
+
+    /// `sl_reflex.h` and `sl_pcl.h` of 2.14.16: `ReflexOptions`' fields, GUID and version, the
+    /// modes, the markers sent, and the two features' ids (`sl_core_types.h`).
+    #[test]
+    fn reflex_and_pcl_match_the_2_14_16_headers() {
+        assert_eq!(offset_of!(ReflexOptions, mode), 32);
+        assert_eq!(offset_of!(ReflexOptions, frame_limit_us), 36);
+        assert_eq!(offset_of!(ReflexOptions, use_markers_to_optimize), 40);
+        assert_eq!(offset_of!(ReflexOptions, virtual_key), 42);
+        assert_eq!(offset_of!(ReflexOptions, id_thread), 44);
+        assert_eq!(size_of::<ReflexOptions>(), 48);
+        let g = REFLEX_OPTIONS;
+        assert_eq!((g.data1, g.data2, g.data3, g.data4), (0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]));
+        assert_eq!(size_of::<StructType>(), 16);
+        assert_eq!([REFLEX_OFF, REFLEX_LOW_LATENCY, REFLEX_LOW_LATENCY_WITH_BOOST], [0, 1, 2]);
+        assert_eq!(
+            [SIMULATION_START, SIMULATION_END, RENDER_SUBMIT_START, RENDER_SUBMIT_END, PRESENT_START, PRESENT_END],
+            [0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!((FEATURE_REFLEX, FEATURE_PCL), (3, 4));
+        let options = ReflexOptions {
+            base: BaseStructure::new(REFLEX_OPTIONS, 1),
+            mode: REFLEX_LOW_LATENCY_WITH_BOOST,
+            frame_limit_us: 0,
+            use_markers_to_optimize: false,
+            virtual_key: 0,
+            id_thread: 0,
+        };
+        assert_eq!(options.base.version, 1);
+        assert!(options.base.next.is_null());
     }
 
     #[test]
