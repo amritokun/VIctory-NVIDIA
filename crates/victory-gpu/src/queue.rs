@@ -1082,6 +1082,12 @@ extern "system" fn present(
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
+        // VICTORY_AB's phases follow presents on this path too (the async submission's).
+        crate::ab::presented(|switch, was, will| {
+            if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+                behind::leave();
+            }
+        });
         return S_OK;
     }
     #[cfg(windows)]
@@ -1127,6 +1133,12 @@ extern "system" fn present(
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
+    #[cfg(windows)]
+    crate::ab::presented(|switch, was, will| {
+        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+            behind::leave();
+        }
+    });
     S_OK
 }
 
@@ -1135,11 +1147,6 @@ extern "system" fn present(
 fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
-    crate::ab::presented(|switch, was, will| {
-        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
-            behind::leave();
-        }
-    });
 }
 
 /// The frame a present shows, the title's resource it shows, and whether

@@ -108,6 +108,15 @@ $settings = @{
     # finish them before the world (38-46 s, not 170 s). Intro cutscene 18.5 -> 26-27 FPS, no half-second stalls.
     # The wait stays at 500 ms: at 50 ms a pass a face needs is dropped.
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
+    # Wave64 compute programs the LDS analysis refuses on 32-lane NVIDIA waves get the write-only shortcut, as every
+    # program did before upstream's analysis (075785e, 9f628a0 turned this off): without it 24 are dropped here (TAA
+    # frame statistics and resolves, SR denoising, particles, water and shadow classification) and the picture went
+    # white toward the sun. 5 stay dropped either way. -More @{VICTORY_LDS_LAST_RESORT='0'}: upstream's.
+    VICTORY_LDS_LAST_RESORT = '1'
+    # Submit thread, measured in one in-session A/B from the busy street (5-00117, 9 phases): the guard locks in 64
+    # stripes, +1.33 fps (faster in 4 of 4 phases); the sweep on its own thread with let_go_idle in chunks, +0.97
+    # (4 of 4). VICTORY_PARALLEL_PRELUDE stays off (-0.32). -More @{VICTORY_GUARDS_SHARD='0'} etc.: as before.
+    VICTORY_GUARDS_SHARD = '1'; VICTORY_SWEEP_ASYNC = '1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
@@ -156,9 +165,10 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {
-    # No wait of ours, and the title told 59 (not its "no limit", which halves a per-frame scale of its own):
-    # real speed from 15 to 59 rendered frames a second, measured 0.985x at 30-36.
-    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
+    # No wait of ours. Upstream tells the title 59 here (real game speed from 15 to 59 rendered frames, 0.985x at
+    # 30-36); on this PC that cost the teleport route 20.7 -> 16.4 fps, median 46 -> 79 ms, 1 s frames (jobs 5-00111 /
+    # 5-00112, 2026-11-29), so the title keeps its own 30 as before the merge. -More @{VICTORY_TITLE_FPS='59'}: upstream's.
+    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = 'off'
 }
 else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
 foreach ($k in $menu.Keys) {

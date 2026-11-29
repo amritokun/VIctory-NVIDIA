@@ -742,8 +742,7 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// records before the place are taken as they were read.
 #[cfg(windows)]
 fn sync_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SYNC_IN_PLACE") {
+    if let Some(on) = crate::ab_pick!("VICTORY_SYNC_IN_PLACE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -797,8 +796,7 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// time, their run city4).
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(fine) = crate::ab::pick("VICTORY_SYNC_FINE") {
+    if let Some(fine) = crate::ab_pick!("VICTORY_SYNC_FINE") {
         return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -828,6 +826,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    host::glitch_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(

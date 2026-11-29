@@ -1681,8 +1681,8 @@ fn side_by_side() -> usize {
     if soft_views() != 0 {
         return 1;
     }
-    // Diagnostics: 1 and 8 by turns.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    // VICTORY_AB: 1 and 8 by turns.
+    #[cfg(windows)]
     if let Some(on) = victory_gpu::switched("VICTORY_MAP_THREADS") {
         return if on { 8 } else { 1 };
     }
@@ -1734,6 +1734,7 @@ impl Drop for Busy {
     fn drop(&mut self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
+        victory_gpu::longframe::add(victory_gpu::longframe::at::MAP_CALL, (now - self.0).as_micros() as u64);
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
         let window = now - *began.get_or_insert(self.0);
