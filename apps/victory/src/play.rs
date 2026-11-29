@@ -132,6 +132,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // A movie that plays once (the intro, the logos) ends when the player presses A or Start
+    // on the pad, Enter, Space or Esc
+    ("VICTORY_SKIP_BINK", "button"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

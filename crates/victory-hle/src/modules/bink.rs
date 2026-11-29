@@ -4,7 +4,11 @@
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark).
+//! dark), `button` a movie that does not loop once the player asks: A or
+//! Start on a pad, Enter, Space or Esc. The button is looked
+//! at where the title moves to the next frame (`BinkNextFrame`), when no
+//! decode of this movie's is under way, and must have been seen up first: one
+//! held from before the movie, or from the movie before, skips nothing.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -50,6 +54,8 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
+    /// Movies that play once, when the player presses a button.
+    Button,
 }
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
@@ -60,10 +66,11 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         "" | "0" => Mode::Off,
         "1" => Mode::NotLooping,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v if v.eq_ignore_ascii_case("button") => Mode::Button,
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_BINK: expected 1, all or button; not skipping"
             );
             Mode::Off
         }
@@ -133,6 +140,86 @@ static ORIGINALS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// With [`Mode::Button`]: whether the skip button was seen up since the last
+/// skip (or the start), so that one press skips one movie.
+static BUTTON_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the player holds now that asks to skip a movie: A or Start on any
+/// pad, Enter, Space or Esc with the title's window in front.
+#[cfg(all(windows, not(test)))]
+fn skip_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RETURN, VK_SPACE};
+    use windows_sys::Win32::UI::Input::XboxController::{
+        XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_START, XINPUT_STATE, XInputGetState,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let pad = (0..4).any(|slot| {
+        // SAFETY: plain data; all zeroes is a state.
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        // SAFETY: a state of ours to fill.
+        let found = unsafe { XInputGetState(slot, &mut state) } == 0;
+        found && state.Gamepad.wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START) != 0
+    });
+    if pad {
+        return true;
+    }
+    // Keys only while a window of this process is in front.
+    let mut process = 0u32;
+    // SAFETY: plain queries; a null window leaves the process 0.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+        && [VK_RETURN, VK_SPACE, VK_ESCAPE]
+            .iter()
+            // SAFETY: a plain query.
+            .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn skip_button_down() -> bool {
+    false
+}
+
+/// In the tests: what the test says.
+#[cfg(test)]
+fn skip_button_down() -> bool {
+    tests::BUTTON.load(Ordering::Relaxed)
+}
+
+/// With [`Mode::Button`], at a movie's move to its next frame: marks a movie
+/// that plays once skipped if the button went down since it was last up.
+fn ask_button(movie: *mut Movie) {
+    if movie.is_null() || MODE.load(Ordering::Relaxed) != Mode::Button as u8 {
+        return;
+    }
+    if !skip_button_down() {
+        BUTTON_UP.store(true, Ordering::Relaxed);
+        return;
+    }
+    if !BUTTON_UP.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut now = false;
+    {
+        let mut movies = movies();
+        if let Some(skip) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize)))
+            && !*skip
+        {
+            // SAFETY: as in `skipped`.
+            let m = unsafe { &*movie };
+            if m.open_flags & WILL_LOOP == 0 && plausible(m) {
+                *skip = true;
+                now = true;
+                BUTTON_UP.store(false, Ordering::Relaxed);
+                tracing::info!(frame = m.frame_num, frames = m.frames, "Bink movie skipped by the player's button");
+            }
+        }
+    }
+    // Paused, as a movie skipped from its start is (`skipped`): its sound
+    // comes from the DLL's own thread. Not under our lock.
+    if now && ORIGINALS[PAUSE].load(Ordering::Acquire) != 0 {
+        forward(PAUSE, movie, 1, 0, 0);
+    }
+}
 
 /// The address an import of `dll!name` found at `address` is bound to: a
 /// wrapper for a wrapped Bink export (whether or not movies are skipped).
@@ -226,7 +313,9 @@ fn skipped(movie: *mut Movie) -> bool {
                 );
                 return false;
             }
-            let skip = mode != Mode::Off as u8 && (!looping || mode == Mode::All as u8);
+            // (`Button`: not until asked, [`ask_button`])
+            let skip = (mode == Mode::NotLooping as u8 || mode == Mode::All as u8)
+                && (!looping || mode == Mode::All as u8);
             tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, skip, "Bink movie");
             first = skip;
             skip
@@ -288,8 +377,23 @@ wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
+
+/// `BinkNextFrame`: as the others, and where the player's button is looked
+/// at ([`ask_button`]): the frame before is shown and decoded, the next not
+/// begun.
+extern "system" fn next_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    // (after the movie's first look, which enters it in the table)
+    let was = skipped(movie);
+    if !was {
+        ask_button(movie);
+    }
+    if was || skipped(movie) {
+        return 0;
+    }
+    victory_gpu::streamline::note_bink_movie();
+    forward(7, movie, a, b, c)
+}
 
 /// `BinkCopyToBuffer(movie, dest, pitch, height, x, y, flags)` and
 /// `BinkCopyToBufferRect(movie, dest, pitch, height, x, y, src x, src y,
@@ -377,10 +481,13 @@ mod tests {
         assert_eq!(mode("1"), Mode::NotLooping);
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
+        assert_eq!(mode("button"), Mode::Button);
         assert_eq!(mode("yes"), Mode::Off);
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// What [`skip_button_down`] answers in the tests.
+    pub(super) static BUTTON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
 
     extern "system" fn dll_wait(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
@@ -474,6 +581,43 @@ mod tests {
         close(menu_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
+
+        // With `button`, a movie that plays once plays until the button
+        // goes down, and one held from before it began skips nothing.
+        bind(Mode::Button, dll, "BinkWait", dll_wait);
+        let calls = CALLS.load(Ordering::Relaxed);
+        let mut intro = movie(300, 0);
+        let intro_ptr: *mut Movie = &mut *intro;
+        BUTTON.store(true, Ordering::Relaxed);
+        assert_eq!(wait(intro_ptr, 0, 0, 0), 7);
+        next(intro_ptr, 0, 0, 0);
+        assert_eq!(intro.frame_num, 2);
+        // Up, then down: skipped at that move to the next frame.
+        BUTTON.store(false, Ordering::Relaxed);
+        next(intro_ptr, 0, 0, 0);
+        assert_eq!(intro.frame_num, 3);
+        assert_eq!(CALLS.load(Ordering::Relaxed), calls + 3);
+        BUTTON.store(true, Ordering::Relaxed);
+        assert_eq!(next(intro_ptr, 0, 0, 0), 0);
+        assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
+        assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(CALLS.load(Ordering::Relaxed), calls + 3);
+        close(intro_ptr, 0, 0, 0);
+        // Still held: the movie after it plays; a looping one is never skipped.
+        let mut second = movie(450, 0);
+        let second_ptr: *mut Movie = &mut *second;
+        next(second_ptr, 0, 0, 0);
+        assert_eq!(second.frame_num, 2);
+        close(second_ptr, 0, 0, 0);
+        BUTTON.store(false, Ordering::Relaxed);
+        let mut menu = movie(120, WILL_LOOP);
+        let menu_ptr: *mut Movie = &mut *menu;
+        next(menu_ptr, 0, 0, 0);
+        BUTTON.store(true, Ordering::Relaxed);
+        next(menu_ptr, 0, 0, 0);
+        assert_eq!(menu.frame_num, 3);
+        close(menu_ptr, 0, 0, 0);
+        BUTTON.store(false, Ordering::Relaxed);
 
         // With BinkPause bound, a skipped movie is paused when first seen,
         // and stays paused when the title resumes it.
