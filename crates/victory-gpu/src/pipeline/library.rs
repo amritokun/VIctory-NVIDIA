@@ -82,14 +82,22 @@ fn library_dir() -> Option<PathBuf> {
 /// The lock a run holds on [`LOCK_FILE`] in `dir` while it writes the
 /// library's file there, so that two runs sharing it do not write one
 /// temporary file at once. Tried for `wait`; `None` if another run still
-/// holds it.
+/// holds it. The file is opened with no sharing, so the open is the lock and
+/// closing it lets go.
 fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).ok()?;
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
     let began = std::time::Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(dir.join(LOCK_FILE));
+        match opened {
+            Ok(file) => return Some(file),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && began.elapsed() < wait => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(_) => return None,
