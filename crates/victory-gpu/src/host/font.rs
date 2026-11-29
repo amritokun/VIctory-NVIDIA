@@ -249,9 +249,9 @@ fn fill_pixel_block(
 #[cfg(windows)]
 fn unicode_face(c: char) -> &'static str {
     match u32::from(c) {
-        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => "Malgun Gothic",
-        0x3040..=0x30ff | 0x31f0..=0x31ff => "Yu Gothic UI",
-        0x2e80..=0x9fff | 0xf900..=0xfaff => han_face(),
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff => "Malgun Gothic",
+        0x3040..=0x30ff | 0x31f0..=0x31ff | 0xff66..=0xff9d => "Yu Gothic UI",
+        0x2e80..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f => han_face(),
         _ => "Segoe UI",
     }
 }
@@ -631,6 +631,27 @@ mod tests {
         assert!(text.lit(2, 0), "A's first dot is still at the same place");
         assert!(!text.lit(1, 0));
         assert_eq!(victory_core::i18n::display_width("AB"), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scripts_choose_their_windows_font() {
+        assert_eq!(unicode_face('\u{ff76}'), "Yu Gothic UI");
+        assert_eq!(unicode_face('\u{d7b0}'), "Malgun Gothic");
+        assert_eq!(unicode_face('\u{20000}'), han_face());
+        assert_eq!(unicode_face('\u{0416}'), "Segoe UI");
+        assert!(
+            scaled_unicode('\u{00e9}', false, 1)
+                .pixels
+                .iter()
+                .any(|pixel| *pixel)
+        );
+        assert!(
+            scaled_unicode('\u{0416}', false, 1)
+                .pixels
+                .iter()
+                .any(|pixel| *pixel)
+        );
     }
 
     #[cfg(windows)]
