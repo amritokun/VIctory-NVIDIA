@@ -48,6 +48,10 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    type, be under 1 MiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
+   The generated `heap_sites/frame_users.rs` table is exempt from the
+   long-hex *heuristic only*: it contains the allowed per-build offsets,
+   hashes and instruction recipes, and still passes all file, size,
+   binary-content and magic checks.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
