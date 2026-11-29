@@ -486,6 +486,85 @@ impl PageEpochs {
         }
         true
     }
+
+    fn collect_newer(
+        &self,
+        pages: (usize, usize),
+        range: (usize, usize),
+        tracked: (usize, usize),
+        seen: &mut Seen,
+        out: &mut Vec<(usize, u64)>,
+    ) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let (first, last) = pages;
+        let (from, to) = range;
+        let (tracked_start, tracked_end) = tracked;
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = l0_end;
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                match seen {
+                    Seen::Dense { base, epochs } if first >= *base && last <= *base + epochs.len() => {
+                        let start_idx = page & (Self::L2_LEN - 1);
+                        let count = l1_end - page;
+                        let seen_slice = &mut epochs[page - *base..l1_end - *base];
+                        for (i, (slot, s)) in
+                            leaf[start_idx..start_idx + count].iter().zip(seen_slice.iter_mut()).enumerate()
+                        {
+                            let w = slot.load(Acquire);
+                            let prev = *s;
+                            if w <= prev {
+                                continue;
+                            }
+                            let p = page + i;
+                            if (p * PAGE).max(from) >= ((p + 1) * PAGE).min(to) {
+                                continue;
+                            }
+                            if (p * PAGE).max(tracked_start) >= from && ((p + 1) * PAGE).min(tracked_end) <= to {
+                                *s = w;
+                            }
+                            out.push((p, prev));
+                        }
+                        page = l1_end;
+                    }
+                    _ => {
+                        while page < l1_end {
+                            let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                            let prev = seen.get(page);
+                            if w > prev && (page * PAGE).max(from) < ((page + 1) * PAGE).min(to) {
+                                if (page * PAGE).max(tracked_start) >= from && ((page + 1) * PAGE).min(tracked_end) <= to {
+                                    seen.set(page, w);
+                                }
+                                out.push((page, prev));
+                            }
+                            page += 1;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
@@ -1497,30 +1576,21 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_with_inner(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
-        .map(|(now, pages, _)| (now, pages))
+    writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
 /// write matters. Texture refreshes avoid collecting the page records.
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
-    writes_with_inner(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
-        .map(|(now, changed, _)| (now, changed))
+    writes_with(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
 }
 
-/// Like [`writes`], also returning whether view-memory guards answered (so
-/// callers know `guard()` noted `WHOLE` and no sub-page `j.parts` exist for
-/// those writes).
-fn writes_inner(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
-    writes_with_inner(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
-}
-
-fn writes_with_inner<T>(
+fn writes_with<T>(
     start: usize,
     end: usize,
     guarded: bool,
     project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
-) -> Option<(u64, T, bool)> {
+) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1530,14 +1600,14 @@ fn writes_with_inner<T>(
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j), false));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
         let j = journal();
-        return Some((next_asking(), of(&j), false));
+        return Some((next_asking(), of(&j)));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1547,7 +1617,7 @@ fn writes_with_inner<T>(
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j), true));
+        return Some((next_asking(), of(&j)));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
@@ -1585,7 +1655,7 @@ fn writes_with_inner<T>(
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j), guards_asked));
+        return Some((next_asking(), of(&j)));
     }
     let answer = {
         let mut j = journal_mut();
@@ -1593,7 +1663,7 @@ fn writes_with_inner<T>(
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j), guards_asked)
+        (now, of(&j))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1602,6 +1672,95 @@ fn writes_with_inner<T>(
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// [`writes`] specialized for [`Tracked::take`]: records newly observed
+/// writes under [`JOURNAL`] without scanning or cloning `j.written.range` under
+/// the exclusive write lock, then collects only pages newer than `seen` via
+/// lock-free [`WRITTEN_EPOCHS`].
+fn writes_for_tracked(
+    from: usize,
+    to: usize,
+    tracked: (usize, usize),
+    seen_lock: &Mutex<Seen>,
+) -> Option<(Vec<(usize, u64)>, bool)> {
+    if soft().is_none() {
+        materialize(from, to.saturating_sub(from));
+    }
+    let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+    let collect = || -> Vec<(usize, u64)> {
+        let mut seen = seen_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = Vec::new();
+        if WRITTEN_EPOCHS.collect_newer((first, last), (from, to), tracked, &mut seen, &mut new) {
+            return new;
+        }
+        let j = journal();
+        for (&page, &write) in j.written.range(first..last) {
+            let prev = seen.get(page);
+            if prev >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+                continue;
+            }
+            if (page * PAGE).max(tracked.0) >= from && ((page + 1) * PAGE).min(tracked.1) <= to {
+                seen.set(page, write);
+            }
+            new.push((page, prev));
+        }
+        new
+    };
+    if journal().ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return Some((collect(), false));
+    }
+    if owned(first, last) {
+        return Some((collect(), false));
+    }
+    if published(from, to) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        return Some((collect(), true));
+    }
+    let _range = Asking::hold(first, last);
+    if journal().ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return Some((collect(), false));
+    }
+    let mut guards_asked = false;
+    let refused = light() && PROTECTED.any(first, last);
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            guards_asked = true;
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if !pages.is_empty() {
+        {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                j.note(page, parts, now);
+            }
+        }
+        if guards_asked && light() {
+            publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
+    }
+    Some((collect(), guards_asked))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -1712,25 +1871,9 @@ impl Tracked {
                 return Vec::new();
             }
         }
-        let Some((_, pages, guards_asked)) = writes_inner(from, to, true) else {
+        let Some((new, guards_asked)) = writes_for_tracked(from, to, (self.start, self.end), &self.seen) else {
             return Vec::new();
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<(usize, u64)> = Vec::new();
-        for (page, write) in pages {
-            let last = seen.get(page);
-            if last >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
-                continue;
-            }
-            // Keep partial pages dirty: the caller has not taken the rest.
-            if (page * PAGE).max(self.start) >= from
-                && ((page + 1) * PAGE).min(self.end) <= to
-            {
-                seen.set(page, write);
-            }
-            new.push((page, last));
-        }
-        drop(seen);
         if new.is_empty() {
             return Vec::new();
         }
