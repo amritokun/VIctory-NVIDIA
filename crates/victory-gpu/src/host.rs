@@ -4205,7 +4205,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// The pipelines and root signatures [`HostList::bind_pipeline`] kept, by address.
+    /// Pipelines, root signatures and shared zero sources already kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
@@ -11710,6 +11710,14 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// A recording can clear many levels from the same generation of zeros.
+    pub(crate) fn keep_zero_source(&self, buffer: &ID3D12Resource) {
+        let mut deferred = self.deferred();
+        if deferred.bound.insert(buffer.as_raw() as usize) {
+            deferred.kept.push(buffer.clone().into());
+        }
     }
 
     /// Keeps `object` alive until the list is reset.
