@@ -2,7 +2,7 @@
 //! (`super::super::mesh_fallback`).
 
 use super::super::bitcode::{Bin, V, pred};
-use super::super::shader::{MeshOutLayout, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP};
+use super::super::shader::{MeshOutLayout, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP, USER_MESH_RECORD_BASE};
 use super::{Attr, Lower, Val, Why};
 use crate::native::RootType;
 
@@ -16,7 +16,8 @@ thread_local! {
 /// the [`SLOT_MESH_OUT`] buffer by the layout the container's
 /// [`MeshOutLayout`] part names instead of exported (the shader's
 /// `shader::MESH_OUT_PART`), the group numbered from the user-data word
-/// [`USER_MESH_FIRST_GROUP`] on. Lane n writes vertex n and primitive n, as in the mesh shader,
+/// [`USER_MESH_FIRST_GROUP`] on and its records from the word
+/// [`USER_MESH_RECORD_BASE`] on. Lane n writes vertex n and primitive n, as in the mesh shader,
 /// and every primitive of the group starts culled (indices 0, no area).
 pub(crate) fn with_mesh_as_compute<R>(f: impl FnOnce() -> R) -> R {
     MESH_AS_COMPUTE.with(|on| on.set(true));
@@ -69,8 +70,10 @@ impl Lower<'_> {
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
             unreachable!()
         };
+        let base = self.host_word(RootType::Other(USER_MESH_RECORD_BASE), 0, 0);
+        let slot = self.s.m.bin(e, Bin::Add, group, base);
         let bytes = self.s.m.i32(layout.group_bytes());
-        let record = self.s.m.bin(e, Bin::Mul, group, bytes);
+        let record = self.s.m.bin(e, Bin::Mul, slot, bytes);
         let primitives = layout.primitives;
         self.mesh_out = Some(MeshOut {
             layout,

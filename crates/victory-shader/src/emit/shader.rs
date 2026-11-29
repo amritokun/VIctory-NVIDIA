@@ -122,13 +122,20 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// `MeshOutLayout::group_bytes`: first each vertex's outputs, then each
 /// primitive's three vertex indices and its own outputs, every output
 /// channel a dword, in signature order. The program sees its group as
-/// its own number plus the user-data word [`USER_MESH_FIRST_GROUP`].
+/// its own number plus the user-data word [`USER_MESH_FIRST_GROUP`], and
+/// writes record [`USER_MESH_RECORD_BASE`] plus its own number.
 pub const SLOT_MESH_OUT: u8 = 251;
 /// `RootType::Other` code of a user-data dword the host sets at a mesh
 /// dispatch run as a compute shader ([`SLOT_MESH_OUT`]): the number of the
 /// title's group that the dispatch's group 0 stands for (0 unless the host
 /// splits the title's dispatch).
 pub const USER_MESH_FIRST_GROUP: u32 = 0x120;
+/// `RootType::Other` code of a user-data dword the host sets at a mesh
+/// dispatch run as a compute shader ([`SLOT_MESH_OUT`]): the record of the
+/// output buffer that the dispatch's group 0 writes (0 unless the host runs
+/// several of the title's dispatches into one buffer, as it does for the
+/// records of an indirect mesh draw).
+pub const USER_MESH_RECORD_BASE: u32 = 0x121;
 /// The container part that carries a mesh-as-compute shader's
 /// [`MeshOutLayout`]: private data, which the runtime does not read.
 pub(crate) const MESH_OUT_PART: &[u8; 4] = b"PRIV";

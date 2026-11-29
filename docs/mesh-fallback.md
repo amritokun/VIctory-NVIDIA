@@ -24,9 +24,13 @@ pipeline, so buildings, terrain, characters and vehicles were missing
   with the mesh stage's root arguments, then draws `groups × 3 × primitive
   slots` vertices. Dispatches of more groups than the list's buffer holds
   (32 MiB) go in parts, each told its first group (`USER_MESH_FIRST_GROUP`).
-- Indirect mesh dispatches are clamped as before, then a small pass turns
-  each record into an indirect dispatch and an indirect draw
-  (`crate::indirect::mesh_fallback_args`).
+- Indirect mesh dispatches are clamped as before, then a small pass gives
+  every record its place in the buffer (a scan of the records' group
+  counts) and turns it into a dispatch and a draw
+  (`crate::indirect::mesh_fallback_args`). All records then run as one
+  indirect dispatch call (each record sets `USER_MESH_RECORD_BASE`, where
+  its groups write), one barrier and one indirect draw call. Records past
+  what the buffer holds are dropped.
 
 ## Switch
 

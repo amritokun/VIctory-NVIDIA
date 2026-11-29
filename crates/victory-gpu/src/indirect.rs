@@ -556,8 +556,14 @@ fn record_clamp_as(
 /// buffer holds), then the draw of three vertices per primitive slot of
 /// each of those groups. Record `r`'s dispatch is at byte `32 r`, its draw
 /// at `32 r + 16`; past the count, both run nothing.
+/// The mesh fallback's records of an indirect mesh draw
+/// (`mesh_fallback_args`): one group of threads, each summing a run of
+/// records, then a scan of the sums, so every record learns where its groups
+/// begin in the output buffer. Up to `most` groups in all: the records past
+/// that run none.
 const MESH_ARGS_SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define LANES 1024
 cbuffer Spec : register(b0) {
     uint stride;
     uint records;
@@ -569,20 +575,39 @@ cbuffer Spec : register(b0) {
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer count_buf : register(t1);
 RWByteAddressBuffer dst : register(u0);
+groupshared uint sums[LANES];
+uint groups_of(uint r, uint n) {
+    return r < n ? min(src.Load(r * stride), most) : 0;
+}
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint r = id.x;
-    if (r >= records) {
-        return;
-    }
+[numthreads(LANES, 1, 1)]
+void main(uint t : SV_GroupIndex) {
     uint n = records;
     if ((has_count & 1) != 0) {
         n = min(n, count_buf.Load(count_at));
     }
-    uint x = r < n ? min(src.Load(r * stride), most) : 0;
-    dst.Store4(r * 32, uint4(x, 1, 1, 0));
-    dst.Store4(r * 32 + 16, uint4(x * vertices, 1, 0, 0));
+    uint per = (records + LANES - 1) / LANES;
+    uint begin = min(t * per, records);
+    uint end = min(begin + per, records);
+    uint sum = 0;
+    for (uint r = begin; r < end; r++) {
+        sum = min(sum + groups_of(r, n), most);
+    }
+    sums[t] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint step = 1; step < LANES; step <<= 1) {
+        uint before = t >= step ? sums[t - step] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        sums[t] = min(sums[t] + before, most);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint base = t == 0 ? 0 : sums[t - 1];
+    for (uint q = begin; q < end; q++) {
+        uint x = min(groups_of(q, n), most - base);
+        dst.Store4(q * 16, uint4(base, x, 1, 1));
+        dst.Store4((records + q) * 16, uint4(x * vertices, 1, base * vertices, 0));
+        base += x;
+    }
 }
 "#;
 
@@ -607,6 +632,10 @@ fn mesh_args_pipeline() -> Option<&'static Clamp> {
 /// bytes apart at the start of `src` (a clamp's scratch buffer, readable as
 /// indirect arguments, and left so), their count at `count` if the title
 /// gives one: the list's argument buffer, readable as indirect arguments.
+/// It holds 16 bytes a record twice: first the record's first record in the
+/// output buffer and its dispatch (`crate::draw::mesh_batch_signature`),
+/// then from byte `16 * records` its draw, `vertices` a group, from the
+/// first record's vertices on.
 pub(crate) fn mesh_fallback_args(
     list: &HostList,
     src: &ID3D12Resource,
@@ -617,6 +646,27 @@ pub(crate) fn mesh_fallback_args(
 ) -> Option<ID3D12Resource> {
     let c = mesh_args_pipeline()?;
     let dst = list.mesh_args(u64::from(records.max(1)) * 32)?;
+    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if !record_mesh_args(&list.list, c, src, &dst, (stride, records), count, most, vertices) {
+        return None;
+    }
+    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    Some(dst)
+}
+
+/// [`mesh_fallback_args`] into `dst` (in the unordered-access state, and
+/// left so) on any open list.
+#[allow(clippy::too_many_arguments)]
+fn record_mesh_args(
+    l: &ID3D12GraphicsCommandList,
+    c: &Clamp,
+    src: &ID3D12Resource,
+    dst: &ID3D12Resource,
+    (stride, records): (u32, u32),
+    count: Option<(&ID3D12Resource, u64)>,
+    most: u32,
+    vertices: u32,
+) -> bool {
     // SAFETY: live buffers.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
     let (count_gpu, has_count) = match count {
@@ -625,16 +675,14 @@ pub(crate) fn mesh_fallback_args(
         None => (src_gpu, 0),
     };
     if !count_gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
-        return None;
+        return false;
     }
     let constants = [stride, records, most, vertices, has_count, 0];
-    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // SAFETY: an open list; our root signature and pipeline; the clamp's
     // scratch buffer goes from indirect arguments to shader reads and back;
     // the count buffer is read through implicit buffer promotion, as the
     // clamp reads it.
     unsafe {
-        let l = &list.list;
         l.ResourceBarrier(&[transition(
             src,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
@@ -646,15 +694,14 @@ pub(crate) fn mesh_fallback_args(
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, count_gpu);
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-        l.Dispatch(records.div_ceil(64).max(1), 1, 1);
+        l.Dispatch(1, 1, 1);
         l.ResourceBarrier(&[transition(
             src,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         )]);
     }
-    list.mesh_args_state(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    Some(dst)
+    true
 }
 
 /// The batched clamp's pipeline ([`batch`]).
@@ -2400,6 +2447,86 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         );
         // Inactive slot 3 was never copied from `src_args`.
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
+    }
+
+    /// The mesh fallback's argument pass: every record below the count gets
+    /// its place after the groups of the records before it, its dispatch
+    /// and its draw; the groups stop at what the buffer holds, and records
+    /// past the count run none. More records than the pass has lanes, so
+    /// each lane sums several.
+    #[test]
+    fn warp_mesh_args_place_every_record_after_the_ones_before() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const STRIDE: u32 = 16;
+        const RECORDS: u32 = 3000;
+        const COUNT: u32 = 2600;
+        const MOST: u32 = 9000;
+        const VERTICES: u32 = 6;
+        let c = make_from(&warp.device, MESH_ARGS_SOURCE).expect("the mesh argument pass compiles");
+        let groups = |i: u32| (i * 7) % 13;
+        let src_bytes = (STRIDE * RECORDS) as usize;
+        let out_bytes = (32 * RECORDS) as usize;
+        let (src, src_ptr, _) = warp.shared_buffer(src_bytes as u64);
+        let (count_buf, count_ptr, _) = warp.shared_buffer(16);
+        let (readback, readback_ptr, _) = warp.shared_buffer(out_bytes as u64);
+        let dst = warp.default_uav(out_bytes as u64);
+        // SAFETY: mapped buffers of these sizes.
+        unsafe {
+            let words = src_ptr.cast::<u32>();
+            for i in 0..RECORDS {
+                let at = (i * STRIDE / 4) as usize;
+                words.add(at).write(groups(i));
+                words.add(at + 1).write(1);
+                words.add(at + 2).write(1);
+                words.add(at + 3).write(0xAB00_0000 | i);
+            }
+            count_ptr.cast::<u32>().add(1).write(COUNT);
+        }
+        // SAFETY: an open list; our buffers.
+        unsafe {
+            warp.list.ResourceBarrier(&[
+                transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                transition(&dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
+        assert!(record_mesh_args(
+            &warp.list,
+            &c,
+            &src,
+            &dst,
+            (STRIDE, RECORDS),
+            Some((&count_buf, 4)),
+            MOST,
+            VERTICES,
+        ));
+        // SAFETY: an open list; the pass's output copied for the check.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback, 0, &dst, 0, out_bytes as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; a mapped buffer.
+        let out = unsafe { std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), out_bytes / 4).to_vec() };
+        let mut base = 0u32;
+        let mut capped = false;
+        for i in 0..RECORDS {
+            let want = if i < COUNT { groups(i) } else { 0 };
+            let x = want.min(MOST - base);
+            capped |= x < want;
+            let d = (i * 4) as usize;
+            assert_eq!(out[d..d + 4], [base, x, 1, 1], "dispatch of record {i}");
+            let w = ((RECORDS + i) * 4) as usize;
+            assert_eq!(out[w..w + 4], [x * VERTICES, 1, base * VERTICES, 0], "draw of record {i}");
+            base += x;
+        }
+        assert_eq!(base, MOST, "the groups fill the buffer");
+        assert!(capped, "and the records past it run none");
     }
 
     /// WARP D3D12 test proving `BUDGET` saturates without 32-bit unsigned

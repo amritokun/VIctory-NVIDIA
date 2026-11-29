@@ -435,6 +435,10 @@ pub(crate) struct MeshFallback {
     pub(crate) primitives: u32,
     /// Bytes of a group's record in the output buffer.
     pub(crate) group_bytes: u32,
+    /// The command signature that runs all records of an indirect mesh
+    /// draw in one call, each record setting the compute shader's first
+    /// record and dispatching (`crate::draw::mesh_batch_signature`).
+    pub(crate) batch: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -501,6 +505,7 @@ impl HostPipeline {
             compute,
             primitives: layout.primitives,
             group_bytes: layout.group_bytes(),
+            batch: std::sync::OnceLock::new(),
         }));
         tracing::info!(?shaders, "host mesh fallback pipeline");
         Some(p)

@@ -131,7 +131,7 @@ pub use mesh_fallback::{mesh_fallback_vs, translate_mesh_as_compute};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP, MeshOutLayout, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_MESH_OUT, USER_MESH_FIRST_GROUP, USER_MESH_RECORD_BASE, MeshOutLayout, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -2553,6 +2553,10 @@ mod tests {
             assert!(
                 cs.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_FIRST_GROUP)),
                 "the first group is a host word"
+            );
+            assert!(
+                cs.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_RECORD_BASE)),
+                "the first record is a host word"
             );
             let c = Container::parse(&cs.dxil).unwrap();
             let dxil = c.part(FourCC::DXIL).unwrap().data;

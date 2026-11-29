@@ -1956,8 +1956,9 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
-        // The mesh fallback sets it per part (`mesh_fallback`).
-        if kind == victory_shader::emit::USER_MESH_FIRST_GROUP {
+        // The mesh fallback sets them per part (`mesh_fallback`) and per
+        // record (`indirect_mesh_fallback`).
+        if kind == victory_shader::emit::USER_MESH_FIRST_GROUP || kind == victory_shader::emit::USER_MESH_RECORD_BASE {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -4960,10 +4961,11 @@ impl State {
     /// An indirect mesh dispatch on a host without mesh shaders: `max`
     /// records `stride` bytes apart at title address `arguments`, their
     /// count at `count` if the title gives one. The records are clamped as
-    /// every indirect execution's are, then turned into a dispatch of the
-    /// mesh program's compute half and a draw of its records each
-    /// (`crate::indirect::mesh_fallback_args`), at most as many groups as
-    /// the output buffer holds. False if nothing could be recorded.
+    /// every indirect execution's are, then each gets its place in the
+    /// output buffer, a dispatch of the mesh program's compute half and a
+    /// draw (`crate::indirect::mesh_fallback_args`), at most as many groups
+    /// in all as the buffer holds; all dispatches go in one call, then all
+    /// draws in one. False if nothing could be recorded.
     fn indirect_mesh_fallback(
         &mut self,
         list: &HostList,
@@ -4973,7 +4975,6 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         const DRAW: u32 = 0;
-        const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         let Some(fb) = &p.fallback else {
             return false;
@@ -5020,43 +5021,47 @@ impl State {
         let Some(buffer) = list.mesh_out(u64::from(most) * group_bytes) else {
             return false;
         };
-        let (Some(dispatch), Some(draw)) = (host_signature(DISPATCH, 16), host_signature(DRAW, 16)) else {
+        let (Some(batch), Some(draw)) = (mesh_batch_signature(fb), host_signature(DRAW, 16)) else {
+            once!("no mesh fallback command signatures: indirect mesh draws dropped");
             return false;
         };
         // SAFETY: a live buffer.
         let out = unsafe { buffer.GetGPUVirtualAddress() };
+        // Every record at once: one dispatch call writing each record's
+        // groups at its own place in the buffer, one barrier, one draw call
+        // (a call per record and a barrier between each stalled the GPU for
+        // seconds on draws of thousands of records).
+        list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        self.mesh_out = out;
+        self.mesh_compute = true;
+        let bound = self.bind(list, &fb.compute, true);
+        self.mesh_compute = false;
         let mut drew = false;
-        for r in 0..max {
-            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            self.mesh_out = out;
-            self.mesh_compute = true;
-            let bound = self.bind(list, &fb.compute, true);
-            self.mesh_compute = false;
-            if !bound {
-                break;
-            }
+        if bound {
             if let Some((param, word)) =
                 compute_word(&fb.compute, victory_shader::emit::USER_MESH_FIRST_GROUP)
             {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, 0, word) };
             }
-            // SAFETY: an open list with everything set; the list keeps the
-            // argument buffer, which is readable as indirect arguments.
-            unsafe { list.list.ExecuteIndirect(dispatch, 1, &records, u64::from(r) * 32, None::<&ID3D12Resource>, 0) };
+            // SAFETY: an open list with everything set; the signature is of
+            // the bound root signature; the list keeps the argument buffer,
+            // which is readable as indirect arguments.
+            unsafe { list.list.ExecuteIndirect(batch, max, &records, 0, None::<&ID3D12Resource>, 0) };
+            // The signature set a root constant: bind again from scratch.
+            self.host_roots[1] = 0;
             list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            if !self.prepare_for(list, false, true) {
-                break;
+            if self.prepare_for(list, false, true) {
+                self.mesh_scissor(list, true);
+                // SAFETY: as above; the draw records follow the dispatch ones.
+                unsafe {
+                    list.list
+                        .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.list.ExecuteIndirect(draw, max, &records, u64::from(max) * 16, None::<&ID3D12Resource>, 0);
+                }
+                self.mesh_scissor(list, false);
+                drew = true;
             }
-            self.mesh_scissor(list, true);
-            // SAFETY: as above.
-            unsafe {
-                list.list
-                    .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                list.list.ExecuteIndirect(draw, 1, &records, u64::from(r) * 32 + 16, None::<&ID3D12Resource>, 0);
-            }
-            self.mesh_scissor(list, false);
-            drew = true;
         }
         self.mesh_out = 0;
         if self.topology_set {
@@ -6186,6 +6191,50 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let (param, _) = stage.user_data?;
     let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(kind))?;
     Some((param, word.index))
+}
+
+/// The command signature of a mesh fallback's batched indirect records
+/// (`mesh_fallback_args`): per record of 16 bytes, the compute shader's
+/// first record ([`victory_shader::emit::USER_MESH_RECORD_BASE`]), then the
+/// dispatch's three group counts.
+fn mesh_batch_signature(fb: &crate::pipeline::host::MeshFallback) -> Option<&ID3D12CommandSignature> {
+    fb.batch
+        .get_or_init(|| {
+            let (param, word) = compute_word(&fb.compute, victory_shader::emit::USER_MESH_RECORD_BASE)?;
+            // SAFETY: the argument is its type, then the union's `Constant`:
+            // root parameter, first dword, dword count (as the replay reads it,
+            // `crate::replay::record`).
+            let constant: D3D12_INDIRECT_ARGUMENT_DESC = unsafe {
+                std::mem::transmute([D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT.0 as u32, param, word, 1u32])
+            };
+            let arguments = [
+                constant,
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                    ..Default::default()
+                },
+            ];
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 16,
+                NumArgumentDescs: arguments.len() as u32,
+                pArgumentDescs: arguments.as_ptr(),
+                NodeMask: 0,
+            };
+            let mut signature: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a description of two arguments; the root signature the
+            // constant is of.
+            let result = unsafe {
+                crate::host::host()?
+                    .device
+                    .CreateCommandSignature(&desc, &fb.compute.root, &mut signature)
+            };
+            if let Err(e) = result {
+                once!(error = %e, "mesh fallback batch signature refused");
+                return None;
+            }
+            signature
+        })
+        .as_ref()
 }
 
 #[cfg(test)]
