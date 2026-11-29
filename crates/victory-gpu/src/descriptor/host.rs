@@ -4284,6 +4284,30 @@ impl HostHeap {
             .collect()
     }
 
+    /// For the census of what holds idle host copies
+    /// (`crate::resource::holders_census`): adds to `out`, for each of
+    /// `raws` that a slot of this heap keeps, its slots in the title's range
+    /// (`[0]`) and past it (`[1]`: dynamic slots, raw twins).
+    pub(crate) fn slot_counts(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        out: &mut std::collections::HashMap<usize, [u32; 2]>,
+    ) {
+        for (i, slot) in self.kept.iter().enumerate() {
+            let raw = {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match r.as_ref() {
+                    Some(r) => windows::core::Interface::as_raw(r) as usize,
+                    None => continue,
+                }
+            };
+            if raws.contains(&raw) {
+                let past = usize::from(i as u32 >= self.count);
+                out.entry(raw).or_default()[past] += 1;
+            }
+        }
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures
@@ -5477,6 +5501,19 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            // The texture the slot showed and the one it is written with are
+            // in use now: a title moving a view to another slot let go of it
+            // here, and the slot it went to is made later; a sweep in
+            // between found its copy idle since this slot was made (uses by
+            // index stamp nothing) and let it go (`VICTORY_SWEEP_HELD_GRACE_S`).
+            if !self.sampler && crate::resource::held_noting() {
+                if shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    note_named(&old, false);
+                }
+                note_named(&view, true);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -7175,6 +7212,24 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
             resource[0] != 1 && resource[0] == other[0] && same(2, 13) && desc[10..12] == other_desc[10..12]
         }
         _ => false,
+    }
+}
+
+/// A title slot was written with `view` (`live`: the record just read, its
+/// resource alive), or away from it: the texture it shows is noted as in
+/// use (`crate::resource::placed_named`, `texture_named`). A placed view's
+/// texture is looked up only, never made; a resource object is named only
+/// from a live record.
+fn note_named(view: &View, live: bool) {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_named(address, resource);
+        }
+        View::Shader(resource, _) | View::Unordered(resource, _, _) if live => {
+            crate::resource::texture_named(*resource as crate::object::This);
+        }
+        _ => {}
     }
 }
 

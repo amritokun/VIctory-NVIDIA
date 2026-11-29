@@ -2039,6 +2039,23 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// For each of `raws` (host textures) kept by slots of the shader-visible
+/// heaps: its slots in the title's range and past it
+/// (`crate::resource::holders_census`).
+#[cfg(windows)]
+pub(crate) fn slot_counts(raws: &std::collections::HashSet<usize>) -> std::collections::HashMap<usize, [u32; 2]> {
+    let mut out = std::collections::HashMap::new();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.slot_counts(raws, &mut out);
+        }
+    }
+    out
+}
+
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.

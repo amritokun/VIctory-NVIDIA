@@ -1408,6 +1408,24 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// When the card's rule of [`let_go_idle`] last let its host copy go
+    /// (`crate::host::moment`; 0: not since it came back), when a copy made
+    /// after that came back ([`card_came_back`]), and the bytes of its last
+    /// host copy (what it can give the card, [`cap_card_rule`]).
+    card_swept: std::sync::atomic::AtomicU64,
+    card_returned: std::sync::atomic::AtomicU64,
+    card_bytes: std::sync::atomic::AtomicU64,
+    /// When a list or a slot was last seen holding its host copy, or a title
+    /// slot was last written with or away from a view of it
+    /// (`crate::host::moment`; 0: never): [`held_grace_ms`].
+    held: std::sync::atomic::AtomicU64,
+    /// Its last copy came back within 10 s of the card's rule letting it go
+    /// ([`back_protect_ms`]).
+    card_fast: std::sync::atomic::AtomicBool,
+    /// When the card's rule let it go: how long it had been idle (low half)
+    /// and since a holder was last seen (high half), tenths of a second
+    /// each (`u32::MAX`: never seen held), for [`card_came_back`].
+    swept_idle: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
 }
@@ -1879,6 +1897,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
+#[track_caller]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -1980,6 +1999,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        r.host.card_bytes.store(host.bytes, Relaxed);
+        card_came_back(r, host.bytes, std::panic::Location::caller());
         *made = Some((std::sync::Arc::new(host), None));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2973,12 +2994,47 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
+            CAPPED[G_USED].store(used, Relaxed);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
             crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
-    let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
+    // `VICTORY_SWEEP_CAPPED` (on): the card's rule pauses while too many of
+    // the textures it let go come back ([`card_backoff`]), and goes only as
+    // far as what textures idle a while can give ([`cap_card_rule`]).
+    let capped = sweep_capped();
+    let card_pressured = flush == 0 && (card_rule.1 != u64::MAX || card_rule.0 < 60_000);
+    CAPPED[C_SWEEPS].fetch_add(1, Relaxed);
+    let paused = capped && card_pressured && {
+        let mut b = CARD_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+        let (paused, began) = card_backoff_weighed(
+            &mut b,
+            crate::host::now_ms(),
+            (CAPPED[C_LET_GO].load(Relaxed), CAPPED[C_BACK].load(Relaxed)),
+            back_by_bytes().then(|| (CAPPED[C_LET_GO_BYTES].load(Relaxed), CAPPED[C_BACK_BYTES].load(Relaxed))),
+            capped_back_share(),
+            capped_pause_ms(),
+        );
+        drop(b);
+        if let Some((went, came)) = began {
+            CAPPED[C_PAUSES].fetch_add(1, Relaxed);
+            tracing::info!(
+                went,
+                came_back = came,
+                pause_s = capped_pause_ms() / 1000,
+                "the card's rule of the texture sweep pauses: too many of the textures it let go came back within 10 s (VICTORY_SWEEP_CAPPED_BACK_PERCENT)"
+            );
+        }
+        paused
+    };
+    if paused {
+        CAPPED[C_PAUSED].fetch_add(1, Relaxed);
+    }
+    // Paused: as if the card had room (the PC's rule, if any, decides).
+    let policy_rule = if paused { (600_000, u64::MAX) } else { card_rule };
+    let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, policy_rule);
+    let by_card = card_pressured && !paused && !unmapped_only;
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
     let (idle_ms, most) = match soft_budget() {
@@ -3033,6 +3089,14 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    // As the card's rule does below: with no copy, the looks
+                    // pass it by until a use makes one again. Left stamped,
+                    // it stayed in every card-rule look's list and its last
+                    // copy's bytes in what textures idle 30 s+ "could give"
+                    // (`VICTORY_SWEEP_STALE=0`: kept stamped, as before).
+                    if sweep_stale_on() {
+                        r.host.used.store(0, Relaxed);
+                    }
                     made.take()
                 } else {
                     None
@@ -3055,6 +3119,14 @@ pub(crate) fn let_go_idle() {
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
+    // With the card's rule capped (`VICTORY_SWEEP_CAPPED`), copies that came
+    // back from it lately are passed by, and the bytes of those no use asked
+    // for in [`capped_protect_ms`] are what it may count on.
+    let capped_card = capped && by_card && most != u64::MAX;
+    let protect_ms = capped_protect_ms();
+    let mut cold_bytes = 0u64;
+    // Why the copies a limited look found idle stayed (`VICTORY_SWEEP_WHY`).
+    let mut why = Why::default();
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
@@ -3062,11 +3134,49 @@ pub(crate) fn let_go_idle() {
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                if capped_card {
+                    if card_protected(r) {
+                        why.note(W_PROTECTED, r.host.card_bytes.load(Relaxed));
+                        continue;
+                    }
+                    if crate::host::long_ago(used, protect_ms, IDLE_FRAMES) {
+                        cold_bytes += r.host.card_bytes.load(Relaxed);
+                    }
+                }
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
     }
+    // The card's aim out of reach of the copies idle that long (the rest of
+    // the card is render targets, buffer copies, windows, DLSS): only those
+    // idle [`capped_protect_ms`] go, all of them at most. Chasing the aim
+    // let every copy idle 1.5 s go, every 1.5 s, and the title asked for
+    // them again (v2026.11.29.01: 15.8 GB uploaded a session instead of 6.8).
+    let (idle_ms, most) = if capped_card {
+        let (capped_idle, capped_most, unreachable) = cap_card_rule(idle_ms, most, cold_bytes, protect_ms);
+        CAPPED[C_CARD].fetch_add(1, Relaxed);
+        CAPPED[G_GAP].store(most, Relaxed);
+        CAPPED[G_COLD].store(cold_bytes, Relaxed);
+        if unreachable {
+            CAPPED[C_UNREACHABLE].fetch_add(1, Relaxed);
+            by_age.retain(|&(_, at)| {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let old = crate::host::long_ago(r.host.used.load(Relaxed), protect_ms, IDLE_FRAMES);
+                if !old {
+                    why.note(W_YOUNG, r.host.card_bytes.load(Relaxed));
+                }
+                old
+            });
+        }
+        (capped_idle, capped_most)
+    } else {
+        if by_card && most != u64::MAX {
+            CAPPED[C_CARD].fetch_add(1, Relaxed);
+        }
+        (idle_ms, most)
+    };
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -3084,6 +3194,11 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    // (With a limit only the copies by age are looked at: `part` is 0.)
+    let limited = most != u64::MAX;
+    let stale = sweep_stale_on();
+    let card_mapped = sweep_card_mapped_on();
+    let held_grace = held_grace_ms();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -3097,7 +3212,17 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        let card_bytes = r.host.card_bytes.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if limited {
+                why.note(W_BACK, card_bytes);
+            }
+            continue;
+        }
+        if crate::texture::host_wrote(at) {
+            if limited {
+                why.note(W_HOST_WROTE, card_bytes);
+            }
             continue;
         }
         if unmapped_only {
@@ -3112,35 +3237,89 @@ pub(crate) fn let_go_idle() {
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
+                if limited {
+                    why.note(W_MAPPED, card_bytes);
+                }
                 continue;
             }
         }
         let gone = {
             let mut made = if host_idle.is_some() {
-                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Ok(made) = r.host.made.try_lock() else {
+                    if limited {
+                        why.note(W_BUSY, card_bytes);
+                    }
+                    continue;
+                };
                 made
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                let pressure_gone = if host_idle.is_some() {
-                    let Backing::Address(address) = r.backing else { continue };
+            let verdict = match made.as_ref() {
+                None => W_NO_COPY,
+                Some(_) if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) => W_BACK,
+                Some((host, _)) if std::sync::Arc::strong_count(host) != 1 => W_LISTS,
+                Some((host, _)) if crate::host::references(&host.texture) != 1 => W_REFS,
+                Some(_) => W_FREED,
+            };
+            // Held now: noted, so it stays a while after it is let go of
+            // (moved to a slot made later); held lately: in use still
+            // (`VICTORY_SWEEP_HELD_GRACE_S`; not under a flush).
+            let verdict = match verdict {
+                W_LISTS | W_REFS if held_grace != 0 => {
+                    r.host.held.store(crate::host::moment().max(1), Relaxed);
+                    verdict
+                }
+                W_FREED if flush == 0
+                    && held_lately(r.host.held.load(Relaxed), crate::host::moment(), held_grace, IDLE_FRAMES) =>
+                {
+                    W_HELD
+                }
+                _ => verdict,
+            };
+            if verdict == W_NO_COPY && stale {
+                // Let go elsewhere (a copy replaced by one with more levels,
+                // and so on) and still stamped: passed by from now on, as
+                // one let go here (`VICTORY_SWEEP_STALE`).
+                r.host.used.store(0, Relaxed);
+            }
+            if verdict != W_FREED && limited {
+                why.note(verdict, card_bytes);
+            }
+            if verdict == W_FREED {
+                // Only the PC's rule (`unmapped_only`) asks for the title
+                // memory to be wholly unmapped: the card's rule, under both,
+                // takes mapped copies too ([`idle_sweep_policy`]). Asked under
+                // the PC's pressure alone (`host_idle`), it let only placed,
+                // unmapped copies go while the card was gigabytes over its
+                // aim (`VICTORY_SWEEP_CARD_MAPPED=0`: so again).
+                let pressure_gone = if only_unmapped_go(card_mapped, unmapped_only, host_idle.is_some()) {
+                    let unplaced = |why: &mut Why| {
+                        if limited {
+                            why.note(W_UNPLACED, card_bytes);
+                        }
+                    };
+                    let Backing::Address(address) = r.backing else {
+                        unplaced(&mut why);
+                        continue;
+                    };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                        unplaced(&mut why);
                         continue;
                     }
                     let Some(size) = texture_layout(&r.desc)
                         .and_then(|layout| layout_footprint(&r.desc, &layout))
                         .and_then(|footprint| usize::try_from(footprint.size).ok())
                     else {
+                        unplaced(&mut why);
                         continue;
                     };
-                    let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                    let Some(reading) = crate::watch::title_memory_reading_now() else {
+                        unplaced(&mut why);
+                        continue;
+                    };
                     if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
+                        unplaced(&mut why);
                         continue;
                     }
                     // Detach before the remap guard goes away. The guard is
@@ -3165,6 +3344,9 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if limited {
+                why.note(W_FREED, host.bytes);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3177,7 +3359,25 @@ pub(crate) fn let_go_idle() {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
+            if by_card {
+                let now = crate::host::moment().max(1);
+                let held = r.host.held.load(Relaxed);
+                let held_ago = if held == 0 { u64::from(u32::MAX) } else { tenths_between(held, now).min(u64::from(u32::MAX) - 1) };
+                let idle_ago = tenths_between(used, now).min(u64::from(u32::MAX));
+                r.host.swept_idle.store(held_ago << 32 | idle_ago, Relaxed);
+                r.host.card_swept.store(now, Relaxed);
+                CAPPED[C_LET_GO].fetch_add(1, Relaxed);
+                CAPPED[C_LET_GO_BYTES].fetch_add(host.bytes, Relaxed);
+            }
             crate::host::retire(host);
+        }
+    }
+    // What the look left as it had let go enough.
+    if limited && bytes >= most {
+        for &(_, at) in by_age.iter().skip(looked) {
+            // SAFETY: as above, the table still held.
+            let r = unsafe { &*(at as *const Resource) };
+            why.note(W_ENOUGH, r.host.card_bytes.load(Relaxed));
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
@@ -3241,6 +3441,26 @@ pub(crate) fn let_go_idle() {
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
         SWEEP_LIMITED[3].fetch_add(by_age.len() as u64, Relaxed);
     }
+    // A sweep that let go (almost) nothing: the next behind flights waits
+    // the slow time (`VICTORY_SWEEP_EVERY_MS`) even while memory is pressed
+    // ([`sweep_cadence_ms`]): each settles what is in the air.
+    // Copies passed by only for a while (a list not yet reset holds them, or
+    // their lock was busy) are what the next look behind flights may get:
+    // while they are many, the next is not put off (`VICTORY_SWEEP_RETRY_SOON`).
+    let retry = why.bytes(W_LISTS) + why.bytes(W_BUSY);
+    let unproductive = sweep_unproductive(bytes, retry, capped_useful_bytes(), sweep_retry_soon_on());
+    if limited && sweep_why_on() {
+        why.commit();
+        if by_card {
+            holders_census(protect_ms, IDLE_FRAMES);
+        }
+    }
+    if flush == 0 {
+        SWEEP_UNPRODUCTIVE.store(unproductive, Relaxed);
+        if unproductive {
+            CAPPED[C_UNPRODUCTIVE].fetch_add(1, Relaxed);
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3300,6 +3520,788 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     } else {
         (card_idle, card_most, false)
     }
+}
+
+/// Whether the card's rule of [`let_go_idle`] is capped and paced
+/// (`VICTORY_SWEEP_CAPPED`, on; `=0`: as in v2026.11.29.01). On:
+/// - it goes only as far as copies no use asked for in
+///   [`capped_protect_ms`] can take it, when those idle the rule's time
+///   cannot ([`cap_card_rule`]);
+/// - a copy that came back from it is not taken by it again for 5 min (one
+///   back within 10 s for [`back_protect_ms`], 30 min);
+/// - it pauses ([`capped_pause_ms`]) when [`capped_back_share`] or more of
+///   what it let go in 20 s came back within 10 s ([`card_backoff`]);
+/// - after a sweep that let go less than [`capped_useful_bytes`], the next
+///   one behind flights waits the slow time ([`sweep_cadence_ms`]).
+#[cfg(windows)]
+pub(crate) fn sweep_capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_CAPPED").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn capped_env(key: &str, default: u64, low: u64, high: u64) -> u64 {
+    std::env::var(key).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |v| v.clamp(low, high))
+}
+
+/// How long a copy must have gone unused before the capped card rule takes
+/// it while the aim is out of reach (`VICTORY_SWEEP_CAPPED_IDLE_S`, 30; 5
+/// to 600), ms.
+#[cfg(windows)]
+fn capped_protect_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_CAPPED_IDLE_S", 30, 5, 600) * 1000)
+}
+
+/// The share of what the card's rule let go that may come back within 10 s
+/// before it pauses (`VICTORY_SWEEP_CAPPED_BACK_PERCENT`, 3; 1 to 100; 10
+/// before: at 10 it never paused in a play where 6 % came back, and those
+/// flickered).
+#[cfg(windows)]
+fn capped_back_share() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_CAPPED_BACK_PERCENT", 3, 1, 100))
+}
+
+/// `VICTORY_SWEEP_BACK_BY_BYTES` (on): the back-off weighs the bytes that
+/// came back too ([`card_backoff_weighed`]); `=0`: the counts alone.
+#[cfg(windows)]
+fn back_by_bytes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SWEEP_BACK_BY_BYTES"))
+}
+
+/// How long it pauses (`VICTORY_SWEEP_CAPPED_PAUSE_S`, 60; 5 to 900), ms.
+#[cfg(windows)]
+fn capped_pause_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_CAPPED_PAUSE_S", 60, 5, 900) * 1000)
+}
+
+/// A sweep that let go less than this achieved nothing
+/// (`VICTORY_SWEEP_CAPPED_USEFUL_MB`, 64; 0 to 4096), bytes; `0` when
+/// capping is off (every sweep counts as useful: the cadence as before).
+#[cfg(windows)]
+fn capped_useful_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| if sweep_capped() { capped_env("VICTORY_SWEEP_CAPPED_USEFUL_MB", 64, 0, 4096) << 20 } else { 0 })
+}
+
+/// How long a copy that came back from the card's rule is not taken by it
+/// again, ms.
+#[cfg(any(windows, test))]
+const CARD_PROTECT_MS: u64 = 300_000;
+
+/// The card's rule `(idle_ms, most)` capped at what copies no use asked for
+/// in `protect_ms` can give (`cold`, bytes): when they can give `most`, as
+/// it is (the longest idle go first, so only those); else only they go,
+/// all of them, and the third is true (the aim is out of reach).
+#[cfg(any(windows, test))]
+fn cap_card_rule(idle_ms: u64, most: u64, cold: u64, protect_ms: u64) -> (u64, u64, bool) {
+    if most == u64::MAX || most <= cold { (idle_ms, most, false) } else { (idle_ms.max(protect_ms), cold, true) }
+}
+
+/// The back-off of the card's rule: the window over which the share coming
+/// back is weighed, the counts at its start, and until when it pauses (ms).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CardBackoff {
+    window_ms: u64,
+    went: u64,
+    back: u64,
+    went_bytes: u64,
+    back_bytes: u64,
+    paused_until: u64,
+}
+
+#[cfg(windows)]
+static CARD_BACKOFF: std::sync::Mutex<CardBackoff> =
+    std::sync::Mutex::new(CardBackoff { window_ms: 0, went: 0, back: 0, went_bytes: 0, back_bytes: 0, paused_until: 0 });
+
+#[cfg(any(windows, test))]
+const BACKOFF_WINDOW_MS: u64 = 20_000;
+/// Fewer let go in a window: no judgement.
+#[cfg(any(windows, test))]
+const BACKOFF_LEAST: u64 = 16;
+
+/// Whether the card's rule pauses at `now` (ms), given the counts so far of
+/// copies it let go (`went`) and of those back within 10 s (`back`); and,
+/// when a pause begins now, the counts of the window that began it. It
+/// pauses for `pause_ms` when, over a window of [`BACKOFF_WINDOW_MS`] in
+/// which it let at least [`BACKOFF_LEAST`] go, `share` percent or more came
+/// back (the pattern of the commit-fix branch's line sweep, 6524f1f5).
+#[cfg(test)]
+fn card_backoff(p: &mut CardBackoff, now: u64, went: u64, back: u64, share: u64, pause_ms: u64) -> (bool, Option<(u64, u64)>) {
+    card_backoff_weighed(p, now, (went, back), None, share, pause_ms)
+}
+
+/// [`card_backoff`] with the bytes let go and back too (`bytes`: so far, as
+/// the counts): it pauses as well when `share` percent or more of the bytes
+/// let go in a window came back (`VICTORY_SWEEP_BACK_BY_BYTES`, on).
+#[cfg(any(windows, test))]
+fn card_backoff_weighed(
+    p: &mut CardBackoff,
+    now: u64,
+    (went, back): (u64, u64),
+    bytes: Option<(u64, u64)>,
+    share: u64,
+    pause_ms: u64,
+) -> (bool, Option<(u64, u64)>) {
+    let mut began = None;
+    let (went_bytes, back_bytes) = bytes.unwrap_or((0, 0));
+    if p.window_ms == 0 {
+        (p.window_ms, p.went, p.back) = (now.max(1), went, back);
+        (p.went_bytes, p.back_bytes) = (went_bytes, back_bytes);
+    } else if now >= p.window_ms + BACKOFF_WINDOW_MS {
+        let (gone, came) = (went.saturating_sub(p.went), back.saturating_sub(p.back));
+        let (gone_bytes, came_bytes) =
+            (went_bytes.saturating_sub(p.went_bytes), back_bytes.saturating_sub(p.back_bytes));
+        let by_bytes = bytes.is_some() && gone_bytes > 0 && came_bytes.saturating_mul(100) >= gone_bytes.saturating_mul(share);
+        if now >= p.paused_until && gone >= BACKOFF_LEAST && (came * 100 >= gone * share || by_bytes) {
+            p.paused_until = now + pause_ms;
+            began = Some((gone, came));
+        }
+        (p.window_ms, p.went, p.back) = (now, went, back);
+        (p.went_bytes, p.back_bytes) = (went_bytes, back_bytes);
+    }
+    (now < p.paused_until, began)
+}
+
+/// The time to the next sweep behind flights: `pressed_ms` while memory is
+/// pressed, unless capping is on and the last sweep let (almost) nothing go
+/// (`unproductive`): sweeping sooner would settle the flights for nothing.
+#[cfg(any(windows, test))]
+pub(crate) fn sweep_cadence_ms(pressed: bool, unproductive: bool, pressed_ms: u64, every: u64) -> u64 {
+    if pressed && !unproductive { pressed_ms } else { every }
+}
+
+/// Whether the last sweep let go less than [`capped_useful_bytes`].
+#[cfg(windows)]
+pub(crate) static SWEEP_UNPRODUCTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a sweep that let `freed` bytes go achieved nothing, so that the
+/// next behind flights waits the slow time: less than `useful` went and,
+/// with `retry_soon`, less than `useful` was passed by only for a while
+/// (`retry`: held by lists not reset yet, or its lock busy), which the next
+/// look behind flights may get. A look that found gigabytes held by lists
+/// in the air was put off 15 s as one that found nothing (b0aa42f5).
+#[cfg(any(windows, test))]
+fn sweep_unproductive(freed: u64, retry: u64, useful: u64, retry_soon: bool) -> bool {
+    freed < useful && !(retry_soon && retry >= useful)
+}
+
+/// Whether a copy the card rule's look found free goes only if its title
+/// memory is placed and wholly unmapped: under the PC's rule alone
+/// (`unmapped_only`). The look asked it whenever the PC's memory was low
+/// (`host_pressed`), the card's rule too ([`idle_sweep_policy`] keeps that
+/// one then), and let only unmapped copies go while the card was gigabytes
+/// over its aim with 1.4 GB of the PC's memory free (2026-11-29, RTX 5070:
+/// 90 MB let go in 5 s of 7.5 GB idle 30 s+). `card_mapped` false
+/// (`VICTORY_SWEEP_CARD_MAPPED=0`): as before.
+#[cfg(any(windows, test))]
+fn only_unmapped_go(card_mapped: bool, unmapped_only: bool, host_pressed: bool) -> bool {
+    if card_mapped { unmapped_only } else { host_pressed }
+}
+
+#[cfg(windows)]
+fn env_on(key: &str) -> bool {
+    std::env::var_os(key).is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_SWEEP_WHY` (on): what the card rule's looks counted of why they
+/// passed copies by is logged ([`why_line`]), and a census of what holds the idle ones runs
+/// every 15 s while the card's rule limits the sweep ([`holders_census`]).
+#[cfg(windows)]
+fn sweep_why_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SWEEP_WHY"))
+}
+
+/// `VICTORY_SWEEP_STALE` (on): a texture whose copy was let go elsewhere
+/// (the streamed-out pass, a copy replaced by one with more levels) is no
+/// longer stamped as used: the card rule's looks pass it by, and its old
+/// bytes are not counted as what idle textures can give.
+#[cfg(windows)]
+fn sweep_stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SWEEP_STALE"))
+}
+
+/// `VICTORY_SWEEP_HELD_GRACE_S` (10; 0: off; up to 120), ms: a copy seen
+/// held by a list or a slot, or named by a title slot's write (one written
+/// with a view of it, or away from one), within that time (and
+/// `IDLE_FRAMES` frames) is in use, whatever its use stamp says. Draws pick
+/// textures by index through slots made long before: nothing stamps those
+/// uses, only the slot's reference keeps the copy. When the title moved a
+/// view to another slot, the old slot let go of it at once, the new one was
+/// made later (a placed view waits for a draw or the texture pass), and a
+/// sweep in between found the copy idle since the first slot was made,
+/// held by nothing, and let it go: the texture showed the grey stand-in
+/// until it was made and uploaded again (flicker).
+#[cfg(windows)]
+fn held_grace_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_HELD_GRACE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(10, |s| s.min(120))
+            * 1000
+    })
+}
+
+/// Whether `held` (a `crate::host::moment`, 0: never) lies within
+/// `grace_ms` and `frames` of `now`: a copy held that lately stays.
+#[cfg(any(windows, test))]
+fn held_lately(held: u64, now: u64, grace_ms: u64, frames: u64) -> bool {
+    grace_ms != 0
+        && held != 0
+        && ((now >> 32).saturating_sub(held >> 32) < frames || tenths_between(held, now) * 100 < grace_ms)
+}
+
+/// Title texture `this` is held, or named by a slot's write, now
+/// ([`held_grace_ms`]).
+#[cfg(windows)]
+fn note_held(this: This) {
+    resource(this).host.held.store(crate::host::moment().max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A title slot was written with a view of the memory at `address` laid out
+/// as `desc`, or away from one: the texture made for such views, if there
+/// is one, is in use now ([`held_grace_ms`]). Never made here.
+#[cfg(windows)]
+pub(crate) fn placed_named(address: u64, desc: &[u32; 14]) {
+    if let Some(texture) = placed_known(address, desc) {
+        note_held(texture);
+    }
+}
+
+/// A title slot was just written with a view of title resource `this` (a
+/// live one): in use now ([`held_grace_ms`]).
+#[cfg(windows)]
+pub(crate) fn texture_named(this: This) {
+    if !this.is_null() {
+        note_held(this);
+    }
+}
+
+/// Whether slot writes note the textures they name ([`held_grace_ms`]).
+#[cfg(windows)]
+pub(crate) fn held_noting() -> bool {
+    held_grace_ms() != 0
+}
+
+/// `VICTORY_SWEEP_CARD_MAPPED` (on): under the card's rule, mapped idle
+/// copies go even while the PC's memory is low too; `=0`: only placed,
+/// wholly unmapped ones then, as in v2026.11.29.01.
+#[cfg(windows)]
+fn sweep_card_mapped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SWEEP_CARD_MAPPED"))
+}
+
+/// `VICTORY_SWEEP_RETRY_SOON` (on): see [`sweep_unproductive`].
+#[cfg(windows)]
+fn sweep_retry_soon_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sweep_capped() && env_on("VICTORY_SWEEP_RETRY_SOON"))
+}
+
+/// Why a limited look of [`let_go_idle`] passed by a copy it found idle (or
+/// let it go): counts and bytes ([`Why`], [`WHY`], [`why_line`]).
+#[cfg(any(windows, test))]
+const W_FREED: usize = 0;
+/// Used again meanwhile (or no longer stamped).
+#[cfg(any(windows, test))]
+const W_BACK: usize = 1;
+/// The host wrote it (the sweep keeps those).
+#[cfg(any(windows, test))]
+const W_HOST_WROTE: usize = 2;
+/// The PC's rule alone, and its title memory mapped.
+#[cfg(any(windows, test))]
+const W_MAPPED: usize = 3;
+/// Its lock was busy.
+#[cfg(any(windows, test))]
+const W_BUSY: usize = 4;
+/// No host copy (let go elsewhere, still stamped).
+#[cfg(any(windows, test))]
+const W_NO_COPY: usize = 5;
+/// Held by a list not reset yet (another `Arc`).
+#[cfg(any(windows, test))]
+const W_LISTS: usize = 6;
+/// Held by another reference to the host texture (slots: see the census).
+#[cfg(any(windows, test))]
+const W_REFS: usize = 7;
+/// Asked to be placed and wholly unmapped, and not.
+#[cfg(any(windows, test))]
+const W_UNPLACED: usize = 8;
+/// Left as the look had let go enough.
+#[cfg(any(windows, test))]
+const W_ENOUGH: usize = 9;
+/// Came back from the card's rule lately, not taken by it again.
+#[cfg(any(windows, test))]
+const W_PROTECTED: usize = 10;
+/// Idle less than 30 s while the aim was out of reach.
+#[cfg(any(windows, test))]
+const W_YOUNG: usize = 11;
+/// Seen held lately (a slot or a list), or named by a title slot's write
+/// lately ([`held_grace_ms`]).
+#[cfg(any(windows, test))]
+const W_HELD: usize = 12;
+#[cfg(any(windows, test))]
+const W_COUNT: usize = 13;
+#[cfg(any(windows, test))]
+const W_NAMES: [&str; W_COUNT] = [
+    "let go",
+    "used again",
+    "written by the host",
+    "mapped (PC rule)",
+    "lock busy",
+    "no host copy",
+    "held by a list",
+    "held by other references (slots...)",
+    "not placed and wholly unmapped",
+    "left, enough let go",
+    "came back lately",
+    "idle under 30 s",
+    "held lately (slots, lists)",
+];
+
+/// One look's counts, written to [`WHY`] at its end.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Why([u64; 2 * W_COUNT]);
+
+#[cfg(any(windows, test))]
+impl Why {
+    fn note(&mut self, why: usize, bytes: u64) {
+        self.0[2 * why] += 1;
+        self.0[2 * why + 1] += bytes;
+    }
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn bytes(&self, why: usize) -> u64 {
+        self.0[2 * why + 1]
+    }
+    #[cfg(windows)]
+    fn commit(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        WHY[2 * W_COUNT].fetch_add(1, Relaxed);
+        for (total, &n) in WHY.iter().zip(self.0.iter()) {
+            if n != 0 {
+                total.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
+/// [`Why`]'s counts since the start, and the looks (the last).
+#[cfg(windows)]
+static WHY: [std::sync::atomic::AtomicU64; 2 * W_COUNT + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * W_COUNT + 1];
+
+/// The text of [`why_line`] from the counts of 5 s (`d`, as [`WHY`]).
+#[cfg(any(windows, test))]
+fn why_text(d: &[u64; 2 * W_COUNT + 1]) -> String {
+    let mut out = format!(
+        "texture sweep, why kept (VICTORY_SWEEP_WHY) in 5 s: {} limited looks; of the copies they found idle",
+        d[2 * W_COUNT]
+    );
+    for (i, name) in W_NAMES.iter().enumerate() {
+        out.push_str(&format!(
+            "{} {name} {} ({} MB)",
+            if i == 0 { ":" } else { "," },
+            d[2 * i],
+            d[2 * i + 1] >> 20
+        ));
+    }
+    out
+}
+
+/// Every 5 s, with [`capped_line`]: [`why_text`], when a limited look ran.
+#[cfg(windows)]
+fn why_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<[u64; 2 * W_COUNT + 1]> = std::sync::Mutex::new([0; 2 * W_COUNT + 1]);
+    if !sweep_why_on() {
+        return;
+    }
+    let total: [u64; 2 * W_COUNT + 1] = std::array::from_fn(|i| WHY[i].load(Relaxed));
+    let d = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let d: [u64; 2 * W_COUNT + 1] = std::array::from_fn(|i| total[i].saturating_sub(last[i]));
+        *last = total;
+        d
+    };
+    if d[2 * W_COUNT] != 0 {
+        tracing::info!("{}", why_text(&d));
+    }
+}
+
+/// What holds a host copy idle long enough: a list (`lists`), or its
+/// references to the host texture beyond its own (`extra`) and the slots of
+/// shader-visible heaps that keep it, in the title's range and past it
+/// (dynamic slots, raw twins).
+#[cfg(any(windows, test))]
+fn holder_kind(lists: bool, extra: u32, title_slots: u32, past_slots: u32) -> usize {
+    let slots = title_slots + past_slots;
+    if lists {
+        H_LISTS
+    } else if extra == 0 {
+        H_FREE
+    } else if slots == 0 {
+        H_OUTSIDE
+    } else if slots < extra {
+        H_SLOTS_AND_MORE
+    } else if past_slots == 0 {
+        H_TITLE_SLOTS
+    } else {
+        H_PAST_SLOTS
+    }
+}
+
+/// Nothing holds it: the card rule's look may take it.
+#[cfg(any(windows, test))]
+const H_FREE: usize = 0;
+/// A list not reset yet (another `Arc`).
+#[cfg(any(windows, test))]
+const H_LISTS: usize = 1;
+/// Title slots of shader-visible heaps only.
+#[cfg(any(windows, test))]
+const H_TITLE_SLOTS: usize = 2;
+/// Slots, some past the title's range (dynamic slots, raw twins).
+#[cfg(any(windows, test))]
+const H_PAST_SLOTS: usize = 3;
+/// Slots, and references besides.
+#[cfg(any(windows, test))]
+const H_SLOTS_AND_MORE: usize = 4;
+/// References, and no slot of a shader-visible heap.
+#[cfg(any(windows, test))]
+const H_OUTSIDE: usize = 5;
+#[cfg(windows)]
+const H_COUNT: usize = 6;
+
+/// Every 15 s while the card's rule limits the sweep (`VICTORY_SWEEP_WHY`):
+/// of the host copies of textures the title fills that no use asked for in
+/// `idle_ms` and the host did not write, what holds them ([`holder_kind`]),
+/// counts and bytes, and the slots that keep them; logged as "texture
+/// sweep, who holds the idle copies". Under the table of textures only
+/// for the first pass; the heaps' slots are read after.
+#[cfg(windows)]
+fn holders_census(idle_ms: u64, frames: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if !sweep_why_on() || now < next || NEXT.compare_exchange(next, now + 15_000, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut c = [0u64; 2 * H_COUNT];
+    let add = |c: &mut [u64; 2 * H_COUNT], kind: usize, bytes: u64| {
+        c[2 * kind] += 1;
+        c[2 * kind + 1] += bytes;
+    };
+    // (Raw host texture, its references beyond its own, bytes, twinned.)
+    let mut held: Vec<(usize, u32, u64, bool)> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, frames) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, twin)) = made.as_ref() else { continue };
+            if std::sync::Arc::strong_count(host) != 1 {
+                add(&mut c, H_LISTS, host.bytes);
+                continue;
+            }
+            let extra = crate::host::references(&host.texture).saturating_sub(1);
+            if extra == 0 {
+                add(&mut c, H_FREE, host.bytes);
+            } else {
+                held.push((windows::core::Interface::as_raw(&host.texture) as usize, extra, host.bytes, twin.is_some()));
+            }
+        }
+    }
+    let raws: std::collections::HashSet<usize> = held.iter().map(|h| h.0).collect();
+    let slots = crate::descriptor::slot_counts(&raws);
+    let (mut title, mut past, mut twinned, mut refs) = (0u64, 0u64, 0u64, 0u64);
+    for &(raw, extra, bytes, twin) in &held {
+        let [t, p] = slots.get(&raw).copied().unwrap_or_default();
+        title += u64::from(t);
+        past += u64::from(p);
+        twinned += u64::from(twin);
+        refs += u64::from(extra);
+        add(&mut c, holder_kind(false, extra, t, p), bytes);
+    }
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "texture sweep, who holds the idle copies (census of copies idle {} s+, VICTORY_SWEEP_WHY): nothing {} ({} MB); a list \
+         not reset yet {} ({} MB); title slots only {} ({} MB); slots, some past the title's range (dynamic, raw twins) {} ({} MB); \
+         slots and more references {} ({} MB); references and no slot of a shader-visible heap {} ({} MB). The held ones: {} \
+         references beyond their own, {} title slots and {} past it keep them, {} twinned; slot eviction (VICTORY_SLOT_EVICT={}) \
+         last wanted {} MB; census {} ms",
+        idle_ms / 1000,
+        c[0],
+        mb(c[1]),
+        c[2],
+        mb(c[3]),
+        c[4],
+        mb(c[5]),
+        c[6],
+        mb(c[7]),
+        c[8],
+        mb(c[9]),
+        c[10],
+        mb(c[11]),
+        refs,
+        title,
+        past,
+        twinned,
+        u8::from(slot_evict_on()),
+        mb(SLOT_NEED.load(Relaxed)),
+        began.elapsed().as_millis(),
+    );
+}
+
+/// What the last pass of [`slot_evict`] wanted to let go, bytes (0: under
+/// its lines, or off).
+#[cfg(windows)]
+static SLOT_NEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts since the start for [`capped_line`] (`C_`), and gauges of the
+/// last card-rule sweep (`G_`).
+#[cfg(windows)]
+static CAPPED: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+#[cfg(windows)]
+const C_LET_GO: usize = 0;
+#[cfg(windows)]
+const C_LET_GO_BYTES: usize = 1;
+#[cfg(windows)]
+const C_BACK: usize = 2;
+#[cfg(windows)]
+const C_BACK_BYTES: usize = 3;
+#[cfg(windows)]
+const C_SWEEPS: usize = 4;
+#[cfg(windows)]
+const C_CARD: usize = 5;
+#[cfg(windows)]
+const C_UNREACHABLE: usize = 6;
+#[cfg(windows)]
+const C_PAUSED: usize = 7;
+#[cfg(windows)]
+const C_PAUSES: usize = 8;
+#[cfg(windows)]
+const C_UNPRODUCTIVE: usize = 9;
+#[cfg(windows)]
+const C_COUNTS: usize = 10;
+#[cfg(windows)]
+const G_GAP: usize = 10;
+#[cfg(windows)]
+const G_COLD: usize = 11;
+#[cfg(windows)]
+const G_USED: usize = 12;
+
+/// Its copy was made again: counted if the card's rule let it go within
+/// 10 s, and kept from that rule for [`CARD_PROTECT_MS`] either way (for
+/// [`back_protect_ms`] when it came back within 10 s). `asked`: the place
+/// that asked for it again (`VICTORY_SWEEP_BACK_WHO`, [`back_who_line`]).
+#[cfg(windows)]
+fn card_came_back(r: &Resource, bytes: u64, asked: &'static std::panic::Location<'static>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let swept = r.host.card_swept.swap(0, Relaxed);
+    if swept == 0 {
+        return;
+    }
+    let fast = !crate::host::long_ago(swept, 10_000, 0);
+    if fast {
+        CAPPED[C_BACK].fetch_add(1, Relaxed);
+        CAPPED[C_BACK_BYTES].fetch_add(bytes, Relaxed);
+        if back_who_on() {
+            back_who_note(r, bytes, swept, asked);
+        }
+    }
+    r.host.card_fast.store(fast, Relaxed);
+    r.host.card_returned.store(crate::host::moment().max(1), Relaxed);
+}
+
+/// `VICTORY_SWEEP_BACK_WHO` (on): copies back within 10 s of the card's
+/// rule letting them go are counted by the place that asked for them again,
+/// the first ones logged with how idle they were then ([`back_who_line`]).
+#[cfg(windows)]
+fn back_who_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SWEEP_BACK_WHO"))
+}
+
+/// The places that asked for copies back within 10 s, with counts and bytes.
+#[cfg(windows)]
+static BACK_WHO: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Tenths of a second from `then` to `now` (both `crate::host::moment`).
+#[cfg(any(windows, test))]
+fn tenths_between(then: u64, now: u64) -> u64 {
+    (now & 0xffff_ffff).saturating_sub(then & 0xffff_ffff)
+}
+
+#[cfg(windows)]
+fn back_who_note(r: &Resource, bytes: u64, swept: u64, asked: &'static std::panic::Location<'static>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = {
+        let mut who = BACK_WHO.lock().unwrap_or_else(|e| e.into_inner());
+        let total: u64 = who.iter().map(|w| w.1).sum();
+        match who.iter_mut().find(|w| std::ptr::eq(w.0, asked)) {
+            Some(w) => {
+                w.1 += 1;
+                w.2 += bytes;
+            }
+            None => who.push((asked, 1, bytes)),
+        }
+        total
+    };
+    if n < 64 || n.is_multiple_of(1000) {
+        let now = crate::host::moment();
+        let idle = r.host.swept_idle.load(Relaxed);
+        let held = idle >> 32;
+        tracing::info!(
+            asked_at = format_args!("{}:{}", asked.file(), asked.line()),
+            bytes,
+            back_after_ms = tenths_between(swept, now) * 100,
+            frames_after = (now >> 32).saturating_sub(swept >> 32),
+            idle_before_ms = (idle & 0xffff_ffff) * 100,
+            held_before_ms = if held == u64::from(u32::MAX) { -1 } else { (held * 100) as i64 },
+            placed = r.host.placed.load(Relaxed),
+            n = n + 1,
+            "texture sweep: a copy the card's rule let go came back within 10 s (VICTORY_SWEEP_BACK_WHO; held_before_ms -1: no holder seen)"
+        );
+    }
+}
+
+/// Every 30 s, when any came back: the places that asked for copies back
+/// within 10 s of the card's rule letting them go, most first.
+#[cfg(windows)]
+fn back_who_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !back_who_on() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 30_000, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mut who = BACK_WHO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let total: u64 = who.iter().map(|w| w.1).sum();
+    if total == SEEN.swap(total, Relaxed) {
+        return;
+    }
+    who.sort_unstable_by_key(|w| std::cmp::Reverse(w.1));
+    let list = who
+        .iter()
+        .take(8)
+        .map(|(at, n, bytes)| format!("{}:{} {n} ({} MB)", at.file(), at.line(), bytes >> 20))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(
+        "texture sweep, who asked again for copies back within 10 s, since the start (VICTORY_SWEEP_BACK_WHO): {total}: {list}"
+    );
+}
+
+/// How long a copy that came back within 10 s of the card's rule letting it
+/// go is not taken by that rule again (`VICTORY_SWEEP_BACK_PROTECT_S`, 1800;
+/// 0: [`CARD_PROTECT_MS`] as any that came back; up to 7200), ms.
+#[cfg(windows)]
+fn back_protect_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_SWEEP_BACK_PROTECT_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        protect_for_ms(s)
+    })
+}
+
+/// [`back_protect_ms`] from the switch's seconds (`None`: unset).
+#[cfg(any(windows, test))]
+fn protect_for_ms(seconds: Option<u64>) -> u64 {
+    match seconds {
+        None => 1_800_000,
+        Some(0) => CARD_PROTECT_MS,
+        Some(s) => s.clamp(CARD_PROTECT_MS / 1000, 7200) * 1000,
+    }
+}
+
+/// Whether the capped card rule must not take its copy: one came back from
+/// it lately.
+#[cfg(windows)]
+fn card_protected(r: &Resource) -> bool {
+    let back = r.host.card_returned.load(std::sync::atomic::Ordering::Relaxed);
+    let ms = if r.host.card_fast.load(std::sync::atomic::Ordering::Relaxed) {
+        back_protect_ms()
+    } else {
+        CARD_PROTECT_MS
+    };
+    back != 0 && !crate::host::long_ago(back, ms, 0)
+}
+
+/// Every 5 s, when any sweep ran: what the card's rule of [`let_go_idle`]
+/// let go and how much of it came back within 10 s, and the sweeps.
+#[cfg(windows)]
+pub(crate) fn capped_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST: std::sync::Mutex<[u64; C_COUNTS]> = std::sync::Mutex::new([0; C_COUNTS]);
+    back_who_line();
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 5_000, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let total: [u64; C_COUNTS] = std::array::from_fn(|i| CAPPED[i].load(Relaxed));
+    let d = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let d: [u64; C_COUNTS] = std::array::from_fn(|i| total[i].saturating_sub(last[i]));
+        *last = total;
+        d
+    };
+    why_line();
+    if d[C_SWEEPS] == 0 {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let textures = KINDS[1].load(Relaxed);
+    let used = CAPPED[G_USED].load(Relaxed);
+    tracing::info!(
+        "texture sweep, card rule (VICTORY_SWEEP_CAPPED={}) in 5 s: {} textures let go ({} MB), {} came back within 10 s ({} MB); \
+         sweeps {} run: {} by the card rule, {} of them capped to textures idle {} s+, {} with the card rule paused, {} let go under \
+         {} MB (next behind flights at the slow time); pauses begun {}; since the start {} let go ({} MB), {} back within 10 s; \
+         last card-rule look: {} MB over its aim, {} MB of textures idle {} s+, card use counted {} MB of which not textures {} MB",
+        u8::from(sweep_capped()),
+        d[C_LET_GO],
+        mb(d[C_LET_GO_BYTES]),
+        d[C_BACK],
+        mb(d[C_BACK_BYTES]),
+        d[C_SWEEPS],
+        d[C_CARD],
+        d[C_UNREACHABLE],
+        capped_protect_ms() / 1000,
+        d[C_PAUSED],
+        d[C_UNPRODUCTIVE],
+        mb(capped_useful_bytes()),
+        d[C_PAUSES],
+        total[C_LET_GO],
+        mb(total[C_LET_GO_BYTES]),
+        total[C_BACK],
+        mb(CAPPED[G_GAP].load(Relaxed)),
+        mb(CAPPED[G_COLD].load(Relaxed)),
+        capped_protect_ms() / 1000,
+        mb(used),
+        mb(used.saturating_sub(textures)),
+    );
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -3510,6 +4512,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
+            SLOT_NEED.store(need, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
             need
         }
@@ -4004,6 +5007,7 @@ pub(crate) fn placed_textures() -> u64 {
 /// Moves the host texture to `wanted` (a host texture state); the host
 /// resource and the state it leaves, if that is a change.
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
     let (host, _) = hosted(this, true)?;
@@ -4017,6 +5021,7 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -4042,6 +5047,7 @@ pub(crate) fn is_resource(this: This) -> bool {
 
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
@@ -4393,6 +5399,12 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            card_swept: std::sync::atomic::AtomicU64::new(0),
+            card_returned: std::sync::atomic::AtomicU64::new(0),
+            card_bytes: std::sync::atomic::AtomicU64::new(0),
+            held: std::sync::atomic::AtomicU64::new(0),
+            card_fast: std::sync::atomic::AtomicBool::new(false),
+            swept_idle: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
@@ -7227,6 +8239,168 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+    }
+
+    #[test]
+    fn capped_card_rule_goes_only_as_far_as_idle_textures_can() {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        // No limit: untouched.
+        assert_eq!(cap_card_rule(1_500, u64::MAX, 0, 30_000), (1_500, u64::MAX, false));
+        // Textures idle 30 s+ cover the gap: the rule as it is.
+        assert_eq!(cap_card_rule(1_500, 500 * MB, 800 * MB, 30_000), (1_500, 500 * MB, false));
+        assert_eq!(cap_card_rule(5_000, 800 * MB, 800 * MB, 30_000), (5_000, 800 * MB, false));
+        // v2026.11.29.01 on a 12 GB card: 11.8 GB counted against an aim of
+        // 8.75 GB, 3 GB over, textures idle 30 s+ only 400 MB: those alone,
+        // after 30 s, instead of everything idle 1.5 s.
+        let gap = (11_800 - 8_750) * MB;
+        assert_eq!(cap_card_rule(1_500, gap, 400 * MB, 30_000), (30_000, 400 * MB, true));
+        // Nothing idle that long: nothing goes.
+        assert_eq!(cap_card_rule(1_500, 3 * GB, 0, 30_000), (30_000, 0, true));
+        // A longer idle time of the rule itself stays.
+        assert_eq!(cap_card_rule(600_000, 3 * GB, 0, 30_000), (600_000, 0, true));
+    }
+
+    #[test]
+    fn card_rule_backs_off_when_its_textures_come_back() {
+        let mut p = CardBackoff::default();
+        // The first look opens a window.
+        assert_eq!(card_backoff(&mut p, 1_000, 0, 0, 10, 60_000), (false, None));
+        // Within the window: no judgement.
+        assert_eq!(card_backoff(&mut p, 10_000, 500, 400, 10, 60_000), (false, None));
+        // A window in which few came back (5 of 100): no pause.
+        let mut q = CardBackoff::default();
+        card_backoff(&mut q, 1_000, 0, 0, 10, 60_000);
+        assert_eq!(card_backoff(&mut q, 21_000, 100, 5, 10, 60_000), (false, None));
+        // The next: 40 of 100 back within 10 s: a pause of a minute.
+        assert_eq!(card_backoff(&mut q, 41_000, 200, 45, 10, 60_000), (true, Some((100, 40))));
+        assert_eq!(card_backoff(&mut q, 70_000, 200, 45, 10, 60_000), (true, None));
+        assert_eq!(card_backoff(&mut q, 100_999, 200, 45, 10, 60_000), (true, None));
+        // Over: the card's rule again.
+        assert_eq!(card_backoff(&mut q, 101_000, 200, 45, 10, 60_000), (false, None));
+        // Exactly the share: a pause.
+        let mut r = CardBackoff::default();
+        card_backoff(&mut r, 1_000, 0, 0, 10, 60_000);
+        assert_eq!(card_backoff(&mut r, 21_000, 20, 2, 10, 60_000), (true, Some((20, 2))));
+        // Fewer than 16 let go in a window: no judgement, even if all came back.
+        let mut s = CardBackoff::default();
+        card_backoff(&mut s, 1_000, 0, 0, 10, 60_000);
+        assert_eq!(card_backoff(&mut s, 22_000, 10, 10, 10, 60_000), (false, None));
+        // No new pause while one runs, though the window would make one.
+        let mut t = CardBackoff::default();
+        card_backoff(&mut t, 1_000, 0, 0, 10, 100_000);
+        assert!(card_backoff(&mut t, 21_000, 100, 50, 10, 100_000).1.is_some());
+        assert_eq!(card_backoff(&mut t, 41_000, 300, 150, 10, 100_000), (true, None));
+    }
+
+    #[test]
+    fn sweeps_that_let_nothing_go_return_to_the_slow_cadence() {
+        assert_eq!(sweep_cadence_ms(true, false, 1_500, 15_000), 1_500);
+        assert_eq!(sweep_cadence_ms(true, true, 1_500, 15_000), 15_000);
+        assert_eq!(sweep_cadence_ms(false, false, 1_500, 15_000), 15_000);
+        assert_eq!(sweep_cadence_ms(false, true, 1_500, 15_000), 15_000);
+    }
+
+    #[test]
+    fn a_sweep_held_back_by_lists_is_not_unproductive() {
+        const MB: u64 = 1 << 20;
+        // Enough let go: productive whatever else.
+        assert!(!sweep_unproductive(64 * MB, 0, 64 * MB, true));
+        // Little let go, little in the air: the slow time.
+        assert!(sweep_unproductive(10 * MB, 20 * MB, 64 * MB, true));
+        // Little let go, gigabytes held by lists: the next behind flights soon.
+        assert!(!sweep_unproductive(10 * MB, 3_000 * MB, 64 * MB, true));
+        // The switch off: as b0aa42f5.
+        assert!(sweep_unproductive(10 * MB, 3_000 * MB, 64 * MB, false));
+        // Capping off (useful 0): never unproductive.
+        assert!(!sweep_unproductive(0, 0, 0, true));
+    }
+
+    #[test]
+    fn the_card_rule_takes_mapped_copies_under_both_pressures() {
+        // The card's rule (unmapped_only false), the PC's memory low too.
+        assert!(!only_unmapped_go(true, false, true));
+        // The PC's rule alone.
+        assert!(only_unmapped_go(true, true, true));
+        // No pressure on the PC.
+        assert!(!only_unmapped_go(true, false, false));
+        // Switch off: as v2026.11.29.01, the PC's pressure decides.
+        assert!(only_unmapped_go(false, false, true));
+        assert!(!only_unmapped_go(false, false, false));
+    }
+
+    #[test]
+    fn idle_copies_are_told_apart_by_what_holds_them() {
+        assert_eq!(holder_kind(true, 3, 2, 0), H_LISTS);
+        assert_eq!(holder_kind(false, 0, 0, 0), H_FREE);
+        assert_eq!(holder_kind(false, 2, 0, 0), H_OUTSIDE);
+        assert_eq!(holder_kind(false, 3, 1, 0), H_SLOTS_AND_MORE);
+        assert_eq!(holder_kind(false, 2, 2, 0), H_TITLE_SLOTS);
+        assert_eq!(holder_kind(false, 2, 1, 1), H_PAST_SLOTS);
+    }
+
+    #[test]
+    fn the_why_line_names_every_reason() {
+        let mut why = Why::default();
+        why.note(W_FREED, 3 << 20);
+        why.note(W_REFS, 5 << 20);
+        why.note(W_REFS, 5 << 20);
+        assert_eq!(why.bytes(W_REFS), 10 << 20);
+        let mut d = [0u64; 2 * W_COUNT + 1];
+        d[..2 * W_COUNT].copy_from_slice(&why.0);
+        d[2 * W_COUNT] = 1;
+        let text = why_text(&d);
+        assert!(text.contains("1 limited looks"));
+        assert!(text.contains(": let go 1 (3 MB)"));
+        assert!(text.contains("held by other references (slots...) 2 (10 MB)"));
+        assert_eq!(text.matches(" MB)").count(), W_COUNT);
+    }
+
+    #[test]
+    fn a_copy_held_lately_stays() {
+        // Moments: frames in the high half, tenths of a second in the low.
+        let at = |frame: u64, tenths: u64| frame << 32 | tenths;
+        let now = at(1_000, 10_000);
+        // Never seen held, or the grace off: nothing kept.
+        assert!(!held_lately(0, now, 10_000, 4));
+        assert!(!held_lately(at(999, 9_990), now, 0, 4));
+        // Seen 1 s and 2 frames ago: kept; 9.9 s and 200 frames ago: kept.
+        assert!(held_lately(at(998, 9_990), now, 10_000, 4));
+        assert!(held_lately(at(800, 9_901), now, 10_000, 4));
+        // 10 s and 200 frames ago: gone; 20 s ago but 3 frames: kept.
+        assert!(!held_lately(at(800, 9_900), now, 10_000, 4));
+        assert!(held_lately(at(997, 9_800), now, 10_000, 4));
+        assert_eq!(tenths_between(at(5, 100), at(9, 250)), 150);
+        assert_eq!(tenths_between(at(9, 250), at(5, 100)), 0);
+    }
+
+    #[test]
+    fn a_copy_back_within_10_s_is_kept_longer() {
+        assert_eq!(protect_for_ms(None), 1_800_000);
+        assert_eq!(protect_for_ms(Some(0)), CARD_PROTECT_MS);
+        assert_eq!(protect_for_ms(Some(60)), CARD_PROTECT_MS);
+        assert_eq!(protect_for_ms(Some(900)), 900_000);
+        assert_eq!(protect_for_ms(Some(1_000_000)), 7_200_000);
+    }
+
+    #[test]
+    fn the_back_off_weighs_bytes_too() {
+        const MB: u64 = 1 << 20;
+        // 2 of 100 back (2 %) by count, but 10 of 100 MB by bytes: pauses
+        // at 3 % with bytes weighed, not without.
+        let mut p = CardBackoff::default();
+        card_backoff_weighed(&mut p, 1_000, (0, 0), Some((0, 0)), 3, 60_000);
+        let r = card_backoff_weighed(&mut p, 21_000, (100, 2), Some((100 * MB, 10 * MB)), 3, 60_000);
+        assert_eq!(r, (true, Some((100, 2))));
+        let mut q = CardBackoff::default();
+        card_backoff_weighed(&mut q, 1_000, (0, 0), None, 3, 60_000);
+        assert_eq!(card_backoff_weighed(&mut q, 21_000, (100, 2), None, 3, 60_000), (false, None));
+        // Few bytes back and few by count: no pause.
+        let mut s = CardBackoff::default();
+        card_backoff_weighed(&mut s, 1_000, (0, 0), Some((0, 0)), 3, 60_000);
+        assert_eq!(card_backoff_weighed(&mut s, 21_000, (100, 2), Some((100 * MB, MB)), 3, 60_000), (false, None));
+        // The windows go on from the counts at their start.
+        assert_eq!(card_backoff_weighed(&mut s, 41_000, (200, 2), Some((200 * MB, 5 * MB)), 3, 60_000), (true, Some((100, 0))));
     }
 
     #[test]

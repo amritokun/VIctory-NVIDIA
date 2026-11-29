@@ -13955,6 +13955,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
+        crate::resource::capped_line();
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
@@ -15549,7 +15550,15 @@ impl Host {
                 tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        // Pressed for room all session (v2026.11.29.01), sweeps that let
+        // nothing go settled the flights every 1.5 s for nothing: after one,
+        // the slow time (`VICTORY_SWEEP_CAPPED=0`: never so).
+        crate::resource::sweep_cadence_ms(
+            PRESSED.load(Ordering::Relaxed),
+            crate::resource::SWEEP_UNPRODUCTIVE.load(Ordering::Relaxed),
+            PRESSED_MS,
+            every,
+        )
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
