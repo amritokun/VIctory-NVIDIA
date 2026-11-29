@@ -80,6 +80,11 @@ say what it does and why it is needed for compatibility.
   be original; forks must use their own name and icon.
 - Do not commit local runtime folders, logs, captures, vendor binaries or
   compiled title/runtime files.
+- **No private or off-repository file sharing:** Contributors and maintainers
+  must not use project-affiliated chats, Discord servers, or private groups to
+  share, trade, or distribute game dumps, extracted assets, proprietary
+  shaders, or extraction guides. Every contributor is responsible for supplying
+  their own lawfully obtained copy independently for local testing.
 
 ## Vendor components
 

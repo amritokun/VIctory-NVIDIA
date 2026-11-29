@@ -17,6 +17,15 @@ cards.
 > files, code, or assets. The software is provided "as is", without warranty of
 > any kind. This is not legal advice. See
 > [docs/asset-policy.md](docs/asset-policy.md).
+>
+> **Third-Party Repacks and Unofficial Distributions:** This project has no
+> affiliation, partnership, or association with third-party groups or
+> individuals that bundle, repackage, or distribute compiled builds of this
+> software alongside copyrighted game files, dumps, or unauthorized installers.
+> Official releases consist solely of source code and standalone tooling
+> distributed through this repository; any pre-packaged bundles distributed
+> elsewhere are unauthorized third-party derivatives outside the project's
+> control and scope.
 
 **Status:** experimental. Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB
 RAM, GeForce RTX 5070 12 GB, Xbox Series build v1.0.2.1. Results vary by card,

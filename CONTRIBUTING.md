@@ -49,6 +49,12 @@ contributions](#license-of-contributions).
 6. **Evidence, not guesses.** This project records measurements with hardware,
    build and scene. A performance or rendering claim without a before/after
    measurement is a guess.
+7. **Keep all project channels clean.** The rules against sharing dumps,
+   copyrighted assets, decryption keys, or instructions on how to obtain or
+   extract files apply equally to official and informal project channels (issue
+   trackers, discussions, chat servers, and private developer groups). Testing
+   and debugging must rely on user-owned copies or synthetic fixtures; never
+   share title binaries or assets between contributors.
 
 ## License of contributions
 
