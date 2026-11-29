@@ -13924,6 +13924,10 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        // same 1 s tick as the frame rate: take a snapshot of what is loading
+        // (directstorage rate and queue, textures due, uploads in flight) so
+        // the lines under FPS repaint at most once a second
+        crate::loading::sample(elapsed.as_secs_f64());
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
