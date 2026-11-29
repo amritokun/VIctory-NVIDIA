@@ -4068,9 +4068,13 @@ impl HostHeap {
             let keep = list_views_keep();
             if views.recording != recording {
                 views.recording = recording;
-                if !keep {
+                // (Also when the keeping was switched, `VICTORY_AB`: the slots
+                // of one way are not known to the other's.)
+                if !keep || !views.kept {
                     views.made.clear();
+                    views.owners.clear();
                 }
+                views.kept = keep;
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -8605,6 +8609,8 @@ struct ListViews {
     owners: Vec<[u32; 3]>,
     /// Where [`ListViews::pair_for`] looks for a pair to take next.
     hand: usize,
+    /// Whether the views were kept across recordings in the last one.
+    kept: bool,
 }
 
 impl ListViews {
@@ -8613,7 +8619,8 @@ impl ListViews {
     /// Slots of a thread's heap: eight times as many with [`list_views_keep`]
     /// (a CPU-only heap: 65,536 descriptors are about 2 MiB a thread).
     fn slots() -> u32 {
-        if list_views_keep() { 8 * Self::SLOTS } else { Self::SLOTS }
+        // (Diagnostics builds: always the larger heap, `VICTORY_AB` may switch the keeping.)
+        if cfg!(feature = "diagnostics") || list_views_keep() { 8 * Self::SLOTS } else { Self::SLOTS }
     }
 
     /// With [`list_views_keep`], a pair of slots for the record `words`: a
@@ -8653,7 +8660,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), owners: Vec::new(), hand: 0 })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), owners: Vec::new(), hand: 0, kept: false })
         }
     }
 
@@ -8670,6 +8677,10 @@ impl ListViews {
 /// it is a buffer view whose host copy, buffer, bytes and place in the copy
 /// are the same ([`buffer_identity`]); others are made again.
 fn list_views_keep() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_VIEWS_KEEP") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
 }

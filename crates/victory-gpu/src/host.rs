@@ -3206,6 +3206,10 @@ fn sweep_ahead() -> bool {
 /// lets go through [`retire`] and only when no list holds it, as with
 /// [`sweep_ahead`].
 fn sweep_aside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SWEEP_ASIDE") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASIDE").is_some_and(|v| v == "1"))
 }
