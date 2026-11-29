@@ -685,6 +685,9 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // And its ray-tracing structure builds are noted on their way to its
+    // builder with VICTORY_BVH_LOG=1 (bound as before otherwise).
+    let interposed = victory_hle::modules::bvhlog::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     // Prompts follow the settings only, nothing is detected: keyboard keys
     // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
