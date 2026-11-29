@@ -5,6 +5,10 @@
 
 mod census;
 mod inspect;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod menu_trace;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod title_pattern;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]

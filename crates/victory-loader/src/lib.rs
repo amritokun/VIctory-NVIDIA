@@ -32,6 +32,12 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memory;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod patch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod redirect;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
@@ -80,3 +86,10 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use memory::{mapped_regions, read_memory};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use patch::CodeWrite;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use redirect::Redirect;

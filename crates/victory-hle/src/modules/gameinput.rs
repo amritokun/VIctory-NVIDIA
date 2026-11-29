@@ -995,6 +995,66 @@ fn host() -> Box<dyn Source> {
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 
+/// Direction of the keyboard or pad navigation that reached a native menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HorizontalNavigation {
+    Left,
+    Right,
+}
+
+/// Reads the same input history exposed to the title. A brief release can
+/// arrive before the menu thread commits the corresponding arrow press.
+pub fn horizontal_navigation() -> Option<HorizontalNavigation> {
+    let state = HUB.state();
+    let cutoff = now().saturating_sub(75_000);
+    let directions = state.slots[..=KEYBOARD].iter().filter_map(|slot| {
+        if !slot.connected {
+            return None;
+        }
+        let latest = slot.history.back()?;
+        if let Some(direction) = navigation_direction(&latest.value) {
+            return Some(direction);
+        }
+        let previous = slot.history.iter().rev().nth(1)?;
+        (latest.timestamp >= cutoff).then(|| navigation_direction(&previous.value)).flatten()
+    });
+    let mut left = false;
+    let mut right = false;
+    for direction in directions {
+        match direction {
+            HorizontalNavigation::Left => left = true,
+            HorizontalNavigation::Right => right = true,
+        }
+    }
+    exclusive_direction(left, right)
+}
+
+fn navigation_direction(value: &Value) -> Option<HorizontalNavigation> {
+    match value {
+        Value::Keys(keys) => exclusive_direction(
+            keys.iter().any(|key| key.virtual_key == 0x25),
+            keys.iter().any(|key| key.virtual_key == 0x27),
+        ),
+        Value::Pad(pad) => {
+            let buttons = pad.buttons & (LEFT | RIGHT);
+            if buttons != 0 {
+                exclusive_direction(buttons & LEFT != 0, buttons & RIGHT != 0)
+            } else {
+                exclusive_direction(pad.left_x < -0.5, pad.left_x > 0.5)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn exclusive_direction(left: bool, right: bool) -> Option<HorizontalNavigation> {
+    match (left, right) {
+        (true, false) => Some(HorizontalNavigation::Left),
+        (false, true) => Some(HorizontalNavigation::Right),
+        _ => None,
+    }
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 

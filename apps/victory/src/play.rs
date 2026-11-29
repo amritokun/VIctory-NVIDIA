@@ -436,6 +436,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
+    let upscaler = saved("VICTORY_MENU_UPSCALER").filter(|v| matches!(*v, "auto" | "dlss" | "title")).unwrap_or("auto");
+    if upscaler == "dlss" && dlss == "off" {
+        dlss = "quality";
+    }
     let pc_fsr = fg_type == "fsr4";
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
@@ -456,7 +460,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_PC_FSR", "1");
         set("VICTORY_DLSS_MODE", "quality");
     }
-    if !pc_fsr && dlss != "off"
+    if !pc_fsr && upscaler != "title" && dlss != "off"
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -490,6 +494,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("VICTORY_FRAMEGEN");
+            s.remove("VICTORY_FRAMEGEN");
         }
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
@@ -522,13 +527,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
-    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else if upscaler == "dlss" { dlss } else { saved_dlss.unwrap_or("off") });
+    set("VICTORY_MENU_UPSCALER", upscaler);
+    let menu_framegen = if framegen { times } else { framegen_x.unwrap_or(0) };
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
-    if !dlss_on {
+    if !dlss_on && !pc_fsr {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
@@ -1655,6 +1660,27 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    #[test]
+    fn a_saved_frame_generation_request_survives_an_unprepared_start() {
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=2");
+        let (settings, _) = settings(&options(), &menu, None);
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+    }
+
+    #[test]
+    fn an_explicit_title_upscaler_leaves_generation_unprepared() {
+        let mut options = options();
+        options.fg_type = "fsr".to_owned();
+        options.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_UPSCALER=title");
+        let (settings, _) = settings(&options, &menu, Some(Path::new("x")));
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_DLSS"));
     }
 
     #[test]
