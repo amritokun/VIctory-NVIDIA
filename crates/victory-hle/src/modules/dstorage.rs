@@ -202,7 +202,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone(), told_short: AtomicBool::new(false) };
+    let file = File {
+        files,
+        path,
+        name: kept.clone(),
+        told_short: AtomicBool::new(false),
+        told_damaged: AtomicBool::new(false),
+    };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -407,9 +413,34 @@ struct File {
     path: Vec<u16>,
     /// Whether a read past its end was told ([`File::cut_short`]).
     told_short: AtomicBool,
+    /// Whether a block that does not unpack was told ([`File::damaged`]).
+    told_damaged: AtomicBool,
 }
 
 impl File {
+    /// A zlib block at `offset` that does not unpack (`INVALID_DATA`), whose
+    /// bytes begin with `head`: the title's archive table names a block there,
+    /// so the file's bytes there are not the package's. A zlib block starts
+    /// with `0x78`. In #3335 a `levels.rpf` of the right size held, over part
+    /// of it, the bytes 16 further on (an extraction that went wrong), and the
+    /// title stopped at `+0x4da6315` 4 ms after the refusal. Told once a file,
+    /// with its path and the offset; whether this was the first time.
+    fn damaged(&self, offset: u64, head: &[u8]) -> bool {
+        if self.told_damaged.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let first = &head[..head.len().min(4)];
+        let starts = if first.first() == Some(&0x78) { "it starts like one" } else { "it does not start like one" };
+        tracing::error!(
+            path = %self.name,
+            offset,
+            first_bytes = format_args!("{first:02x?}"),
+            "dstorage: a game file holds bytes that do not unpack where the title reads a zlib block ({starts}): the \
+             file is damaged, often by an extraction that did not finish; a complete copy of this file is needed"
+        );
+        true
+    }
+
     /// A read that met the end of the file before `end` (`END_OF_FILE`): the
     /// title's archive index places data past what is on disk, so the file
     /// is cut short, an incomplete copy. The title is told only that the
@@ -441,6 +472,16 @@ fn source_path(request: &Request) -> &str {
     }
     // SAFETY: a file object we created; the title keeps it open.
     &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+/// [`File::damaged`] for a zlib request of a file that failed with `hr`, its
+/// source bytes `source`; nothing for other failures or a memory source.
+fn note_damaged(request: &Request, source: &[u8], hr: HRESULT) {
+    if hr != INVALID_DATA || request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.damaged(request.offset, source);
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -2163,7 +2204,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| {
+            note_damaged(request, &source, hr);
+            fail(hr, "zlib")
+        })?;
         packed.truncate(n);
         Held::Scratch(packed)
     } else {
@@ -2173,7 +2217,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out).map_err(|hr| {
+            note_damaged(request, &source, hr);
+            fail(hr, "zlib")
+        }),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -3040,6 +3087,26 @@ mod tests {
         assert_eq!(wait(array, 1), END_OF_FILE);
         // Told by that request, so not again.
         assert!(!state.cut_short(4106));
+    }
+
+    /// A zlib block of a file that does not unpack tells, once, that the
+    /// file is damaged (#3335); a memory source has no file to name.
+    #[test]
+    fn a_block_that_does_not_unpack_says_the_file_is_damaged_once() {
+        // The bytes #3335's damaged `levels.rpf` held where a block starts.
+        let (_dir, file) = file_with(b"\x25\x42\x31\xb4\x28\x92\x4a\xfb these are no zlib stream");
+        // SAFETY: the file object `file_with` opened, kept open by `_dir`'s scope.
+        let state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        let mut out = vec![0u8; 64];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, 30);
+        assert!(!state.told_damaged.load(Ordering::Relaxed));
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+        assert!(state.told_damaged.load(Ordering::Relaxed));
+        // Told by that request, so not again.
+        assert!(!state.damaged(0, &[0x25]));
+        let source = [0u8; 4];
+        let memory = request(ZLIB | MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), source.as_ptr().cast(), 0, 4);
+        assert_eq!(execute(&memory), Err(INVALID_DATA));
     }
 
     #[test]
