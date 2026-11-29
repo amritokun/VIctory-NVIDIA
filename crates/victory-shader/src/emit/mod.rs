@@ -100,6 +100,8 @@ pub mod host;
 mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
+#[cfg(all(test, windows))]
+mod lds_sub_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
