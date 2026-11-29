@@ -5050,11 +5050,18 @@ impl State {
             return None;
         };
         let (address, size) = (address as usize, size as usize);
-        if let Some((buffer, gpu)) = list.place_constant(address, size) {
+        // At least what the shader reads; zeros past the buffer's own bytes
+        // (the console's bounds), as a root SRV has none.
+        let need = size.max(p.max_end as usize);
+        if size >= need
+            && let Some((buffer, gpu)) = list.place_constant(address, size)
+        {
             list.keep(&buffer);
             return Some(gpu);
         }
-        let (buffer, gpu, to) = list.scratch_held(size as u64)?;
+        let (buffer, gpu, to) = list.scratch_held(need as u64)?;
+        // SAFETY: `need` bytes of this list's scratch, written by no one else.
+        unsafe { std::ptr::write_bytes(to.add(size), 0, need - size) };
         list.defer_fill_buffer(&buffer, to, address as *const u8, size);
         Some(gpu)
     }

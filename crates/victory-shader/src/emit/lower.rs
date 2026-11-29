@@ -486,7 +486,7 @@ struct Lower<'a> {
     half_meet_count: u32,
     /// [`cbv_root`]: table constant buffers (table root parameter, dword)
     /// given root SRVs, by their root SRV slot.
-    promoted: Vec<(u8, u32, u8)>,
+    promoted: Vec<(u8, u32, u8, u32)>,
     /// Table constant buffers read through the table all the same.
     cbv_table_reads: std::collections::HashSet<(u8, u32)>,
     #[cfg(test)]
@@ -3235,11 +3235,12 @@ impl<'a> Lower<'a> {
             promoted_cbvs: self
                 .promoted
                 .iter()
-                .map(|&(table_slot, table_offset_dwords, root_slot)| super::PromotedCbv {
+                .map(|&(table_slot, table_offset_dwords, root_slot, max_end)| super::PromotedCbv {
                     root_slot,
                     table_slot,
                     table_offset_dwords,
                     exclusive: !self.cbv_table_reads.contains(&(table_slot, table_offset_dwords)),
+                    max_end,
                 })
                 .collect(),
             dxil: self.s.finish(),
@@ -7771,7 +7772,16 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if let Some(slot) = self.promote_cbv(src) {
+        // Only at offsets known now: the snapshot is sized by them.
+        let fixed = match addr {
+            V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                Some((*offset as u32).checked_add(4 * count))
+            }
+            _ => None,
+        };
+        if let Some(Some(end)) = fixed
+            && let Some(slot) = self.promote_cbv(src, end)
+        {
             // Through its root SRV ([`cbv_root`]): raw dwords.
             let h = self.s.root_srv_handle(slot);
             let c = self.cur;
@@ -8652,20 +8662,25 @@ impl<'a> Lower<'a> {
     /// through ([`cbv_root`]), given one at its first such read; `None`: read
     /// through the table (not a table's, picked by a computed index, or the
     /// slots are all given).
-    fn promote_cbv(&mut self, src: &Source) -> Option<u8> {
+    fn promote_cbv(&mut self, src: &Source, end: u32) -> Option<u8> {
         if !cbv_root() || !matches!(src, Source::Loaded { .. }) {
             return None;
         }
         let u = self.used_kind(src).filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table)?;
         let key = (u.slot, u.table_offset_dwords);
-        if let Some(&(.., slot)) = self.promoted.iter().find(|p| (p.0, p.1) == key) {
-            return Some(slot);
+        // (64 KiB: the most a console constant buffer holds.)
+        if end > 1 << 16 {
+            return None;
+        }
+        if let Some(p) = self.promoted.iter_mut().find(|p| (p.0, p.1) == key) {
+            p.3 = p.3.max(end);
+            return Some(p.2);
         }
         if self.promoted.len() >= PROMOTED_CBVS {
             return None;
         }
         let slot = SLOT_PROMOTED_CBV + self.promoted.len() as u8;
-        self.promoted.push((key.0, key.1, slot));
+        self.promoted.push((key.0, key.1, slot, end));
         Some(slot)
     }
 

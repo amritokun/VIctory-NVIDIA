@@ -507,6 +507,11 @@ pub struct PromotedCbv {
     pub table_offset_dwords: u32,
     /// Every read of it goes through the root SRV (none through the table).
     pub exclusive: bool,
+    /// The end of the bytes the program reads of it (all at offsets known
+    /// when it is translated): the host's snapshot has at least these, zeros
+    /// past the buffer's own size, as the console reads past it. (A root SRV
+    /// is unbounded: a read past the snapshot removed the device, 29.11.)
+    pub max_end: u32,
 }
 
 impl HostShader {
