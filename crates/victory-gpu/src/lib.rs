@@ -266,6 +266,7 @@ pub use watch::{
 };
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod world_tests {
     #[test]
     fn a_frame_of_500_draws_is_the_world() {

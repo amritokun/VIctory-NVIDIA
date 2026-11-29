@@ -1353,6 +1353,11 @@ fn log_heap_elsewhere() {
     );
 }
 
+/// Bytes as whole MiB for the diagnostic reports below.
+fn mb(bytes: u64) -> u64 {
+    bytes >> 20
+}
+
 /// Microseconds since the first call.
 fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
