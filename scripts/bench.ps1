@@ -235,7 +235,7 @@ function Show-Compare([string[]]$dirs) {
 
 # A log line for the notes, with absolute paths (user and machine names) left out.
 function Hide-Paths([string]$text) {
-    return ($text -replace '[A-Za-z]:[\\/](?:[^\\/:\r\n"''<>|*?]*[\\/])*[^\\/:\s"''<>|*?,;()]*', '<path>')
+    return ($text -creplace '[A-Za-z]:[\\/](?:[^\\/:\r\n"''<>|*?]*[\\/])*[^\\/:\s"''<>|*?,;()]*', '<path>')
 }
 
 function Format-Band($band) {

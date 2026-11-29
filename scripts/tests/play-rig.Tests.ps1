@@ -56,9 +56,15 @@ public static class Program {
 }
 '@
 
-function Invoke-Launcher([string[]]$more) {
+# -Culture: the launcher runs under that culture (a wrapper sets it, then hands the arguments on).
+function Invoke-Launcher([string[]]$more, [string]$culture) {
     $env:VICTORY_HOME = $home_
-    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-Exe', $game, '-Victory', $fake, '-NoFullscreen', '-Yes') + $more
+    $script = $launcher
+    if ($culture) {
+        $script = Join-Path $root "launcher-$culture.ps1"
+        Set-Content $script "[Threading.Thread]::CurrentThread.CurrentCulture = '$culture'; & '$launcher' @args" -Encoding ASCII
+    }
+    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Exe', $game, '-Victory', $fake, '-NoFullscreen', '-Yes') + $more
     $out = & powershell @all 2>&1 | ForEach-Object { "$_" }
     return ($out -join "`n")
 }
@@ -139,6 +145,10 @@ try {
         It 'passes -Set values with commas whole, and splits only before another VICTORY_ name' {
             $out = Invoke-Launcher @('-Check', '-Set', 'VICTORY_LEAVE_OUT=aa,bb,VICTORY_AMBIENT=0')
             $out | Should Match '--set VICTORY_LEAVE_OUT=aa,bb --set VICTORY_AMBIENT=0'
+        }
+        It 'takes -Set names with an I in them on Turkish Windows too, and in lower case' {
+            $out = Invoke-Launcher @('-Check', '-Set', 'VICTORY_LEAVE_OUT=aa,bb,VICTORY_AMBIENT=0,victory_water_light=0') 'tr-TR'
+            $out | Should Match '--set VICTORY_LEAVE_OUT=aa,bb --set VICTORY_AMBIENT=0 --set victory_water_light=0'
         }
         It 'starts nothing' {
             $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'victory-nvidia-play-*.log').Count
