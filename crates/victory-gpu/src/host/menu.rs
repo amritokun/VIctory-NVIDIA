@@ -40,6 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
+mod chinese;
+
+const LANGUAGE: &str = "VICTORY_SETTINGS_LANGUAGE";
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
@@ -49,7 +52,7 @@ const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
-const ROWS: usize = 20;
+const ROWS: usize = 21;
 const LINES: u32 = ROWS as u32 + 9;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
@@ -230,6 +233,7 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: LANGUAGE, label: "MENU LANGUAGE", values: &[("", "ENGLISH"), ("zh-CN", "CHINESE (SIMPLIFIED)")], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
@@ -299,6 +303,7 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        LANGUAGE => ["CHANGES THE LANGUAGE OF THE F1 MENU IMMEDIATELY.", "", ""],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -801,6 +806,20 @@ fn watch_keys() {
     });
 }
 
+/// The display columns are half-width ASCII cells or two cells for a Chinese character.
+fn padded(label: &str) -> String {
+    let width: u32 = label.chars().map(chinese::columns).sum();
+    format!("{label}{}", " ".repeat(27_u32.saturating_sub(width) as usize))
+}
+
+fn fit(text: &str, mut limit: u32) -> String {
+    text.chars().take_while(|&c| {
+        let Some(left) = limit.checked_sub(chinese::columns(c)) else { return false };
+        limit = left;
+        true
+    }).collect()
+}
+
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
@@ -824,6 +843,17 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
+    if lines.iter().any(|line| !line.is_ascii()) {
+        if let Some(mask) = chinese::rasterize(lines, width, height, scale) {
+            let mut out = vec![0; pitch * height as usize];
+            for (row, pixels) in out.chunks_exact_mut(pitch).zip(mask.chunks_exact(width as usize)) {
+                for (pixel, &shade) in row.chunks_exact_mut(bytes).zip(pixels) {
+                    pixel.copy_from_slice(colours[usize::from(shade != 0)]);
+                }
+            }
+            return out;
+        }
+    }
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
@@ -969,6 +999,36 @@ impl Menu {
         }
     }
 
+    fn chinese(&self) -> bool {
+        self.value(LANGUAGE) == "zh-CN"
+    }
+
+    fn text<'a>(&self, english: &'a str) -> &'a str {
+        if self.chinese() { chinese::text(english) } else { english }
+    }
+
+    fn about(&self, english: [&'static str; 3]) -> [&'static str; 3] {
+        if self.chinese() { chinese::about(english) } else { english }
+    }
+
+    fn note_line(&self, fallback: &'static str) -> String {
+        if self.note.is_empty() {
+            return self.text(fallback).to_owned();
+        }
+        let translated = self.text(&self.note);
+        if self.chinese() && translated == self.note {
+            for prefix in ["EXPORTED TO SAVES: ", "MOUSE SENSITIVITY: ", "PRESS A KEY OR MOUSE BUTTON: "] {
+                if let Some(rest) = self.note.strip_prefix(prefix) {
+                    return fit(&format!("{}{}", self.text(prefix), self.text(rest)), COLUMNS);
+                }
+            }
+            if let Some((label, value)) = self.note.split_once(": ") {
+                return fit(&format!("{}: {value}", self.text(label)), COLUMNS);
+            }
+        }
+        fit(translated, COLUMNS)
+    }
+
     fn lines(&self) -> Vec<String> {
         self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
     }
@@ -990,18 +1050,21 @@ impl Menu {
             crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
             crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![self.text(title).to_owned(), self.text(help).to_owned(), String::new()];
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let label = padded(self.text(item.label));
+                let mark = self.text(mark);
+                let shown = self.text(&shown);
+                format!("{cursor} {label} < {shown} >{mark}")
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", self.text(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(fit(&line, COLUMNS));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
@@ -1043,15 +1106,15 @@ impl Menu {
         } else {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(self.about(about).map(str::to_owned));
+        out.push(self.note_line("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        let mut out = vec![self.text(BINDS_TITLE).to_owned(), self.text(BINDS_HELP).to_owned(), String::new()];
         let total = binds::ROWS.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
@@ -1059,18 +1122,19 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    let label = padded(self.text(label));
+                    format!("{cursor} {label} {}", if value.is_empty() { self.text("NONE") } else { &value })
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", self.text(BINDS_BACK)),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(fit(&line, COLUMNS));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(self.about(ABOUT_BINDS).map(str::to_owned));
+        out.push(self.note_line("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
@@ -1093,24 +1157,28 @@ impl Menu {
         } else {
             (PICK_TITLE, PICK_HELP)
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![self.text(title).to_owned(), self.text(help).to_owned(), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(self.text(PICK_NONE).to_owned());
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            let name = self.imports.get(row).map_or_else(|| self.text(PICK_BACK).to_owned(), |n| shown_name(n));
+            out.push(fit(&format!("{cursor} {name}"), COLUMNS));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(self.about(ABOUT_PICK).map(str::to_owned));
+        out.push(if self.note.is_empty() {
+            format!("{}{}", self.imports.len(), self.text(" IN SAVES"))
+        } else {
+            self.note_line("")
+        });
         out.push(REPO.to_owned());
         out
     }
@@ -1789,6 +1857,37 @@ mod tests {
 
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
+    #[test]
+    fn chinese_labels_and_help_fit_the_menu() {
+        fn width(line: &str) -> u32 {
+            line.chars().map(chinese::columns).sum()
+        }
+
+        for item in ITEMS {
+            let label = chinese::text(item.label);
+            assert!(width(label) <= 27, "{label}");
+            if item.label != "DLSS" {
+                assert_ne!(label, item.label);
+            }
+            let english = about_item(item.var);
+            let translated = chinese::about(english);
+            assert_ne!(english, translated, "{}", item.var);
+            for line in translated {
+                assert!(width(line) <= COLUMNS, "{line}");
+            }
+            for &(_, value) in item.values {
+                let row = format!("> {} < {} > *即时", padded(label), chinese::text(value));
+                assert!(width(&row) <= COLUMNS, "{row}");
+            }
+        }
+        for action in ACTIONS {
+            assert_ne!(chinese::text(action), action);
+            assert!(width(chinese::text(action)) <= COLUMNS - 2);
+        }
+        assert_eq!(fit("A游戏B", 4), "A游");
+        assert_eq!(width(&padded("帧生成")), 27);
+    }
+
     #[test]
     fn every_line_says_what_it_does() {
         use super::{

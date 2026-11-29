@@ -157,6 +157,8 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
 
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
   it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
+- **Menu language** in F1 switches between English and Simplified Chinese immediately.
+  The choice is saved with the other settings.
 - For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
   launch. Open F1 with the keyboard or a spare controller button mapped
   to F1 in your input software. On the physical pad in slot 0, D-pad
