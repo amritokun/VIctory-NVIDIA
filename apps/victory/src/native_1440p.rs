@@ -41,24 +41,57 @@ fn allow_modded() -> bool {
 }
 
 /// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
-/// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
-/// same height (the monitor's, if lower) with the width of that shape, so
-/// the title draws a picture of the monitor's shape and nothing is stretched
-/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
-/// 2560x1600 one (1920x1200 on a 1920x1200 one).
+/// 720..=4320, multiples of 8). Otherwise it is 2560x1440.
+///
+/// `VICTORY_NATIVE_MONITOR=1` follows the main monitor's shape instead:
+/// 2560x1440 on a 16:9 one, and on another shape the same height (the
+/// monitor's, if lower) with the width of that shape (3440x1440 on 21:9,
+/// 2560x1080 on a 2560x1080 one). That shape stops the title at startup.
+/// The UI pool is sized for the output, and the title's own check then
+/// breaks: the pool runs out (`int3` at `0x56A2AFD`) or more than 2 MiB of
+/// it is left over (`int3` at `0x247AF2D`). Seen on 2560x1080 and on
+/// 3032x1440 (#2391). 2560x1440 is the size that check was written for.
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        match asked {
-            Some(size) if usable(size) => size,
-            _ => monitor_size().map_or(DEFAULT, for_monitor),
-        }
+        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(parse_size);
+        choose(asked, monitor_size(), match_monitor())
     })
+}
+
+/// Said once at startup when the monitor is not 16:9, so the size on screen
+/// is not a surprise and the opt-in is named.
+pub(super) fn shape_note() -> Option<String> {
+    let monitor = monitor_size()?;
+    let shaped = for_monitor(monitor);
+    if shaped == DEFAULT {
+        return None;
+    }
+    let (w, h) = size();
+    Some(format!(
+        "display        the monitor is {}x{}, not 16:9. Output is {w}x{h}. A monitor-shaped picture stops the title at startup (#2391); VICTORY_NATIVE_MONITOR=1 follows the monitor, VICTORY_NATIVE_SIZE=WxH names a size",
+        monitor.0, monitor.1
+    ))
+}
+
+fn parse_size(text: String) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// `VICTORY_NATIVE_MONITOR=1`: use [`for_monitor`]. Off, the output stays
+/// [`DEFAULT`] on every monitor.
+fn match_monitor() -> bool {
+    std::env::var("VICTORY_NATIVE_MONITOR").as_deref() == Ok("1")
+}
+
+/// `asked` wins when it is a usable size. Otherwise the monitor's shape, and
+/// only when `match_monitor`; else [`DEFAULT`].
+fn choose(asked: Option<(u32, u32)>, monitor: Option<(u32, u32)>, match_monitor: bool) -> (u32, u32) {
+    if let Some(size) = asked.filter(|size| usable(*size)) {
+        return size;
+    }
+    if match_monitor { monitor.map_or(DEFAULT, for_monitor) } else { DEFAULT }
 }
 
 /// The output size before this was settable, and still the one for 16:9.
@@ -346,6 +379,21 @@ mod tests {
         assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
         assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
+    }
+
+    /// A non-16:9 monitor stays at 2560x1440 unless the shape is opted into
+    /// or a size is named. The monitor-shaped sizes above stop the title
+    /// during its UI setup (#2391).
+    #[test]
+    fn monitor_shape_is_opt_in() {
+        assert_eq!(choose(None, Some((2560, 1080)), false), (2560, 1440));
+        assert_eq!(choose(None, Some((3032, 1440)), false), (2560, 1440));
+        assert_eq!(choose(None, Some((1920, 1080)), false), (2560, 1440));
+        assert_eq!(choose(None, None, false), (2560, 1440));
+        assert_eq!(choose(None, Some((2560, 1080)), true), (2560, 1080));
+        assert_eq!(choose(None, Some((3440, 1440)), true), (3440, 1440));
+        assert_eq!(choose(Some((1920, 1080)), Some((2560, 1080)), true), (1920, 1080));
+        assert_eq!(choose(Some((100, 100)), Some((2560, 1080)), false), (2560, 1440));
     }
 
     #[test]
