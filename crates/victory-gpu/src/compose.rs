@@ -565,10 +565,11 @@ mod tests {
         for (storage, expected) in [
             (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
             (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-            ),
+            // sRGB planes are read as plain UNORM (95f6ef0f), BGRX as the others:
+            // this test came with 29473fb from a base without that rule.
+            (DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM),
         ] {
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
