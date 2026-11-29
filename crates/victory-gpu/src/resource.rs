@@ -3130,10 +3130,12 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                // Only the unmapped-only sweep asks for wholly unmapped title
-                // memory ([`card_sweep_wins`]); a sweep for the card takes
-                // mapped idle copies too, as without host pressure.
-                let pressure_gone = if needs_unmapped(host_idle.is_some(), unmapped_only, card_sweep_wins()) {
+                // With [`card_sweep_wins`] a sweep for the card also takes
+                // mapped copies idle [`card_sweep_idle_ms`]; the others it
+                // takes only with their title memory wholly unmapped, as
+                // under host pressure before.
+                let idle_long = crate::host::long_ago(r.host.used.load(Relaxed), card_sweep_idle_ms(), IDLE_FRAMES);
+                let pressure_gone = if needs_unmapped(host_idle.is_some(), unmapped_only, card_sweep_wins(), idle_long) {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3296,18 +3298,43 @@ pub(crate) fn let_go_idle() {
 /// play (`residency::host_texture_idle_ms` always `Some`), a full card got
 /// almost nothing back: a few MB in a 10-minute run on an RTX 3060 Laptop
 /// with 7.2 GB in use of a 5.2 GB budget.
+///
+/// Taking every copy idle the card's rule's 1.5 s there doubled the texture
+/// uploads in a run (48 GB in 11 minutes against 27 GB in 10) and cost ~3 fps
+/// of 14: the copies went and were made again. So a mapped one goes only
+/// once idle [`card_sweep_idle_ms`]. Read through `asked_for!`: `VICTORY_AB`
+/// naming it turns it on and off while the title runs.
 #[cfg(windows)]
 fn card_sweep_wins() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SWEEP_WINS").is_some_and(|v| v == "1"))
+    crate::asked_for!("VICTORY_CARD_SWEEP_WINS")
+}
+
+/// How long a copy whose title memory is mapped must have been idle for
+/// [`card_sweep_wins`] to take it under host pressure, in milliseconds:
+/// `VICTORY_CARD_SWEEP_IDLE_MS` (1,500 to 600,000; 15,000 unset).
+#[cfg(windows)]
+fn card_sweep_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| sweep_idle_from(std::env::var("VICTORY_CARD_SWEEP_IDLE_MS").ok().as_deref()))
+}
+
+/// [`card_sweep_idle_ms`] from the switch's text.
+#[cfg(any(windows, test))]
+fn sweep_idle_from(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(15_000).clamp(1_500, 600_000)
 }
 
 /// Whether [`let_go_idle`] takes a copy only if its title memory is wholly
-/// unmapped: with host pressure (`host_pressed`), always, as before; with
-/// [`card_sweep_wins`], only in the unmapped-only sweep.
+/// unmapped: with host pressure (`host_pressed`), always, as before. With
+/// [`card_sweep_wins`]: always in the unmapped-only sweep, never without
+/// host pressure, and under it unless the copy is `idle_long`
+/// ([`card_sweep_idle_ms`]).
 #[cfg(any(windows, test))]
-fn needs_unmapped(host_pressed: bool, unmapped_only: bool, card_wins: bool) -> bool {
-    if card_wins { unmapped_only } else { host_pressed }
+fn needs_unmapped(host_pressed: bool, unmapped_only: bool, card_wins: bool, idle_long: bool) -> bool {
+    if !card_wins {
+        return host_pressed;
+    }
+    unmapped_only || host_pressed && !idle_long
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -7240,14 +7267,27 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[test]
     fn a_sweep_for_the_card_takes_mapped_copies_only_with_the_switch() {
-        // As before: host pressure alone asks for unmapped memory, whatever the policy.
-        assert!(needs_unmapped(true, false, false));
-        assert!(needs_unmapped(true, true, false));
-        assert!(!needs_unmapped(false, false, false));
-        // VICTORY_CARD_SWEEP_WINS=1: the card's sweep (unmapped_only false) takes mapped copies.
-        assert!(!needs_unmapped(true, false, true));
-        assert!(needs_unmapped(true, true, true));
-        assert!(!needs_unmapped(false, false, true));
+        // As before: host pressure alone asks for unmapped memory, whatever the policy or idle time.
+        for idle_long in [false, true] {
+            assert!(needs_unmapped(true, false, false, idle_long));
+            assert!(needs_unmapped(true, true, false, idle_long));
+            assert!(!needs_unmapped(false, false, false, idle_long));
+        }
+        // VICTORY_CARD_SWEEP_WINS=1, host pressured: the card's sweep takes a mapped copy once it is idle long.
+        assert!(!needs_unmapped(true, false, true, true));
+        assert!(needs_unmapped(true, false, true, false));
+        // The unmapped-only sweep stays so; without host pressure nothing asks for unmapped memory.
+        assert!(needs_unmapped(true, true, true, true));
+        assert!(!needs_unmapped(false, false, true, false));
+    }
+
+    #[test]
+    fn the_card_sweeps_idle_time_is_15_s_unless_set() {
+        assert_eq!(sweep_idle_from(None), 15_000);
+        assert_eq!(sweep_idle_from(Some("x")), 15_000);
+        assert_eq!(sweep_idle_from(Some(" 30000 ")), 30_000);
+        assert_eq!(sweep_idle_from(Some("100")), 1_500);
+        assert_eq!(sweep_idle_from(Some("99999999")), 600_000);
     }
 
     #[test]
