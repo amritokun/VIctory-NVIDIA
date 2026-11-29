@@ -3815,6 +3815,206 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Ordered steps plus the sparse subsets that submission prechecks read.
+/// Keep the original step numbers: card-step forwarding refers to them.
+#[derive(Default)]
+struct RecordedSteps {
+    steps: Vec<Step>,
+    blocking: Vec<usize>,
+    gpu_writes: Vec<usize>,
+    copy_or_run: bool,
+}
+
+impl RecordedSteps {
+    fn push(&mut self, step: Step) {
+        let i = self.steps.len();
+        match &step {
+            Step::GpuWrite(..) => self.gpu_writes.push(i),
+            Step::Refresh(..) | Step::Host(..) => {}
+            Step::Copy(..) | Step::Run(..) => {
+                self.copy_or_run = true;
+                self.blocking.push(i);
+            }
+            Step::Fill(..) | Step::Texture(..) | Step::Plane(..) | Step::Placed(..) => self.blocking.push(i),
+        }
+        self.steps.push(step);
+    }
+
+    fn clear(&mut self) {
+        self.steps.clear();
+        self.blocking.clear();
+        self.gpu_writes.clear();
+        self.copy_or_run = false;
+    }
+
+    /// The heap worker inserts only refreshes. Shift existing indices, not
+    /// their order; this also works when the worker is collected at submit.
+    fn insert_refreshes(&mut self, at: usize, found: Vec<aside::Refresh>) {
+        let n = found.len();
+        if n == 0 {
+            return;
+        }
+        self.steps.splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        for i in self.blocking.iter_mut().chain(&mut self.gpu_writes) {
+            if *i >= at {
+                *i += n;
+            }
+        }
+    }
+
+    fn blocking(&self) -> impl Iterator<Item = (usize, &Step)> {
+        self.blocking.iter().map(|&i| (i, &self.steps[i]))
+    }
+
+    fn gpu_writes(&self) -> impl Iterator<Item = &Step> {
+        self.gpu_writes.iter().map(|&i| &self.steps[i])
+    }
+
+    // Only the fields of the existing variants may change, never their kind
+    // or position, so neither of these edits invalidates the indices.
+    fn last_copy_mut(&mut self) -> Option<(&mut usize, &mut usize, &mut usize)> {
+        match self.steps.last_mut()? {
+            Step::Copy(d, s, n) => Some((d, s, n)),
+            _ => None,
+        }
+    }
+
+    fn unshare_fill(&mut self, to: usize) -> bool {
+        self.steps.iter_mut().rev().take(256).any(|step| match step {
+            Step::Fill(dst, _, _, fill_to) if *dst == to => {
+                *fill_to = None;
+                true
+            }
+            _ => false,
+        })
+    }
+}
+
+impl std::ops::Deref for RecordedSteps {
+    type Target = [Step];
+
+    fn deref(&self) -> &[Step] {
+        &self.steps
+    }
+}
+
+impl<'a> IntoIterator for &'a RecordedSteps {
+    type Item = &'a Step;
+    type IntoIter = std::slice::Iter<'a, Step>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps.iter()
+    }
+}
+
+#[cfg(test)]
+mod recorded_steps_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_steps_match_the_full_scan_and_reset() {
+        let shadow = crate::shadow::Shadow::unbacked(0x10000, std::ptr::null_mut(), 64, false);
+        let mut steps = RecordedSteps::default();
+        for n in 0..128 {
+            steps.push(Step::Refresh(shadow.clone(), 0x10000, 64));
+            if n % 7 == 0 {
+                steps.push(Step::GpuWrite(shadow.clone(), 0x10000 + n, 1));
+            }
+            if n % 11 == 0 {
+                steps.push(Step::Fill(n, n + 1, 1, None));
+            }
+            steps.push(Step::Host(Box::new(|| {}), (0, 0)));
+        }
+        assert!(!steps.copy_or_run);
+        steps.push(Step::Copy(1, 2, 3));
+        *steps.last_copy_mut().unwrap().2 += 1;
+        steps.push(Step::Run(Box::new(|| {})));
+        assert!(steps.copy_or_run);
+        for at in [0, 17, steps.len()] {
+            steps.insert_refreshes(at, vec![(shadow.clone(), 0x10000, 0x10001)]);
+        }
+        let expected: Vec<_> = steps.iter().enumerate().filter(|(_, s)| !matches!(s, Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..))).map(|(i, _)| i).collect();
+        assert_eq!(steps.blocking().map(|(i, _)| i).collect::<Vec<_>>(), expected);
+        let addresses = |s: &Step| match s { Step::GpuWrite(_, at, len) => Some((*at, *len)), _ => None };
+        assert_eq!(steps.gpu_writes().filter_map(addresses).collect::<Vec<_>>(), steps.iter().filter_map(addresses).collect::<Vec<_>>());
+        steps.clear();
+        assert!(steps.is_empty());
+        assert_eq!(steps.blocking().count(), 0);
+        assert_eq!(steps.gpu_writes().count(), 0);
+        assert!(!steps.copy_or_run);
+        steps.push(Step::Fill(1, 2, 3, None));
+        assert!(steps.unshare_fill(1));
+        assert!(!steps.unshare_fill(2));
+        assert_eq!(steps.blocking().map(|(i, _)| i).collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// Measures the actual recording and sparse prechecks, including the
+    /// cost of maintaining the indices. Synthetic steps, no title or GPU.
+    #[test]
+    #[ignore = "benchmark"]
+    fn recorded_step_prechecks_before_vs_after() {
+        use std::{hint::black_box, time::Instant};
+        let shadow = crate::shadow::Shadow::unbacked(0x10000, std::ptr::null_mut(), 64, false);
+        let make_steps = |push: &mut dyn FnMut(Step)| {
+            for n in 0..20_000usize {
+                push(Step::Refresh(shadow.clone(), 0x10000, 64));
+                if n % 100 == 0 {
+                    push(Step::GpuWrite(shadow.clone(), 0x10000 + n, 1));
+                }
+                if n % 67 == 0 {
+                    push(Step::Fill(n, n + 1, 1, None));
+                }
+            }
+        };
+        let sum_block = |(i, s): (usize, &Step)| match s {
+            Step::Fill(_, src, len, _) => i.wrapping_add(*src).wrapping_add(*len),
+            _ => 0,
+        };
+        let sum_write = |s: &Step| match s {
+            Step::GpuWrite(_, at, len) => at.wrapping_add(*len),
+            _ => 0,
+        };
+        for passes in [1, 3, 6] {
+            let mut plain = Vec::new();
+            let mut indexed = RecordedSteps::default();
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            let run = |plain: &mut Vec<Step>, indexed: &mut RecordedSteps, use_index: bool| {
+                let start = Instant::now();
+                let mut check = 0usize;
+                for _ in 0..100 {
+                    if use_index {
+                        indexed.clear();
+                        make_steps(&mut |s| indexed.push(s));
+                        for _ in 0..passes {
+                            check = check.wrapping_add(black_box(&*indexed).blocking().map(sum_block).sum::<usize>());
+                            check = check.wrapping_add(black_box(&*indexed).gpu_writes().map(sum_write).sum::<usize>());
+                        }
+                    } else {
+                        plain.clear();
+                        make_steps(&mut |s| plain.push(s));
+                        for _ in 0..passes {
+                            check = check.wrapping_add(black_box(&*plain).iter().enumerate().map(sum_block).sum::<usize>());
+                            check = check.wrapping_add(black_box(&*plain).iter().map(sum_write).sum::<usize>());
+                        }
+                    }
+                }
+                (start.elapsed(), black_box(check))
+            };
+            for _ in 0..3 {
+                let (t0, c0) = run(&mut plain, &mut indexed, false);
+                let (t1, c1) = run(&mut plain, &mut indexed, true);
+                assert_eq!(c0, c1);
+                before.push(t0);
+                after.push(t1);
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            println!("{passes} passes: before {:.2} ms, after {:.2} ms (100 recordings, median of three)", before[1].as_secs_f64() * 1000.0, after[1].as_secs_f64() * 1000.0);
+        }
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3822,7 +4022,7 @@ enum Step {
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
-    copies: Vec<Step>,
+    copies: RecordedSteps,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -5028,7 +5228,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
     let mut placed: Vec<(usize, usize)> = Vec::new();
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().copies.blocking() {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -5236,7 +5436,7 @@ fn cut_waiting_on() -> bool {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().copies.copy_or_run) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -6476,7 +6676,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut scratch = SPARE_DECLARED.take().unwrap_or_default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().copies.gpu_writes() {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !scratch.seen.insert((key, *address, *len)) {
@@ -9849,9 +10049,7 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        deferred.copies.insert_refreshes(at, found);
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -10784,7 +10982,7 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
+        if let Some((d, s, n)) = deferred.copies.last_copy_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
@@ -10854,13 +11052,7 @@ impl HostList {
             if let Some((buffer, gpu, to, shared)) = deferred.constants.get(&key).cloned() {
                 // Its fill, one of the last steps: no longer the card's.
                 let left = shared
-                    || deferred.copies.iter_mut().rev().take(256).any(|step| match step {
-                        Step::Fill(dst, _, _, fill_to) if *dst == to => {
-                            *fill_to = None;
-                            true
-                        }
-                        _ => false,
-                    });
+                    || deferred.copies.unshare_fill(to);
                 if left {
                     if !shared && let Some(known) = deferred.constants.get_mut(&key) {
                         known.3 = true;
