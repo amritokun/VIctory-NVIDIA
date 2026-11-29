@@ -813,9 +813,10 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+static RUNNING: OnceLock<bool> = OnceLock::new();
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count_for(
@@ -886,6 +887,71 @@ fn drained() {
         );
     }
     super::library::save(false);
+}
+
+/// Acceptance contract for a graphics variant. A successful translation
+/// or a queued build is not a usable PSO. This observation neither
+/// schedules work nor waits for a worker or calls the driver.
+pub(super) fn variant_ready(p: &Pending) -> Result<&HostPipeline, &'static str> {
+    if p.left_out.is_some() {
+        return Err("variant intentionally left out");
+    }
+    let made = p.made.get().ok_or("variant not ready")?;
+    let host = made.as_ref().ok_or("variant host pipeline refused")?;
+    let expects_mesh = p.shaders.iter().any(|s| s.stage == "mesh");
+    if p.graphics.is_none() || host.compute || host.mesh != expects_mesh {
+        return Err("variant host pipeline kind mismatch");
+    }
+    Ok(host)
+}
+
+/// A single speculative variant can use already-running workers only when
+/// the ordinary queue is empty. Never initialize workers or use start's
+/// synchronous fallback from this path. The caller does not wait.
+pub(super) fn try_variant_queue(p: &Arc<Pending>) -> bool {
+    if p.left_out.is_some() || p.made.get().is_some() || RUNNING.get() != Some(&true) {
+        return false;
+    }
+    let Ok(mut queue) = QUEUE.try_lock() else { return false; };
+    if WAITING.load(Ordering::Relaxed) != 0 || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    if queue.push_as(p, REQUESTED, false) != Some(true) {
+        return false;
+    }
+    PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+    true
+}
+
+pub(super) fn variant_finished(p: &Pending) -> bool {
+    p.made.get().is_some()
+}
+
+/// Only the test harness is allowed to wait here. Use the real worker
+/// queue, not start's synchronous fallback when workers are unavailable.
+/// The timeout is a test watchdog, not a title-thread admission budget.
+#[cfg(test)]
+pub(super) fn variant_test_build(p: &Arc<Pending>) -> Result<(), &'static str> {
+    if p.left_out.is_some() {
+        return Err("variant intentionally left out");
+    }
+    if !workers() {
+        return Err("no pipeline workers");
+    }
+    start(p, REQUESTED);
+    let started = Instant::now();
+    let limit = Duration::from_secs(20);
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err("test worker completion timed out");
+        }
+        held = done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1262,5 +1328,18 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn variant_gate_does_not_schedule_or_accept_incomplete_work() {
+        let mut p = Pending::new(Vec::new(), None);
+        assert_eq!(variant_ready(&p).err(), Some("variant not ready"));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        p.make_with(|| None);
+        assert_eq!(variant_ready(&p).err(), Some("variant host pipeline refused"));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        p.left_out = Some("synthetic test exclusion");
+        assert_eq!(variant_ready(&p).err(), Some("variant intentionally left out"));
     }
 }
