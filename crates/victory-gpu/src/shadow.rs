@@ -9976,3 +9976,164 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+/// The stress harness for preparing submissions on more than one thread:
+/// copies refreshed by two lanes at once while title threads write the
+/// memory under them. No game is needed; it runs in seconds. Each round
+/// races writers against the lanes' refreshes of random pieces of random
+/// copies, then stops the writers, refreshes every copy whole and checks
+/// that every byte of every copy is title memory's. A refresh path that
+/// loses a write (a page found written by one asking and missed by the copy
+/// that needed it) fails here within a few rounds.
+///
+/// `VICTORY_LANE_ROUNDS=<n>` runs more rounds (200 by default).
+#[cfg(test)]
+mod lane_tests {
+    use super::{PAGE, Shadow};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    /// Title memory, in pages.
+    const PAGES: usize = 64;
+    /// The copies, in pages from the start: nested and overlapping as the
+    /// title's buffers are (a heap's whole range, buffers in it, two that
+    /// share pages).
+    const COPIES: [(usize, usize); 5] = [(0, 64), (0, 32), (16, 48), (8, 24), (40, 64)];
+
+    /// A copy of title memory at `title` (`len` bytes), its host side all 0.
+    fn copy_of(title: usize, len: usize) -> Option<Shadow> {
+        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        // SAFETY: the mapping, `len` bytes.
+        unsafe { std::ptr::write_bytes(data, 0, len) };
+        Some(Shadow::new(buffer, data, 0, title as u64, len as u64))
+    }
+
+    fn next(seed: &mut u64, n: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize % n.max(1)
+    }
+
+    /// Dwords of the copies that differ from title memory after `rounds`
+    /// rounds; with `rogue`, a thread that clears the kernel's write bits
+    /// behind the journal's back (a planted lost-write bug). `None` without
+    /// a host GPU.
+    fn lanes(rounds: usize, rogue: bool) -> Option<usize> {
+        let len = PAGES * PAGE;
+        // SAFETY: a write-watched reservation of our own, freed at the end.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert!(title != 0);
+        let mut copies = Vec::new();
+        for &(from, to) in &COPIES {
+            copies.push(copy_of(title + from * PAGE, (to - from) * PAGE)?);
+        }
+        // SAFETY: committed memory of ours, touched only as aligned dwords.
+        let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
+        let mut wrong = 0;
+        for round in 0..rounds {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let writers: Vec<_> = (0..2)
+                    .map(|w| {
+                        let stop = &stop;
+                        s.spawn(move || {
+                            let mut seed = (round * 31 + w) as u64 * 7919 + 1;
+                            let mut value = (round as u32) << 16;
+                            while !stop.load(Ordering::Relaxed) {
+                                value = value.wrapping_add(1);
+                                dword(next(&mut seed, len / 4)).store(value, Ordering::Relaxed);
+                            }
+                        })
+                    })
+                    .collect();
+                if rogue {
+                    let stop = &stop;
+                    s.spawn(move || {
+                        use windows_sys::Win32::System::Memory::GetWriteWatch;
+                        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+                        let mut found = vec![std::ptr::null_mut(); PAGES];
+                        while !stop.load(Ordering::Relaxed) {
+                            let (mut count, mut granularity) = (PAGES, 0u32);
+                            // SAFETY: our reservation; room for every page.
+                            unsafe {
+                                GetWriteWatch(WRITE_WATCH_FLAG_RESET, title as *const _, len, found.as_mut_ptr(), &mut count, &mut granularity)
+                            };
+                            std::thread::yield_now();
+                        }
+                    });
+                }
+                let lanes: Vec<_> = (0..2)
+                    .map(|l| {
+                        let copies = &copies;
+                        s.spawn(move || {
+                            let mut seed = (round * 17 + l) as u64 * 104_729 + 3;
+                            for _ in 0..60 {
+                                let c = &copies[next(&mut seed, copies.len())];
+                                let pages = (c.len as usize) / PAGE;
+                                let first = next(&mut seed, pages);
+                                let last = first + 1 + next(&mut seed, (pages - first).min(8));
+                                c.update(c.start as usize + first * PAGE, (last - first) * PAGE);
+                            }
+                        })
+                    })
+                    .collect();
+                for lane in lanes {
+                    lane.join().expect("a lane panicked");
+                }
+                stop.store(true, Ordering::Relaxed);
+                for w in writers {
+                    w.join().expect("a writer panicked");
+                }
+            });
+            // The writers stand still: every copy refreshed whole, by the two
+            // lanes at once, must now hold title memory.
+            std::thread::scope(|s| {
+                for half in 0..2 {
+                    let copies = &copies;
+                    s.spawn(move || {
+                        for c in copies.iter().skip(half).step_by(2) {
+                            c.update(c.start as usize, c.len as usize);
+                        }
+                    });
+                }
+            });
+            for c in &copies {
+                let first = (c.start as usize - title) / 4;
+                for i in 0..c.len as usize / 4 {
+                    // SAFETY: inside the copy's mapping; nothing writes it now.
+                    let host = unsafe { (c.data as *const u32).add(i).read_volatile() };
+                    if host != dword(first + i).load(Ordering::Relaxed) {
+                        wrong += 1;
+                    }
+                }
+            }
+        }
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(title as *mut _, 0, MEM_RELEASE) };
+        Some(wrong)
+    }
+
+    fn rounds() -> usize {
+        std::env::var("VICTORY_LANE_ROUNDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200)
+    }
+
+    /// Two lanes refreshing overlapping copies while the title writes lose
+    /// nothing: after the writers stop, every copy is title memory.
+    #[test]
+    fn two_lanes_refreshing_lose_no_write() {
+        let Some(wrong) = lanes(rounds(), false) else {
+            return; // no host GPU
+        };
+        assert_eq!(wrong, 0, "dwords of copies that differ from title memory");
+    }
+
+    /// The harness catches a lost-write bug: with the kernel's bits cleared
+    /// behind the journal's back, copies end up holding old bytes.
+    #[test]
+    fn the_harness_sees_a_planted_lost_write() {
+        let Some(wrong) = lanes(60, true) else {
+            return; // no host GPU
+        };
+        assert!(wrong > 0, "a rogue asker cleared the write bits and nothing was missed: the harness checks nothing");
+    }
+}
