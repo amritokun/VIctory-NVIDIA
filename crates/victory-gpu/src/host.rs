@@ -3787,6 +3787,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Unique attachment owners named by binds, even if the list never draws.
+    attachments: std::collections::HashMap<usize, std::sync::Arc<crate::resource::HostTexture>, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines and root signatures [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3878,6 +3880,7 @@ impl Deferred {
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
+        self.attachments.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -11220,6 +11223,16 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// Hold each original attachment once per list, including its tile ownership.
+    pub(crate) fn keep_attachments<'a>(&self, attachments: impl Iterator<Item=&'a std::sync::Arc<crate::resource::HostTexture>>) {
+        let mut attachments = attachments.peekable();
+        if attachments.peek().is_none() { return; }
+        let mut d = self.deferred();
+        for owner in attachments {
+            d.attachments.entry(std::sync::Arc::as_ptr(owner) as usize).or_insert_with(|| owner.clone());
+        }
     }
 
     /// Keeps `object` alive until the list is reset.

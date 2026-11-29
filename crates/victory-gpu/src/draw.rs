@@ -1570,16 +1570,82 @@ pub(crate) fn dispatched() -> u64 {
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
+type Attachment = std::sync::Arc<crate::resource::HostTexture>;
 
 struct BoundTargets {
     keys: (Vec<TargetKey>, Option<TargetKey>),
-    colour: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
-    depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+    colour: Vec<(Option<Attachment>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth: Option<(Attachment, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+}
+
+#[cfg(test)]
+mod attachment_lifetime {
+    use super::State;
+    use crate::object::{This, S_OK};
+    use std::sync::Arc;
+
+    // The legal test resource descriptions and binding sequence follow VIctory-NVIDIA #2542
+    // (fuzeofficial). Check the owner of the backing, not just the D3D12 resource's COM count.
+    fn make_target(format: u32, flags: u32) -> This {
+        let heap = [1u32, 0, 0, 0, 0];
+        let desc = [3u32, 0, 0, 0, 16, 0, 16, 1 | (1 << 16), format, 1, 0, 0, flags, 0];
+        let iid = crate::object::guid(0x696442be,0xa72e,0x4059,[0xbc,0x79,0x5b,0x5c,0x98,0x04,0x0f,0xad]);
+        let mut result = std::ptr::null();
+        assert_eq!(crate::resource::create_committed(std::ptr::null(), heap.as_ptr().cast(), 0,
+            desc.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut result), S_OK);
+        result
+    }
+
+    #[test]
+    #[ignore = "requires real D3D12 hardware"]
+    fn each_list_retains_replayed_targets_exactly_once() {
+        let host = crate::host::host().expect("D3D12 device required");
+        let rt = make_target(28,1);
+        let ds = make_target(40,2);
+        let mut rtv = [0u64;16];
+        let mut dsv = [0u64;16];
+        let r = rtv.as_mut_ptr() as u64;
+        let d = dsv.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(),rt,std::ptr::null(),r);
+        crate::descriptor::create_dsv(std::ptr::null(),ds,std::ptr::null(),d);
+        let colour = crate::resource::host_copy(rt).expect("color owner");
+        let depth = crate::resource::host_copy(ds).expect("depth owner");
+        let counts = || (Arc::strong_count(&colour), Arc::strong_count(&depth));
+        let base = counts();
+        let mut state = State::default();
+        let a = host.new_list().unwrap();
+        let b = host.new_list().unwrap();
+        for _ in 0..16 {
+            state.set_targets(&a,&[r],d);
+            state.replay(&b);
+            state.set_targets(&a,&[],0);
+        }
+        // The external probes still own both resources. A control failure here does
+        // not submit a command stream that references destroyed memory.
+        assert_eq!(counts(), (base.0+2,base.1+2), "one backing owner per target per list");
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!((crate::object::slot::<Release>(rt,0x10))(rt),0);
+        assert_eq!((crate::object::slot::<Release>(ds,0x10))(ds),0);
+        a.close();
+        b.close();
+        host.execute(&[&a,&b]);
+        // SAFETY: a live device queried after synchronous list completion.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("device lost");
+        let done = counts();
+        a.reset();
+        assert_eq!(counts(), (done.0-1,done.1-1));
+        b.reset();
+        assert_eq!(counts(), (done.0-2,done.1-2));
+    }
 }
 
 impl BoundTargets {
     fn restore(&self, list: &HostList, host: &crate::host::Host) {
-        let handles = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()));
+        // A bind is recorded even when the next draw is dropped. Each list which
+        // records or replays it must keep the original backing through completion.
+        list.keep_attachments(self.colour.iter().filter_map(|(t,_)| t.as_ref())
+            .chain(self.depth.iter().map(|(t,_)| t)));
+        let handles = self.colour.iter().map(|(t, desc)| host.rtv(t.as_ref().map(|t| &t.texture), desc.as_ref()));
         let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         let overflow;
         let rtvs = if handles.len() <= inline.len() {
@@ -1592,7 +1658,7 @@ impl BoundTargets {
             overflow = handles.collect::<Vec<_>>();
             &overflow
         };
-        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        let dsv = self.depth.as_ref().map(|(t, desc)| host.dsv(&t.texture, desc.as_ref()));
         // SAFETY: an open list and descriptors that still name the original attachments.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2110,7 +2176,7 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(texture) = crate::resource::host_copy(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2129,16 +2195,16 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            keys.push((std::sync::Arc::as_ptr(&texture) as usize, record.key()));
             views.push((Some(texture), record.desc()));
-            keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let texture = crate::resource::host_copy(record.resource)?;
             let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, desc.as_ref());
+            self.depth_state = depth_state(&texture.texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -2146,7 +2212,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        let now = (keys, dsv.as_ref().map(|(t, key, _)| (std::sync::Arc::as_ptr(t) as usize, *key)));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
@@ -2160,22 +2226,22 @@ impl State {
                 None => (w, h),
             });
         };
-        for &(texture, ref desc) in &views {
+        for (texture, desc) in &views {
             if let Some(t) = texture
-                && let Some(b) = rtv_bounds(t, desc.as_ref())
+                && let Some(b) = rtv_bounds(&t.texture, desc.as_ref())
             {
                 fold_bounds(b);
             }
         }
         if let Some((texture, _, desc)) = &dsv {
-            fold_bounds(dsv_bounds(texture, desc.as_ref()));
+            fold_bounds(dsv_bounds(&texture.texture, desc.as_ref()));
         }
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
             keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
-            depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
+            colour: views,
+            depth: dsv.map(|(texture, _, desc)| (texture, desc)),
         };
         bound.restore(list, host);
         self.host_targets = Some(bound);
