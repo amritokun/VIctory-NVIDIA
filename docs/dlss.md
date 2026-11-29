@@ -246,10 +246,11 @@ Everything else of the presenter stays (the F1 menu, the F3 panel, the frame
 meter). A frame of frame generation that cannot be made gives our own, off,
 with the reason.
 
-**The title's device reset.** A change of Resolution, Refresh Rate, Window Mode
-or a graphics setting in the game's own Settings resets the title's graphics
-device: it destroys its upscaler and makes it again (VSync does not: VIctory
-keeps that row, see [pc-settings.md](pc-settings.md#vsync)). Streamline's guide
+**The title's device reset.** A change of Resolution or of a stock graphics
+setting in the game's own Settings resets the title's graphics device: it
+destroys its upscaler and makes it again (VSync, Refresh Rate, Window Mode and
+Triple Buffering do not: VIctory keeps those rows, see
+[pc-settings.md](pc-settings.md#when-a-change-applies)). Streamline's guide
 requires DLSS-G off across such a change (DLSS-G guide, section 12): "when the
 host is changing resolution, switching between full-screen and windowed mode,
 or performing any other operation that could cause `SwapChain::Present` to

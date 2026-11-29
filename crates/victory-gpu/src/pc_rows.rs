@@ -1,32 +1,36 @@
-//! The host half of the Resolution, Refresh Rate, Window Mode, VSync, DLSS
-//! Frame Generation, Frame Generation Type and DLSS Model rows of the
-//! game's Settings > DISPLAY page — the last three the launcher's own
-//! choices, on the members the console build leaves unused (outputIndex,
-//! frameRateLimit, uiOverlay). The widgets are the
+//! The host half of the Resolution, Refresh Rate, Window Mode, VSync, Triple
+//! Buffering, DLSS Frame Generation, Frame Generation Type and DLSS Model
+//! rows of the game's Settings > DISPLAY page — the last three the
+//! launcher's own choices, on the members the console build leaves unused
+//! (outputIndex, frameRateLimit, uiOverlay). The widgets are the
 //! title's u32 steppers with VIctory's vtables
 //! (`apps/victory/src/pc_settings.rs`, cave C2): the count, get and set
 //! slots are stubs in VIctory's near page that call the four functions here
 //! by address, on the title's UI thread.
 //!
 //! A row is named by its member's name hash (joaat_cs of the member's
-//! name) and edits that member in the menu's working copy of the settings:
-//! the `field` the stubs pass (`[widget+0x50]`) is resolutionFullscreen's
-//! `{w, h}`, refreshRate's `{num, den}` or adapterIndex's u32 (Window
-//! Mode). Leaving the menu with its changes kept commits the working copy.
-//! The Resolution row writes its member too where the session's output
-//! follows it live (the native output path with the rows, Series X:
+//! name). The Resolution row edits its member in the menu's working copy of
+//! the settings — the `field` the stubs pass (`[widget+0x50]`) is
+//! resolutionFullscreen's `{w, h}` — where the session's output follows it
+//! live (the native output path with the rows, Series X:
 //! [`follow_output_live`]): the menu's apply then makes the size the
 //! output, and the game resets its device to it ([`output_applied`], which
 //! also saves it for the next start). Elsewhere the output is fixed when
 //! the image is prepared: the row keeps its choice for the next start and
-//! never writes the settings. Nor does the VSync row write vSync (its
-//! `field`): the game resets its graphics device for a committed vSync,
-//! and the row sets only the layer's presents
-//! ([`display_settings::vsync`]). Those choices, and the launcher rows'
-//! (which never write the settings either), are saved when the menu is
-//! left and dropped when it reverts its changes: hooks at the menu's close
-//! and revert (`apps/victory/src/pc_settings.rs`) call
-//! [`victory_settings_closed`] and [`victory_settings_reverted`].
+//! never writes the settings.
+//!
+//! The Refresh Rate, Window Mode, VSync and Triple Buffering rows never
+//! write their members (`field`: refreshRate's `{num, den}`, adapterIndex's
+//! u32, vSync's and tripleBuffered's). A row that writes no title member
+//! never hands the title a changed setting. (2 of 3 observed title device
+//! resets at a 3840x2160 output hung, both same-size; the field that
+//! triggers the reset is not identified — the title's settings apply never
+//! reads vSync.) Each row keeps its choice host-side until the menu is
+//! left, which saves it ([`victory_settings_closed`]) and the layer applies
+//! from its next look ([`display_settings`]), or reverts its changes, which
+//! drops it ([`victory_settings_reverted`]). Refresh Rate and Window Mode
+//! read their members only where they were never chosen: what an earlier
+//! session committed stays until then.
 //!
 //! The stepper shows its value looked up as a text key, so the stubs step
 //! through keys: a row's value at an index is shown as the key
@@ -52,6 +56,8 @@ pub const REFRESH_RATE: u32 = 0xf4df_495e;
 pub const WINDOW_MODE: u32 = 0x7c9e_4cac;
 /// vSync's: the VSync row.
 pub const VSYNC: u32 = 0xe9e6_7b25;
+/// tripleBuffered's: the Triple Buffering row.
+pub const TRIPLE_BUFFERED: u32 = 0x492f_95e8;
 /// outputIndex's name hash: the DLSS Frame Generation row (the Monitor
 /// row's member, relabelled — its value is never read or written).
 pub const FRAMEGEN: u32 = 0xe666_7002;
@@ -62,12 +68,52 @@ pub const DLSS_MODEL: u32 = 0x091f_9f90;
 
 /// The VSync row's values, the game's vSync 0..=2.
 const VSYNC_NAMES: [&str; 3] = ["Off", "Every Refresh", "Every Second Refresh"];
-/// The VSync row's choice not saved yet, a vSync value ([`NO_VSYNC`]:
-/// none): saved when the menu is left ([`save_vsync`]) or dropped when the
-/// menu reverts its changes ([`victory_settings_reverted`]).
-static VSYNC_CHOSEN: AtomicU32 = AtomicU32::new(NO_VSYNC);
-/// No VSync choice ([`VSYNC_CHOSEN`]).
-const NO_VSYNC: u32 = u32::MAX;
+/// The Triple Buffering row's values: the swap chain's buffer count, two or
+/// eight ([`display_settings::triple_buffered`]).
+const TRIPLE_NAMES: [&str; 2] = ["Off", "On"];
+
+/// A host-side row's choice, not saved yet: the row's value, or
+/// [`NO_CHOICE`]. Saved when the menu is left ([`victory_settings_closed`])
+/// or dropped when it reverts its changes ([`victory_settings_reverted`]).
+/// Only the title's UI thread touches it, from the row stubs and the menu's
+/// close and revert hooks.
+struct Pending(AtomicU32);
+
+/// No choice in a [`Pending`].
+const NO_CHOICE: u32 = u32::MAX;
+
+/// The VSync row's choice not saved yet, a vSync value.
+static VSYNC_CHOSEN: Pending = Pending::new();
+/// The Refresh Rate row's, a rate in Hz that
+/// [`display_settings::refresh_rates`] offers.
+static REFRESH_CHOSEN: Pending = Pending::new();
+/// The Window Mode row's, a window mode 0..=2.
+static WINDOW_CHOSEN: Pending = Pending::new();
+/// The Triple Buffering row's, 0 or 1.
+static TRIPLE_CHOSEN: Pending = Pending::new();
+
+impl Pending {
+    const fn new() -> Pending {
+        Pending(AtomicU32::new(NO_CHOICE))
+    }
+
+    /// The choice, if there is one.
+    fn get(&self) -> Option<u32> {
+        let value = self.0.load(Ordering::Relaxed);
+        (value != NO_CHOICE).then_some(value)
+    }
+
+    /// Keeps `value` as the choice, or none (`None`).
+    fn set(&self, value: Option<u32>) {
+        self.0.store(value.unwrap_or(NO_CHOICE), Ordering::Relaxed);
+    }
+
+    /// Takes the choice, if there is one: none from now on.
+    fn take(&self) -> Option<u32> {
+        let value = self.0.swap(NO_CHOICE, Ordering::Relaxed);
+        (value != NO_CHOICE).then_some(value)
+    }
+}
 
 /// The resolution chosen in the row and not saved yet, packed `w | h << 32`
 /// (0: none): saved with the menu's settings ([`save_resolution`]) or
@@ -130,13 +176,14 @@ enum Row {
     RefreshRate = REFRESH_RATE,
     WindowMode = WINDOW_MODE,
     VSync = VSYNC,
+    TripleBuffering = TRIPLE_BUFFERED,
     FrameGen = FRAMEGEN,
     FgType = FG_TYPE,
     DlssModel = DLSS_MODEL,
 }
 
 impl Row {
-    const ALL: [Row; 7] = [Row::Resolution, Row::RefreshRate, Row::WindowMode, Row::VSync, Row::FrameGen, Row::FgType, Row::DlssModel];
+    const ALL: [Row; 8] = [Row::Resolution, Row::RefreshRate, Row::WindowMode, Row::VSync, Row::TripleBuffering, Row::FrameGen, Row::FgType, Row::DlssModel];
 
     /// The launcher setting this row is, with the values it takes and the
     /// names the row shows for them; None for the game's own rows.
@@ -156,29 +203,52 @@ impl Row {
 
     /// How many values it steps through: the offered sizes and rates
     /// ([`display_settings::modes`], [`display_settings::refresh_rates`]),
-    /// the three window modes, the three vSyncs — no more than a row's
-    /// keys leave room for ([`pc_text::ROW_VALUES`]).
+    /// the three window modes, the three vSyncs, two buffer counts — no
+    /// more than a row's keys leave room for ([`pc_text::ROW_VALUES`]).
     fn count(self) -> usize {
         let count = match self {
             Row::Resolution => display_settings::modes().len(),
             Row::RefreshRate => display_settings::refresh_rates().len(),
             Row::WindowMode => WINDOW_MODE_NAMES.len(),
             Row::VSync => VSYNC_NAMES.len(),
+            Row::TripleBuffering => TRIPLE_NAMES.len(),
             row => row.launcher().map_or(1, |(_, values)| values.len()),
         };
         count.min(pc_text::ROW_VALUES as usize)
     }
 
     /// The name of its value at `index` ("2560 x 1440", "120 Hz",
-    /// "Borderless", "Every Refresh"), or None past its values.
+    /// "Borderless", "Every Refresh", "On"), or None past its values.
     fn value_name(self, index: usize) -> Option<String> {
         match self {
             Row::Resolution => display_settings::modes().get(index).map(|(w, h)| format!("{w} x {h}")),
             Row::RefreshRate => display_settings::refresh_rates().get(index).map(|hz| format!("{hz} Hz")),
             Row::WindowMode => WINDOW_MODE_NAMES.get(index).map(|name| (*name).to_owned()),
             Row::VSync => VSYNC_NAMES.get(index).map(|name| (*name).to_owned()),
+            Row::TripleBuffering => TRIPLE_NAMES.get(index).map(|name| (*name).to_owned()),
             row => row.launcher().and_then(|(_, values)| values.get(index).map(|(_, name)| (*name).to_owned())),
         }
+    }
+
+    /// Its name in the log.
+    fn title(self) -> &'static str {
+        match self {
+            Row::Resolution => "Resolution",
+            Row::RefreshRate => "Refresh Rate",
+            Row::WindowMode => "Window Mode",
+            Row::VSync => "VSync",
+            Row::TripleBuffering => "Triple Buffering",
+            Row::FrameGen => "DLSS Frame Generation",
+            Row::FgType => "Frame Generation Type",
+            Row::DlssModel => "DLSS Model",
+        }
+    }
+
+    /// The name of a host-side row's value as the layer takes it
+    /// ([`Self::value_name`] of its index: a rate's among the offered ones).
+    fn host_name(self, value: u32) -> String {
+        let index = if self == Row::RefreshRate { rate_index(value) } else { value as usize };
+        self.value_name(index).unwrap_or_default()
     }
 
     /// The index of the value it shows for its member at `field`.
@@ -188,19 +258,26 @@ impl Row {
     /// yet, else the one saved for the next start ([`shown_resolution`]),
     /// else the session's own, the member (which the native output path's
     /// settings-store stub keeps at the output size and the stock path
-    /// starts at the reported display size). Refresh Rate: the offered
-    /// rate nearest the member's. Window Mode: the member, a value past the
-    /// three shown as Windowed. VSync: the choice not saved yet, else the
-    /// one the layer presents with, else Off ([`vsync_now`]) — never the
-    /// member. The launcher's rows: the choice not saved yet, else what the
-    /// launcher setting holds — never the member, which the game keeps for
-    /// itself.
+    /// starts at the reported display size). Refresh Rate: the choice not
+    /// saved yet, else the rate the layer applies
+    /// ([`display_settings::refresh`]), else — the row never chosen — the
+    /// offered rate nearest the member's, which is only read, so that a
+    /// rate committed in an earlier session stays ([`refresh_now`]).
+    /// Window Mode: likewise its choice, else the mode the layer applies
+    /// ([`display_settings::mode`]), else the member, a value past the
+    /// three shown as Windowed ([`window_now`]). VSync: the choice not
+    /// saved yet, else the one the layer presents with, else Off
+    /// ([`vsync_now`]). Triple Buffering: the choice, else the one the swap
+    /// chain's buffer count follows, else On ([`triple_now`]) — never the
+    /// member, either. The launcher's rows: the choice not saved yet, else
+    /// what the launcher setting holds — never the member, which the game
+    /// keeps for itself.
     ///
     /// # Safety
     ///
     /// `field` is the row's member: 8 readable bytes for Resolution and
-    /// Refresh Rate, 4 for Window Mode. VSync and the launcher's rows read
-    /// nothing of it.
+    /// Refresh Rate, 4 for Window Mode. VSync, Triple Buffering and the
+    /// launcher's rows read nothing of it.
     unsafe fn shown(self, field: *const u8) -> usize {
         match self {
             Row::Resolution => {
@@ -210,13 +287,20 @@ impl Row {
                 resolution_index(display_settings::modes(), size)
             }
             Row::RefreshRate => {
-                // SAFETY: the caller's promise.
+                // SAFETY: the caller's promise; read only.
                 let (num, den) = unsafe { read_pair(field) };
-                refresh_index(display_settings::refresh_rates(), num, den)
+                refresh_now(chosen_refresh(), display_settings::refresh(), (num, den))
             }
-            // SAFETY: the caller's promise.
-            Row::WindowMode => window_mode_index(unsafe { field.cast::<u32>().read_unaligned() }),
+            Row::WindowMode => {
+                window_now(
+                    chosen_window_mode(),
+                    display_settings::mode(),
+                    // SAFETY: the caller's promise; read only.
+                    unsafe { field.cast::<u32>().read_unaligned() },
+                )
+            }
             Row::VSync => vsync_now(chosen_vsync(), display_settings::vsync()) as usize,
+            Row::TripleBuffering => triple_now(chosen_triple(), display_settings::triple_buffered()) as usize,
             // The choice pending, else the launcher setting's value; a
             // value it does not take (a run started without the launcher's
             // choices) shows as the first.
@@ -249,7 +333,8 @@ pub extern "win64" fn victory_row_count(name_hash: u32) -> u32 {
 /// # Safety
 ///
 /// `field` is null or the row's member as the stubs pass it: 8 readable
-/// bytes for Resolution and Refresh Rate, 4 for Window Mode and VSync.
+/// bytes for Resolution and Refresh Rate, 4 for Window Mode. VSync, Triple
+/// Buffering and the launcher's rows read nothing of it.
 pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8, field: *const u8) -> u32 {
     let row = Row::of(name_hash).filter(|_| !field.is_null());
     // SAFETY: the caller's promise. The index is below the row's count.
@@ -260,14 +345,17 @@ pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8,
 }
 
 /// The set (slot 1 of the table at `widget+0x60`): the row named
-/// `name_hash` was stepped to `index` (past its values: its last). Refresh
-/// Rate and Window Mode write the value into `field`, the working copy the
-/// menu saves — a rate as `{hz, 1}`, and only when it is another rate than
-/// the member's — and so does Resolution where the output follows it live.
-/// Elsewhere Resolution, and VSync and the launcher's rows everywhere, keep
-/// their choice until the settings are saved ([`choose_resolution`],
-/// [`choose_vsync`], [`choose`]) and leave the settings alone. Nothing for
-/// a row that is not ours. `widget` is only logged.
+/// `name_hash` was stepped to `index` (past its values: its last). The
+/// Resolution row writes its member, the working copy the menu saves, where
+/// the output follows it live. Refresh Rate, Window Mode, VSync and Triple
+/// Buffering never write theirs: a row that writes no title member never
+/// hands the title a changed setting. They keep their choice until the menu
+/// is left or reverts its changes ([`choose_refresh`],
+/// [`choose_window_mode`], [`choose_vsync`], [`choose_triple_buffering`]);
+/// Refresh Rate and Window Mode read the member, to weigh the choice
+/// against what the row shows. Resolution elsewhere and the launcher's rows
+/// keep theirs ([`choose_resolution`], [`choose`]) and leave the settings
+/// alone. Nothing for a row that is not ours. `widget` is only logged.
 ///
 /// # Safety
 ///
@@ -295,18 +383,22 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
             }
         }
         Row::RefreshRate => {
-            // SAFETY: the caller's promise.
+            // SAFETY: the caller's promise; read only.
             let member = unsafe { read_pair(field) };
-            if let Some(value) = refresh_member(display_settings::refresh_rates(), index, member) {
-                // SAFETY: the caller's promise.
-                unsafe { write_pair(field, value) };
+            if let Some(&hz) = display_settings::refresh_rates().get(index) {
+                choose_refresh(hz, member);
             }
         }
-        // SAFETY: the caller's promise; the index is below 3.
-        Row::WindowMode => unsafe { field.cast::<u32>().write_unaligned(index as u32) },
-        // vSync is never written: the game resets its graphics device for a
-        // committed vSync, and the row sets only the layer's presents.
+        Row::WindowMode => {
+            // SAFETY: the caller's promise; read only.
+            let member = unsafe { field.cast::<u32>().read_unaligned() };
+            choose_window_mode(index as u32, member)
+        }
+        // vSync is never written: the row sets only the layer's presents.
         Row::VSync => choose_vsync(index as u32),
+        // tripleBuffered is never written: the row sets only the swap chain's
+        // buffer count.
+        Row::TripleBuffering => choose_triple_buffering(index as u32),
         // The launcher's rows keep their choice host-side: the members they
         // came with are the game's own (an output index, a frame-rate
         // limit, a UI flag) and are never written.
@@ -445,30 +537,128 @@ fn vsync_now(chosen: Option<u32>, followed: Option<u32>) -> u32 {
     chosen.or(followed).unwrap_or(0)
 }
 
-/// The VSync row's choice not saved yet, if there is one.
-fn chosen_vsync() -> Option<u32> {
-    let value = VSYNC_CHOSEN.load(Ordering::Relaxed);
-    (value != NO_VSYNC).then_some(value)
+/// The Refresh Rate row's, as an index into the offered rates: `chosen`,
+/// else `held`, the rate the layer applies ([`display_settings::refresh`]),
+/// else — the row never chosen — the offered rate nearest the committed
+/// refreshRate `member`, which is only read: a rate committed in an earlier
+/// session stays.
+fn refresh_now(chosen: Option<u32>, held: Option<u32>, member: (u32, u32)) -> usize {
+    chosen
+        .or(held)
+        .map_or_else(|| refresh_index(display_settings::refresh_rates(), member.0, member.1), rate_index)
 }
 
-/// Keeps `value` as the VSync row's choice until the settings are saved or
-/// reverted; no choice when it is what the layer presents with already.
+/// The Window Mode row's: `chosen`, else `held`, the mode the layer applies
+/// ([`display_settings::mode`]), else — never chosen — the committed
+/// adapterIndex `member`, only read; a value past the three shows as
+/// Windowed.
+fn window_now(chosen: Option<u32>, held: Option<u32>, member: u32) -> usize {
+    window_mode_index(chosen.or(held).unwrap_or(member))
+}
+
+/// The Triple Buffering row's: `chosen`, else `held`, the value the swap
+/// chain's buffer count follows ([`display_settings::triple_buffered`]),
+/// else 1 — On, which keeps the swap chain's own eight buffers.
+fn triple_now(chosen: Option<u32>, held: Option<u32>) -> u32 {
+    chosen.or(held).unwrap_or(1)
+}
+
+/// The VSync row's choice not saved yet, if there is one.
+fn chosen_vsync() -> Option<u32> {
+    VSYNC_CHOSEN.get()
+}
+
+/// The Refresh Rate row's ([`chosen_vsync`]).
+fn chosen_refresh() -> Option<u32> {
+    REFRESH_CHOSEN.get()
+}
+
+/// The Window Mode row's.
+fn chosen_window_mode() -> Option<u32> {
+    WINDOW_CHOSEN.get()
+}
+
+/// The Triple Buffering row's.
+fn chosen_triple() -> Option<u32> {
+    TRIPLE_CHOSEN.get()
+}
+
+/// Keeps `value` as the VSync row's choice until the menu is left or
+/// reverts its changes; no choice when it is what the layer presents with
+/// already.
 fn choose_vsync(value: u32) {
-    let same = value == vsync_now(None, display_settings::vsync());
-    VSYNC_CHOSEN.store(if same { NO_VSYNC } else { value }, Ordering::Relaxed);
+    VSYNC_CHOSEN.set((value != vsync_now(None, display_settings::vsync())).then_some(value));
+}
+
+/// Keeps `hz` (an offered rate) as the Refresh Rate row's choice until the
+/// menu is left or reverts its changes; no choice when it is the rate the
+/// row shows already (`member`: the row's).
+fn choose_refresh(hz: u32, member: (u32, u32)) {
+    let shown = refresh_now(None, display_settings::refresh(), member);
+    REFRESH_CHOSEN.set((rate_index(hz) != shown).then_some(hz));
+}
+
+/// Keeps `mode` as the Window Mode row's choice until the menu is left or
+/// reverts its changes; no choice when it is the mode the row shows already
+/// (`member`: the row's).
+fn choose_window_mode(mode: u32, member: u32) {
+    let shown = window_now(None, display_settings::mode(), member);
+    WINDOW_CHOSEN.set((mode as usize != shown).then_some(mode));
+}
+
+/// Keeps `value` (0 or 1) as the Triple Buffering row's choice until the
+/// menu is left or reverts its changes; no choice when it is what the swap
+/// chain's buffer count follows already.
+fn choose_triple_buffering(value: u32) {
+    TRIPLE_CHOSEN.set((value != triple_now(None, display_settings::triple_buffered())).then_some(value));
 }
 
 /// Saves the VSync row's choice, when there is one: the layer presents with
 /// it from its next look at the settings (a few times a second), and later
 /// starts from their first frame ([`display_settings::set_vsync`]).
 fn save_vsync() {
-    let value = VSYNC_CHOSEN.swap(NO_VSYNC, Ordering::Relaxed);
-    if value == NO_VSYNC {
+    let Some(value) = VSYNC_CHOSEN.take() else {
         return;
-    }
+    };
     display_settings::set_vsync(value);
-    let name = Row::VSync.value_name(value as usize).unwrap_or_default();
+    let name = Row::VSync.host_name(value);
     tracing::info!("settings rows: VSync saved as {name}; the presents take it now");
+}
+
+/// Saves the Refresh Rate row's choice, when there is one: Fullscreen
+/// switches its monitor to it from the layer's next look, and later starts
+/// from their first frame ([`display_settings::set_refresh`]).
+fn save_refresh() {
+    let Some(hz) = REFRESH_CHOSEN.take() else {
+        return;
+    };
+    display_settings::set_refresh(hz);
+    let name = Row::RefreshRate.host_name(hz);
+    tracing::info!("settings rows: Refresh Rate saved as {name}; Fullscreen switches its monitor to it");
+}
+
+/// Saves the Window Mode row's choice, when there is one: the window takes
+/// the mode from the layer's next look, and later starts from their first
+/// frame ([`display_settings::set_mode`]).
+fn save_window_mode() {
+    let Some(value) = WINDOW_CHOSEN.take() else {
+        return;
+    };
+    display_settings::set_mode(value);
+    let name = Row::WindowMode.host_name(value);
+    tracing::info!("settings rows: Window Mode saved as {name}; the window takes it from the layer's next look");
+}
+
+/// Saves the Triple Buffering row's choice, when there is one: the swap
+/// chain's buffer count follows it from the layer's next look, and later
+/// starts from their first frame ([`display_settings::set_triple_buffered`]).
+fn save_triple_buffering() {
+    let Some(value) = TRIPLE_CHOSEN.take() else {
+        return;
+    };
+    display_settings::set_triple_buffered(value);
+    let name = Row::TripleBuffering.host_name(value);
+    tracing::info!("settings rows: Triple Buffering saved as {name}; the swap chain takes it from the layer's next look");
 }
 
 /// Takes the launcher rows' choices, when there are any: what both menus
@@ -546,18 +736,25 @@ fn apply_launcher(saved: &[(&'static str, String)]) {
     }
 }
 
+/// A host-side row's `choice`, not saved yet, goes with the menu's other
+/// changes.
+fn reverted(row: Row, choice: Option<u32>) {
+    if let Some(value) = choice {
+        tracing::info!("settings rows: the {} choice {} is dropped with the menu's other changes", row.title(), row.host_name(value));
+    }
+}
+
 /// The menu reverts its changes (NO to keeping them): the choices the rows
-/// keep host-side, the Resolution row's, the VSync row's and the launcher
-/// rows', go with them.
+/// keep host-side — the Resolution row's, the Refresh Rate, Window Mode,
+/// VSync and Triple Buffering rows' and the launcher rows' — go with them.
 pub extern "win64" fn victory_settings_reverted() {
     if let Some((w, h)) = unpack(CHOSEN.swap(0, Ordering::Relaxed)) {
         tracing::info!("settings rows: the Resolution choice {w}x{h} is dropped with the menu's other changes");
     }
-    let vsync = VSYNC_CHOSEN.swap(NO_VSYNC, Ordering::Relaxed);
-    if vsync != NO_VSYNC {
-        let name = Row::VSync.value_name(vsync as usize).unwrap_or_default();
-        tracing::info!("settings rows: the VSync choice {name} is dropped with the menu's other changes");
-    }
+    reverted(Row::RefreshRate, REFRESH_CHOSEN.take());
+    reverted(Row::WindowMode, WINDOW_CHOSEN.take());
+    reverted(Row::VSync, VSYNC_CHOSEN.take());
+    reverted(Row::TripleBuffering, TRIPLE_CHOSEN.take());
     for &row in &LAUNCHER_ROWS {
         if let Some(value) = pending(row) {
             let at = LAUNCHER_ROWS.iter().position(|r| *r == row).expect("a launcher row");
@@ -568,11 +765,15 @@ pub extern "win64" fn victory_settings_reverted() {
 }
 
 /// The menu closes: a choice still pending — the Resolution row's, the
-/// VSync row's or one of the launcher's — is saved, as the game saves its
-/// own settings when the menu is left (and a NO has dropped it already).
+/// Refresh Rate, Window Mode, VSync or Triple Buffering row's, or one of the
+/// launcher's — is saved, as the game saves its own settings when the menu
+/// is left (and a NO has dropped it already).
 pub extern "win64" fn victory_settings_closed() {
     save_resolution();
+    save_refresh();
+    save_window_mode();
     save_vsync();
+    save_triple_buffering();
     save_launcher_rows();
 }
 
@@ -605,17 +806,15 @@ pub(crate) fn refresh_index(rates: &[u32], num: u32, den: u32) -> usize {
     nearest(rates, |hz| (u64::from(hz) * den).abs_diff(u64::from(num)))
 }
 
-/// The Window Mode row's index for the member's `value`: Windowed past the
-/// three.
+/// The Window Mode row's index for a window mode: Windowed past the three.
 fn window_mode_index(value: u32) -> usize {
     if (value as usize) < WINDOW_MODE_NAMES.len() { value as usize } else { 0 }
 }
 
-/// The refreshRate member for the rate at `index` of `rates`, `{hz, 1}`;
-/// None when `member` already is that rate (or there is none).
-fn refresh_member(rates: &[u32], index: usize, member: (u32, u32)) -> Option<(u32, u32)> {
-    let hz = *rates.get(index)?;
-    (refresh_index(rates, member.0, member.1) != index).then_some((hz, 1))
+/// The index of the rate `hz` among those offered
+/// ([`display_settings::refresh_rates`]; the first, were it not offered).
+fn rate_index(hz: u32) -> usize {
+    display_settings::refresh_rates().iter().position(|&rate| rate == hz).unwrap_or(0)
 }
 
 /// The `{u32, u32}` member at `field`.
@@ -656,6 +855,7 @@ mod tests {
         assert_eq!(Row::of(0xf4df_495e), Some(Row::RefreshRate));
         assert_eq!(Row::of(0x7c9e_4cac), Some(Row::WindowMode));
         assert_eq!(Row::of(0xe9e6_7b25), Some(Row::VSync));
+        assert_eq!(Row::of(TRIPLE_BUFFERED), Some(Row::TripleBuffering));
         assert_eq!(Row::of(FRAMEGEN), Some(Row::FrameGen));
         assert_eq!(Row::of(FG_TYPE), Some(Row::FgType));
         assert_eq!(Row::of(DLSS_MODEL), Some(Row::DlssModel));
@@ -691,43 +891,56 @@ mod tests {
         assert_eq!(window_mode_index(3), 0);
     }
 
-    /// A rate is written as `{hz, 1}`, and not over a member that already
-    /// is that rate.
-    #[test]
-    fn refresh_rate_is_written_only_when_it_changes() {
-        let rates = [60, 120, 144];
-        assert_eq!(refresh_member(&rates, 1, (60, 1)), Some((120, 1)));
-        assert_eq!(refresh_member(&rates, 0, (60_000, 1001)), None);
-        assert_eq!(refresh_member(&rates, 2, (143_856, 1000)), None);
-        assert_eq!(refresh_member(&rates, 3, (60, 1)), None);
-    }
-
-    /// Window Mode edits its u32 member through the stubs' calls; a step
-    /// past the last value is the last.
-    #[test]
-    fn window_mode_edits_its_member() {
-        assert_eq!(victory_row_count(WINDOW_MODE), 3);
-        let mut member = 0u32;
-        let field = (&raw mut member).cast::<u8>();
-        // SAFETY: `member` is 4 bytes, readable and writable.
-        unsafe {
-            victory_row_set(WINDOW_MODE, null_mut(), 1, field);
-            assert_eq!(victory_row_get(WINDOW_MODE, null(), field), 1);
-            victory_row_set(WINDOW_MODE, null_mut(), 9, field);
-        }
-        assert_eq!(member, 2);
-        member = 5;
-        let field = (&raw mut member).cast::<u8>();
-        // SAFETY: as above.
-        assert_eq!(unsafe { victory_row_get(WINDOW_MODE, null(), field) }, 0, "past the three: Windowed");
-    }
-
-    /// VSync never writes its member (a committed vSync resets the game's
-    /// device), nor reads it: it shows its choice, else what the layer
-    /// presents with, else Off (the stock presents), and keeps a choice
-    /// until the menu is left — the layer then presents with it — or
-    /// reverts its changes. (No settings file is bound in the tests: a
+    /// Window Mode never writes its member, and reads it only while the row
+    /// was never chosen: it shows its choice, else the mode the layer
+    /// applies, else the member's (a value past the three as Windowed), and
+    /// keeps a choice until the menu is left — the window then takes it —
+    /// or reverts its changes. (No settings file is bound in the tests: a
     /// saved value is only kept.)
+    #[test]
+    fn window_mode_keeps_its_choice_and_writes_nothing() {
+        // (The menu's close and revert also take the other rows' choices.)
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(victory_row_count(WINDOW_MODE), 3);
+        assert_eq!(window_now(Some(2), None, 0), 2);
+        assert_eq!(window_now(None, Some(1), 0), 1);
+        assert_eq!(window_now(None, None, 2), 2, "never chosen: the member's");
+        assert_eq!(window_now(None, None, 7), 0, "a member past the three: Windowed");
+        let mut member = 7u32;
+        let field = (&raw mut member).cast::<u8>();
+        let shown = || {
+            // SAFETY: `member` is 4 bytes, readable and writable.
+            unsafe { victory_row_get(WINDOW_MODE, null(), field) }
+        };
+        let set = |index: u32| {
+            // SAFETY: as above.
+            unsafe { victory_row_set(WINDOW_MODE, null_mut(), index, field) }
+        };
+        display_settings::set_mode(0);
+        assert_eq!((shown(), chosen_window_mode()), (0, None), "the mode the layer applies, not the member's");
+        set(2);
+        assert_eq!((shown(), chosen_window_mode(), display_settings::mode()), (2, Some(2), Some(0)), "chosen, not saved yet");
+        set(0);
+        assert_eq!((shown(), chosen_window_mode()), (0, None), "back at what the layer applies: no choice");
+        set(1);
+        victory_settings_reverted();
+        assert_eq!((shown(), chosen_window_mode(), display_settings::mode()), (0, None, Some(0)), "reverted: dropped");
+        set(1);
+        victory_settings_closed();
+        assert_eq!((shown(), chosen_window_mode(), display_settings::mode()), (1, None, Some(1)), "left: the layer applies it");
+        set(9);
+        assert_eq!(shown(), 2, "past the values: the last");
+        victory_settings_closed();
+        assert_eq!(display_settings::mode(), Some(2));
+        assert_eq!(member, 7, "the member is never written");
+    }
+
+    /// VSync never writes its member (a row that writes none never hands the
+    /// title a changed setting), nor reads it: it shows its choice, else
+    /// what the layer presents with, else Off (the stock presents), and
+    /// keeps a choice until the menu is left — the layer then presents with
+    /// it — or reverts its changes. (No settings file is bound in the
+    /// tests: a saved value is only kept.)
     #[test]
     fn vsync_keeps_its_choice_and_writes_nothing() {
         // (The menu's close and revert also take the other rows' choices.)
@@ -763,6 +976,49 @@ mod tests {
         victory_settings_closed();
         assert_eq!(display_settings::vsync(), Some(2));
         assert_eq!(member, 7, "the member is never written");
+    }
+
+    /// Triple Buffering never writes its member, nor reads it: it shows its
+    /// choice, else the value the swap chain's buffer count follows, else On
+    /// — which keeps the swap chain's own eight buffers, whatever the game's
+    /// setting holds — and keeps a choice until the menu is left — the swap
+    /// chain then follows it — or reverts its changes. (No settings file is
+    /// bound in the tests: a saved value is only kept.)
+    #[test]
+    fn triple_buffering_keeps_its_choice_and_writes_nothing() {
+        // (The menu's close and revert also take the other rows' choices.)
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(victory_row_count(TRIPLE_BUFFERED), 2);
+        assert_eq!(triple_now(None, None), 1, "never chosen: On, as the swap chain's own buffers are");
+        assert_eq!(triple_now(None, Some(0)), 0);
+        assert_eq!(triple_now(Some(1), Some(0)), 1);
+        let mut member = 0u32;
+        let field = (&raw mut member).cast::<u8>();
+        let shown = || {
+            // SAFETY: `member` is 4 bytes, readable and writable; nothing of it is read.
+            unsafe { victory_row_get(TRIPLE_BUFFERED, null(), field) }
+        };
+        let set = |index: u32| {
+            // SAFETY: as above.
+            unsafe { victory_row_set(TRIPLE_BUFFERED, null_mut(), index, field) }
+        };
+        display_settings::set_triple_buffered(1);
+        assert_eq!((shown(), chosen_triple()), (1, None), "On, which keeps the swap chain's own buffers");
+        set(0);
+        assert_eq!((shown(), chosen_triple(), display_settings::triple_buffered()), (0, Some(0), Some(1)), "chosen, not saved yet");
+        set(1);
+        assert_eq!((shown(), chosen_triple()), (1, None), "back at what the swap chain follows: no choice");
+        set(0);
+        victory_settings_reverted();
+        assert_eq!((shown(), chosen_triple(), display_settings::triple_buffered()), (1, None, Some(1)), "reverted: dropped");
+        set(0);
+        victory_settings_closed();
+        assert_eq!((shown(), chosen_triple(), display_settings::triple_buffered()), (0, None, Some(0)), "left: the swap chain follows it");
+        set(9);
+        assert_eq!(shown(), 1, "past the values: the last");
+        victory_settings_closed();
+        assert_eq!(display_settings::triple_buffered(), Some(1));
+        assert_eq!(member, 0, "the member is never written");
     }
 
     /// The launcher's rows never touch their members and keep a choice
@@ -841,31 +1097,60 @@ mod tests {
     }
 
     /// Refresh Rate offers 60 Hz and the host's higher rates, whatever the
-    /// host's are, and shows and writes them.
+    /// host's are. It never writes its member, and reads it only while the
+    /// row was never chosen: it shows its choice, else the rate the layer
+    /// applies, else the offered rate nearest the member's, and keeps a
+    /// choice until the menu is left — Fullscreen then switches its monitor
+    /// to it — or reverts its changes. (No settings file is bound in the
+    /// tests: a saved value is only kept.)
     #[test]
-    fn refresh_rate_edits_its_member() {
+    fn refresh_rate_keeps_its_choice_and_writes_nothing() {
+        // (The menu's close and revert also take the other rows' choices.)
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rates = display_settings::refresh_rates();
         assert_eq!(rates.first(), Some(&60), "60 Hz first, no lower rate: {rates:?}");
         assert_eq!(victory_row_count(REFRESH_RATE) as usize, rates.len());
-        let sixty = 0;
+        assert_eq!(refresh_now(Some(120), None, (60, 1)), rate_index(120));
+        assert_eq!(refresh_now(None, Some(120), (60, 1)), rate_index(120));
+        assert_eq!(refresh_now(None, None, (60_000, 1001)), 0, "never chosen: the member's 59.94 Hz, shown as 60");
+        // A choice needs a second rate; a host that lists none above 60 Hz
+        // is offered one only.
+        let Some(&high) = rates.last().filter(|&&hz| hz != 60) else {
+            return;
+        };
         let mut member = [60_000u32, 1001];
         let field = member.as_mut_ptr().cast::<u8>();
-        // SAFETY: `member` is 8 bytes, readable and writable.
-        unsafe {
-            assert_eq!(victory_row_get(REFRESH_RATE, null(), field), sixty, "59.94 Hz shown as 60");
-            victory_row_set(REFRESH_RATE, null_mut(), sixty, field);
-        }
-        assert_eq!(member, [60_000, 1001], "already 60 Hz: left alone");
-        let field = member.as_mut_ptr().cast::<u8>();
-        for index in (0..rates.len() as u32).rev() {
+        let shown = || {
+            // SAFETY: `member` is 8 bytes, readable and writable.
+            unsafe { victory_row_get(REFRESH_RATE, null(), field) }
+        };
+        let set = |index: u32| {
             // SAFETY: as above.
-            unsafe {
-                victory_row_set(REFRESH_RATE, null_mut(), index, field);
-                assert_eq!(victory_row_get(REFRESH_RATE, null(), field), index);
-            }
-        }
-        let written = if rates.len() > 1 { [rates[0], 1] } else { [60_000, 1001] };
-        assert_eq!(member, written);
+            unsafe { victory_row_set(REFRESH_RATE, null_mut(), index, field) }
+        };
+        let (sixty, top) = (rate_index(60) as u32, rate_index(high) as u32);
+        display_settings::set_refresh(60);
+        assert_eq!((shown(), chosen_refresh()), (sixty, None), "59.94 Hz shown as 60, the rate the layer applies");
+        set(sixty);
+        assert_eq!(chosen_refresh(), None, "already 60 Hz: no choice");
+        set(top);
+        assert_eq!((shown(), chosen_refresh(), display_settings::refresh()), (top, Some(high), Some(60)), "chosen, not saved yet");
+        set(sixty);
+        assert_eq!(chosen_refresh(), None, "back at the rate the layer applies: no choice");
+        set(top);
+        victory_settings_reverted();
+        assert_eq!((shown(), chosen_refresh(), display_settings::refresh()), (sixty, None, Some(60)), "reverted: dropped");
+        set(top);
+        victory_settings_closed();
+        assert_eq!((shown(), chosen_refresh(), display_settings::refresh()), (top, None, Some(high)), "left: the layer applies it");
+        set(sixty);
+        victory_settings_closed();
+        assert_eq!(display_settings::refresh(), Some(60));
+        set(u32::MAX);
+        assert_eq!(shown(), top, "past the values: the last");
+        victory_settings_closed();
+        assert_eq!(display_settings::refresh(), Some(high));
+        assert_eq!(member, [60_000, 1001], "the member is never written");
     }
 
     /// Resolution, where the output does not follow it live, shows the
@@ -935,6 +1220,9 @@ mod tests {
         for (index, expected) in VSYNC_NAMES.iter().enumerate() {
             assert_eq!(name(VSYNC, index as u32), *expected);
         }
+        for (index, expected) in TRIPLE_NAMES.iter().enumerate() {
+            assert_eq!(name(TRIPLE_BUFFERED, index as u32), *expected);
+        }
         let (w, h) = display_settings::modes()[0];
         assert_eq!(name(RESOLUTION, 0), format!("{w} x {h}"));
         assert_eq!(name(REFRESH_RATE, 0), format!("{} Hz", display_settings::refresh_rates()[0]));
@@ -946,5 +1234,6 @@ mod tests {
             assert_eq!(victory_row_text(row, values.len() as u32), 0, "past the values");
         }
         assert_eq!(victory_row_text(WINDOW_MODE, 3), 0, "past the values");
+        assert_eq!(victory_row_text(TRIPLE_BUFFERED, 2), 0, "past the values");
     }
 }

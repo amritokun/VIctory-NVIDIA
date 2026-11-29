@@ -1,9 +1,20 @@
-//! The display settings the title's own Settings > DISPLAY rows commit to,
-//! read back from the title's settings collection, and VIctory's own file
-//! of the choices it keeps for itself.
+//! The Settings > DISPLAY rows VIctory keeps for itself — Refresh Rate,
+//! Window Mode, VSync and Triple Buffering — which the layer applies from
+//! their choices, with the title's settings collection read where a row was
+//! never chosen, and VIctory's own file of the choices.
 //!
-//! The collection lives at a fixed offset from an image global, so no code
-//! in the title has to call us. The chain (verified in the retail image):
+//! The rows write no title member (`crate::pc_rows`): a row that writes no
+//! title member never hands the title a changed setting. A choice is kept
+//! host-side until the menu is left, which saves it in VIctory's file, and
+//! the layer applies it from its next look — the window takes the mode and,
+//! in Fullscreen, the rate ([`window`], [`poll`]), the presents the vSync
+//! ([`vsync`]), the swap chain the buffer count ([`triple_buffered`]).
+//!
+//! Until the Refresh Rate and Window Mode rows are chosen, the layer goes by
+//! what the title committed for them, which keeps what an earlier session
+//! committed. That is read back from the title's settings collection, which
+//! lives at a fixed offset from an image global, so no code in the title
+//! has to call us. The chain (verified in the retail image):
 //!
 //! ```text
 //! holder  = *(u64*)(image + 0xAAD3CE0)
@@ -20,17 +31,18 @@
 //!
 //! | setting              | offset | notes                              |
 //! |----------------------|--------|------------------------------------|
-//! | adapterIndex         | +0x1F4 | the Window Mode row (0/1/2)        |
+//! | adapterIndex         | +0x1F4 | the Window Mode row's member, read |
+//! |                      |        | where the row was never chosen     |
 //! | outputIndex          | +0x1F8 | Monitor (not offered)              |
 //! | refreshRate          | +0x1FC | numerator, denominator (two u32);  |
-//! |                      |        | the Refresh Rate row, Fullscreen's |
+//! |                      |        | the Refresh Rate row's, likewise   |
 //! | resolutionFullscreen | +0x204 | width, height (two u32)            |
-//! | tripleBuffered       | +0x20C | the swap chain's buffer count      |
+//! | tripleBuffered       | +0x20C | not read: the row is VIctory's     |
 //! | frameRateLimit       | +0x210 |                                    |
-//! | vSync                | +0x214 | not read: the VSync row is ours    |
+//! | vSync                | +0x214 | not read: the row is VIctory's     |
 //!
 //! S holds the last *committed* values (Accept -> apply); edits still in
-//! the UI are invisible, which is the semantics wanted here.
+//! the UI are invisible.
 //!
 //! Everything here is a no-op unless [`bind_image_base`] ran (the retail
 //! build only, `VICTORY_PC_SETTINGS=0` turns it off): [`poll`] and
@@ -39,9 +51,10 @@
 //!
 //! VIctory's own file, `<VIctory home>/pc-settings.txt`, holds `key=value`
 //! lines: `resolution=WxH` (the Resolution row's, `crate::pc_rows`),
-//! `vsync=<n>` (the VSync row's, [`vsync`]) and `triple=<0|1>` (the Triple
-//! Buffering row's, [`poll`]). [`saved_value`] and [`save_value`] are its
-//! only reader and writer.
+//! `refresh=<hz>` (the Refresh Rate row's, [`refresh`]), `window=<0|1|2>`
+//! (Window Mode's, [`mode`]), `vsync=<n>` (VSync's, [`vsync`]) and
+//! `triple=<0|1>` (Triple Buffering's, [`triple_buffered`]). [`saved_value`]
+//! and [`save_value`] are its only reader and writer.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -58,9 +71,8 @@ const SETTINGS_OFF: usize = 0xC98;
 const OFF_WINDOW_MODE: usize = 0x1F4;
 const OFF_REFRESH: usize = 0x1FC;
 const OFF_RESOLUTION: usize = 0x204;
-const OFF_TRIPLE_BUFFERED: usize = 0x20C;
 /// The bytes of S the fields lie in, checked once, when S is found.
-const FIELDS_END: usize = OFF_TRIPLE_BUFFERED + 4;
+const FIELDS_END: usize = OFF_RESOLUTION + 8;
 
 /// The retail executable this feature was verified against (BLAKE3, hex).
 pub const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -74,45 +86,52 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_S: AtomicUsize = AtomicUsize::new(0);
 /// VIctory's own settings file, named by [`bind_image_base`].
 static SETTINGS_FILE: OnceLock<PathBuf> = OnceLock::new();
-/// The row the layer follows only once it was changed ([`RowRule`]): Triple
-/// Buffering, whose default (off) would take the swap chain's eight buffers
-/// (`crate::host`'s `BUFFERS`) down to two for everyone who never opened the
-/// row.
-static TRIPLE: Followed = Followed::new("Triple Buffering", "triple", 1, "the swap chain keeps its buffers until then");
-/// The VSync row's value the layer presents with ([`vsync`]): `vsync=` in
-/// VIctory's file at the first ask ([`saved_vsync`]), then each one chosen
-/// ([`set_vsync`]); [`NEVER_CHOSEN`] while there is none.
-static VSYNC: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(saved_vsync().unwrap_or(NEVER_CHOSEN)));
-/// [`VSYNC`] while the VSync row was never changed.
+/// The rows' choices as the layer holds them: the row's key in VIctory's
+/// file at the first ask ([`cell`]), then each one chosen; [`NEVER_CHOSEN`]
+/// while there is none. The Window Mode row's ([`mode`]), the Refresh Rate
+/// row's, a rate in Hz ([`refresh`]), VSync's ([`vsync`]) and Triple
+/// Buffering's ([`triple_buffered`]).
+static MODE: LazyLock<AtomicU32> = LazyLock::new(|| cell("window", "Window Mode", "the window stays as the title made it", |v| v <= MODE_MOST));
+static REFRESH: LazyLock<AtomicU32> = LazyLock::new(|| {
+    cell("refresh", "Refresh Rate", "Fullscreen keeps the desktop's rate", |hz| refresh_rates().contains(&hz))
+});
+static VSYNC: LazyLock<AtomicU32> = LazyLock::new(|| cell("vsync", "VSync", "presents as before", |v| v <= VSYNC_MOST));
+static TRIPLE: LazyLock<AtomicU32> = LazyLock::new(|| cell("triple", "Triple Buffering", "the swap chain keeps its own buffers", |v| v <= TRIPLE_MOST));
+/// The cells while their rows were never chosen.
 const NEVER_CHOSEN: u32 = u32::MAX;
+/// The Window Mode row's largest value, Fullscreen.
+const MODE_MOST: u32 = WINDOW_MODE_NAMES.len() as u32 - 1;
 /// The VSync row's largest value, every second refresh.
 const VSYNC_MOST: u32 = 2;
+/// The Triple Buffering row's largest value, on.
+const TRIPLE_MOST: u32 = 1;
 /// `VICTORY_FULLSCREEN=1` (the F1 menu's FULLSCREEN (NO BORDER)), read at
 /// the start as the window's popup is: the Window Mode row is then not
 /// followed.
 static FULLSCREEN_SWITCH: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "1"));
 
-/// The committed display settings, as the snapshot contract names them.
+/// The committed display settings, as the snapshot contract names them: what
+/// the Window Mode and Refresh Rate rows go by where they were never chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// adapterIndex: 0 Windowed, 1 Borderless, 2 Fullscreen.
+    /// adapterIndex: 0 Windowed, 1 Borderless, 2 Fullscreen (the Window
+    /// Mode row's member).
     pub window_mode: u32,
     /// resolutionFullscreen width/height.
     pub res_w: u32,
     pub res_h: u32,
-    /// refreshRate numerator/denominator.
+    /// refreshRate numerator/denominator (the Refresh Rate row's member).
     pub refresh_num: u32,
     pub refresh_den: u32,
-    pub triple_buffered: u32,
 }
 
-/// Points the reader at the mapped title image, and the VSync and Triple
-/// Buffering choices at VIctory's own settings file
-/// (`<VIctory home>/pc-settings.txt`, the launcher's home). Called once by
-/// the front end after the image is mapped and before the title runs, only
-/// with the feature on; nothing is read until the title's own init has made
-/// its settings service (the walk finds a null holder until then).
+/// Points the reader at the mapped title image, and the rows' choices at
+/// VIctory's own settings file (`<VIctory home>/pc-settings.txt`, the
+/// launcher's home). Called once by the front end after the image is mapped
+/// and before the title runs, only with the feature on; the collection is
+/// not read until the title's own init has made its settings service (the
+/// walk finds a null holder until then).
 pub fn bind_image_base(base: usize, settings_file: PathBuf) {
     let _ = SETTINGS_FILE.set(settings_file);
     SETTINGS_S.store(0, Ordering::Relaxed);
@@ -222,7 +241,6 @@ unsafe fn read_fields(s: usize) -> Snapshot {
         res_h: field(OFF_RESOLUTION + 4),
         refresh_num: field(OFF_REFRESH),
         refresh_den: field(OFF_REFRESH + 4),
-        triple_buffered: field(OFF_TRIPLE_BUFFERED),
     }
 }
 
@@ -234,57 +252,68 @@ pub fn snapshot() -> Option<Snapshot> {
     (s != 0).then(|| unsafe { read_fields(s) })
 }
 
-/// What the committed settings ask of the title's window ([`window`],
-/// [`poll`]).
+/// What the Window Mode and Refresh Rate rows ask of the title's window
+/// ([`window`], [`poll`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     /// The Window Mode row's value: 0 Windowed, 1 Borderless, 2 Fullscreen.
     pub mode: u32,
-    /// The Refresh Rate row's committed refreshRate, `{num, den}` (Hz =
-    /// num / den): what Fullscreen switches the monitor to
-    /// (`crate::window_mode`).
+    /// The Refresh Rate row's rate as a refreshRate, `{num, den}` (Hz =
+    /// num / den): a chosen rate as `{hz, 1}`, else the committed one; what
+    /// Fullscreen switches the monitor to (`crate::window_mode`).
     pub refresh: (u32, u32),
 }
 
-/// What the committed settings ask of the title's window, or None while
+/// What the rows ask of the title's window ([`window_of`]), or None while
 /// the collection is not reachable, with the feature off, or where the
 /// Window Mode row is not followed ([`followed_window`]:
 /// `VICTORY_FULLSCREEN=1` makes its own popup when the window is made).
 pub fn window() -> Option<Window> {
-    snapshot().and_then(|s| followed_window(&s))
+    snapshot().as_ref().and_then(followed_window)
 }
 
-/// What `snapshot` asks of the window when the Window Mode row is
-/// followed: not with `VICTORY_FULLSCREEN=1`, and not a value past the
-/// row's three (the row steps through 0..=2 only, but adapterIndex may come
-/// from settings saved before it did), which leaves the window as it is.
+/// [`window_of`] the committed `snapshot` and the rows' choices, where the
+/// Window Mode row is followed: not with `VICTORY_FULLSCREEN=1`, and not a
+/// mode past the row's three (the row steps through 0..=2 only, but a
+/// committed adapterIndex may come from settings saved before the row was
+/// VIctory's), which leaves the window as it is.
 fn followed_window(snapshot: &Snapshot) -> Option<Window> {
-    (!*FULLSCREEN_SWITCH && snapshot.window_mode < WINDOW_MODE_NAMES.len() as u32).then_some(Window {
-        mode: snapshot.window_mode,
-        refresh: (snapshot.refresh_num, snapshot.refresh_den),
+    (!*FULLSCREEN_SWITCH).then(|| window_of(snapshot, mode(), refresh())).flatten()
+}
+
+/// What the window takes: the `mode` and the `refresh` rate the rows chose
+/// ([`mode`], [`refresh`]), else — a row never chosen — what the `snapshot`
+/// committed for the row's member (adapterIndex, refreshRate), which is only
+/// read: what an earlier session committed stays until the row is chosen.
+/// None for a mode past the row's three.
+fn window_of(snapshot: &Snapshot, mode: Option<u32>, refresh: Option<u32>) -> Option<Window> {
+    let mode = mode.unwrap_or(snapshot.window_mode);
+    (mode <= MODE_MOST).then_some(Window {
+        mode,
+        refresh: refresh.map_or((snapshot.refresh_num, snapshot.refresh_den), |hz| (hz, 1)),
     })
 }
 
-/// What the layer does with the committed settings ([`poll`]).
+/// What the layer does with the rows' choices ([`poll`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied {
     /// What the title's window takes, as [`window`] says.
     pub window: Option<Window>,
     /// The vSync to present with as the VSync row chose it (0 the stock
     /// present, 1 every refresh, 2 every second refresh: [`vsync`]), or
-    /// None: the stock presents, the row never having been changed.
+    /// None: the stock presents, the row never having been chosen.
     pub vsync: Option<u32>,
-    /// The Triple Buffering row's value (0 off, 1 on) once it is followed
-    /// ([`RowRule`]), which the swap chain's buffer count follows
-    /// (`crate::host`), or None: the row never having been changed, the
-    /// swap chain keeps its own count.
+    /// The Triple Buffering row's value (0 off, 1 on) as it chose it
+    /// ([`triple_buffered`]), which the swap chain's buffer count follows
+    /// (`crate::host`), or None: the row never having been chosen, the swap
+    /// chain keeps its own count, which is On's.
     pub triple_buffered: Option<u32>,
 }
 
-/// One look at the committed settings for the layer's present path (a few
-/// times a second): what the window takes and the Triple Buffering row's
-/// value, saved once it was changed ([`RowRule`]), with the VSync row's
-/// choice ([`vsync`]). None while the collection is not reachable (the
+/// One look for the layer's present path (a few times a second): what the
+/// window takes — the rows' choices, else the committed members — and the
+/// VSync and Triple Buffering rows' choices ([`vsync`],
+/// [`triple_buffered`]). None while the collection is not reachable (the
 /// feature off, or the title has not made it yet).
 ///
 /// The first look of a session takes the session's first values: the polls
@@ -292,29 +321,69 @@ pub struct Applied {
 /// settings it loaded.
 pub fn poll() -> Option<Applied> {
     let snapshot = snapshot()?;
-    Some(Applied {
-        window: followed_window(&snapshot),
-        vsync: vsync(),
-        triple_buffered: TRIPLE.look(snapshot.triple_buffered),
-    })
+    Some(Applied { window: followed_window(&snapshot), vsync: vsync(), triple_buffered: triple_buffered() })
 }
 
-/// The Triple Buffering row's value where the layer follows it already
-/// ([`RowRule`]), for a swap chain made between two looks; None: the row
-/// never changed.
-pub fn triple_buffered() -> Option<u32> {
-    TRIPLE.followed()
+/// The Window Mode row's value the window takes (0 Windowed, 1 Borderless, 2
+/// Fullscreen), as chosen in this session ([`set_mode`]) or an earlier one
+/// (`window=` in VIctory's file); None: never chosen, the committed
+/// adapterIndex is gone by ([`window_of`]). The row is the layer's alone
+/// (`crate::pc_rows`): the game's adapterIndex is never written.
+pub fn mode() -> Option<u32> {
+    chosen(MODE.load(Ordering::Relaxed))
+}
+
+/// The Refresh Rate row's rate in Hz, one [`refresh_rates`] offers, as chosen
+/// in this session ([`set_refresh`]) or an earlier one (`refresh=` in
+/// VIctory's file); None: never chosen, the committed refreshRate is gone
+/// by ([`window_of`]). The row is the layer's alone: the game's refreshRate
+/// is never written.
+pub fn refresh() -> Option<u32> {
+    chosen(REFRESH.load(Ordering::Relaxed))
 }
 
 /// The VSync row's value the layer presents with (0 off, 1 every refresh, 2
 /// every second refresh), as chosen in this session ([`set_vsync`]) or an
 /// earlier one (`vsync=` in VIctory's file); None: never chosen, the stock
 /// presents, which are Off's. The row is the layer's alone
-/// (`crate::pc_rows`): the game's vSync is never written, as the game
-/// resets its graphics device for a committed one.
+/// (`crate::pc_rows`): the game's vSync is never written, so the title is
+/// never handed a changed setting for it.
 pub fn vsync() -> Option<u32> {
-    let value = VSYNC.load(Ordering::Relaxed);
+    chosen(VSYNC.load(Ordering::Relaxed))
+}
+
+/// The Triple Buffering row's value (0 off, 1 on), as chosen in this session
+/// ([`set_triple_buffered`]) or an earlier one (`triple=` in VIctory's
+/// file); None: never chosen, the swap chain keeps its own count, which is
+/// On's (eight buffers: the game's default, off, would take it down to two
+/// for everyone who never opened the row). The row is the layer's alone:
+/// the game's tripleBuffered is never written.
+pub fn triple_buffered() -> Option<u32> {
+    chosen(TRIPLE.load(Ordering::Relaxed))
+}
+
+/// A cell's value, or None while its row was [`NEVER_CHOSEN`].
+fn chosen(value: u32) -> Option<u32> {
     (value != NEVER_CHOSEN).then_some(value)
+}
+
+/// Makes `value` (past Fullscreen taken as it) the mode the window takes
+/// from the layer's next look ([`poll`]), and saves it as `window=`, so
+/// that later starts take it from their first frame. Logged, not fatal,
+/// when the file cannot be written.
+pub fn set_mode(value: u32) {
+    let value = value.min(MODE_MOST);
+    MODE.store(value, Ordering::Relaxed);
+    save_choice("window", value);
+}
+
+/// Makes `hz` (a rate the row offers) the rate Fullscreen switches its
+/// monitor to from the layer's next look ([`poll`]), and saves it as
+/// `refresh=`, so that later starts take it from their first frame. Logged,
+/// not fatal, when the file cannot be written.
+pub fn set_refresh(hz: u32) {
+    REFRESH.store(hz, Ordering::Relaxed);
+    save_choice("refresh", hz);
 }
 
 /// Makes `value` (past 2 taken as 2) the VSync the layer presents with from
@@ -324,149 +393,45 @@ pub fn vsync() -> Option<u32> {
 pub fn set_vsync(value: u32) {
     let value = value.min(VSYNC_MOST);
     VSYNC.store(value, Ordering::Relaxed);
+    save_choice("vsync", value);
+}
+
+/// Makes `value` (past 1 taken as 1) the value the swap chain's buffer count
+/// follows from the layer's next look ([`poll`]), and saves it as
+/// `triple=`, so that later starts take it from their first frame. Logged,
+/// not fatal, when the file cannot be written.
+pub fn set_triple_buffered(value: u32) {
+    let value = value.min(TRIPLE_MOST);
+    TRIPLE.store(value, Ordering::Relaxed);
+    save_choice("triple", value);
+}
+
+/// Saves a row's `value` as `<key>=` in VIctory's file, so that later starts
+/// take it from their first frame. Logged, not fatal, when the file cannot
+/// be written.
+fn save_choice(key: &str, value: u32) {
     let Some(path) = SETTINGS_FILE.get() else {
         return;
     };
-    if let Err(error) = save_value(path, "vsync", &value.to_string()) {
-        tracing::warn!(%error, path = %path.display(), "display settings: the vsync choice was not saved");
+    if let Err(error) = save_value(path, key, &value.to_string()) {
+        tracing::warn!(%error, path = %path.display(), "display settings: the {key} choice was not saved");
     }
 }
 
-/// `vsync=` in VIctory's file, read once, at the layer's first ask
-/// ([`VSYNC`]), and logged: the VSync row's value chosen in an earlier
-/// session, or None (never chosen, a value past the row's, or the feature
-/// off).
-fn saved_vsync() -> Option<u32> {
-    let saved = SETTINGS_FILE.get().and_then(|path| saved_value(path, "vsync")?.parse().ok()).filter(|v| *v <= VSYNC_MOST);
+/// A row's cell: what an earlier session chose for it, read from `key=` in
+/// VIctory's file once, at the layer's first ask, and logged (a value the
+/// row does not offer is none), or [`NEVER_CHOSEN`]; `until` is what the
+/// layer does meanwhile.
+fn cell(key: &str, row: &str, until: &'static str, offers: impl Fn(u32) -> bool) -> AtomicU32 {
+    let saved = SETTINGS_FILE
+        .get()
+        .and_then(|path| saved_value(path, key)?.parse().ok())
+        .filter(|value| offers(*value));
     match saved {
-        Some(value) => tracing::info!(value, "display settings: VSync as the VSync row chose it in an earlier session"),
-        None => tracing::info!("display settings: the VSync row was never changed; presents as before until it is"),
+        Some(value) => tracing::info!(value, "display settings: {row} as its row chose it in an earlier session"),
+        None => tracing::info!("display settings: the {row} row was never changed; {until} until it is"),
     }
-    saved
-}
-
-/// The rule for a row the layer follows only once it was changed (Triple
-/// Buffering). The game's saved default Triple Buffering is 0 (off):
-/// followed from the start, it would take the swap chain's eight buffers
-/// down to two for everyone who never opened the row. So the layer keeps
-/// its own until the user changes the row — in an earlier session (the
-/// row's key in VIctory's file) or in this one (the committed value moves
-/// off the session's first) — and follows it from then on, saving each
-/// value it takes.
-#[derive(Debug)]
-struct RowRule {
-    /// The row's largest value: a value past it is taken as it.
-    most: u32,
-    /// The session's first committed value (None before the first look).
-    first: Option<u32>,
-    /// The value in VIctory's file (None: the row was never changed).
-    saved: Option<u32>,
-}
-
-/// What one look at a row's committed value decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RowStep {
-    /// The value the layer follows, or None while it keeps its own.
-    follow: Option<u32>,
-    /// A value to save as the row's key.
-    save: Option<u32>,
-}
-
-impl RowRule {
-    const fn new(most: u32) -> RowRule {
-        RowRule { most, first: None, saved: None }
-    }
-
-    /// `live`: the committed value now (more than [`RowRule::most`] is
-    /// taken as that). `saved`: reads VIctory's file; asked at the first
-    /// look only, a value past the row's taken as none.
-    fn look(&mut self, live: u32, saved: impl FnOnce() -> Option<u32>) -> RowStep {
-        let live = live.min(self.most);
-        let first = match self.first {
-            Some(first) => first,
-            None => {
-                self.saved = saved().filter(|v| *v <= self.most);
-                *self.first.insert(live)
-            }
-        };
-        let followed = self.saved.is_some() || live != first;
-        let save = (followed && self.saved != Some(live)).then_some(live);
-        if save.is_some() {
-            self.saved = save;
-        }
-        RowStep { follow: followed.then_some(live), save }
-    }
-}
-
-/// A row the layer follows only once it was changed ([`RowRule`]): its name
-/// for the log, its key in VIctory's file and what the layer does until it
-/// follows it.
-struct Followed {
-    rule: Mutex<RowRule>,
-    row: &'static str,
-    key: &'static str,
-    until: &'static str,
-}
-
-impl Followed {
-    const fn new(row: &'static str, key: &'static str, most: u32, until: &'static str) -> Followed {
-        Followed { rule: Mutex::new(RowRule::new(most)), row, key, until }
-    }
-
-    /// One look at the row's committed value `live` ([`RowRule::look`]),
-    /// logged, a value it takes saved: the value the layer follows, or None
-    /// while the row was never changed.
-    fn look(&self, live: u32) -> Option<u32> {
-        let mut rule = self.rule.lock().unwrap_or_else(|e| e.into_inner());
-        let first_look = rule.first.is_none();
-        let step = rule.look(live, || self.saved());
-        drop(rule);
-        if first_look {
-            match step.follow {
-                Some(value) => tracing::info!(value, "display settings: the game's {} row is followed (changed in an earlier session)", self.row),
-                None => tracing::info!(
-                    value = live,
-                    "display settings: the game's {} row is followed once it is changed; {}",
-                    self.row,
-                    self.until
-                ),
-            }
-        }
-        if let Some(value) = step.save {
-            tracing::info!(value, "display settings: the game's {} row changed; followed and saved", self.row);
-            self.save(value);
-        }
-        step.follow
-    }
-
-    /// The value the layer follows now, without a look: the rule's, or,
-    /// before the session's first look, the one an earlier session saved.
-    fn followed(&self) -> Option<u32> {
-        let rule = self.rule.lock().unwrap_or_else(|e| e.into_inner());
-        if rule.first.is_some() {
-            return rule.saved;
-        }
-        let most = rule.most;
-        drop(rule);
-        self.saved().filter(|v| *v <= most)
-    }
-
-    /// The value chosen in an earlier session (the row's key in VIctory's
-    /// file), or None: never changed (or the feature is off).
-    fn saved(&self) -> Option<u32> {
-        saved_value(SETTINGS_FILE.get()?, self.key)?.parse().ok()
-    }
-
-    /// Saves `<key>=<value>`, so later sessions follow the row from their
-    /// first frame. Logged, not fatal, when it cannot be written.
-    fn save(&self, value: u32) {
-        let Some(path) = SETTINGS_FILE.get() else {
-            return;
-        };
-        if let Err(error) = save_value(path, self.key, &value.to_string()) {
-            tracing::warn!(%error, path = %path.display(), "display settings: the {} choice was not saved", self.key);
-        }
-    }
+    AtomicU32::new(saved.unwrap_or(NEVER_CHOSEN))
 }
 
 /// The value of `key` in VIctory's settings file at `path` (`key=value`
@@ -716,40 +681,44 @@ mod tests {
         // SAFETY: inside `service`, u32-aligned.
         unsafe {
             ((s + OFF_WINDOW_MODE) as *mut u32).write(2);
-            ((s + OFF_TRIPLE_BUFFERED) as *mut u32).write(1);
+            ((s + OFF_REFRESH) as *mut u32).write(120);
+            ((s + OFF_REFRESH + 4) as *mut u32).write(1);
             ((s + OFF_RESOLUTION) as *mut u32).write(2560);
             ((s + OFF_RESOLUTION + 4) as *mut u32).write(1440);
         }
         // SAFETY: `walk` found it; `service` outlives the read.
         let read = unsafe { read_fields(s) };
-        assert_eq!((read.window_mode, read.triple_buffered, read.res_w, read.res_h), (2, 1, 2560, 1440));
+        assert_eq!((read.window_mode, read.refresh_num, read.refresh_den, read.res_w, read.res_h), (2, 120, 1, 2560, 1440));
     }
 
-    /// The game's default Triple Buffering is off: untouched, the swap chain
-    /// keeps its own buffers; changed (now, or saved before), the row is
-    /// followed and each value it takes is saved.
+    /// The window goes by the rows' choices, else by what the title
+    /// committed for their members — only read, so that an earlier session's
+    /// value stays until the row is chosen: a chosen rate as `{hz, 1}`, a
+    /// committed one as it is, each row on its own; a committed mode past the
+    /// three leaves the window as it is, a chosen one is one of the three.
     #[test]
-    fn triple_buffering_is_followed_only_once_changed() {
-        let mut rule = RowRule::new(1);
-        for _ in 0..3 {
-            assert_eq!(rule.look(0, || None), RowStep { follow: None, save: None });
-        }
-        assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: Some(1) });
-        assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: None });
-        // Back at the session's first value: still followed, and saved.
-        assert_eq!(rule.look(0, || unreachable!()), RowStep { follow: Some(0), save: Some(0) });
-        let mut rule = RowRule::new(1);
-        assert_eq!(rule.look(0, || Some(0)), RowStep { follow: Some(0), save: None });
-        // The file and the game's committed value differ: the game's is
-        // followed, and the file follows it.
-        let mut rule = RowRule::new(1);
-        assert_eq!(rule.look(1, || Some(0)), RowStep { follow: Some(1), save: Some(1) });
-        assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: None });
-        // Any value but 0 is on; a saved value past the row is none.
-        let mut rule = RowRule::new(1);
-        assert_eq!(rule.look(7, || Some(1)), RowStep { follow: Some(1), save: None });
-        let mut rule = RowRule::new(1);
-        assert_eq!(rule.look(0, || Some(9)), RowStep { follow: None, save: None });
+    fn the_window_goes_by_the_choices_else_the_committed_settings() {
+        let committed = Snapshot { window_mode: 2, refresh_num: 60_000, refresh_den: 1001, ..Default::default() };
+        let window = |mode, refresh| window_of(&committed, mode, refresh);
+        assert_eq!(window(None, None), Some(Window { mode: 2, refresh: (60_000, 1001) }), "never chosen: the committed members'");
+        assert_eq!(window(Some(1), Some(120)), Some(Window { mode: 1, refresh: (120, 1) }), "chosen");
+        assert_eq!(window(Some(0), None), Some(Window { mode: 0, refresh: (60_000, 1001) }), "each row on its own");
+        let past = Snapshot { window_mode: 7, ..committed };
+        assert_eq!(window_of(&past, None, Some(120)), None, "a committed mode past the three");
+        assert_eq!(window_of(&past, Some(1), None), Some(Window { mode: 1, refresh: (60_000, 1001) }), "a chosen one shows in its place");
+    }
+
+    /// A choice set is the row's from then on, a value past the row's
+    /// largest taken as that. (No settings file is bound in the tests:
+    /// nothing is written.)
+    #[test]
+    fn a_choice_set_is_held_from_then_on() {
+        let _shared = crate::launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mode(9);
+        set_refresh(144);
+        set_vsync(9);
+        set_triple_buffered(9);
+        assert_eq!((mode(), refresh(), vsync(), triple_buffered()), (Some(2), Some(144), Some(2), Some(1)));
     }
 
     #[test]

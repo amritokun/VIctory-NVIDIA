@@ -5,7 +5,8 @@
 //! scaled to it — there is no exclusive mode, see docs/pc-settings.md).
 //!
 //! The game cannot do this itself (it has no window-mode code at all). The
-//! layer reads the committed value on the present thread
+//! row is VIctory's own (`crate::pc_rows`), its choice never written to the
+//! game's settings: the layer reads it on the present thread
 //! ([`crate::display_settings::poll`]) and posts a change to the window's
 //! own thread; the window procedure there — ours, in front of the title's,
 //! or the fallback window's — hands it to [`handle`], which restyles. A
@@ -58,9 +59,10 @@ static OWN_STYLE: AtomicU64 = AtomicU64::new(0);
 /// one, so none the title's own procedure uses. Registered at the first
 /// post; until then no message is ours (0: the registration failed).
 static MESSAGE: OnceLock<u32> = OnceLock::new();
-/// The Refresh Rate row's committed refreshRate, packed `num | den << 32`:
-/// what Fullscreen makes its monitor's rate of ([`fullscreen_rate`]). Set
-/// before a change is posted, read where it is applied.
+/// The Refresh Rate row's rate, packed `num | den << 32`: what Fullscreen
+/// makes its monitor's rate of ([`fullscreen_rate`]) — a chosen rate, else
+/// the committed refreshRate where the row was never chosen. Set before a
+/// change is posted, read where it is applied.
 static REFRESH: AtomicU64 = AtomicU64::new(0);
 /// What Fullscreen did to a monitor's refresh rate ([`refresh_rate`]).
 static RATE: Mutex<Rate> = Mutex::new(Rate { changed: None, refused: None });
@@ -90,10 +92,10 @@ fn mode_of(value: u32) -> u32 {
 }
 
 /// A top-level window the title just made, on the thread that made it:
-/// when the game's settings are there already, a borderless or fullscreen
-/// row is taken at once (Fullscreen with its refresh rate). Later changes
-/// come from the present thread's poll ([`set`]). Nothing with the feature
-/// off.
+/// when the game's settings collection is there already, a borderless or
+/// fullscreen row is taken at once (Fullscreen with its refresh rate). Later
+/// changes come from the present thread's poll ([`set`]). Nothing with the
+/// feature off.
 pub fn created(hwnd: usize) {
     let Some(window) = crate::display_settings::window() else {
         return;
@@ -119,9 +121,9 @@ pub fn set_target(hwnd: usize) {
     }
 }
 
-/// What the committed settings ask of the window, from the present
-/// thread's poll: a change of mode, or of the refresh rate while
-/// Fullscreen, is posted to the window's thread.
+/// What the rows ask of the window ([`crate::display_settings::window`]),
+/// from the present thread's poll: a change of mode, or of the refresh rate
+/// while Fullscreen, is posted to the window's thread.
 pub fn set(window: crate::display_settings::Window) {
     let mode = mode_of(window.mode);
     let refresh = packed(window.refresh);
@@ -129,7 +131,7 @@ pub fn set(window: crate::display_settings::Window) {
     if REQUESTED.swap(mode, Ordering::Relaxed) != mode {
         tracing::info!(
             mode = crate::display_settings::WINDOW_MODE_NAMES[mode as usize],
-            "window mode: the game's row changed"
+            "window mode: the Window Mode row's value changed"
         );
         post(TARGET.load(Ordering::Relaxed), mode);
     } else if refresh_changed && mode == FULLSCREEN {
@@ -375,9 +377,10 @@ impl Rate {
     }
 }
 
-/// The rate (Hz) Fullscreen switches its monitor to for the committed
-/// refreshRate `{num, den}`: the rate of `rates` (what the Refresh Rate row
-/// offers) the row shows for it, the one nearest it (`crate::pc_rows`).
+/// The rate (Hz) Fullscreen switches its monitor to for the Refresh Rate
+/// row's `{num, den}`: the rate of `rates` (what the row offers) the row
+/// shows for it, the one nearest it (`crate::pc_rows`) — a chosen rate is
+/// `{hz, 1}`; where the row was never chosen, the committed refreshRate.
 /// None for 60 Hz, the rate every offer starts with and the game's default:
 /// it keeps the desktop's rate, so Fullscreen changes nothing for whoever
 /// never picks one.

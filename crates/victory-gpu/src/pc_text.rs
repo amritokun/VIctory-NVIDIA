@@ -116,7 +116,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_window_mode"), c"Window Mode"),
     (
         joaat("vid_window_mode_desc"),
-        c"Choose whether the game is shown in a window, in a borderless window or across the whole display.",
+        c"Choose whether the game is shown in a window, in a borderless window or across the whole display. Applies when Settings is left, at once, without changing the game's own settings.",
     ),
     (joaat("vid_resolution"), c"Resolution"),
     (
@@ -126,7 +126,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_refresh"), c"Refresh Rate"),
     (
         joaat("vid_refresh_desc"),
-        c"The refresh rate the display is switched to in Fullscreen, at its current resolution. 60 Hz, Windowed and Borderless keep the desktop's refresh rate.",
+        c"The refresh rate the display is switched to in Fullscreen, at its current resolution, when Settings is left: at once, without changing the game's own settings. 60 Hz, Windowed and Borderless keep the desktop's refresh rate.",
     ),
     (joaat("vid_vsync"), c"VSync"),
     (
@@ -136,7 +136,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("triple_buffer"), c"Triple Buffering"),
     (
         joaat("triple_buffer_desc"),
-        c"Lets more finished frames wait for the display: smoother motion with VSync on, at some cost in input latency. On keeps eight buffers, off two; until the row is first changed, VIctory keeps its eight. Frame generation keeps its own buffering.",
+        c"Lets more finished frames wait for the display: smoother motion with VSync on, at some cost in input latency. On keeps eight buffers, off two. Applies when Settings is left, at once, without changing the game's own settings; frame generation keeps its own buffering.",
     ),
     (joaat("vid_framerate_limit"), c"Frame Rate Limit"),
     (joaat("vid_framerate_limit_desc"), c"The highest frame rate the game runs at."),
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(value_key(0xd556_d2ea, 0), first);
         assert_eq!(value_key(0xd556_d2ea, 3), first + 3);
         let mut keys = std::collections::HashSet::new();
-        for row in [0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25, 0xe666_7002, 0x72a4_5e99, 0x091f_9f90] {
+        for row in [0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25, 0x492f_95e8, 0xe666_7002, 0x72a4_5e99, 0x091f_9f90] {
             for index in 0..ROW_VALUES {
                 let key = value_key(row, index);
                 assert!((0x4000_0000..0x8000_0000).contains(&key), "{row:#x} {index}");

@@ -13588,11 +13588,11 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 ///
 /// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
 /// multi-frame generation (up to 6X) presents multiple synthesized frames per
-/// engine frame. Our own swap chain has them too unless the game's Triple
-/// Buffering row was changed to off ([`buffer_count`]).
+/// engine frame. Our own swap chain has them too unless the Triple
+/// Buffering row is off ([`buffer_count`]).
 pub const BUFFERS: u32 = 8;
 
-/// Our own swap chain's buffer count with the game's Triple Buffering row off: two, as every
+/// Our own swap chain's buffer count with the Triple Buffering row off: two, as every
 /// swap chain had before multi-frame generation needed [`BUFFERS`].
 const BUFFERS_ROW_OFF: u32 = 2;
 
@@ -13659,14 +13659,14 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
-    /// When the game's committed display settings are read next ([`coarse_ms`]).
+    /// When the display settings are looked at next ([`coarse_ms`]).
     settings_due: u64,
-    /// The game's VSync row, once it is followed ([`crate::display_settings::poll`]); None:
-    /// the stock presents.
+    /// The VSync row's choice ([`crate::display_settings::vsync`]); None: never chosen, the stock
+    /// presents.
     vsync: Option<u32>,
     /// The swap chain's buffer count, as it was made or last resized.
     buffers: u32,
-    /// The count the game's Triple Buffering row asks for ([`buffer_count`]), which the resize in
+    /// The count the Triple Buffering row asks for ([`buffer_count`]), which the resize in
     /// [`Host::present_planes`] makes.
     buffers_wanted: u32,
     /// Why the swap chain keeps its buffer count whatever the row says: frame generation owns it,
@@ -13702,7 +13702,7 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// How often the game's committed display settings (its PC Settings > DISPLAY rows) are read on
+/// How often the display settings (the Display rows' choices, the game's settings) are read on
 /// the present path, in [`coarse_ms`] milliseconds: a few loads once the settings collection is
 /// found, its chain walked again until then. Between two reads, a present adds a clock read and a
 /// compare.
@@ -13754,12 +13754,14 @@ mod present_sync_tests {
     }
 }
 
-/// Our own swap chain's buffer count for the game's Triple Buffering row once it is followed
-/// ([`crate::display_settings::poll`]: changed in this session or an earlier one; None: never
-/// changed, or not read yet): [`BUFFERS`], as every swap chain has, unless the row is off: then
-/// [`BUFFERS_ROW_OFF`] — fewer finished frames waiting for the display, as before multi-frame
-/// generation. The game's default is off: followed from the start, it would have taken everyone's
-/// swap chain down to two. (No maximum frame latency goes with it: the swap chain has no
+/// Our own swap chain's buffer count for the Triple Buffering row
+/// ([`crate::display_settings::triple_buffered`]: chosen in this session or
+/// an earlier one; None: never chosen): [`BUFFERS`], as every swap chain
+/// has, unless the row is off: then [`BUFFERS_ROW_OFF`] — fewer finished
+/// frames waiting for the display, as before multi-frame generation. The
+/// game's default is off: gone by from the start, it would have taken
+/// everyone's swap chain down to two, so the row shows On until it is
+/// chosen. (No maximum frame latency goes with it: the swap chain has no
 /// frame-latency waitable object, and is not given one.)
 fn buffer_count(triple_buffered: Option<u32>) -> u32 {
     if triple_buffered == Some(0) { BUFFERS_ROW_OFF } else { BUFFERS }
@@ -13772,8 +13774,8 @@ mod buffer_count_tests {
     #[test]
     fn the_triple_buffering_row_off_is_two_buffers() {
         assert_eq!(BUFFERS_ROW_OFF, 2, "two with the row off, as before multi-frame generation");
-        assert_eq!(buffer_count(None), BUFFERS, "never changed (or not read yet): as every swap chain");
-        assert_eq!(buffer_count(Some(0)), 2, "changed to off");
+        assert_eq!(buffer_count(None), BUFFERS, "never chosen: as every swap chain, and On's");
+        assert_eq!(buffer_count(Some(0)), 2, "chosen off");
         assert_eq!(buffer_count(Some(1)), BUFFERS);
         assert_eq!(buffer_count(Some(7)), BUFFERS, "any value but 0 is on");
     }
@@ -14633,7 +14635,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        // The game's own Settings > DISPLAY rows (the PC settings feature), read a few times a
+        // The Settings > DISPLAY rows VIctory keeps (the PC settings feature), read a few times a
         // second: a change of window mode, or of Fullscreen's refresh rate, is posted to the
         // window's thread, the VSync row kept for the presents, and the Triple Buffering row's
         // buffer count made by the resize below.
@@ -15282,8 +15284,8 @@ impl Host {
                 Some(Err(why)) => crate::streamline::chain_failed(chain, why),
                 None => {}
             }
-            // Our own has the game's Triple Buffering row's count once the row is followed
-            // ([`buffer_count`]). (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation:
+            // Our own has the Triple Buffering row's count ([`buffer_count`]).
+            // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation:
             // Streamline's proxy of it, for its present hook.)
             let own = DXGI_SWAP_CHAIN_DESC1 {
                 BufferCount: buffer_count(crate::display_settings::triple_buffered()),

@@ -2,14 +2,15 @@
 //! that move the video rows onto the Display tab and make the adapterIndex
 //! row Window Mode's, the near-page caves that make Accept apply the
 //! graphics and video rows, register the ninth (Graphics) tab and build
-//! uiOverlay's row as a stepper (BOOL_GATE), and the two patches that keep
+//! the two bool rows as steppers (BOOL_GATE), and the two patches that keep
 //! the game itself from acting on adapterIndex. The Resolution, Refresh
-//! Rate, Window Mode, VSync, DLSS Frame Generation, Frame Generation Type
-//! and DLSS Model rows are the title's u32 stepper with VIctory's
-//! vtables: C1 lets the widget factory build one for the two struct
-//! members, BOOL_GATE for the bool whose row is the DLSS Model's, C2 swaps
-//! the vtables in (and the plain Stepper template) as the u32 builder
-//! finishes, and their count, get and set slots are value stubs calling
+//! Rate, Window Mode, VSync, Triple Buffering, DLSS Frame Generation,
+//! Frame Generation Type and DLSS Model rows are the title's u32 stepper
+//! with VIctory's vtables: C1 lets the widget factory build one for the two
+//! struct members, BOOL_GATE for the two bools (the DLSS Model row's member
+//! and the Triple Buffering row's), C2 swaps the vtables in (and the plain
+//! Stepper template) as the u32 builder finishes, and their count, get and
+//! set slots are value stubs calling
 //! `victory_gpu::pc_rows`. The stepper shows its Value looked up as a text
 //! key, so the stubs step through the keys of the row's value names. The
 //! title's text resolver asks `victory_gpu::pc_text` first, which names the
@@ -27,8 +28,9 @@
 //! The menu's revert (NO to keeping its changes) and close (leaving it)
 //! are hooked too, so that the choices the rows keep host-side follow the
 //! menu (`victory_gpu::pc_rows`): the Resolution row's where the output
-//! does not change live, the VSync row's and the launcher rows', saved
-//! when the menu is left and dropped by a NO.
+//! does not change live, the Refresh Rate, Window Mode, VSync and Triple
+//! Buffering rows' and the launcher rows', saved when the menu is left and
+//! dropped by a NO.
 //!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
@@ -47,8 +49,9 @@ use victory_gpu::{pc_rows, pc_text};
 use crate::run::native_1440p::{self, Scene};
 
 /// VIctory's own settings file in its home folder: `key=value` lines,
-/// `resolution=WxH` (the Resolution row's, `victory_gpu::pc_rows`) and the
-/// VSync row's `vsync=` (`victory_gpu::display_settings`).
+/// `resolution=WxH` (the Resolution row's, `victory_gpu::pc_rows`), the
+/// Refresh Rate, Window Mode, VSync and Triple Buffering rows'
+/// (`victory_gpu::display_settings`).
 pub(crate) const FILE: &str = "pc-settings.txt";
 
 /// The Resolution and Refresh Rate rows (C1, their conditions, Refresh
@@ -71,9 +74,10 @@ const ADAPTER_COPY: u32 = 0x01e0_fb3c;
 /// The widget factory's (`0x23A1050`) default path — the parser types it
 /// builds no widget class for, bools among them: `test eax, eax; jnz` the
 /// NULL return (`eax` the type). uiOverlay (the DLSS Model row's member)
-/// is sent to the u32 widget builder instead, as C1 sends the two struct
-/// members; every other bool is built as the toggle it was. Past the test
-/// is the toggle's build (`0x23A12E0`).
+/// and tripleBuffered (the Triple Buffering row's) are sent to the u32
+/// widget builder instead, as C1 sends the two struct members; every other
+/// bool is built as the toggle it was. Past the test is the toggle's build
+/// (`0x23A12E0`).
 const BOOL_GATE_SITE: u32 = 0x023a_12d8;
 const BOOL_GATE_NEXT: u32 = 0x023a_12e0;
 /// The tab component values of frameRateLimit (the Frame Generation Type
@@ -215,7 +219,7 @@ const NOP9: [u8; 9] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
 // Cave offsets inside the page.
 const C1: usize = 0x000; // widget factory's type-12 name gate
-const BOOL_GATE: usize = 0x040; // factory default path: uiOverlay built as a u32
+const BOOL_GATE: usize = 0x040; // factory default path: uiOverlay and tripleBuffered built as u32s
 const ACCEPT: usize = 0x080; // Accept applies the graphics and video rows
 const SETTINGS: usize = 0x0e0; // settings-store stub (native output path)
 const TAB: usize = 0x120; // ninth (Graphics) tab registration
@@ -297,6 +301,14 @@ const STRUCT_ROW_SITES: &[Stock] = &[
 /// The settings copy's last store and `vzeroupper`.
 const SETTINGS_STORE: Stock =
     Stock { rva: SETTINGS_STORE_SITE, len: 11, hash: "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038" };
+
+/// tripleBuffered's member record as the retail build has it: the name hash
+/// [`pc_rows::TRIPLE_BUFFERED`] names, then the parser type, bool (0) — what
+/// sends the Triple Buffering row to the gate. Not patched; the stock test
+/// named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` checks it.
+#[cfg(test)]
+const TRIPLE_MEMBER: Stock =
+    Stock { rva: 0x06c3_8a9d, len: 5, hash: "377d353e609efdf0d6b58ddf27704f2fb4975193c09008f92339a8b2b82da465" };
 
 /// The live output's sites: the menu's apply's prologue, the temporal
 /// scale's store up to its immediate (which `native_1440p` patched before
@@ -560,12 +572,13 @@ fn cave_c1(image_base: usize, cave: usize) -> Vec<u8> {
 /// BOOL_GATE: the widget factory's default path, at the `test eax, eax`
 /// that ends it (`eax` the parser type, `rsi` the factory's argument,
 /// `rdi` 0 for the NULL return; the flags of the site's test are dead —
-/// the cave makes its own). uiOverlay — the DLSS Model row's member —
-/// goes to the u32 widget builder (`U32_BUILDER`, as C1 sends the two
-/// struct members there), so its row is the stepper the row stubs serve;
-/// everything else is built as it was, the type saved in `r11d` for the
-/// replay (dead at both places the gate jumps to). Clobbers `rax` and the
-/// flags, which the paths it jumps to do not read.
+/// the cave makes its own). uiOverlay — the DLSS Model row's member — and
+/// tripleBuffered — the Triple Buffering row's, a bool the console build
+/// shows as a toggle — go to the u32 widget builder (`U32_BUILDER`, as C1
+/// sends the two struct members there), so their rows are the steppers the
+/// row stubs serve; everything else is built as it was, the type saved in
+/// `r11d` for the replay (dead at both places the gate jumps to). Clobbers
+/// `rax` and the flags, which the paths it jumps to do not read.
 fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     let mut c = vec![
         0x44, 0x89, 0xc3, // mov r11d, eax     ; the parser type, for the replay
@@ -582,6 +595,12 @@ fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     c.extend(pc_rows::DLSS_MODEL.to_le_bytes());
     let je = c.len();
     c.extend([0x74, 0x00]); // je .build
+    c.extend([
+        0x3d, // cmp eax, tripleBuffered
+    ]);
+    c.extend(pc_rows::TRIPLE_BUFFERED.to_le_bytes());
+    let je_triple = c.len();
+    c.extend([0x74, 0x00]); // je .build
     let replay = c.len();
     c.extend([0x45, 0x85, 0xdb, 0x0f, 0x85]); // test r11d, r11d; jnz .null
     c.extend(rel32(cave + replay + 9, image_base + FACTORY_RETURN as usize).expect("cave out of rel32 reach"));
@@ -590,6 +609,7 @@ fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     c.extend(jmp(cave + build, image_base + U32_BUILDER as usize).expect("cave out of rel32 reach"));
     short(&mut c, jz, replay);
     short(&mut c, je, build);
+    short(&mut c, je_triple, build);
     c
 }
 
@@ -678,14 +698,16 @@ fn cave_tab(image_base: usize, cave: usize) -> Vec<u8> {
 }
 
 /// The rows C2 finishes, by their members' name hashes: Resolution and
-/// Refresh Rate (built through C1), Window Mode (adapterIndex), VSync, and
-/// the launcher's — DLSS Frame Generation (outputIndex), Frame Generation
-/// Type (frameRateLimit) and DLSS Model (uiOverlay, through BOOL_GATE).
-const WIDGET_ROWS: [u32; 7] = [
+/// Refresh Rate (built through C1), Window Mode (adapterIndex), VSync,
+/// Triple Buffering and DLSS Model (the two bools, through BOOL_GATE), and
+/// the launcher's — DLSS Frame Generation (outputIndex) and Frame
+/// Generation Type (frameRateLimit).
+const WIDGET_ROWS: [u32; 8] = [
     pc_rows::RESOLUTION,
     pc_rows::REFRESH_RATE,
     pc_rows::WINDOW_MODE,
     pc_rows::VSYNC,
+    pc_rows::TRIPLE_BUFFERED,
     pc_rows::FRAMEGEN,
     pc_rows::FG_TYPE,
     pc_rows::DLSS_MODEL,
@@ -1050,8 +1072,8 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             (ADAPTER_COPY, vec![0x48, 0x31, 0xc0, 0x90, 0x90, 0x90, 0x90]),
             // The rows' text, and their widgets (Window Mode's, VSync's and
             // the launcher rows' u32 members are built as the u32s they are,
-            // uiOverlay through the gate; the rows built without a label get
-            // keys of VIctory's).
+            // the two bools through the gate; the rows built without a label
+            // get keys of VIctory's).
             hook(pc_text::TEXT_SITE_RVA, TEXT, pc_text::TEXT_SITE_STOCK.len()),
             hook(BUILDER_EXIT, C2, 5),
             hook(BOOL_GATE_SITE, BOOL_GATE, 8),
@@ -1232,9 +1254,9 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
     }
     if let Some(rows) = &rows {
         let names = if rows.struct_rows {
-            "Resolution, Refresh Rate, Window Mode, VSync, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+            "Resolution, Refresh Rate, Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model"
         } else {
-            "Window Mode, VSync, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+            "Window Mode, VSync, Triple Buffering, DLSS Frame Generation, Frame Generation Type, DLSS Model"
         };
         println!("pc settings    Display rows ({names}) and their text, Graphics tab (caves at {page:#x})");
     }
@@ -1420,11 +1442,16 @@ mod tests {
         assert_eq!(&gate[..9], &[0x44, 0x89, 0xc3, 0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0], "the type saved, then the name hash read");
         assert_eq!(&gate[11..18], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
         assert_eq!((gate[18], &gate[19..23]), (0x3d, &pc_rows::DLSS_MODEL.to_le_bytes()[..]));
-        assert_eq!([short_target(&gate, 9), short_target(&gate, 23)], [25, gate.len() - 5], "NULL parMember replays; uiOverlay builds");
-        assert_eq!(&gate[25..30], &[0x45, 0x85, 0xdb, 0x0f, 0x85], "the replayed test, then jnz");
-        assert_eq!(rel_target(&gate, 30, 34, TEST_PAGE + BOOL_GATE), at(FACTORY_RETURN), "a non-zero type: the NULL return");
-        assert_eq!(branch_target(&gate, 34, TEST_PAGE + BOOL_GATE), at(BOOL_GATE_NEXT), "the toggle's build goes on");
-        assert_eq!(branch_target(&gate, gate.len() - 5, TEST_PAGE + BOOL_GATE), at(U32_BUILDER), "uiOverlay: the u32 widget builder");
+        assert_eq!((gate[25], &gate[26..30]), (0x3d, &pc_rows::TRIPLE_BUFFERED.to_le_bytes()[..]));
+        assert_eq!(
+            [short_target(&gate, 9), short_target(&gate, 23), short_target(&gate, 30)],
+            [32, gate.len() - 5, gate.len() - 5],
+            "NULL parMember replays; uiOverlay and tripleBuffered build"
+        );
+        assert_eq!(&gate[32..37], &[0x45, 0x85, 0xdb, 0x0f, 0x85], "the replayed test, then jnz");
+        assert_eq!(rel_target(&gate, 37, 41, TEST_PAGE + BOOL_GATE), at(FACTORY_RETURN), "a non-zero type: the NULL return");
+        assert_eq!(branch_target(&gate, 41, TEST_PAGE + BOOL_GATE), at(BOOL_GATE_NEXT), "the toggle's build goes on");
+        assert_eq!(branch_target(&gate, gate.len() - 5, TEST_PAGE + BOOL_GATE), at(U32_BUILDER), "the two bools: the u32 widget builder");
         assert!(gate.len() <= ACCEPT - BOOL_GATE);
 
         let t = cave_tab(base, TEST_PAGE + TAB);
@@ -1444,18 +1471,19 @@ mod tests {
             (23, pc_rows::REFRESH_RATE),
             (30, pc_rows::WINDOW_MODE),
             (37, pc_rows::VSYNC),
-            (44, pc_rows::FRAMEGEN),
-            (51, pc_rows::FG_TYPE),
-            (58, pc_rows::DLSS_MODEL),
+            (44, pc_rows::TRIPLE_BUFFERED),
+            (51, pc_rows::FRAMEGEN),
+            (58, pc_rows::FG_TYPE),
+            (65, pc_rows::DLSS_MODEL),
         ];
         for (cmp, hash) in compares {
             assert_eq!((c2[cmp], &c2[cmp + 1..cmp + 5]), (0x3d, &hash.to_le_bytes()[..]));
         }
-        let swap = 65;
-        assert_eq!([c2[21], c2[28], c2[35], c2[42], c2[49], c2[56]], [0x74; 6]);
-        assert_eq!(c2[63], 0x75, "the last row's je is the jne out");
-        let targets = [21, 28, 35, 42, 49, 56, 63].map(|at| short_target(&c2, at));
-        assert_eq!(targets, [swap, swap, swap, swap, swap, swap, done]);
+        let swap = 72;
+        assert_eq!([c2[21], c2[28], c2[35], c2[42], c2[49], c2[56], c2[63]], [0x74; 7]);
+        assert_eq!(c2[70], 0x75, "the last row's je is the jne out");
+        let targets = [21, 28, 35, 42, 49, 56, 63, 70].map(|at| short_target(&c2, at));
+        assert_eq!(targets, [swap, swap, swap, swap, swap, swap, swap, done]);
         assert_eq!(&c2[swap..swap + 3], &[0x48, 0x8d, 0x05]);
         assert_eq!(rel_target(&c2, swap + 3, swap + 7, TEST_PAGE + C2), TEST_PAGE + VTABLES);
         assert_eq!(&c2[swap + 7..swap + 13], &[0x48, 0x89, 0x07, 0x48, 0x8d, 0x05], "the main vtable stored");
@@ -1828,6 +1856,9 @@ mod tests {
         };
         let sites = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE, &VTABLES_STOCK]).chain(LIVE_SITES);
         check_stock(bytes_at, sites).unwrap();
+        // The member BOOL_GATE takes by its name hash is a bool's record in
+        // the retail build.
+        check_stock(bytes_at, [&TRIPLE_MEMBER]).unwrap();
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
     }
