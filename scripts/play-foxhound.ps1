@@ -89,7 +89,10 @@ $menuFile = Join-Path $menuDir 'victory-settings.txt'
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
+        # -cmatch: case-insensitive matching follows the system's culture, and on Turkish Windows a
+        # capital I is not in [A-Z] that way: every setting with an I after VICTORY_ (WATER_LIGHT,
+        # FPS_LINE, AMBIENT) was skipped without a word.
+        if ($line -cmatch '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }
 $fpsWanted = $Fps
@@ -255,10 +258,13 @@ foreach ($item in $More) {
     }
     # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
     # comma-separated there. A comma inside a value is left alone — VICTORY_LEAVE_OUT has one —
-    # so only a comma in front of another NAME= separates.
-    foreach ($pair in ("$item" -split ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)')) {
-        if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
-            $moreSettings[$Matches[1]] = $Matches[2].Trim()
+    # so only a comma in front of another NAME= separates. CultureInvariant for the reason above
+    # (a capital I is not in [A-Z] on Turkish Windows when the case is ignored by the culture);
+    # the case is still ignored, as -split/-match did, for names typed in lower case.
+    foreach ($pair in [regex]::Split("$item", ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)', 'IgnoreCase, CultureInvariant')) {
+        $m = [regex]::Match($pair, '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$', 'IgnoreCase, CultureInvariant')
+        if ($m.Success) {
+            $moreSettings[$m.Groups[1].Value] = $m.Groups[2].Value.Trim()
         } elseif ("$pair") {
             Write-Host "Ignoring -More `"$pair`": not NAME=VALUE."
         }

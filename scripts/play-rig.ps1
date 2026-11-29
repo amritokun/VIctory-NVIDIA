@@ -484,8 +484,11 @@ function Get-RigSettings($rig) {
 
     foreach ($pair in $Set) {
         # Split before each further VICTORY_ name only: a value can hold commas (VICTORY_LEAVE_OUT).
-        foreach ($item in ($pair -split ',(?=\s*VICTORY_)')) {
-            if ($item -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
+        # CultureInvariant: with the case ignored by the culture, a capital I is not in [A-Z] on
+        # Turkish Windows, and every name with an I after VICTORY_ was left out.
+        foreach ($item in [regex]::Split($pair, ',(?=\s*VICTORY_)', 'IgnoreCase, CultureInvariant')) {
+            $m = [regex]::Match($item, '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$', 'IgnoreCase, CultureInvariant')
+            if ($m.Success) { $switchSet[$m.Groups[1].Value] = $m.Groups[2].Value.Trim(); $why.Add("$($m.Groups[1].Value)=$($m.Groups[2].Value.Trim()) : given with -Set") }
             elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not VICTORY_NAME=value; left out" }
         }
     }
