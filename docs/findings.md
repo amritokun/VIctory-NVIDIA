@@ -658,3 +658,13 @@ pressure never ends: the send memory every frame takes was released and made aga
 `send::trim` lets go only the spares no submission gave back since the sweep before (all of them when
 commit is critical, as before): 19.6 and 20.7 fps in two release runs (6,500-7,400 draws), copies in the
 card's memory 16.9 -> 9.6 ms a frame, the heaps' records and what is swept 6.8 -> 0.3-1.9 ms.
+
+There was no gap left: the save point had moved (the user played in between, and the title saves
+itself), and the branch before the merge run at the new one, beside the merged build in turns (release,
+its own pipeline cache), gave 18.7 and 20.4 fps (the submitting thread 45-48 ms) against the merged
+build's 23.2 and 23.3 (37 ms), at 5,000-5,150 draws.
+
+`VICTORY_SUBMIT_SPLIT` (main's port of Biskwit/VIctory-reloaded: a submission prepared while a thread of
+ours sends the one before), diagnostics A/B at the save point, 5 phases of each of four combinations:
+frame 44.6 -> 42.0 ms (median 42.7 -> 40.2), the submitting thread 41.6 -> 38.2 ms, screenshots alike;
+`VICTORY_GUARD_AHEAD` again nothing (44.6 / 44.5). On in the launcher.

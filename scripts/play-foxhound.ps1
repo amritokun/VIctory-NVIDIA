@@ -135,6 +135,10 @@ $settings = @{
     # all of it (diagnostics A/B, RTX 5060 Ti: heavy city stretches 83.4 -> 76.0 ms a frame, the submitting
     # thread 1.6 ms shorter at the save point; docs/findings.md)
     VICTORY_WIDE_PIECES = '1'
+    # A submission prepared while a thread of ours sends the one before (the lists that send to copies in the
+    # card's memory, the compare, the sending; diagnostics A/B at the save point, RTX 5060 Ti + Ryzen 7 7700X:
+    # 44.6 -> 42.0 ms a frame, the submitting thread 41.6 -> 38.2; docs/findings.md)
+    VICTORY_SUBMIT_SPLIT = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets

@@ -142,6 +142,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
 | `VICTORY_FAULT_UNLOCKED` | on | the title's write faults open guarded blocks without the guards' lock (fewer waits on the submitting thread) |
 | `VICTORY_WIDE_PIECES` | on | shader writes through the title's whole heap declared as the 64 KiB pieces found written (less to compare on the card, fewer card steps) |
+| `VICTORY_SUBMIT_SPLIT` | on | a submission prepared while a thread of ours sends the one before (the lists for copies in the card's memory, the compare, the sending) |
 | `VICTORY_GUARD_AHEAD` | off | experimental: a submission's view memory guarded once, up front (far fewer waits for the guards' lock; no faster frame standing or moving) |
 | `VICTORY_REFLEX_ASIDE` | on (with DLSS) | `slReflexSleep` on a thread of its own: Reflex, which frame generation needs, no longer sleeps in our present, on the thread that prepares the submissions |
 | `VICTORY_REFLEX_MODE` | `1` | Reflex's mode beside frame generation: 0 off (Streamline then reports Reflex not active at every present), 1 low latency, 2 with boost |
