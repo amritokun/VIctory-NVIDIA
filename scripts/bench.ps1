@@ -307,8 +307,11 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             $rows.Add([pscustomobject]$row)
         } elseif ($line -match 'shader does not translate.*?([0-9a-f]{16})') {
             $untranslated[$Matches[1]] = 1
-        } elseif ($line -match 'host (mesh )?pipeline refused.*shaders=(\[.*?\])') {
-            $refused[$Matches[2]] = 1
+        } elseif ($line -match 'victory_gpu::pipeline::refused: host pipeline failed \(logged once per key\) key="([^"]+)"') {
+            $refused[$Matches[1]] = 1
+        } elseif ($line -match 'host (?:mesh )?pipeline refused (?=\w+=).*?shaders=(\[.*?\])') {
+            # Older builds logged the shader list on failure. A rectangle-stage retry is still in progress.
+            $refused[$Matches[1]] = 1
         } elseif ($line -match 'device removed|DEVICE_REMOVED|DEVICE_HUNG|unhandled exception|slow driver compile') {
             if ($notes.Count -lt 40) { $notes.Add((Hide-Paths ($line -replace '^\S+\s+', ''))) }
         }
