@@ -1261,6 +1261,52 @@ fn painted_every() -> u64 {
     *EVERY.get_or_init(|| std::env::var("VICTORY_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(120))
 }
 
+/// A look that found no change must not retire a texture known to be painted.
+fn next_texture_look(looks: u8, every: u64) -> Option<(u64, u8)> {
+    if looks == PAINTED && every > 0 {
+        Some((every, PAINTED))
+    } else {
+        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+    }
+}
+
+#[cfg(test)]
+mod painted_texture_tests {
+    use super::{PAINTED, RECHECK_FRAMES, next_texture_look};
+
+    #[test]
+    fn a_painted_texture_stays_watched_after_a_long_quiet_period() {
+        for every in [1, 4, 120] {
+            let mut looks = PAINTED;
+            let mut frame = 0;
+            for _ in 0..1024 {
+                let (wait, next) = next_texture_look(looks, every)
+                    .expect("a later repaint must still be detected");
+                assert_eq!(wait, every);
+                frame += wait;
+                looks = next;
+            }
+            assert!(frame > RECHECK_FRAMES.iter().sum::<u64>());
+            assert_eq!(looks, PAINTED);
+        }
+    }
+
+    #[test]
+    fn ordinary_textures_keep_the_finite_schedule_with_the_switch_on_or_off() {
+        for every in [0, 1, 4, 120] {
+            let mut looks = 0;
+            let mut frame = RECHECK_FRAMES[0];
+            while let Some((wait, next)) = next_texture_look(looks, every) {
+                frame += wait;
+                looks = next;
+            }
+            assert_eq!(frame, 576);
+            assert_eq!(usize::from(looks), RECHECK_FRAMES.len() - 1);
+        }
+        assert_eq!(next_texture_look(PAINTED, 0), None);
+    }
+}
+
 /// The memory (start addresses) of textures a look found painted, with
 /// [`painted_every`]: one uploaded there again starts at that pace, under
 /// whatever slot, and not by [`RECHECK_FRAMES`]. The mark is a slot's, and a
@@ -4207,11 +4253,7 @@ impl State {
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    let next = if looks == PAINTED && painted_every() > 0 {
-                        Some((painted_every(), PAINTED))
-                    } else {
-                        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
-                    };
+                    let next = next_texture_look(looks, painted_every());
                     tells.tell(index, write, match next {
                         Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
                         None => Told::Done(None),
