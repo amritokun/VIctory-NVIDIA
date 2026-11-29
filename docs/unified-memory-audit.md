@@ -1404,6 +1404,21 @@ tiles in a heap the CPU maps are spoken of by no document, one driver was
 asked, and a driver that refuses may remove the device, at the first such
 copy. It is a switch to try on a card and report, not a default.
 
+**The runs that judge these four.** None has met the title. Each of these
+is one run over the same stretch from the same save, read off the
+ten-second lines, and each answers one question:
+
+| Run | Add to the launcher's settings | Read | It says |
+|---|---|---|---|
+| 0 | nothing | "title buffers that lie whole in memory read-only to the card" | How many buffers, and MB, the first two switches reach at all. None: stop here for those two |
+| 1 | `VICTORY_RO_CENSUS=1` | "of N MB a frame taken to go up ..., M MB lay in memory read-only to the card" | What the read-only pages cost on the way up: with run 0's count small and M large, it is the buffers that lie in such memory in part, and `VICTORY_RO_TILES` is the one to try |
+| 2 | `VICTORY_RO_BAR=1` | the preparing line's "for copies in the card's memory", and the frame; "the card is told to write title memory that is read-only to it" must not appear | The first switch's worth, and its premise |
+| 3 | `VICTORY_RO_TILES=1` | the same two, and "MB a frame ... went from the title into tiles"; the probe's line at the first such copy | The same for buffers that lie in such memory in part. A device removed at that line is the driver's no |
+| 4 | `VICTORY_CARD_BUFFERS_MB=1300` with and without `VICTORY_RO_INPLACE=1` | the PC's memory line, the frame, and any "refused" of the title's own calls | The card of 8 GB stood in for: what in place gives back of the PC's memory, and whether this title frees or protects such memory while playing |
+
+A picture that differs in any of them is a result too, and the first to
+write down.
+
 ### 11.5 What was not found
 
 No layer has a cheaper way to notice writes than this tree's on Windows;

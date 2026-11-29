@@ -4069,9 +4069,18 @@ fn ro_let_go(at: u64, end: u64) {
     }
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
+        // Every buffer that starts in the range, however many (a region of
+        // gigabytes holds thousands), and of those that start before it the
+        // 256 nearest, as `lookup` finds a buffer that reaches into it.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        let mut before = 0;
+        for (key, entry) in map.range_mut(..(end, 0)).rev() {
+            if key.0 < at {
+                before += 1;
+                if before > 256 {
+                    break;
+                }
+            }
             // (A copy with a part in tiles the CPU maps: if that part is cut.)
             let cut = |s: &Arc<Shadow>| s.ro || s.mapped_part().is_some_and(|(a, b)| (a as u64) < end && (b as u64) > at);
             if entry.end > at && entry.shadow.as_ref().is_some_and(cut) {
@@ -5787,7 +5796,8 @@ impl Shadow {
                 copy_start = format_args!("{:#x}", self.start),
                 copy_bytes = self.len,
                 written = format_args!("{address:#x}+{len:#x}"),
-                "the card is told to write title memory that is read-only to it: what it writes stays on the card (VICTORY_RO_BAR)"
+                "the card is told to write title memory that is read-only to it: what it writes stays on the card (VICTORY_RO_BAR, \
+                 VICTORY_RO_TILES)"
             );
         }
     }
@@ -9784,6 +9794,31 @@ mod gpu_readonly_tests {
             unregister(resource, start);
         }
         gpu_readonly_freed(base as usize, 4 * EACH as usize);
+    }
+
+    /// A region with more buffers in it than `lookup` looks back over (256)
+    /// is made writable to the card at once: every copy made for it as
+    /// read-only goes, the first as the last.
+    #[test]
+    fn every_copy_in_a_region_made_writable_goes_however_many() {
+        let base = 0x7d40_0000_0000u64;
+        const EACH: u64 = 0x1_0000;
+        const MANY: u64 = 600;
+        let mut bytes = vec![0u8; 16];
+        let data = bytes.as_mut_ptr();
+        title_memory_gpu_readonly(base as usize, (MANY * EACH) as usize);
+        for i in 0..MANY {
+            register(0x1000 + i as usize, base + i * EACH, EACH);
+            buffers().get_mut(&(base + i * EACH, 0x1000 + i as usize)).unwrap().shadow =
+                Some(Shadow::unbacked_read_only(base + i * EACH, data, EACH));
+        }
+        let left = || (0..MANY).filter(|&i| buffers_read().get(&(base + i * EACH, 0x1000 + i as usize)).unwrap().shadow.is_some()).count();
+        assert_eq!(left(), MANY as usize);
+        title_memory_gpu_writable(base as usize, (MANY * EACH) as usize);
+        assert_eq!(left(), 0);
+        for i in 0..MANY {
+            unregister(0x1000 + i as usize, base + i * EACH);
+        }
     }
 
     /// What `VICTORY_RO_TILES` puts in tiles the CPU maps: of a buffer, the
