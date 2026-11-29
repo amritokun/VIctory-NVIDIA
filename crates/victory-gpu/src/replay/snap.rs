@@ -75,7 +75,7 @@ pub(super) fn submit(
     r: &Recorder,
     queue: &ID3D12CommandQueue,
     lists: &[*mut std::ffi::c_void],
-    go: impl FnOnce(),
+    go: impl FnOnce(&[*mut std::ffi::c_void]),
 ) {
     let mut phase = lock(&r.submits);
     type Closed = (Option<Arc<Vec<u8>>>, Arc<Vec<Change>>);
@@ -90,6 +90,7 @@ pub(super) fn submit(
         .zip(&closed)
         .filter(|(p, c)| !whole(c) && r.knows(**p))
         .count() as u32;
+    let mut marked = None;
     if let Stage::Capturing(c) = &mut phase.stage {
         let commands: Vec<Option<Arc<Vec<u8>>>> = closed
             .iter()
@@ -98,9 +99,13 @@ pub(super) fn submit(
         let _ours = Ours::new();
         if let Err(e) = c.submit(r, queue, &commands) {
             stop(r, &mut phase, &*e);
+        } else if queue == &c.worker.queue && !lists.is_empty() {
+            marked = c.timing.as_mut().map(|timing| timing.mark(lists));
+        } else {
+            c.timing_complete = false;
         }
     }
-    go();
+    go(marked.as_deref().unwrap_or(lists));
     let mut states = lock(&r.states);
     for change in closed.iter().flatten().flat_map(|c| c.1.iter()) {
         states.change(change);
@@ -298,6 +303,9 @@ unsafe impl Sync for CpuBuffer {}
 
 struct Capture {
     worker: Worker,
+    timing: Option<super::timing::Markers>,
+    timing_samples: Vec<f64>,
+    timing_complete: bool,
     others: Vec<Worker>,
     started: bool,
     frame: u32,
@@ -339,6 +347,9 @@ impl Capture {
         }
         Ok(Capture {
             worker: Worker::new(&device, &direct.0)?,
+            timing: super::timing::Markers::new(&device, &direct.0).ok(),
+            timing_samples: Vec::new(),
+            timing_complete: true,
             others,
             started: false,
             frame: 0,
@@ -797,6 +808,7 @@ impl Capture {
             self.start(r)?;
         } else {
             self.timed("waiting for the card", |c| Ok(c.worker.idle()?))?;
+            self.collect_timing();
         }
         // Descriptors first: what they name is looked at below.
         let mut written = std::mem::take(&mut *lock(&r.writes));
@@ -872,6 +884,7 @@ impl Capture {
 
     fn present(&mut self, r: &Recorder, texture: &ID3D12Resource, state: u32) -> Result<(), Fault> {
         self.worker.idle()?;
+        self.collect_timing();
         // SAFETY: a live texture.
         let desc = unsafe { texture.GetDesc() };
         let (f, total) = gpu::footprints(&self.worker.device, &desc, 0, 1);
@@ -907,6 +920,12 @@ impl Capture {
         }
         self.frame += 1;
         Ok(())
+    }
+
+    fn collect_timing(&mut self) {
+        if let Some(ms) = self.timing.as_mut().and_then(super::timing::Markers::completed) {
+            self.timing_samples.push(ms);
+        }
     }
 
     /// Writes `frame.bin`.
@@ -1077,6 +1096,12 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
         };
+        if self.timing_complete && self.timing_samples.len() == frame.submits.len()
+            && let Some(timing) = &self.timing
+            && let Err(e) = super::timing::write(&r.folder, timing.adapter(), &self.timing_samples)
+        {
+            tracing::warn!("frame recorder: could not write GPU reference timing: {e}");
+        }
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");

@@ -30,6 +30,9 @@ pub(crate) struct Replay {
     /// How often the frame is run.
     #[arg(long, default_value_t = 5)]
     loops: u32,
+    /// Stop the replay process after this many seconds, including loading.
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
     /// Do not put back, between runs, what a run changed.
     #[arg(long)]
     no_restore: bool,
@@ -234,6 +237,22 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    let (finished, deadline) = std::sync::mpsc::channel::<()>();
+    let seconds = r.timeout_seconds;
+    // Keep the sender alive until run returns. A separate thread can end the
+    // process even if replay is blocked in a driver call or fence wait.
+    let _finished = finished;
+    std::thread::Builder::new()
+        .name("victory-replay-deadline".into())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                deadline.recv_timeout(std::time::Duration::from_secs(seconds))
+            {
+                eprintln!("victory replay exceeded its {seconds}s deadline");
+                std::process::exit(124);
+            }
+        })
+        .context("starting the replay deadline")?;
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
