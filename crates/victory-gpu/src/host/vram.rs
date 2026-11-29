@@ -12,6 +12,10 @@ use std::time::Duration;
 
 use crate::{ahead, procmem, resource, shadow, texture, tiles};
 
+pub(crate) fn arbiter() -> bool {
+    crate::asked_for!("VICTORY_VRAM_ARBITER")
+}
+
 pub(crate) fn line_on() -> bool {
     crate::toggled!("VICTORY_MEMORY_LINE")
 }

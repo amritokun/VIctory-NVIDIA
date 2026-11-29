@@ -748,6 +748,9 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
+// shortcut: a clean digest survives staging, but indexed refresh and copy
+// paths also query the staging entry for coverage and first-use state.
+// Keep the existing idle reclamation until that metadata can survive alone.
 pub(crate) fn let_go_idle() {
     let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
 }

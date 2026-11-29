@@ -4782,6 +4782,7 @@ mod stale_tests {
 }
 
 /// Window retention and requested spans sampled by the idle sweep.
+static WINDOW_TRIMMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WINDOW_LEDGER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn window_ledger() -> [u64; 2] {
@@ -4911,7 +4912,8 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if crate::host::vram::line_on() {
+        let arbiter = crate::host::vram::arbiter();
+        if arbiter || crate::host::vram::line_on() {
             let [retained, requested] = map.iter().fold([0u64; 2], |[retained, requested], (&(start, _), s)| {
                 // Several keys can name a single window.
                 if start != s.start {
@@ -4923,6 +4925,10 @@ pub(crate) fn let_go_idle() {
             });
             WINDOW_LEDGER[0].store(retained, Ordering::Relaxed);
             WINDOW_LEDGER[1].store(requested, Ordering::Relaxed);
+            if arbiter {
+                let margin = if WINDOW_TRIMMING.load(Ordering::Relaxed) { 256 } else { 512 };
+                WINDOW_TRIMMING.store(retained.saturating_sub(requested) > margin << 20, Ordering::Relaxed);
+            }
         }
         if map.is_empty() {
             return;
@@ -4933,6 +4939,12 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                // Preserve the same list, slot and fence ownership checks.
+                let ms = if arbiter && WINDOW_TRIMMING.load(Ordering::Relaxed) {
+                    ms.min(1000)
+                } else {
+                    ms
+                };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1

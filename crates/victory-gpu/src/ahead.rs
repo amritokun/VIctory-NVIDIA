@@ -210,6 +210,10 @@ fn fill() {
     };
     let began = std::time::Instant::now();
     let mut want = first();
+    let arbiter = crate::host::vram::arbiter();
+    let mut quiet_since = began;
+    let mut last_taken = [0; 2];
+    let mut trimmed = false;
     let mut said = false;
     let adaptive = adaptive();
     let mut ram_high = false;
@@ -218,6 +222,19 @@ fn fill() {
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
     loop {
+        if arbiter && !trimmed {
+            let taken = TAKEN.each_ref().map(|count| count.load(Ordering::Relaxed));
+            if taken != last_taken {
+                last_taken = taken;
+                quiet_since = Instant::now();
+            }
+            if quiet_since.elapsed() >= Duration::from_secs(15) {
+                want = first().min(32);
+                trim_idle(&SHARED, want);
+                trim_idle(&CARD, want);
+                trimmed = true;
+            }
+        }
         if adaptive && sampled.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             let physical = crate::host::available_physical_ram();
             let commit = system_commit_free();
@@ -268,7 +285,9 @@ fn fill() {
                     TAKEN[1].load(Ordering::Relaxed),
                     first().min(KEPT)
                 );
-                want = first().min(KEPT);
+                if !trimmed {
+                    want = first().min(KEPT);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
