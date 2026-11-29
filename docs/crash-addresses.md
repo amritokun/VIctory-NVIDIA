@@ -84,8 +84,9 @@ that.
 ## `+0x2215c35` or `+0x23cf683`: the game's hang watchdog
 
 - **What you see:** a write to address 0 on a thread of the game's own (its
-  thread starts at `+0x2215eca`). Before it, frames stop coming for 10 seconds or
-  more: the picture freezes, and the sound may go on.
+  thread starts at `+0x2215ea0`, the `StartAddress` trampoline; `+0x2215eca` is
+  the return from the `call qword [rsi]` inside it). Before it, frames stop
+  coming for 10 seconds or more: the picture freezes, and the sound may go on.
 - **What it is:** the game crashes on purpose when its main loop's heartbeat
   has not changed for 30 one-second ticks (#1428 found the loop). It shows what
   stalled, not why.
@@ -103,10 +104,17 @@ that.
   screen. The stack has 21 frames, and some registers are the same on every PC:
   `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`,
   `rdi = 0x29db39a8e9fc1f17`.
-- **What it is:** a check of the game's own; the cause is not known. In #345,
-  another player said a corrupted game file had caused the same stop for them.
-- **What to do:** check the archives as above, then add your logs to #421.
-- **Reports:** #345, #421, #595, #1234.
+- **What it is:** a key lookup that only succeeds once the graphics texture
+  database has loaded. `rsi = 0xf98c39ca2f0cd62a` is the fallback key; the
+  registry lookup misses unless `data\ttdb\graphics\ttdb_graphics.ttpf` loaded,
+  and the title traps on the miss. A package without that file (another
+  packaging's `data\ttdb`, or a right-sized zeroed copy from a resumed
+  download) fails the same way (#1622).
+- **What to do:** check the archives as above, and check that
+  `data\ttdb\graphics\ttdb_graphics.ttpf` is there and 34,411,776 bytes; take
+  it from the same complete package as the executable. Recent builds check it
+  before the start (#1872).
+- **Reports:** #345, #421, #595, #1234, #1622.
 
 ## `+0x1dac734`: during Game Init
 

@@ -152,11 +152,20 @@ picture is shown pixel for pixel.
 Wine's builtin `d3dcompiler_47` refuses several of the helper shaders victory
 compiles at run time, and accepts `[RootSignature(...)]` but leaves it out of
 the code, so vkd3d-proton fails `CreateRootSignature` with `E_FAIL` (no `RTS0`
-part). The helpers that read their root signature from their code are then
-off: the depth planes' pass, keeping the card awake, the scatter, the upload
-check, the tiles' look. A DXC fallback for them is in a pull request of its
-own. Don't install `d3dcompiler_47` with winetricks either: it is too old for
-these shaders.
+part). `crates/victory-gpu/src/hlsl.rs` compiles with the system compiler
+first and falls back to DXC for exactly those cases, so DXC has to be
+reachable: `dxcompiler.dll` and `dxil.dll` from Microsoft's DirectX Shader
+Compiler, beside `victory.exe` (the program's folder is searched), or named by
+`VICTORY_DXC` — the DLL or its folder — with a **Windows** path
+(`Z:\...` inside a prefix; a Unix path fails `LoadLibraryExW` with
+`0x8007007E`). `victory play` clears `VICTORY_*` from the environment it
+hands the layer (`play.rs`'s `KEPT` list), so there name it with
+`--set VICTORY_DXC=Z:\...` instead of exporting it; `victory run` keeps the
+environment as it is. Without DXC the helpers stay off and, in particular, no
+two-plane composer is made: the title presents frames but the window stays
+black (#860). Checked on 2026-11-29: with the two DLLs beside the exe, the
+composer was made and the picture came up. Don't install `d3dcompiler_47` with
+winetricks instead: it is too old for these shaders.
 
 ## DLSS Super Resolution (checked without the title)
 
