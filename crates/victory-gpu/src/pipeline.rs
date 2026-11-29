@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// A pixel program of the title's full-screen blur (menus over the scene:
+    /// the weapon wheel), [`crate::streamline::fsr::is_screen_blur`].
+    #[cfg(windows)]
+    pub(crate) blur: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// A pixel shader translated for draws under the console's sample mask
@@ -127,6 +131,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+                #[cfg(windows)]
+                blur: stage == "pixel" && crate::streamline::fsr::is_screen_blur(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -233,6 +239,7 @@ impl Shader {
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
+                    blur: self.blur,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),

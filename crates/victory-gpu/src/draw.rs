@@ -2529,6 +2529,11 @@ impl State {
         // mask names the image of its surfaces' colour; right before the sky
         // is drawn into its lit image the light around is added there (the
         // view's own lighting has the sun's alone without the title's rays).
+        // The title's full-screen blur behind a menu: frame generation is told
+        // (`crate::streamline::fsr::is_screen_blur`).
+        if p.stages.iter().any(|s| s.shader.blur) {
+            crate::streamline::fsr::note_screen_blur();
+        }
         if let Some(part) = p.stages.iter().find_map(|s| s.shader.mirror) {
             match part {
                 crate::mirror::Part::Mask => self.mirror_colour(p),
