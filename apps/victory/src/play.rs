@@ -788,9 +788,12 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     true
 }
 
-/// What FORCE 3X ON RTX 40 turns on in the start's settings: MFG Unlocker, and 3x frame
-/// generation where it is on at 2x (off stays off; 4x to 6x stay).
+/// What FORCE 3X ON RTX 40 turns on in the start's settings when `VICTORY_FORCE_MFG_RTX40=1`
+/// is active: MFG Unlocker, and 3x frame generation where it is on at 2x (off stays off; 4x to 6x stay).
 fn force_mfg(s: &mut std::collections::BTreeMap<String, String>) {
+    if !s.get("VICTORY_FORCE_MFG_RTX40").is_some_and(|v| v == "1") {
+        return;
+    }
     s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
     if s.get("VICTORY_FRAMEGEN_X").is_some_and(|x| x == "2") {
         s.insert("VICTORY_FRAMEGEN_X".to_owned(), "3".to_owned());
@@ -1255,12 +1258,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // F1's FORCE 3X ON RTX 40 (`VICTORY_FORCE_MFG_RTX40=1`): MFG Unlocker on, and frame generation
     // at 3x where it was on at 2x. The layer still asks Streamline how many frames the card gives
     // and keeps 2x if the mod did not raise that (`streamline.rs`, "more frames asked").
-    let forced = s.get("VICTORY_FORCE_MFG_RTX40").map(String::as_str)
-        .or_else(|| menu.iter().find(|(k, _)| k == "VICTORY_FORCE_MFG_RTX40").map(|(_, v)| v.as_str()))
-        == Some("1");
-    if forced {
-        force_mfg(&mut s);
-    }
+    force_mfg(&mut s);
     // Fetched once it is on, as turning it on said; loaded only where it unlocks something.
     if s.get("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
         && let Some(dll) = mfg_dll()
@@ -1873,6 +1871,64 @@ VICTORY_MENU_S_RES=360
         assert!(loaded(&o, &on));
         // without NVIDIA's files there is no DLSS, nor its frame generation
         assert!(!mfg_loaded(&settings(&o, &on, None).0));
+    }
+
+    /// FORCE 3X ON RTX 40 follows the resolved settings: a later empty line in the menu file or a
+    /// `--set` override that turns it off cancels an earlier `VICTORY_FORCE_MFG_RTX40=1`.
+    #[test]
+    fn force_mfg_follows_last_setting_and_set_overrides() {
+        let dir = Path::new(r"C:\nvidia");
+        let mut o = options();
+        o.framegen = Some(2);
+        let apply = |o: &Play, menu_text: &str| {
+            let (mut s, _) = settings(o, &parse_menu(menu_text), Some(dir));
+            force_mfg(&mut s);
+            s
+        };
+        fn get<'a>(s: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+            s.get(k).map(String::as_str)
+        }
+
+        // Active in the menu file: turns on MFG Unlocker and lifts 2x to 3x.
+        let on = apply(&o, "VICTORY_FORCE_MFG_RTX40=1\r\n");
+        assert_eq!(get(&on, "VICTORY_MFG_UNLOCKER"), Some("1"));
+        assert_eq!(get(&on, "VICTORY_FRAMEGEN_X"), Some("3"));
+        assert_eq!(get(&on, "VICTORY_MENU_FRAMEGEN"), Some("3"));
+
+        // Unset later in the menu file: earlier `=1` must not leak back.
+        let unset = apply(&o, "VICTORY_FORCE_MFG_RTX40=1\r\nVICTORY_FORCE_MFG_RTX40=\r\n");
+        assert_eq!(get(&unset, "VICTORY_MFG_UNLOCKER"), None);
+        assert_eq!(get(&unset, "VICTORY_FRAMEGEN_X"), Some("2"));
+        assert_eq!(get(&unset, "VICTORY_MENU_FRAMEGEN"), Some("2"));
+
+        // `--set` override off (0 or empty) cancels `=1` from the menu file.
+        for val in ["0", ""] {
+            let mut o_off = options();
+            o_off.framegen = Some(2);
+            o_off.more = vec![format!("VICTORY_FORCE_MFG_RTX40={val}")];
+            let over_off = apply(&o_off, "VICTORY_FORCE_MFG_RTX40=1\r\n");
+            assert_eq!(get(&over_off, "VICTORY_MFG_UNLOCKER"), None);
+            assert_eq!(get(&over_off, "VICTORY_FRAMEGEN_X"), Some("2"));
+        }
+
+        // `--set` override on (`=1`) applies even when the menu file unset it.
+        let mut o_on = options();
+        o_on.framegen = Some(2);
+        o_on.more = vec!["VICTORY_FORCE_MFG_RTX40=1".to_owned()];
+        let over_on = apply(&o_on, "VICTORY_FORCE_MFG_RTX40=\r\n");
+        assert_eq!(get(&over_on, "VICTORY_MFG_UNLOCKER"), Some("1"));
+        assert_eq!(get(&over_on, "VICTORY_FRAMEGEN_X"), Some("3"));
+
+        // 4x frame generation and framegen-off keep their framegen state.
+        let mut o_4x = options();
+        o_4x.framegen = Some(4);
+        let kept_4x = apply(&o_4x, "VICTORY_FORCE_MFG_RTX40=1\r\n");
+        assert_eq!(get(&kept_4x, "VICTORY_MFG_UNLOCKER"), Some("1"));
+        assert_eq!(get(&kept_4x, "VICTORY_FRAMEGEN_X"), Some("4"));
+
+        let off_fg = apply(&options(), "VICTORY_FORCE_MFG_RTX40=1\r\n");
+        assert_eq!(get(&off_fg, "VICTORY_MFG_UNLOCKER"), Some("1"));
+        assert_eq!(get(&off_fg, "VICTORY_FRAMEGEN_X"), None);
     }
 
     /// Settings read again after `prepare` clears the others survive it.
