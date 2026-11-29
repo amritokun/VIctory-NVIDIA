@@ -630,6 +630,19 @@ mod tests {
         assert!(dirty.iter().any(|&(a, b)| a <= PAGE + 3 && PAGE + 3 < b), "{dirty:?}");
     }
 
+    /// A snapshot taken for shader writes counts as memory that only serves
+    /// to compare (other tests may take theirs meanwhile: at least ours).
+    #[test]
+    fn a_snapshot_counts_in_the_live_bytes() {
+        let (len, title) = (3 * PAGE, memory(3 * PAGE, true));
+        let copy = Shadow::unbacked(title as u64, memory(len, false), len as u64, false);
+        copy.update(title as usize, len);
+        copy.writing(title as usize + 64, 64);
+        let live = crate::shadow::live_bytes();
+        assert!(live.ram_compare >= len as u64, "{live:?}");
+        assert!(live.ram >= live.ram_compare && live.copies >= 1, "{live:?}");
+    }
+
     /// The walk takes the refreshes before the first step that writes title
     /// memory, merged per copy, and none after it.
     #[test]

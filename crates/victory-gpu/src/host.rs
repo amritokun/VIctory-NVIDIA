@@ -11750,12 +11750,19 @@ fn looked(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
 fn refresh_work_line(frames: f64) {
     let w: [f64; 4] = std::array::from_fn(|i| REFRESH_WORK[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if w[0] + w[2] > 0.0 {
+        let live = crate::shadow::live_bytes();
+        let mb = |b: u64| b >> 20;
         tracing::info!(
-            "the submission's refreshes per frame, on all the threads that do them: {:.0} copies looked at for something new in {:.1} ms, {:.0} refreshed in {:.1} ms",
+            "the submission's refreshes per frame, on all the threads that do them: {:.0} copies looked at for something new in {:.1} ms, {:.0} refreshed in {:.1} ms; host copies of title memory now: {} copies, {} MB in the PC's memory ({} MB of it snapshots to compare with), {} MB on the card ({} MB of it hashes to compare with)",
             w[0],
             w[1] / 1000.0,
             w[2],
             w[3] / 1000.0,
+            live.copies,
+            mb(live.ram),
+            mb(live.ram_compare),
+            mb(live.card),
+            mb(live.card_compare),
         );
     }
 }

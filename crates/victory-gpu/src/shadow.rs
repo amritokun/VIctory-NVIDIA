@@ -4523,6 +4523,47 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Bytes of the snapshots copies in the PC's memory hold now (the copy's
+/// bytes from before shaders write it, to compare with once they have).
+static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The memory host copies of title memory take, in bytes ([`live_bytes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveBytes {
+    /// Host copies alive.
+    pub(crate) copies: u64,
+    /// In the PC's memory: the copies' own bytes (for copies in the card's
+    /// memory, their CPU side), but windows mapped from the card.
+    pub(crate) ram: u64,
+    /// Of the PC's memory, what only serves to compare: snapshots in use,
+    /// and the snapshot buffers kept for reuse.
+    pub(crate) ram_compare: u64,
+    /// In the card's memory: copies' card sides (and windows and
+    /// write-combined copies mapped from it).
+    pub(crate) card: u64,
+    /// Of the card's memory, what only serves to compare: the hashes of
+    /// pieces of copies there.
+    pub(crate) card_compare: u64,
+}
+
+/// The memory host copies of title memory take now: in the PC's memory,
+/// on the card, and of each what only serves to compare. Counters, and one
+/// short lock over the snapshot buffers kept.
+///
+/// shortcut: a write-combined copy mapped from the card (`VICTORY_WC_BAR`)
+/// counts in `ram` as well as in `card`; a counter of its own if they matter.
+pub(crate) fn live_bytes() -> LiveBytes {
+    let pool: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let ram_compare = SNAPSHOT_BYTES.load(Ordering::Relaxed) + pool;
+    LiveBytes {
+        copies: LIVE[0].load(Ordering::Relaxed),
+        ram: LIVE[1].load(Ordering::Relaxed).saturating_sub(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)) + ram_compare,
+        ram_compare,
+        card: CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        card_compare: CARD_BYTES[1].load(Ordering::Relaxed),
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -4532,6 +4573,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5526,6 +5570,9 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_none() {
+            SNAPSHOT_BYTES.fetch_add(self.len, Ordering::Relaxed);
+        }
         let snapshot = before.get_or_insert_with(|| pooled(total));
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
@@ -5873,6 +5920,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
             give_back(bytes);
         }
     }
