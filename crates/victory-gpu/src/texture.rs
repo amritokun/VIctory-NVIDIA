@@ -35,6 +35,7 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
+    _mapping: crate::host::vram::Mapping,
     /// A buffer of its own, or the block [`Staging::piece`] is part of.
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
@@ -3081,6 +3082,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
+        _mapping: crate::host::vram::Mapping::new(crate::host::vram::MappingPool::Staging, data, upload_bytes),
         buffer,
         base,
         _piece: piece,

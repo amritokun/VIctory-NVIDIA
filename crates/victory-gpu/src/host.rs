@@ -1288,6 +1288,7 @@ pub(crate) fn made_aside<T: Send + Sync>(
 }
 
 fn create() -> anyhow::Result<Host> {
+    vram::start_map();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -2788,6 +2789,7 @@ impl Drop for Counted {
 /// A chunk of scratch/upload memory for lists: the buffer, its mapping, its
 /// cached GPU virtual address, and whether it uses CPU write-back (`L0`) memory.
 struct Chunk {
+    _mapping: vram::Mapping,
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
@@ -3017,6 +3019,7 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
         data: data as usize,
         gpu,
         wb: actual_wb,
+        _mapping: vram::Mapping::new(vram::MappingPool::Upload, data, size),
     };
     Some((chunk, size))
 }
@@ -3768,6 +3771,7 @@ struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    upload_mappings: Vec<vram::Mapping>,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -3873,6 +3877,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.copies.clear();
+        self.upload_mappings.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
@@ -10873,7 +10878,8 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu, wb: false }
+                        Chunk { buffer, data: data as usize, gpu, wb: false,
+                            _mapping: vram::Mapping::new(vram::MappingPool::Upload, data, class), }
                     }
                 }
             };
@@ -10888,7 +10894,11 @@ impl HostList {
             recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
         };
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let mut deferred = self.deferred();
+        deferred.hold_upload(buffer.clone(), size);
+        if let Some(mapping) = vram::Mapping::optional(vram::MappingPool::Upload, data, size) {
+            deferred.upload_mappings.push(mapping);
+        }
         Some((buffer, data))
     }
 

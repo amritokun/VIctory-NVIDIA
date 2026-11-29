@@ -4,7 +4,9 @@
 //! This ledger samples process attribution and placement together off the
 //! submission thread, including in release builds.
 
-use std::sync::Once;
+use std::collections::HashMap;
+use std::sync::{Once, OnceLock, mpsc};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
@@ -14,18 +16,112 @@ pub(crate) fn line_on() -> bool {
     crate::toggled!("VICTORY_MEMORY_LINE")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MappingPool {
+    Window,
+    Staging,
+    Upload,
+    Send,
+}
+
+impl MappingPool {
+    pub(crate) const NAMES: [&str; 4] = ["window", "staging", "upload", "send"];
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MappedRange {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) pool: MappingPool,
+}
+
+enum MappingEvent {
+    Add(u64, MappedRange),
+    Remove(u64),
+}
+
+static MAP_EVENTS: OnceLock<mpsc::Sender<MappingEvent>> = OnceLock::new();
+
+/// Tracks a CPU mapping for the lifetime of its owner. The worker owns the
+/// table, so the address walk never acquires a lock held by resource users.
+#[derive(Default)]
+pub(crate) struct Mapping(u64);
+
+impl Mapping {
+    pub(crate) fn optional(pool: MappingPool, data: *mut u8, bytes: u64) -> Option<Self> {
+        let mapping = Self::new(pool, data, bytes);
+        (mapping.0 != 0).then_some(mapping)
+    }
+
+    pub(crate) fn new(pool: MappingPool, data: *mut u8, bytes: u64) -> Self {
+        let Some(events) = MAP_EVENTS.get() else {
+            return Self::default();
+        };
+        let start = data as usize;
+        let Some(end) = start.checked_add(bytes as usize).filter(|&end| start != 0 && start < end) else {
+            return Self::default();
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Relaxed);
+        let _ = events.send(MappingEvent::Add(id, MappedRange { start, end, pool }));
+        Self(id)
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.0 != 0 && let Some(events) = MAP_EVENTS.get() {
+            let _ = events.send(MappingEvent::Remove(self.0));
+        }
+    }
+}
+
+fn drain_mappings(
+    events: &mpsc::Receiver<MappingEvent>,
+    live: &mut HashMap<u64, MappedRange>,
+    mut during_walk: Option<&mut HashMap<u64, MappedRange>>,
+) {
+    for event in events.try_iter() {
+        match event {
+            MappingEvent::Add(id, range) => {
+                live.insert(id, range);
+            }
+            MappingEvent::Remove(id) => {
+                live.remove(&id);
+                if let Some(snapshot) = during_walk.as_deref_mut() {
+                    snapshot.remove(&id);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn start_map() {
     if !crate::asked_for!("VICTORY_MEMORY_MAP") {
         return;
     }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let worker = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("victory-memory-map".into()).spawn(move || {
+            let mut live = HashMap::new();
+            let interval = Duration::from_secs(30);
             loop {
-                std::thread::sleep(Duration::from_secs(30));
-                crate::memory_map::log_memory_map();
+                let started = std::time::Instant::now();
+                while started.elapsed() < interval {
+                    std::thread::sleep(Duration::from_secs(1));
+                    drain_mappings(&receiver, &mut live, None);
+                }
+                let mut snapshot = live.clone();
+                crate::memory_map::log_memory_map(|| {
+                    drain_mappings(&receiver, &mut live, Some(&mut snapshot));
+                    snapshot.into_values().collect()
+                });
             }
         });
+        if worker.is_ok() {
+            let _ = MAP_EVENTS.set(sender);
+        }
         if let Err(error) = worker {
             tracing::warn!(%error, "could not start the memory map worker");
         }

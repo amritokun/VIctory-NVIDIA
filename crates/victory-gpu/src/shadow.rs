@@ -26,6 +26,7 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    mapping: crate::host::vram::Mapping,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -5286,6 +5287,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            mapping: Default::default(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -8368,6 +8370,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
+        shadow.mapping = crate::host::vram::Mapping::new(crate::host::vram::MappingPool::Window, data, len);
         shadow.mapped = true;
         return Some(Arc::new(shadow));
     }
@@ -8403,6 +8406,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.mapping = crate::host::vram::Mapping::new(crate::host::vram::MappingPool::Window, data, len);
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {

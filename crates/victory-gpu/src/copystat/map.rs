@@ -2,6 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use crate::host::vram::{MappedRange, MappingPool};
+
+/// Allocation base, region base, length, committed, type and protection.
+type Region = (usize, usize, usize, bool, u32, u32);
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, allocation, bytes) to its
@@ -50,7 +54,7 @@ fn in_memory(
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
-pub(crate) fn log_memory_map() {
+pub(crate) fn log_memory_map(mappings: impl FnOnce() -> Vec<MappedRange>) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
         VirtualQuery,
@@ -73,7 +77,6 @@ pub(crate) fn log_memory_map() {
     const STEP: usize = 64 << 10;
     let started = std::time::Instant::now();
     // Allocation, start, bytes, committed, type, protection.
-    type Region = (usize, usize, usize, bool, u32, u32);
     let mut regions: Vec<Region> = Vec::new();
     let mut at = 0usize;
     loop {
@@ -99,6 +102,7 @@ pub(crate) fn log_memory_map() {
         }
         at = next;
     }
+    let mappings = mappings();
     // Each allocation's whole size, reserved parts included.
     let mut whole: HashMap<usize, usize> = HashMap::new();
     for r in &regions {
@@ -184,7 +188,71 @@ pub(crate) fn log_memory_map() {
         biggest.len(),
         biggest.join("; ")
     );
+    log_mapping_owners(&regions, &whole, mappings);
     log_console_private(&regions, &whole);
+}
+
+/// A mapped range identifies a backing allocation by intersection with a
+/// committed region. One allocation can back many resources and even pools.
+fn mapping_owners(regions: &[Region], mut mappings: Vec<MappedRange>) -> HashMap<usize, u8> {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    mappings.sort_unstable_by_key(|range| range.start);
+    let mut next = 0;
+    let mut active = Vec::<MappedRange>::new();
+    let mut owners = HashMap::<usize, u8>::new();
+    for &(allocation, start, len, committed, kind, _) in regions {
+        if !committed || kind != MEM_PRIVATE {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        active.retain(|range| range.end > start);
+        while next < mappings.len() && mappings[next].start < end {
+            if mappings[next].end > start {
+                active.push(mappings[next]);
+            }
+            next += 1;
+        }
+        if !active.is_empty() {
+            *owners.entry(allocation).or_default() |= active.iter().fold(0, |mask, range| mask | (1 << range.pool as u8));
+        }
+    }
+    owners
+}
+
+fn log_mapping_owners(regions: &[Region], whole: &HashMap<usize, usize>, mappings: Vec<MappedRange>) {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, PAGE_WRITECOMBINE};
+    let mappings_seen = mappings.len();
+    let owners = mapping_owners(regions, mappings);
+    // Bytes are the whole backing commitment, not the logical resource
+    // sizes. A block with multiple pool tags belongs to the mixed bucket.
+    let mut committed = [[0u64; 3]; 6];
+    for &(allocation, _, len, live, kind, protect) in regions {
+        if !live || kind != MEM_PRIVATE || allocation < 1 << 40 {
+            continue;
+        }
+        let mask = owners.get(&allocation).copied().unwrap_or(0);
+        let bucket = match mask.count_ones() {
+            0 => 5,
+            1 => mask.trailing_zeros() as usize,
+            _ => 4,
+        };
+        committed[bucket][0] += len as u64;
+        if protect & PAGE_WRITECOMBINE != 0 {
+            committed[bucket][1] += len as u64;
+        }
+        if whole.get(&allocation) == Some(&(6 << 20)) {
+            committed[bucket][2] += len as u64;
+        }
+    }
+    let summary = MappingPool::NAMES.into_iter().chain(["mixed", "unlinked"])
+        .zip(committed)
+        .map(|(name, [all, wc, six])| format!("{name}: {} / {} / {} MiB", all >> 20, wc >> 20, six >> 20))
+        .collect::<Vec<_>>().join("; ");
+    tracing::info!(
+        mappings_seen,
+        matched_allocations = owners.len(),
+        "memory map, host private backing by mapped pool (commit / write-combined / 6 MiB blocks): {summary}"
+    );
 }
 
 /// A group of allocations of one kind and one whole size, for the sizes

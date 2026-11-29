@@ -228,7 +228,6 @@ fn on() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    crate::host::vram::start_map();
     if (!on() && !crate::host::vram::line_on()) || WALKING.swap(true, Relaxed) {
         return;
     }

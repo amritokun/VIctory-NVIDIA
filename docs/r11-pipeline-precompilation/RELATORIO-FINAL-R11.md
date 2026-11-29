@@ -1,0 +1,16 @@
+# Relatório final R11 — Pré-compilação de shaders e pipelines
+
+Escopo estático no HEAD `878e464efe024f714734d017b711d86a4fa0a6aa`. Somente documentação, sem alterar fonte, flags ou caches, executar títulos, compilar ou testar. As validações locais ficam com o usuário.
+
+1. **Por que ainda compilamos durante gameplay?** A primeira demanda pode chegar com shader/variante ausente, sem receita conhecida, com L3 ausente/rejeitado, ou antes do prefetch terminar. O caminho de miss chama Create e compute pode fazê-lo inline. Cache quente em disco também pode custar Load.
+2. **É possível preparar 100% dos shaders antecipadamente?** Sim para as variantes conhecidas, enumeradas e suportadas em um perfil fixo. O scanner atual não garante encontrar fontes ocultas ou montadas em execução, nem todas as variantes geradas com o contexto da PSO.
+3. **É possível preparar 100% das PSOs antecipadamente?** Sim para receitas completas, conhecidas e aceitas pelo driver, com orçamento e janela suficientes. Cobertura integral sem visitar situações requer catálogo autoritativo ou modelagem completa da geração dinâmica. O HEAD não oferece tal garantia.
+4. **Qual a cobertura real do warm?** `--used` cobre candidatos na interseção de receitas e solicitações passadas, filtrados por marcas, falhas e limites. Padrão aquece o cache implícito. Shared e a última etapa de preload podem preencher a biblioteca explícita. Percentual de hits, permanência e readiness local permanecem desconhecidos.
+5. **Estamos invalidando caches desnecessariamente?** Sim em L1 e nas marcas quando muda um insumo global sem mudar a tradução, como lockfile alheio ou comentários em fontes hasheadas. Mudança isolada de memória/submissão fora desses insumos não troca a chave. L3 usa estado efetivo e compatibilidade do device/driver/runtime.
+6. **Existem compilações repetidas elimináveis?** Há janelas de tradução e Create duplicados por chave, segunda passagem do warm, falhas determinísticas repetíveis entre objetos/processos e reprocessamento após marca inválida ou evicção. Algumas recargas e retries são necessários. Medir incidência por causa.
+7. **Quanto podemos ganhar em FPS médio?** Valor indeterminado. A oportunidade real é recuperar CPU no caminho crítico e remover espera que deixa a GPU sem trabalho. Em trecho já estável e aquecido, pode não haver ganho sustentado.
+8. **Quanto podemos ganhar em estabilidade?** Valor indeterminado. A meta verificável é zero eventos de tradução/compilação e espera causal para o conjunto válido e conhecido no gameplay. Espera deslocada para loading, pressure stalls e conteúdo inédito continuam sujeitos a medição.
+9. **Quais as cinco melhores intervenções?** Coalescer misses duplicados, ajustar admissão de workers sob contenção comprovada, confirmar persistência por entrada, refinar invalidação por dependência e tornar o prefetch orientado à primeira demanda.
+10. **Qual pequena PR primeiro?** Telemetria correlacionada de hit/miss, tempos de tradução, Load/Create, espera e primeira demanda, nos caminhos atuais. A primeira PR funcional depende da distribuição observada. Coalescer a tradução duplicada oferece uma fatia pequena se o custo estiver confirmado.
+
+[Auditoria](01-AUDITORIA-CACHES-ATUAIS.md) · [Referências](03-REFERENCIAS-EXTERNAS.md) · [Protocolo](06-PREVISAO-DE-GANHOS.md) · [Ranking](07-RANKING-DE-PRS.md)

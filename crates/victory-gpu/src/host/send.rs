@@ -152,6 +152,7 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
 
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
+    _mapping: super::vram::Mapping,
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -254,6 +255,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         on_card,
+        _mapping: super::vram::Mapping::new(super::vram::MappingPool::Send, data, size),
     })
 }
 
