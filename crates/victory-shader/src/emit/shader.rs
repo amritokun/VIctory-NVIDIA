@@ -65,6 +65,57 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// With [`mark_writes`]: the root UAV `u<SLOT_WRITTEN>` in
+/// [`ROOT_CBV_SPACE`], a raw buffer of [`MEMORY_PAGES`] dwords, one per
+/// 64 KiB of title address space. After each buffer store or atomic through
+/// a view whose title address the host gives (a table's view at a fixed
+/// place, `USER_VIEW_ADDRESS`; a view picked from the heap, the address
+/// table of [`SLOT_VIEW_ADDRESSES`]) the program stores 1 at the dword of
+/// the page it wrote, so that the host's compare of what shaders wrote need
+/// hash only those pages (the skinning passes declare a 147 MiB heap view
+/// written and change 1-3% of it). Dword 0 is a sink for addresses past
+/// the table. A program has the slot only if every store and atomic of its
+/// to title memory is marked so (`HostShader::marks_writes`).
+pub const SLOT_WRITTEN: u8 = 249;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`mark_writes`] on this thread, whatever the variable says
+    /// (other tests' translations stay as they are).
+    pub(crate) static MARK_WRITES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// What the translation on this thread is of, for [`mark_why`].
+    static MARK_LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Names what this thread translates next (the host's hash of the
+/// container), for [`mark_why`].
+pub fn set_mark_label(label: &str) {
+    MARK_LABEL.with(|l| label.clone_into(&mut l.borrow_mut()));
+}
+
+/// With [`mark_writes`] and `VICTORY_MARK_WHY=1`: why a program does not mark
+/// all it writes, or that it does, on stderr with [`set_mark_label`]'s name.
+pub(crate) fn mark_why(what: std::fmt::Arguments<'_>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_MARK_WHY").is_some_and(|v| v == "1")) {
+        MARK_LABEL.with(|l| eprintln!("VIctory: marks of shader {}: {what}", l.borrow()));
+    }
+}
+
+/// Whether programs mark the pages they write ([`SLOT_WRITTEN`];
+/// `VICTORY_MARK_WRITES=1`, off by default). Read once, by the translator
+/// and the host alike (it is in the shader cache's key).
+pub fn mark_writes() -> bool {
+    #[cfg(test)]
+    if MARK_WRITES_HERE.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MARK_WRITES").is_some_and(|v| v == "1"))
+}
 /// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
 /// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
 /// dwords), set by every texture read or sample through a slot picked from

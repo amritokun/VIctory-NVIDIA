@@ -653,6 +653,59 @@ fn whole_wave_round_mode_changes_the_later_conversion() {
     assert_ne!(toward_zero, round_to_nearest);
 }
 
+/// With [`super::super::shader::mark_writes`], a raw store through a view at
+/// a fixed place of a table marks the page it writes: the program gets the
+/// written pages' root UAV, asks the host for the view's title address,
+/// and says it marks all it writes. Without it, none of that.
+#[test]
+fn a_store_through_a_tables_view_marks_its_page() {
+    use super::super::UserData;
+    use super::super::shader::{MARK_WRITES_HERE, SLOT_WRITTEN, USER_VIEW_ADDRESS};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ];
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let lowered = |marks: bool| {
+        MARK_WRITES_HERE.set(marks);
+        let l = lower_with(&words, vec![root(RootType::Constants, 0, 0), root(RootType::Table, 4, 1)], vec![buffer]);
+        MARK_WRITES_HERE.set(false);
+        l.expect("the program lowers")
+    };
+    let asks = |l: &Lowered| -> Vec<(RootType, u8, u32)> {
+        l.user_data.iter().map(|u: &UserData| (u.root, u.slot, u.dword)).collect()
+    };
+    let marked = lowered(true);
+    assert!(marked.marks_writes);
+    assert!(marked.root_uavs.contains(&SLOT_WRITTEN));
+    let asked = asks(&marked);
+    assert!(asked.contains(&(RootType::Other(USER_VIEW_ADDRESS), 1, 0)), "{asked:?}");
+    assert!(asked.contains(&(RootType::Other(USER_VIEW_ADDRESS + 1), 1, 0)), "{asked:?}");
+    let plain = lowered(false);
+    assert!(!plain.marks_writes);
+    assert!(!plain.root_uavs.contains(&SLOT_WRITTEN));
+    assert!(!asks(&plain).contains(&(RootType::Other(USER_VIEW_ADDRESS), 1, 0)));
+    // The marked program is valid DXIL, where the validator is there.
+    use super::super::validator::Validator;
+    if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+        let mut copy = marked.dxil.clone();
+        v.validate(&mut copy).unwrap_or_else(|e| panic!("the marked program's DXIL: {e}"));
+    }
+}
+
 #[test]
 fn the_24_bit_multiplies_lower_both_halves() {
     // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
