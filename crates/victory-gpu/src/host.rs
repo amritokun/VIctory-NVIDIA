@@ -14451,6 +14451,7 @@ impl Host {
                     if p.format != format {
                         p.composer = None;
                     }
+                    p.menu.resized(width, height, format);
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
