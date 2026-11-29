@@ -35,6 +35,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
+mod language;
+mod locales;
+mod text;
+
+use language::Language;
+
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const COLUMNS: u32 = 60;
@@ -42,7 +48,8 @@ const COLUMNS: u32 = 60;
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
 const ROWS: usize = 20;
-const LINES: u32 = ROWS as u32 + 9;
+const FIXED_LINES: u32 = 9;
+const LINES: u32 = ROWS as u32 + FIXED_LINES;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
 const ABOUT_PRELOAD: [&str; 3] = [
@@ -148,6 +155,7 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    Item { var: language::SETTING, label: "INTERFACE LANGUAGE", values: language::VALUES, live: true },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
@@ -356,11 +364,63 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// What the menu shows for `value`: its label, an unknown value as itself,
 /// and a value the launcher did not set (a start without play.ps1) as
 /// "NOT SET" rather than a blank.
-fn shown_value(item: &Item, value: &str) -> String {
+fn shown_value(item: &Item, value: &str, language: Language) -> String {
     match index_of(item, value) {
-        Some(i) => item.values[i].1.to_owned(),
-        None if value.is_empty() => "NOT SET".to_owned(),
+        Some(i) => language.text(item.values[i].1).to_owned(),
+        None if item.var == language::SETTING => language.text(language::VALUES[0].1).to_owned(),
+        None if value.is_empty() => language.text("NOT SET").to_owned(),
         None => value.to_ascii_uppercase(),
+    }
+}
+
+fn trim_line(line: String, language: Language) -> String {
+    if language == Language::English && line.len() > COLUMNS as usize {
+        line.chars().take(COLUMNS as usize).collect()
+    } else {
+        line
+    }
+}
+
+enum Note {
+    Plain(&'static str),
+    Named(&'static str, String),
+    Binding(&'static str, String),
+    Waiting(&'static str),
+}
+
+impl Default for Note {
+    fn default() -> Self {
+        Self::Plain("")
+    }
+}
+
+impl From<&'static str> for Note {
+    fn from(text: &'static str) -> Self {
+        Self::Plain(text)
+    }
+}
+
+impl Note {
+    fn is(&self, text: &str) -> bool {
+        matches!(self, Self::Plain(source) if *source == text)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.is("")
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn render(&self, language: Language) -> String {
+        let line = match self {
+            Self::Plain(source) => language.text(source).to_owned(),
+            Self::Named(source, value) => language.text(source).replace("{value}", value),
+            Self::Binding(label, value) => format!("{}: {value}", language.text(label)),
+            Self::Waiting(label) => language.text("PRESS A KEY OR MOUSE BUTTON: {value}").replace("{value}", language.text(label)),
+        };
+        trim_line(line, language)
     }
 }
 
@@ -393,8 +453,23 @@ fn keys() -> &'static Mutex<Vec<u16>> {
 }
 
 /// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+const fn size(scale: u32, localized: bool) -> (u32, u32) {
+    let (width, row) = if localized { (text::WIDTH, text::ROW_HEIGHT) } else { (COLUMNS * CELL.0, CELL.1) };
+    ((width + 2 * RIM) * scale, (LINES * row + 2 * RIM) * scale)
+}
+
+fn scale_for(width: u32, height: u32, localized: bool) -> u32 {
+    (height / 540).min(width / size(1, localized).0).max(1)
+}
+
+fn visible_rows(height: u32, scale: u32, localized: bool) -> usize {
+    if localized {
+        ((height / scale).saturating_sub(2 * RIM) / text::ROW_HEIGHT)
+            .saturating_sub(FIXED_LINES)
+            .clamp(2, ROWS as u32) as usize
+    } else {
+        ROWS
+    }
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -411,7 +486,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+    let (width, height) = size(scale, false);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -438,6 +513,7 @@ struct Buffers {
     card: ID3D12Resource,
     turn: usize,
     fresh: bool,
+    rows: usize,
     /// The card's buffer was copied into before (it is in the copy-source state;
     /// at first it is in the common state, promoted by the first copy).
     used: bool,
@@ -447,8 +523,8 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, localized: bool) -> Option<Buffers> {
+        let (width, height) = size(scale, localized);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -470,16 +546,27 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, rows: 0, used: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+    fn write(&mut self, lines: &[String], language: Language, rows: usize) -> bool {
+        let Some(colours) = colours(self.format) else { return false };
+        let pitch = self.pitch as usize;
+        let picture = if language == Language::English {
+            painted(lines, self.scale, colours, pitch)
+        } else {
+            let (width, height) = size(self.scale, true);
+            let Some(picture) = text::paint(language, lines, self.scale, [width, height], RIM, colours, pitch) else {
+                return false;
+            };
+            picture
+        };
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+        self.rows = rows;
+        true
     }
 }
 
@@ -491,11 +578,13 @@ pub(super) struct Menu {
     started: Vec<String>,
     /// The line picked: an item, or an action after them.
     at: usize,
-    note: String,
+    note: Note,
     changed: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
-    buffers: Option<Buffers>,
+    // Separate buffers for the ASCII FPS display and the larger Unicode menu.
+    buffers: [Option<Buffers>; 2],
+    font_fallback: Option<Language>,
     failed: bool,
     /// The saves in `Saves` that can be imported (read when the menu opens), and the line
     /// picked in their list (`imports.len()`: the line back), shown while `picking`.
@@ -514,8 +603,11 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        let choice = language::saved_choice(settings_file().as_deref());
+        let values: Vec<String> = ITEMS.iter().map(|i| {
+            if i.var == language::SETTING { choice.to_owned() } else { get(i.var) }
+        }).collect();
+        Menu { started: values.clone(), values, at: 0, note: Note::default(), changed: true, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -548,35 +640,41 @@ impl Menu {
         }
     }
 
-    fn lines(&self) -> Vec<String> {
+    fn lines(&self, language: Language, visible: usize) -> Vec<String> {
         if self.picking {
-            return self.pick_lines();
+            return self.pick_lines(language, visible);
         }
         if let Some(b) = &self.binds {
-            return self.bind_lines(b);
+            return self.bind_lines(b, language, visible);
         }
         let rows = self.rows();
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = at.saturating_sub(visible / 2).min(total.saturating_sub(visible));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            language.text("SETTINGS                       F1 OR ESC CLOSES").to_owned(),
+            language.text("UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT").to_owned(),
             String::new(),
         ];
-        for &row in &rows[first..(first + ROWS).min(total)] {
+        for &row in &rows[first..(first + visible).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
-                let shown = shown_value(item, value);
+                let shown = shown_value(item, value, language);
+                let label = language.text(item.label);
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let mark = language.text(mark);
+                if language == Language::English {
+                    format!("{cursor} {label:<27} < {shown} >{mark}")
+                } else {
+                    format!("{cursor} {label}\t< {shown} >{mark}")
+                }
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", language.text(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(trim_line(line, language));
         }
-        while out.len() < 3 + ROWS {
+        while out.len() < 3 + visible {
             out.push(String::new());
         }
         out.push(String::new());
@@ -602,36 +700,50 @@ impl Menu {
         } else {
             [""; 3]
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(about.iter().map(|l| language.text(l).to_owned()));
+        out.push(self.status_line(language));
         out.push(REPO.to_owned());
         out
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
-    fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+    fn bind_lines(&self, b: &binds::Binds, language: Language, visible: usize) -> Vec<String> {
+        let mut out = vec![language.text(BINDS_TITLE).to_owned(), language.text(BINDS_HELP).to_owned(), String::new()];
         let total = binds::ROWS.len() + 1;
-        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        for row in first..(first + ROWS).min(total) {
+        let first = b.at.saturating_sub(visible / 2).min(total.saturating_sub(visible));
+        for row in first..(first + visible).min(total) {
             let cursor = if row == b.at { '>' } else { ' ' };
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    let value = if value.is_empty() { language.text("NONE") } else { &value };
+                    let label = language.text(label);
+                    if language == Language::English {
+                        format!("{cursor} {label:<27} {value}")
+                    } else {
+                        format!("{cursor} {label}\t{value}")
+                    }
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", language.text(BINDS_BACK)),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(trim_line(line, language));
         }
-        while out.len() < 3 + ROWS {
+        while out.len() < 3 + visible {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(ABOUT_BINDS.iter().map(|l| language.text(l).to_owned()));
+        out.push(self.status_line(language));
         out.push(REPO.to_owned());
         out
+    }
+
+    fn status_line(&self, language: Language) -> String {
+        if self.note.is_empty() {
+            language.text("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE").to_owned()
+        } else {
+            self.note.render(language)
+        }
     }
 
     /// While a binding waits for its key: the key or button pressed is written.
@@ -640,31 +752,39 @@ impl Menu {
         let Some(vk) = b.heard() else { return };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
-        self.note = self.note.chars().take(COLUMNS as usize).collect();
+        self.note = if b.set(name, &key) { Note::Binding(label, key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".into() };
+        self.font_fallback = None;
         self.changed = true;
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
-    fn pick_lines(&self) -> Vec<String> {
-        let mut out = vec![PICK_TITLE.to_owned(), PICK_HELP.to_owned(), String::new()];
+    fn pick_lines(&self, language: Language, visible: usize) -> Vec<String> {
+        let mut out = vec![language.text(PICK_TITLE).to_owned(), language.text(PICK_HELP).to_owned(), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(language.text(PICK_NONE).to_owned());
         }
-        let rows = ROWS - (out.len() - 3);
+        let rows = visible - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            let name = match self.imports.get(row) {
+                None => language.text(PICK_BACK).to_owned(),
+                Some(n) if language == Language::English => shown_name(n),
+                Some(n) => n.chars().filter(|c| !c.is_control()).collect(),
+            };
+            out.push(trim_line(format!("{cursor} {name}"), language));
         }
-        while out.len() < 3 + ROWS {
+        while out.len() < 3 + visible {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(ABOUT_PICK.iter().map(|l| language.text(l).to_owned()));
+        out.push(if self.note.is_empty() {
+            Note::Named("{value} IN SAVES", self.imports.len().to_string()).render(language)
+        } else {
+            self.note.render(language)
+        });
         out.push(REPO.to_owned());
         out
     }
@@ -676,12 +796,12 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
-        if live(item) {
+        if live(item) && item.var != language::SETTING {
             self.apply_live(i);
         }
         self.note.clear();
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
-            "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
+            self.note = "RESTART REQUIRED TO ENABLE FRAME GENERATION".into();
         }
         self.match_series_s(item.var);
     }
@@ -733,7 +853,7 @@ impl Menu {
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
         let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            self.note = "NO FOLDER FOR THE SETTINGS FILE".into();
             return false;
         };
         if let Some(dir) = path.parent() {
@@ -741,6 +861,7 @@ impl Menu {
         }
         let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
             .unwrap_or_default()
+            .trim_start_matches('\u{feff}')
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
             .filter(|(k, _)| k.starts_with("VICTORY_"))
@@ -767,12 +888,12 @@ impl Menu {
                     // reads at every start, which this start did not.
                     "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME"
                 }
-                .to_owned();
+                .into();
                 true
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                self.note = "COULD NOT SAVE THE SETTINGS FILE".into();
                 false
             }
         }
@@ -793,7 +914,7 @@ impl Menu {
             Some(play) => (play.to_string_lossy().replace('\'', "''"), get("VICTORY_MENU_ARGS")),
             None => {
                 let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
-                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".into();
                     return;
                 };
                 let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
@@ -822,7 +943,7 @@ impl Menu {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                self.note = "SAVED, BUT THE RESTART FAILED".into();
             }
         }
     }
@@ -861,7 +982,7 @@ impl Menu {
             // host could not write would have the game come back here for
             // ever, so this start goes on at its slow pace instead.
             tracing::warn!(mark = %mark.display(), "first start: the warmed mark could not be written; the game goes on, no restart");
-            self.note = "WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON".to_owned();
+            self.note = "WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON".into();
         }
     }
 
@@ -875,14 +996,14 @@ impl Menu {
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".into();
             return;
         };
         let name = format!("save {}", crate::save_share::stamp());
         match crate::save_share::export(&data, &share, &name) {
             Ok(to) => {
                 tracing::info!(to = %to.display(), "settings menu: save exported");
-                self.note = format!("EXPORTED TO SAVES: {}.ZIP", shown_name(&name));
+                self.note = Note::Named("EXPORTED TO SAVES: {value}", format!("{}.ZIP", shown_name(&name)));
                 self.read_imports();
             }
             Err(e) => {
@@ -892,7 +1013,7 @@ impl Menu {
                 } else {
                     "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN"
                 }
-                .to_owned();
+                .into();
             }
         }
     }
@@ -900,11 +1021,11 @@ impl Menu {
     /// Stages the save picked to be put in place at the next start, and starts the game again.
     fn import_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".into();
             return;
         };
         let Some(name) = self.imports.get(self.import_at).cloned() else {
-            self.note = "NO SAVE TO IMPORT: PUT ONE IN SAVES FIRST".to_owned();
+            self.note = "NO SAVE TO IMPORT: PUT ONE IN SAVES FIRST".into();
             return;
         };
         if let Err(e) = crate::save_share::stage(&data, &share, &name) {
@@ -914,7 +1035,7 @@ impl Menu {
             } else {
                 "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"
             }
-            .to_owned();
+            .into();
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
@@ -923,7 +1044,7 @@ impl Menu {
         self.note.clear();
         self.restart_as(false, true);
         if !self.note.is_empty() {
-            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
+            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".into();
         }
     }
 
@@ -932,7 +1053,7 @@ impl Menu {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".into();
     }
 
     /// Changes a setting and saves it at once: many players changed settings and closed the
@@ -940,7 +1061,7 @@ impl Menu {
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
         if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
+            self.note = "SAVED. ON NOW".into();
         }
     }
 
@@ -951,6 +1072,10 @@ impl Menu {
         if pressed.is_empty() {
             self.hear_binding();
             return;
+        }
+        // A different page, selection or note can draw even if the last one could not.
+        if self.font_fallback.take().is_some() {
+            self.changed = true;
         }
         for vk in pressed {
             let open = Self::open();
@@ -985,7 +1110,7 @@ impl Menu {
                 continue;
             }
             // Only an Enter right after the first one starts a preload or an import.
-            let confirmed = self.note == CONFIRM_PRELOAD || self.note == CONFIRM_IMPORT;
+            let confirmed = self.note.is(CONFIRM_PRELOAD) || self.note.is(CONFIRM_IMPORT);
             if confirmed {
                 self.note.clear();
             }
@@ -995,7 +1120,7 @@ impl Menu {
                     VK_UP => self.import_at = (self.import_at + n - 1) % n,
                     VK_DOWN => self.import_at = (self.import_at + 1) % n,
                     VK_RETURN if back => self.picking = false,
-                    VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
+                    VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.into(),
                     VK_RETURN => self.import_save(),
                     _ => {}
                 }
@@ -1012,14 +1137,14 @@ impl Menu {
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                                Some(v) => Note::Named("MOUSE SENSITIVITY: {value}", v),
+                                None => "COULD NOT SAVE BINDINGS.INI".into(),
                             };
                         }
                         VK_RETURN if !sensitivity => {
                             let label = binds::ROWS[b.at].1;
                             b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                            self.note = Note::Waiting(label);
                         }
                         _ => {}
                     }
@@ -1037,7 +1162,7 @@ impl Menu {
                         self.binds = Some(b);
                         self.note.clear();
                     }
-                    None => BINDS_OFF.clone_into(&mut self.note),
+                    None => self.note = BINDS_OFF.into(),
                 },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
@@ -1049,7 +1174,7 @@ impl Menu {
                     1 => {
                         self.save();
                     }
-                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
+                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.into(),
                     PRELOAD => {
                         if self.save() {
                             self.restart(true);
@@ -1071,6 +1196,19 @@ impl Menu {
         self.hear_binding();
     }
 
+    /// Called after resize, once the presenter has waited for its previous copies.
+    pub(super) fn resized(&mut self, width: u32, height: u32, format: DXGI_FORMAT) {
+        for (slot, localized) in self.buffers.iter_mut().zip([false, true]) {
+            let scale = scale_for(width, height, localized);
+            if slot.as_ref().is_some_and(|b| (b.format, b.scale) != (format, scale)) {
+                *slot = None;
+            }
+        }
+        self.failed = false;
+        self.font_fallback = None;
+        self.changed = true;
+    }
+
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if self.failed {
@@ -1085,27 +1223,43 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
+        let requested = if open { Language::from_choice(self.value(language::SETTING)) } else { Language::English };
+        let language = if self.font_fallback == Some(requested) { Language::English } else { requested };
+        let localized = language != Language::English;
+        let slot = usize::from(localized);
+        let scale = scale_for(width, height, localized);
+        if self.buffers[slot].is_none() {
+            self.buffers[slot] = Buffers::new(host, format, scale, localized);
             self.changed = true;
         }
         if self.painted != line {
             self.painted = line.clone();
             self.changed = true;
         }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
-        let Some(buffers) = &mut self.buffers else { return };
-        if let Some(lines) = lines {
-            self.changed = false;
-            buffers.write(&lines);
+        let rows = visible_rows(height, scale, localized);
+        let redraw = self.changed || self.buffers[slot].as_ref().is_some_and(|b| b.rows != rows);
+        let lines = redraw.then(|| line.as_ref().map_or_else(|| self.lines(language, rows), |l| vec![l.clone()]));
+        let ready = self.buffers[slot].as_mut().is_some_and(|buffers| {
+            lines.as_ref().is_none_or(|lines| buffers.write(lines, language, rows))
+        });
+        if !ready {
+            if localized {
+                tracing::warn!(?language, "settings menu: localized rendering failed, using English");
+                self.font_fallback = Some(language);
+                self.draw(host, list, back, (width, height), format);
+            } else {
+                self.failed = true;
+            }
+            return;
         }
+        let Some(buffers) = &mut self.buffers[slot] else { return };
+        self.changed = false;
         // The whole box in the middle, or of it the first line's part in the corner.
+        let (box_width, box_height) = size(scale, localized);
         let (w, h) = match &line {
             Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+            None if localized => (box_width, ((rows as u32 + FIXED_LINES) * text::ROW_HEIGHT + 2 * RIM) * scale),
+            None => (box_width, box_height),
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
@@ -1125,7 +1279,7 @@ impl Menu {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: box_width, Height: box_height, Depth: 1, RowPitch: buffers.pitch },
                     },
                 },
             };
@@ -1324,28 +1478,40 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
-        assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        assert_eq!(menu.note.render(Language::English), "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
         // Every note fits the box and has its letters.
-        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
+        for note in [menu.note.render(Language::English).as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
             assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
         }
+        let lang = ITEMS.iter().position(|i| i.var == language::SETTING).expect("in the menu");
+        let path = home.join("victory-settings.txt");
+        assert_eq!(language::saved_choice(Some(&path)), "auto");
+        menu.values[lang] = "auto".to_owned();
+        menu.started[lang] = "auto".to_owned();
+        menu.change_and_save(lang, 2);
+        let saved = language::saved_choice(Some(&path));
+        assert_eq!(saved, "zh-CN");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("VICTORY_MENU_DLSS=quality"));
+        assert_eq!(menu.lines(Language::from_choice(saved), ROWS), menu.lines(Language::Chinese, ROWS));
+        assert_ne!(menu.lines(Language::from_choice(saved), ROWS), menu.lines(Language::English, ROWS));
+        assert_eq!(menu.note.render(Language::English), "SAVED. ON NOW");
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
-            for line in menu.lines() {
+            for line in menu.lines(Language::English, ROWS) {
                 assert!(line.len() <= COLUMNS as usize, "{line}");
                 for c in line.bytes() {
                     assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
@@ -1356,13 +1522,13 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
-            menu.note = note.to_owned();
+            menu.note = note.into();
             for at in 0..ITEMS.len() + ACTIONS.len() {
                 menu.at = at;
-                let lines = menu.lines();
+                let lines = menu.lines(Language::English, ROWS);
                 assert_eq!(lines.len(), LINES as usize);
                 let n = lines.len();
                 assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
@@ -1401,10 +1567,10 @@ mod tests {
         let dlss = ITEMS.iter().position(|i| i.var == DLSS).expect("in the menu");
         menu.at = dlss;
         menu.values[dlss] = "quality".to_owned();
-        let lines = menu.lines();
+        let lines = menu.lines(Language::English, ROWS);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_NO_DLSS);
         menu.values[dlss] = "off".to_owned();
-        let lines = menu.lines();
+        let lines = menu.lines(Language::English, ROWS);
         assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         // Frame generation turned on in a run started without it (no Streamline in tests): a
@@ -1417,22 +1583,22 @@ mod tests {
         menu.values[fg] = "0".to_owned();
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
-        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
-        let lines = menu.lines();
+        assert_eq!(menu.note.render(Language::English), "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        let lines = menu.lines(Language::English, ROWS);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
         menu.change(fg, -1);
         assert!(menu.note.is_empty());
-        let lines = menu.lines();
+        let lines = menu.lines(Language::English, ROWS);
         assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
     }
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
-        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        let shown = |menu: &Menu, label: &str| menu.lines(Language::English, ROWS).iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
@@ -1464,7 +1630,7 @@ mod tests {
         menu.change(s, 2);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
         menu.at = s;
-        assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
+        assert_eq!(&menu.lines(Language::English, ROWS)[menu.lines(Language::English, ROWS).len() - 5..menu.lines(Language::English, ROWS).len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
         }
@@ -1479,13 +1645,13 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
-            let lines = menu.lines();
+            let lines = menu.lines(Language::English, ROWS);
             assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS);
             assert!(lines.iter().any(|l| l.starts_with('>')));
@@ -1501,7 +1667,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1513,12 +1679,27 @@ mod tests {
     }
 
     #[test]
+    fn a_small_localized_menu_keeps_the_selected_action_and_footer_visible() {
+        let visible = visible_rows(360, 1, true);
+        assert_eq!(visible, 13);
+        assert_eq!(visible_rows(720, 1, true), ROWS);
+        assert_eq!(visible_rows(1080, 2, true), ROWS);
+        let values: Vec<_> = ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
+        let menu = Menu { started: values.clone(), values, at: ITEMS.len() + PRELOAD, note: CONFIRM_PRELOAD.into(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let lang = Language::Russian;
+        let lines = menu.lines(lang, visible);
+        assert_eq!(lines.len(), visible + FIXED_LINES as usize);
+        assert!(lines.contains(&format!("> {}", lang.text(ACTIONS[PRELOAD]))));
+        assert_eq!(lines[lines.len() - 2], lang.text(CONFIRM_PRELOAD));
+    }
+
+    #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: Note::default(), changed: false, painted: None, buffers: [None, None], font_fallback: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
-            let lines = menu.lines();
+            let lines = menu.lines(Language::English, ROWS);
             assert_eq!(lines.len(), LINES as usize);
             assert_eq!(lines[lines.len() - 1], REPO);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK);
