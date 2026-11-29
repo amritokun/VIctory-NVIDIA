@@ -1567,6 +1567,7 @@ mod tests {
         }
         assert!(stale_switch("VICTORY_PRELOAD"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
+        assert!(stale_switch("VICTORY_RESTART_DELAY_SECS"));
     }
 
     #[test]

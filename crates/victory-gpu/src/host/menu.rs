@@ -633,31 +633,391 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     ]
 }
 
-/// Starts `command_line` in a console window of its own, with that console's input and output.
+/// Delay passed to a directly restarted `victory.exe` so this process finishes exiting and
+/// releases GPU/file locks before the new run starts (matches PowerShell's `Start-Sleep 3`).
+const RESTART_DELAY_VAR: &str = "VICTORY_RESTART_DELAY_SECS";
+const RESTART_DELAY_SECS: &str = "3";
+const NOTE_RESTART_FAILED: &str = "SAVED, BUT THE RESTART FAILED";
+const NOTE_RESTART_MANUAL: &str = "SAVED. START THE LAUNCHER AGAIN YOURSELF";
+const NOTE_RESTART_NEEDS_POWERSHELL: &str = "RESTART NEEDS POWERSHELL: RELAUNCH MANUALLY";
+const NOTE_RESTART_BAD_ARGS: &str = "RESTART FAILED: COULD NOT PARSE LAUNCHER ARGS";
+
+/// Whether this process runs under Wine (Proton included): its `ntdll.dll` exports
+/// `wine_get_version`. Wine ships a stub `powershell.exe` that `CreateProcessW` starts
+/// successfully and that exits immediately without running the restart command (#1954).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded in every Windows/Wine process.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Environment overrides applied to a directly spawned restart process.
+fn direct_env_overrides(then: Then) -> [(&'static str, Option<&'static str>); 3] {
+    match then {
+        Then::Play => [
+            (RESTART_DELAY_VAR, Some(RESTART_DELAY_SECS)),
+            ("VICTORY_PRELOAD", None),
+            ("VICTORY_CLEAR_SHADERS", None),
+        ],
+        Then::Preload => [
+            (RESTART_DELAY_VAR, Some(RESTART_DELAY_SECS)),
+            ("VICTORY_PRELOAD", Some("1")),
+            ("VICTORY_CLEAR_SHADERS", None),
+        ],
+        Then::ClearShaders => [
+            (RESTART_DELAY_VAR, Some(RESTART_DELAY_SECS)),
+            ("VICTORY_PRELOAD", None),
+            ("VICTORY_CLEAR_SHADERS", Some("1")),
+        ],
+    }
+}
+
+/// Parses `VICTORY_MENU_ARGS` (space-separated PowerShell tokens as emitted by `victory play`,
+/// with `'...'` single quotes, `''` escaped single quotes, and unquoted `$env:NAME` lookups)
+/// into raw arguments for direct `CreateProcessW` execution without PowerShell.
+///
+/// Returns `None` if the string has an unclosed quote, uses shell syntax outside quotes
+/// (such as `;`, `|`, `&`, `<`, `>`, `` ` ``, or `$var` other than `$env:NAME`), or references
+/// an unset/empty `$env:...` variable.
+fn parse_menu_args(
+    args: &str,
+    lookup_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Vec<std::ffi::OsString>> {
+    let mut out = Vec::new();
+    let mut chars = args.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut word = String::new();
+        let mut saw_quote = false;
+        while let Some(&c) = chars.peek() {
+            match c {
+                ' ' | '\t' | '\r' | '\n' => break,
+                '\'' => {
+                    saw_quote = true;
+                    chars.next();
+                    let mut closed = false;
+                    while let Some(sc) = chars.next() {
+                        if sc == '\'' {
+                            if chars.peek() == Some(&'\'') {
+                                word.push('\'');
+                                chars.next();
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            word.push(sc);
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    saw_quote = true;
+                    chars.next();
+                    let mut closed = false;
+                    while let Some(dc) = chars.next() {
+                        if dc == '"' {
+                            if chars.peek() == Some(&'"') {
+                                word.push('"');
+                                chars.next();
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        } else if matches!(dc, '$' | '`') {
+                            return None;
+                        } else {
+                            word.push(dc);
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                ';' | '|' | '&' | '<' | '>' | '`' => return None,
+                _ => {
+                    chars.next();
+                    word.push(c);
+                }
+            }
+        }
+        if !saw_quote && word.contains('$') {
+            let rest = word
+                .get(..5)
+                .filter(|p| p.eq_ignore_ascii_case("$env:"))
+                .map(|_| &word[5..])?;
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            let val = lookup_env(rest)?;
+            if val.is_empty() {
+                return None;
+            }
+            out.push(val);
+        } else {
+            out.push(std::ffi::OsString::from(word));
+        }
+    }
+    Some(out)
+}
+
+/// Formats `program` and `args` into a NUL-terminated UTF-16 Windows command line following
+/// `CommandLineToArgvW` / MSVCRT quoting rules (preserving spaces, quotes, trailing backslashes,
+/// Unicode, and typographic apostrophes).
+fn build_windows_command_line(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    // Always quote argv[0] so spaces in the executable path cannot split it.
+    // Windows paths cannot contain '"', and CommandLineToArgvW treats backslashes in argv[0] literally.
+    out.push(b'"' as u16);
+    out.extend(program.encode_wide().filter(|&u| u != 0 && u != b'"' as u16));
+    out.push(b'"' as u16);
+    for arg in args {
+        out.push(b' ' as u16);
+        let units: Vec<u16> = arg.encode_wide().filter(|&u| u != 0).collect();
+        let needs_quotes = units.is_empty()
+            || units.iter().any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+        if !needs_quotes {
+            out.extend(units);
+            continue;
+        }
+        out.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for u in units {
+            if u == b'\\' as u16 {
+                backslashes += 1;
+                out.push(u);
+            } else if u == b'"' as u16 {
+                out.extend(std::iter::repeat_n(b'\\' as u16, backslashes + 1));
+                out.push(b'"' as u16);
+                backslashes = 0;
+            } else {
+                backslashes = 0;
+                out.push(u);
+            }
+        }
+        out.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+        out.push(b'"' as u16);
+    }
+    out.push(0);
+    out
+}
+
+/// Builds a sorted, double-NUL-terminated UTF-16 environment block (`CREATE_UNICODE_ENVIRONMENT`)
+/// from `base` with `overrides` applied case-insensitively (`Some(v)` sets, `None` removes).
+fn build_env_block(
+    base: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    overrides: &[(&str, Option<&str>)],
+) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let upper_units = |s: &std::ffi::OsStr| -> Vec<u16> {
+        s.encode_wide()
+            .map(|u| if u <= 0x7f { (u as u8).to_ascii_uppercase() as u16 } else { u })
+            .collect()
+    };
+    let mut entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = base
+        .into_iter()
+        .filter(|(k, v)| !k.is_empty() && !k.encode_wide().any(|u| u == 0) && !v.encode_wide().any(|u| u == 0))
+        .collect();
+    for &(key, val) in overrides {
+        let key_upper = upper_units(std::ffi::OsStr::new(key));
+        entries.retain(|(k, _)| upper_units(k) != key_upper);
+        if let Some(v) = val {
+            entries.push((std::ffi::OsString::from(key), std::ffi::OsString::from(v)));
+        }
+    }
+    entries.sort_by_cached_key(|(a, _)| upper_units(a));
+    if entries.is_empty() {
+        return vec![0, 0];
+    }
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn is_exe_path(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn normalize_exe_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    let stripped = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+    };
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn same_executable(play: &std::path::Path, current_exe: Option<&std::path::Path>) -> bool {
+    let Some(current) = current_exe else { return false };
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(play), std::fs::canonicalize(current)) {
+        return normalize_exe_path(&a) == normalize_exe_path(&b);
+    }
+    normalize_exe_path(play) == normalize_exe_path(current)
+}
+
+fn powershell_restart_command(play: &str, args: &str, then: Then) -> (String, String) {
+    // What that start does first is asked by a variable both launchers read (victory.exe's
+    // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
+    // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
+    // fails keeps its window until Enter.
+    let command = format!(
+        "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+        then.switch()
+    );
+    let shell = format!(
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+        command.replace('"', "\\\"")
+    );
+    (shell, command)
+}
+
+/// How [`Menu::restart_as`] relaunches the title.
+#[derive(Debug, PartialEq, Eq)]
+enum RestartPlan {
+    /// Launch a native `.exe` directly via `CreateProcessW` (no PowerShell).
+    Direct {
+        program: std::path::PathBuf,
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Launch via `powershell.exe` (for `.ps1` launcher scripts on Windows, or third-party `.exe`
+    /// launchers on Windows with an optional direct-launch fallback if `powershell.exe` fails).
+    PowerShell {
+        command_line: String,
+        command_log: String,
+        fallback: Option<(std::path::PathBuf, Vec<std::ffi::OsString>)>,
+    },
+    /// Cannot restart automatically: keep the game running and show `note`.
+    Unavailable {
+        note: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Decides whether to relaunch directly via `CreateProcessW`, through `powershell.exe`, or refuse
+/// cleanly without terminating the game.
+#[allow(clippy::too_many_arguments)]
+fn plan_restart(
+    menu_play: Option<std::ffi::OsString>,
+    menu_args: &str,
+    lookup_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    own_command: bool,
+    current_exe: Option<std::path::PathBuf>,
+    current_args: &[std::ffi::OsString],
+    running_on_wine: bool,
+    then: Then,
+) -> RestartPlan {
+    let Some(play_raw) = menu_play.filter(|p| !p.is_empty()) else {
+        if own_command && let Some(exe) = current_exe {
+            return RestartPlan::Direct {
+                program: exe,
+                args: current_args.to_vec(),
+            };
+        }
+        return RestartPlan::Unavailable {
+            note: NOTE_RESTART_MANUAL,
+            reason: "no launcher configured (VICTORY_MENU_PLAY is unset)",
+        };
+    };
+    let play_path = std::path::PathBuf::from(&play_raw);
+    if is_exe_path(&play_path) {
+        if let Some(parsed_args) = parse_menu_args(menu_args, lookup_env) {
+            if running_on_wine || same_executable(&play_path, current_exe.as_deref()) {
+                return RestartPlan::Direct {
+                    program: play_path,
+                    args: parsed_args,
+                };
+            }
+            // Third-party .exe launcher on native Windows: keep PowerShell's 3-second delay
+            // first, falling back to direct spawn if powershell.exe cannot be started.
+            let (command_line, command_log) =
+                powershell_restart_command("$env:VICTORY_MENU_PLAY", menu_args, then);
+            return RestartPlan::PowerShell {
+                command_line,
+                command_log,
+                fallback: Some((play_path, parsed_args)),
+            };
+        }
+        if running_on_wine {
+            return RestartPlan::Unavailable {
+                note: NOTE_RESTART_BAD_ARGS,
+                reason: "could not parse VICTORY_MENU_ARGS for direct launch under Wine/Proton",
+            };
+        }
+    } else if running_on_wine {
+        return RestartPlan::Unavailable {
+            note: NOTE_RESTART_NEEDS_POWERSHELL,
+            reason: "restarting a non-executable launcher requires PowerShell, which is unavailable under Wine/Proton; launch victory.exe directly instead",
+        };
+    }
+    // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
+    // and a launcher's path with one broke the quoted command (#563).
+    let (command_line, command_log) =
+        powershell_restart_command("$env:VICTORY_MENU_PLAY", menu_args, then);
+    RestartPlan::PowerShell {
+        command_line,
+        command_log,
+        fallback: None,
+    }
+}
+
+/// Starts a process in a console window of its own, with that console's input and output.
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+fn new_console_process(
+    app: Option<&std::ffi::OsStr>,
+    command_line: &[u16],
+    cwd: Option<&std::ffi::OsStr>,
+    env_block: Option<&[u16]>,
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
-    let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+    let app = app.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
+    let mut line = command_line.to_vec();
+    if line.last() != Some(&0) {
+        line.push(0);
+    }
     let cwd = cwd.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
+    let flags = CREATE_NEW_CONSOLE | if env_block.is_some() { CREATE_UNICODE_ENVIRONMENT } else { 0 };
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment. The optional directory stays alive through the call.
+    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; optional
+    // application name, environment block, and working directory stay alive through the call.
     let made = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            app.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_CONSOLE,
-            std::ptr::null(),
+            flags,
+            env_block.map_or(std::ptr::null(), |e| e.as_ptr().cast()),
             cwd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             &startup,
             &mut process,
@@ -672,6 +1032,35 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+fn spawn_direct(
+    program: &std::path::Path,
+    args: &[std::ffi::OsString],
+    cwd: Option<&std::ffi::OsStr>,
+    then: Then,
+) -> std::io::Result<()> {
+    let line = build_windows_command_line(program.as_os_str(), args);
+    let env_block = build_env_block(std::env::vars_os(), &direct_env_overrides(then));
+    // Pass lpApplicationName only for absolute paths so relative names still resolve via PATH.
+    let app = program.is_absolute().then_some(program.as_os_str());
+    new_console_process(app, &line, cwd, Some(&env_block))
+}
+
+fn spawn_powershell(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    let line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    new_console_process(None, &line, cwd, None)
+}
+
+fn terminate_self() -> ! {
+    // Ended at once: std::process::exit runs the DLLs' unloading, which with
+    // Streamline loaded did not come back (a windowless leftover process).
+    // SAFETY: this process, with nothing of its own left to save.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0);
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -1244,48 +1633,63 @@ impl Menu {
     /// hand), with the command this process was started with (a save import, which must not
     /// leave the game running; the settings' restarts keep asking for the launcher).
     fn restart_as(&mut self, then: Then, own_command: bool) {
-        let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
-        let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
-            // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
-            // and a launcher's path with one broke the quoted command (#563).
-            Some(_) => ("$env:VICTORY_MENU_PLAY".to_owned(), get("VICTORY_MENU_ARGS")),
-            None => {
-                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
-                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-                    return;
-                };
-                let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
-                (quoted(exe.as_os_str()), args.join(" "))
-            }
-        };
+        let menu_args = get("VICTORY_MENU_ARGS");
+        let current_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let plan = plan_restart(
+            std::env::var_os("VICTORY_MENU_PLAY"),
+            &menu_args,
+            |name| std::env::var_os(name).filter(|v| !v.is_empty()),
+            own_command,
+            std::env::current_exe().ok(),
+            &current_args,
+            on_wine(),
+            then,
+        );
         let cwd = std::env::var_os("VICTORY_MENU_CWD").filter(|p| !p.is_empty());
-        // What that start does first is asked by a variable both launchers read (victory.exe's
-        // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
-        // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
-        // fails keeps its window until Enter.
-        let command = format!(
-            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            then.switch()
-        );
-        let shell = format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
-            command.replace('"', "\\\"")
-        );
-        match new_console(&shell, cwd.as_deref()) {
-            Ok(()) => {
-                tracing::info!(command, ?then, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+        match plan {
+            RestartPlan::Unavailable { note, reason } => {
+                tracing::warn!(?then, reason, "settings menu: cannot restart automatically");
+                self.note = note.to_owned();
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+            RestartPlan::Direct { program, args } => match spawn_direct(&program, &args, cwd.as_deref(), then) {
+                Ok(()) => {
+                    tracing::info!(program = %program.display(), argc = args.len(), ?then, "settings menu: restarting directly");
+                    terminate_self();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, program = %program.display(), "settings menu: direct restart failed");
+                    self.note = NOTE_RESTART_FAILED.to_owned();
+                }
+            },
+            RestartPlan::PowerShell { command_line, command_log, fallback } => {
+                match spawn_powershell(&command_line, cwd.as_deref()) {
+                    Ok(()) => {
+                        tracing::info!(command = command_log, ?then, "settings menu: restarting");
+                        terminate_self();
+                    }
+                    Err(ps_err) => {
+                        if let Some((program, args)) = fallback {
+                            tracing::warn!(
+                                error = %ps_err,
+                                program = %program.display(),
+                                "settings menu: PowerShell restart failed; falling back to direct launch"
+                            );
+                            match spawn_direct(&program, &args, cwd.as_deref(), then) {
+                                Ok(()) => {
+                                    tracing::info!(program = %program.display(), argc = args.len(), ?then, "settings menu: restarting directly (fallback)");
+                                    terminate_self();
+                                }
+                                Err(direct_err) => {
+                                    tracing::warn!(error = %direct_err, program = %program.display(), "settings menu: direct restart fallback failed");
+                                    self.note = NOTE_RESTART_FAILED.to_owned();
+                                }
+                            }
+                        } else {
+                            tracing::warn!(error = %ps_err, "settings menu: restart failed");
+                            self.note = NOTE_RESTART_FAILED.to_owned();
+                        }
+                    }
+                }
             }
         }
     }
@@ -2252,5 +2656,386 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    #[test]
+    fn parse_menu_args_handles_quotes_unicode_and_env_expansion() {
+        use std::ffi::OsString;
+        let title = OsString::from(r"Z:\home\雪\Player’s game\game_scarlett_master.exe");
+        let lookup = |name: &str| {
+            name.eq_ignore_ascii_case("VICTORY_MENU_EXE")
+                .then(|| title.clone())
+        };
+
+        let raw = r#"play $env:VICTORY_MENU_EXE --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_X=a b''s' --set 'VICTORY_Y=Player’s "quoted" \path\' --set '' --set '$env:VICTORY_MENU_EXE'"#;
+        let parsed = parse_menu_args(raw, lookup).expect("valid menu args");
+        assert_eq!(
+            parsed,
+            vec![
+                OsString::from("play"),
+                title.clone(),
+                OsString::from("--series-s"),
+                OsString::from("--res"),
+                OsString::from("1440"),
+                OsString::from("--dlss"),
+                OsString::from("performance"),
+                OsString::from("--framegen"),
+                OsString::from("2"),
+                OsString::from("--fg-type"),
+                OsString::from("dlss"),
+                OsString::from("--fps"),
+                OsString::from("1000"),
+                OsString::from("--set"),
+                OsString::from("VICTORY_X=a b's"),
+                OsString::from("--set"),
+                OsString::from(r#"VICTORY_Y=Player’s "quoted" \path\"#),
+                OsString::from("--set"),
+                OsString::from(""),
+                OsString::from("--set"),
+                OsString::from("$env:VICTORY_MENU_EXE"),
+            ]
+        );
+
+        assert_eq!(parse_menu_args("", lookup), Some(Vec::new()));
+        assert_eq!(parse_menu_args("   \t  ", lookup), Some(Vec::new()));
+        // Unset env var, unclosed quotes, and shell operators are rejected rather than misparsed.
+        assert_eq!(parse_menu_args("play $env:VICTORY_MENU_EXE", |_| None), None);
+        assert_eq!(parse_menu_args("play $env:MISSING", lookup), None);
+        assert_eq!(parse_menu_args("play 'unclosed", lookup), None);
+        assert_eq!(parse_menu_args("play \"unclosed", lookup), None);
+        assert_eq!(parse_menu_args("play \"hi $var\"", lookup), None);
+        assert_eq!(parse_menu_args("play ; echo hi", lookup), None);
+        assert_eq!(parse_menu_args("play | cat", lookup), None);
+        assert_eq!(parse_menu_args("play $(Get-Date)", lookup), None);
+    }
+
+    #[test]
+    fn windows_command_line_round_trips_through_command_line_to_argv_w() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::OsStringExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn CommandLineToArgvW(cmd_line: *const u16, num_args: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+
+        let program = OsStr::new(r"Z:\home\Launcher 雪\Player’s folder\victory.exe");
+        let args = vec![
+            OsString::from("play"),
+            OsString::from(r"D:\Jeux 雪\Player’s game\game_scarlett_master.exe"),
+            OsString::from("--set"),
+            OsString::from(r#"VICTORY_A=hello world"#),
+            OsString::from("--set"),
+            OsString::from(r#"VICTORY_B=a "quoted" \"val\"\\"#),
+            OsString::from("--set"),
+            OsString::from(r"VICTORY_C=trailing\backslash\"),
+            OsString::from("--set"),
+            OsString::from(r"VICTORY_D=trailing space backslash\"),
+            OsString::from("--set"),
+            OsString::from(""),
+            OsString::from("--set"),
+            OsString::from("tab\there"),
+        ];
+        let cmd = build_windows_command_line(program, &args);
+        assert_eq!(cmd.last(), Some(&0));
+
+        let mut count = 0i32;
+        // SAFETY: `cmd` is NUL-terminated UTF-16; returned array is freed with `LocalFree`.
+        let ptr = unsafe { CommandLineToArgvW(cmd.as_ptr(), &mut count) };
+        assert!(!ptr.is_null());
+        let parsed: Vec<OsString> = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            let items = slice
+                .iter()
+                .map(|&arg| {
+                    let mut len = 0usize;
+                    while *arg.add(len) != 0 {
+                        len += 1;
+                    }
+                    OsString::from_wide(std::slice::from_raw_parts(arg, len))
+                })
+                .collect();
+            LocalFree(ptr.cast());
+            items
+        };
+
+        let mut expected = vec![program.to_os_string()];
+        expected.extend(args);
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn build_env_block_applies_case_insensitive_overrides_and_removals() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let parse_block = |block: &[u16]| -> Vec<(String, String)> {
+            assert!(block.ends_with(&[0, 0]));
+            let mut out = Vec::new();
+            let mut start = 0;
+            while start < block.len() && block[start] != 0 {
+                let end = start + block[start..].iter().position(|&u| u == 0).unwrap();
+                let entry = OsString::from_wide(&block[start..end]).to_string_lossy().into_owned();
+                let (k, v) = entry.split_once('=').unwrap();
+                out.push((k.to_owned(), v.to_owned()));
+                start = end + 1;
+            }
+            out
+        };
+
+        let base = vec![
+            (OsString::from("PATH"), OsString::from(r"C:\Windows")),
+            (OsString::from("victory_preload"), OsString::from("1")),
+            (OsString::from("VICTORY_CLEAR_SHADERS"), OsString::from("1")),
+            (OsString::from("VICTORY_RESTART_DELAY_SECS"), OsString::from("99")),
+        ];
+
+        let play_env = parse_block(&build_env_block(base.clone(), &direct_env_overrides(Then::Play)));
+        assert!(play_env.contains(&("VICTORY_RESTART_DELAY_SECS".to_owned(), "3".to_owned())));
+        assert!(!play_env.iter().any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_PRELOAD")));
+        assert!(!play_env.iter().any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_CLEAR_SHADERS")));
+        assert!(play_env.contains(&("PATH".to_owned(), r"C:\Windows".to_owned())));
+
+        let preload_env = parse_block(&build_env_block(base.clone(), &direct_env_overrides(Then::Preload)));
+        assert!(preload_env.contains(&("VICTORY_PRELOAD".to_owned(), "1".to_owned())));
+        assert!(!preload_env.iter().any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_CLEAR_SHADERS")));
+        assert!(preload_env.contains(&("VICTORY_RESTART_DELAY_SECS".to_owned(), "3".to_owned())));
+
+        let clear_env = parse_block(&build_env_block(base, &direct_env_overrides(Then::ClearShaders)));
+        assert!(clear_env.contains(&("VICTORY_CLEAR_SHADERS".to_owned(), "1".to_owned())));
+        assert!(!clear_env.iter().any(|(k, _)| k.eq_ignore_ascii_case("VICTORY_PRELOAD")));
+        assert!(clear_env.contains(&("VICTORY_RESTART_DELAY_SECS".to_owned(), "3".to_owned())));
+    }
+
+    #[test]
+    fn plan_restart_selects_direct_powershell_fallback_and_unavailable() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        let exe = PathBuf::from(r"Z:\home\user\victory.exe");
+        let title = OsString::from(r"Z:\home\user\game_scarlett_master.exe");
+        let args = "play $env:VICTORY_MENU_EXE --res '1440'";
+        let lookup = |name: &str| name.eq_ignore_ascii_case("VICTORY_MENU_EXE").then(|| title.clone());
+
+        // Wine/Proton + victory.exe -> Direct launch (bypasses Wine's stub powershell.exe).
+        assert_eq!(
+            plan_restart(
+                Some(exe.as_os_str().to_os_string()),
+                args,
+                lookup,
+                false,
+                Some(exe.clone()),
+                &[],
+                true,
+                Then::Play,
+            ),
+            RestartPlan::Direct {
+                program: exe.clone(),
+                args: vec![
+                    OsString::from("play"),
+                    title.clone(),
+                    OsString::from("--res"),
+                    OsString::from("1440"),
+                ],
+            }
+        );
+
+        // Wine/Proton + third-party .exe -> Direct launch too.
+        let other_exe = PathBuf::from(r"Z:\home\user\launcher.exe");
+        assert_eq!(
+            plan_restart(
+                Some(other_exe.as_os_str().to_os_string()),
+                args,
+                lookup,
+                false,
+                Some(exe.clone()),
+                &[],
+                true,
+                Then::Preload,
+            ),
+            RestartPlan::Direct {
+                program: other_exe.clone(),
+                args: vec![
+                    OsString::from("play"),
+                    title.clone(),
+                    OsString::from("--res"),
+                    OsString::from("1440"),
+                ],
+            }
+        );
+
+        // Wine/Proton + .ps1 launcher -> Unavailable (never terminate into stub powershell.exe).
+        let ps1 = OsString::from(r"C:\scripts\play-foxhound.ps1");
+        assert!(matches!(
+            plan_restart(Some(ps1.clone()), "-Exe $env:VICTORY_MENU_EXE", lookup, false, Some(exe.clone()), &[], true, Then::Play),
+            RestartPlan::Unavailable { note: NOTE_RESTART_NEEDS_POWERSHELL, .. }
+        ));
+
+        // Wine/Proton + unparseable args -> Unavailable (do not silently exit).
+        assert!(matches!(
+            plan_restart(Some(exe.as_os_str().to_os_string()), "play 'unclosed", lookup, false, Some(exe.clone()), &[], true, Then::Play),
+            RestartPlan::Unavailable { note: NOTE_RESTART_BAD_ARGS, .. }
+        ));
+
+        // Native Windows + own victory.exe (even with verbatim prefix & different casing) -> Direct.
+        assert_eq!(
+            plan_restart(
+                Some(OsString::from(r"z:\HOME\USER\VICTORY.EXE")),
+                args,
+                lookup,
+                false,
+                Some(PathBuf::from(r"\\?\Z:\home\user\victory.exe")),
+                &[],
+                false,
+                Then::Play,
+            ),
+            RestartPlan::Direct {
+                program: PathBuf::from(r"z:\HOME\USER\VICTORY.EXE"),
+                args: vec![
+                    OsString::from("play"),
+                    title.clone(),
+                    OsString::from("--res"),
+                    OsString::from("1440"),
+                ],
+            }
+        );
+
+        // Native Windows + third-party .exe -> PowerShell with Direct fallback.
+        assert!(matches!(
+            plan_restart(Some(other_exe.as_os_str().to_os_string()), args, lookup, false, Some(exe.clone()), &[], false, Then::Play),
+            RestartPlan::PowerShell { fallback: Some((ref p, _)), .. } if p == &other_exe
+        ));
+
+        // Native Windows + .ps1 launcher -> PowerShell without direct fallback.
+        assert!(matches!(
+            plan_restart(Some(ps1), "-Exe $env:VICTORY_MENU_EXE", lookup, false, Some(exe.clone()), &[], false, Then::Preload),
+            RestartPlan::PowerShell { fallback: None, .. }
+        ));
+
+        // own_command = true without VICTORY_MENU_PLAY (save import) -> Direct launch on both Windows and Wine.
+        let own_args = [OsString::from("run"), title.clone(), OsString::from("--execute")];
+        for running_on_wine in [false, true] {
+            assert_eq!(
+                plan_restart(None, "", lookup, true, Some(exe.clone()), &own_args, running_on_wine, Then::Play),
+                RestartPlan::Direct {
+                    program: exe.clone(),
+                    args: own_args.to_vec(),
+                }
+            );
+        }
+
+        // No launcher and own_command = false -> Unavailable with manual restart note.
+        assert!(matches!(
+            plan_restart(None, "", lookup, false, Some(exe), &[], false, Then::Play),
+            RestartPlan::Unavailable { note: NOTE_RESTART_MANUAL, .. }
+        ));
+
+        // Every restart note fits the menu box and uses only drawable glyphs.
+        for note in [
+            NOTE_RESTART_FAILED,
+            NOTE_RESTART_MANUAL,
+            NOTE_RESTART_NEEDS_POWERSHELL,
+            NOTE_RESTART_BAD_ARGS,
+        ] {
+            assert!(note.len() <= COLUMNS as usize, "{note}");
+            assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
+        }
+    }
+
+    #[test]
+    fn direct_restart_spawns_exe_without_powershell_and_passes_env_and_args() {
+        const PHASE: &str = "VICTORY_TEST_DIRECT_RESTART_PHASE";
+        const RESULT: &str = "VICTORY_TEST_DIRECT_RESTART_RESULT";
+
+        match std::env::var(PHASE).ok().as_deref() {
+            Some("restarting") => {
+                // SAFETY: child test process setting next phase before menu.restart terminates it.
+                unsafe { std::env::set_var(PHASE, "restarted") };
+                let mut menu = Menu::new();
+                menu.restart(Then::ClearShaders);
+                panic!("direct restart returned: {}", menu.note);
+            }
+            Some("restarted") => {
+                let result = std::path::PathBuf::from(std::env::var_os(RESULT).unwrap());
+                let args: Vec<String> = std::env::args_os()
+                    .skip(1)
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let cwd = std::env::current_dir().unwrap();
+                let lines = [
+                    format!("delay={}", get(RESTART_DELAY_VAR)),
+                    format!("clear={}", get("VICTORY_CLEAR_SHADERS")),
+                    format!("preload={}", get("VICTORY_PRELOAD")),
+                    format!("cwd_ok={}", cwd.join("launcher.txt").is_file()),
+                    format!("args={}", args.join("|")),
+                ];
+                std::fs::write(&result, format!("{}\n", lines.join("\n"))).unwrap();
+                return;
+            }
+            _ => {}
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("Launcher 雪");
+        let game_dir = tmp.path().join("Game directory");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&game_dir).unwrap();
+        let title = game_dir.join("Player’s game.exe");
+        let result = tmp.path().join("result.txt");
+        std::fs::write(original.join("launcher.txt"), "").unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let test_name = std::thread::current().name().unwrap().to_owned();
+        // Use libtest's `--skip` to carry arbitrary paths/quotes through CreateProcessW into the child.
+        let menu_args = format!(
+            "--exact '{test_name}' --skip $env:VICTORY_MENU_EXE --skip 'Player''s \"quoted\" \\path\\'"
+        );
+
+        let status = std::process::Command::new(&self_exe)
+            .arg("--exact")
+            .arg(&test_name)
+            .current_dir(&game_dir)
+            .env(PHASE, "restarting")
+            .env(RESULT, &result)
+            .env("VICTORY_MENU_PLAY", &self_exe)
+            .env("VICTORY_MENU_EXE", &title)
+            .env("VICTORY_MENU_ARGS", &menu_args)
+            .env("VICTORY_MENU_CWD", &original)
+            // Stale VICTORY_PRELOAD must be cleared by direct restart for Then::ClearShaders.
+            .env("VICTORY_PRELOAD", "1")
+            .env_remove("VICTORY_CLEAR_SHADERS")
+            .env_remove(RESTART_DELAY_VAR)
+            .status()
+            .unwrap();
+        assert!(status.success(), "restarting child exited with {status}");
+
+        let began = std::time::Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&result)
+                && text.ends_with('\n')
+            {
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines[0], "delay=3");
+                assert_eq!(lines[1], "clear=1");
+                assert_eq!(lines[2], "preload=");
+                assert_eq!(lines[3], "cwd_ok=true");
+                let expected_args = format!(
+                    "args=--exact|{test_name}|--skip|{}|--skip|{}",
+                    title.to_string_lossy(),
+                    r#"Player's "quoted" \path\"#
+                );
+                assert_eq!(lines[4], expected_args);
+                break;
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "the directly restarted process did not report"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
