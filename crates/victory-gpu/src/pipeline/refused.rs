@@ -250,6 +250,8 @@ pub(crate) fn failed(
         first
     });
     if first {
+        let memory = (error.code() == windows::Win32::Foundation::E_OUTOFMEMORY)
+            .then(crate::memguard::figures_now).flatten();
         tracing::warn!(
             key,
             stage,
@@ -257,6 +259,8 @@ pub(crate) fn failed(
             removed = removed.map(|r| format!("{r:#010x}")),
             messages,
             lacks = lacks.join(", "),
+            free_physical_mib = memory.map(|m| m.free_physical >> 20),
+            free_commit_mib = memory.map(|m| m.free_commit >> 20),
             reason,
             error = %error,
             "host pipeline failed (logged once per key)"
@@ -280,6 +284,7 @@ fn retried(shaders: &[std::sync::Arc<Shader>], made: &windows::core::Result<ID3D
 /// Under `VICTORY_SHADER_CAPS=1`, a refused pipeline whose shaders ask for
 /// nothing the device lacks, made once more by `create` (straight from the driver).
 pub(crate) fn retry(
+    name: &str,
     shaders: &[std::sync::Arc<Shader>],
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
@@ -287,6 +292,7 @@ pub(crate) fn retry(
     if !retry_on() || !lacks(code).is_empty() {
         return None;
     }
+    let _permit = crate::compilemem::begin(name)?;
     let made = create();
     retried(shaders, &made);
     made.ok()
