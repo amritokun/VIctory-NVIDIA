@@ -10,6 +10,9 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[path = "crashes.rs"]
+mod crashes;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -766,6 +769,10 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    // The older crash files go when asked (`VICTORY_KEEP_CRASHES`), before this run adds to them.
+    if let Some(keep) = crashes::keep_asked() {
+        println!("crash files    {}", crashes::prune(&temp, &temp.with_file_name("crashes.log"), keep));
+    }
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
