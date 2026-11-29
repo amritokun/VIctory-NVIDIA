@@ -1732,6 +1732,10 @@ impl Drop for Claimed {
     }
 }
 
+#[cfg(test)]
+#[path = "texture/zero_readback_tests.rs"]
+mod zero_readback_tests;
+
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
