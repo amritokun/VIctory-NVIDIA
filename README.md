@@ -1,139 +1,39 @@
 # VIctory on NVIDIA
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
-> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
->
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
->
-> Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+VIctory on NVIDIA is a fork of [VIctory](https://github.com/Marvisak/VIctory)
+based on [foxhound](https://github.com/readmet3xt-lab/foxhound). It runs an
+Xbox Series title on Windows using files you supply and is tuned for NVIDIA
+RTX cards.
 
-## Frame generation: what your card supports
+The repository and releases contain no game files. For a title launch, use
+your own legally obtained Xbox Series v1.0.2.1 dump and keep it outside the
+checkout. VIctory is unaffiliated with the title's developer or publisher
+and with NVIDIA. [Asset policy](docs/asset-policy.md)
 
-| Your card | Frame generation | Limits |
-| --- | --- | --- |
-| GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
+## Getting started
 
-- **At every start the game tells you** which one your card runs, and why
-  not if it can't, at the top of the picture for the first 30 seconds (and
-  in the console window).
-- **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  switches it off or on.
-- FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
-  other than 1280x720; with DLSS off the start says what was turned off).
-- FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
-  not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `victory.exe` asks once whether to
-  download them from AMD's own GitHub (the FidelityFX SDK);
-  `victory.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
-  script launcher. Each file is checked against the copy this fork was tested
-  with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
-  to `victory.exe`, or `VICTORY_FIDELITYFX_DIR`, works too.
+### Quick Start
 
-## Quick start: how to run it
-
-**The easy way: one file, nothing to build**
-
-1. Download `victory.exe` from the
+1. Use Windows 10 or 11 x64, an AVX2-capable CPU, an SSD, at least 32 GB of
+   RAM, and an NVIDIA GeForce RTX card with a current driver. The GPU and
+   driver need Direct3D 12 Shader Model 6.6, directly indexed descriptor
+   heaps, and mesh shader support for parts of the world.
+2. Download the Windows executable from the
    [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+   Place the standalone `victory.exe` beside `game_scarlett_master.exe` in your
+   authorized dump and double-click `victory.exe`.
+3. Follow the startup prompts for optional graphics components. On Windows
+   10, accept the Direct3D 12 Agility SDK prompt if the launcher reports it
+   is needed. Check the startup log to see which graphics features loaded.
 
-Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
-by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
-Animated hold prompts keep their original icons. A custom mouse-and-keyboard
-bindings file keeps the gamepad pictures.
+Use **F1** for settings and **F3** for performance and memory counters. The
+standalone launcher stores settings, caches, saves and play logs under
+`%LOCALAPPDATA%\victory` by default. To move that root for a launch, set
+`$env:VICTORY_HOME = 'D:\victory'` in PowerShell before starting the standalone
+executable from that window. The Agility SDK lives beside the executable
+under `D3D12\`.
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
-- Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
-  `%LOCALAPPDATA%\victory`. The one exception is on Windows 10. Its own Direct3D 12
-  stops at shader model 6.5, and the game's translated shaders need 6.6. Without
-  6.6 the game shows a black screen and closes within seconds. So the first start
-  there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
-  SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
-  folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
-  `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
-  runs it when that folder is missing and no device runs shader model 6.6.
-  The file is checked against Microsoft's signature and the tested SHA-256.
-  Windows 11 keeps using its own runtime. A `D3D12` folder that is already
-  there, for example from a repack or another guide (1.618, 1.620), is used
-  at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
-  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
-  fix in .4 and .5 did not take effect).
-- To use another drive, set `$env:VICTORY_HOME = 'E:\VIctory Data'` in
-  PowerShell, then run `.\victory.exe config` in that window to check the cache
-  and save directories. For future launches, run `setx VICTORY_HOME "E:\VIctory Data"`
-  and open a fresh terminal from Start. Use an absolute path outside the repository.
-  VIctory creates missing directories. Existing files stay in their original location.
-  To keep using existing saves, copy the `data` folder with the game closed or
-  point `VICTORY_DATA_DIR` at the existing folder.
-- `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
-  `[paths]` entry in `victory.toml`. Those entries take precedence over the
-  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
-  `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
-  SDKs manage their own internal caches separately.
-- You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
-  GeForce RTX card with a recent driver. This repository and its releases
-  contain no game files.
-- **The first start of each new version makes every shader first.** A new
-  `victory.exe`, with DLSS frame generation on, runs at about 14 fps on its first
-  start and normally from then on. So the first start translates and builds
-  every shader before the game's first frame, says so on the console, and then
-  plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\victory\warmed`). The
-  older behaviour, play ten seconds and start the game again, is still there:
-  `--set VICTORY_WARMUP_RESTART=10`.
-- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
-  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
-  mod.** The fork supports loading it, but the mod is someone else's: it is not
-  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
-  later) or by this fork, and we have not tested it on an RTX 20 or 30
-  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
-  restart. On, the next start
-  downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
-  checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
-  renamed or copied. The script launcher loads it too
-  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
-  `victory play` did, so a start from the script carried the switch and no mod.
-  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
-  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
-  mod is left out rather than loaded for nothing, and the start says so.
-  Generated frames appear only in the game itself, with its window focused —
-  not on the title screen or while loading. The start's notice then reads
-  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
-  you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
-  `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
-  menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
-  loaded. If the game crashes or frame generation fails, turn it off in F1 (or
-  add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the fully supported way on those cards. A
-  `winmm.dll` copy of the mod beside `victory.exe` still works too.
-- RTX 20 and 30 cards can also run
-  [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
-  tried on an RTX 2080 with the script launcher): frame generation from 2x to
-  6x by Streamline's count. It takes four steps of set-up and has known faults,
-  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+### In-game controls and GPU selection
 
 **Choosing a GPU on a PC with more than one**
 
@@ -222,21 +122,117 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
     `bindings.ini`.
 
-**Building it yourself instead**
+### Build from source
 
-Install [Rust](https://rustup.rs) and the
+Install Git, [Rust through rustup](https://rustup.rs), and
 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-with "Desktop development with C++", then in PowerShell:
+with **Desktop development with C++**, the x64 MSVC compiler and linker, and
+a Windows SDK. Use a Windows x64 PowerShell session. Rustup reads
+[`rust-toolchain.toml`](rust-toolchain.toml) in the checkout, which pins
+Rust **1.98.1** with the `x86_64-pc-windows-msvc` target. The first build
+needs access to Cargo dependencies unless they are already cached.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-.\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA.git
+Set-Location VIctory-NVIDIA
+cargo build --release --locked -p victory
 ```
 
-Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+This produces `target\release\victory.exe` with Cargo's default output
+directory. Keep Cargo's default output directory when using the checkout
+launcher, which looks for the executable there. Game files, Streamline and
+FidelityFX are runtime inputs and are unnecessary for compilation.
+
+### Launch from the checkout
+
+Run the following from the repository root in a normal PowerShell window.
+Replace the example path with the absolute path to your authorized executable.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+```
+
+The execution policy applies to the child PowerShell process. The script
+forwards its arguments to `play-foxhound.ps1`, which builds the release
+executable if it is missing. Rerun the Cargo build after changing source
+to refresh an existing executable. `-Exe` is required even when a
+`victory.toml` file or `VICTORY_GAME_DIR` is set.
+
+With fresh settings the script selects Series X at 2560×1440, requests
+DLSS Quality when Streamline is available, and leaves frame generation off.
+The script reads `victory-settings.txt` under `VICTORY_HOME` when set, or in the repository root. Saved F1
+selections can override the options below. Move the settings file aside
+for a run with fresh settings.
+
+| Option | Effect |
+| --- | --- |
+| `-SeriesS` | Selects the Series S profile with a 1280×720 internal resolution. |
+| `-Res 1440`, `1080to1440` or `4k` | Selects the Series X resolution. |
+| `-Dlss off`, `dlaa`, `quality`, `balanced`, `performance` or `ultraperformance` | Selects the upscaler mode. |
+| `-Fps 60` | Caps the render rate at 60 FPS. |
+| `-FrameGen -FrameGenX 4` | Requests 4× frame generation at startup, subject to driver and hardware support. |
+| `-FrameGenReady` | Prepares frame generation for toggling in F1 while initially leaving it off. |
+| `-Preload` | Prepares shaders and previously recorded pipelines before launch. |
+| `-FgType auto`, `dlss` or `fsr` | Selects the frame-generation backend. |
+
+Some checkouts also include `Play-VIctory.cmd`. It uses `VICTORY_GAME_DIR`
+to locate the title and applies a separate Series S preset. It expects a
+prebuilt executable. The options above belong to `play-nvidia.ps1`.
+
+### Optional graphics dependencies
+
+| Component | When to use it | Setup |
+| --- | --- | --- |
+| NVIDIA Streamline | DLSS Super Resolution or DLSS Frame Generation | Accept the standalone launcher's startup prompt, or run `.\Get-NVIDIA-DLSS.cmd` for the checkout launcher. The script looks in `nvidia-sdk\Streamline\bin\x64` or the directory set in `VICTORY_STREAMLINE_DIR`. |
+| AMD FidelityFX | FSR 3 frame generation | Use `.\victory.exe get-fsr` beside the standalone executable or `.\Get-AMD-FSR.cmd` from the checkout root. The script looks in `amd-sdk\FidelityFX\bin` or `VICTORY_FIDELITYFX_DIR`. |
+| Microsoft D3D12 Agility SDK | Windows 10 for the translated shaders and their root signatures | Use `.\victory.exe get-d3d12` beside the executable, or run `.\Get-D3D12.cmd` from the source checkout for a release build. |
+
+These files come from their respective vendors under their own licenses.
+DLSS Frame Generation requires an RTX 40 or 50 series GPU and
+hardware-accelerated GPU scheduling. Multipliers above 2× require an RTX 50
+series GPU and depend on driver support. FSR 3 frame generation is capped
+at 2×. Use Series S for FSR 3 with the title's upscaler when DLSS is unavailable.
+The startup notice and log show what actually initialized.
+
+- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
+  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  mod.** The fork supports loading it, but the mod is someone else's: it is not
+  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
+  later) or by this fork, and we have not tested it on an RTX 20 or 30
+  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
+  restart. On, the next start
+  downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
+  checked against the SHA-256 its author published) into
+  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
+  renamed or copied. The script launcher loads it too
+  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
+  `victory play` did, so a start from the script carried the switch and no mod.
+  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
+  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
+  mod is left out rather than loaded for nothing, and the start says so.
+  Generated frames appear only in the game itself, with its window focused —
+  not on the title screen or while loading. The start's notice then reads
+  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
+  you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
+  `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
+  menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
+  loaded. If the game crashes or frame generation fails, turn it off in F1 (or
+  add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
+  FSR 3 frame generation (2x) is the fully supported way on those cards. A
+  `winmm.dll` copy of the mod beside `victory.exe` still works too.
+- RTX 20 and 30 cards can also run
+  [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
+  tried on an RTX 2080 with the script launcher): frame generation from 2x to
+  6x by Streamline's count. It takes four steps of set-up and has known faults,
+  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+
+### Other launcher options
+
+`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
+that checks the PC first (commit room, a game process left behind, fast and slow
+cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
+run's log into frame rate, stalls and memory numbers, so settings can be compared.
+See [docs/rig-launcher.md](docs/rig-launcher.md).
 
 **Starting it through Steam (controller support)**
 
@@ -314,256 +310,124 @@ on, so the launch options are the script's own.
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files **you** supply,
-tuned for **NVIDIA RTX** cards.
+### Troubleshooting
 
-> **This repository contains no game files, code or assets.** You need your
-> own legally obtained copy of the title. It is not affiliated with or endorsed
-> by the title's developer or publisher, nor by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
+- **Build fails.** Run `rustc --version` and `cargo --version` from the
+  checkout. If `link.exe`, `delayimp.lib` or Windows SDK libraries are
+  missing, check the x64 MSVC tools and Windows SDK components in Visual
+  Studio Installer. Reopen PowerShell or use Developer PowerShell for
+  Visual Studio, then rerun the locked build. Read the first Cargo error
+  for dependency download or toolchain installation failures.
+- **Black screen or early exit.** Check the play log for Shader Model 6.6
+  or D3D12 initialization errors. On Windows 10, check that
+  `D3D12\D3D12Core.dll` is beside the executable you actually ran. If the
+  menu or audio works but the scene is black, check the log for pending
+  pipelines or a blocked texture queue and retry with frame generation off.
+- **DLSS or FSR is missing.** Check the startup notice and verify the
+  vendor DLL directory for the launcher you used. The PowerShell launcher
+  checks for `sl.interposer.dll` before enabling DLSS. Use `-Dlss off`
+  to test the title's upscaler and check the F1 settings for overrides.
+- **Out of memory during scene loading.** Check Task Manager's **Committed**
+  value under **Performance > Memory** and the dedicated and shared GPU
+  memory counters. If the system is near its commit limit, check whether
+  Windows has a system-managed page file and free space for it. Close
+  unused applications and try Series S with frame generation off. On
+  integrated GPUs, shared GPU memory also consumes system RAM.
+  [Windows memory troubleshooting](docs/windows-memory.md)
 
-## Built from many projects, and from running every one of them
+For a problem report, include the GPU, Windows version, release or source
+revision, and launch method. Attach the play log printed on the `Log:`
+line and any matching crash log. The checkout launcher writes
+`victory-nvidia-*.log` under `%LOCALAPPDATA%\victory\logs` by default, or under
+`VICTORY_HOME\logs` when set. For the standalone
+launcher, check the `logs` directory under its configured root for
+`victory-nvidia-play-*.log`. Run `victory.exe config` to locate the active data directory. With the default
+data directory, check
+`%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` and the newest matching
+`*.crash.log` under that title directory's `temp\` folder. Share only logs
+that comply with the [asset policy](docs/asset-policy.md).
 
-This repository did not come from one place, and the base it stands on today
-is the end of a long comparison, not the start of the work.
-We built, ran and measured many projects on the same NVIDIA PC: Leonida,
-[Marvisak's VIctory](https://github.com/Marvisak/VIctory),
-[fxceless's fork](https://github.com/fxceless/victory-fork),
-[the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
-[Belobug's](https://github.com/Belobug/VIctory-Belobug-AMD),
-[DexNom's](https://github.com/DexNom/VIctory),
-[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
+## Developer regression testing
 
-### What this fork brings
-
-Not one fix but a long line of them: days of work, much of it around the clock,
-across every one of those codebases, more than 300 measured runs on the same
-RTX PC, and each fault chased towards its cause before the next build. In rendering, in
-speed, in the picture and in simply being able to play it:
-
-**Rendering fixes**
-
-- **Draws no longer skipped on NVIDIA.** NVIDIA caps the view heap below what
-  the title asks for; thousands of draws a frame were dropped, the screen
-  rarely updated and the character jumped from place to place. The pool of
-  descriptor slots was reworked until almost none were.
-- **Menus, loading screens and subtitles on Series S**, black until then (the
-  interface plane laid over the game), and **faces that move** (their network
-  carried through as integers): ported from fxceless's pull requests 1189 and
-  927 and made to work on this card.
-- **The intro video without flicker**: its frames came out of order.
-- **Black blobs gone**: a single bad number from a shader, spread by blur and
-  the upscaler into patches on faces and in the air, is caught where it is
-  written.
-- **White, hazy rooms explained and tamed**: the title's ray tracing was
-  running with its structure builder off, so every ray missed. Which passes
-  can be left out without filling the picture with rainbow glitter was worked
-  out pass by pass.
-- **The ray-tracing structure builder running on NVIDIA**, on CGBJ's renderer:
-  the draws dropped for it went from thousands a frame to one.
-- **White-outs with black holes further into the game** followed up in frames
-  captured in play: thousands of draws a frame were being dropped there for
-  that same missing structure.
-
-**Speed**
-
-- **Memory compares moved to the card**: 11 to about 22 frames a second on the
-  base of the time.
-- **Settings measured, not guessed**: one switch at a time, on the same scene,
-  run after run.
-- **The base itself chosen by measurement**: the same rooms went from 15-17
-  frames a second to 26-30, at a higher resolution.
-- **The 30 frames a second were the title's own frame interval**, not the
-  layer's limit: found, and lifted.
-
-**Picture and frames**
-
-- **DLSS in place of the title's upscaler**, with its model and mode to choose.
-- **DLSS frame generation with up to six frames shown for each one rendered**,
-  switched and changed while playing, without a restart, once it was on at the
-  start or made ready with `-FrameGenReady` (foxhound's is 2x, set at the start). By Streamline's own count it shows exactly 2, 4 and 6.
-- **Why frame generation showed nothing on a full 12 GB card**, found and
-  fixed: the card's memory is now shared out so that it has room.
-- **The frame rate at the top left of the picture**: frames rendered a second
-  and, with frame generation, frames shown (`FPS: 28.4  FG: 170.4`).
-
-**Playing it**
-
-- **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
-  cap, console profile, picture size, the light estimates and the main speed
-  switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you; lines marked LIVE change at once).
-- **The F3 stats panel**, in every build: frame rate and frame time, frames
-  shown with frame generation, draws, how busy the GPU and the submitting
-  thread are, copies, RAM and VRAM. The menu switches it too.
-- **Open water without dark blocks.** Two of the title's water light programs
-  run on 32-lane cards only in a form that left whole tiles of the sea dark
-  (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
-  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
-  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
-  `VICTORY_WAVE_WIDE` setting takes precedence.
-- **The screen stays on with a pad in hand.** The title's pad input arrives
-  through GameInput's synthetic pad, which the system's activity timer never
-  counts, so Windows turned the picture off mid-session on its display
-  timeout. A display and sleep request is now held for the whole run
-  (`VICTORY_KEEP_AWAKE=0` leaves the power plan alone).
-- **One command to play**: the launcher builds the layer the first time and
-  applies what the menu saved.
-- **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
-  70 MB, taken out of NVIDIA's 263 MB release without downloading the rest.
-  NVIDIA's licence does not let a repository carry them, so they come from
-  NVIDIA.
-
-**Tested, not assumed**
-
-- Every pull request sent here was read line by line and, where it touched the
-  game, built and run on this card before it was merged: ten so far.
-
-Where each of these is today: this fork's own code in this tree is the F1
-menu, the stats panel in every build, the water light switch, frame
-generation from 2x to 6x with its live switching and memory handling, the
-lifted frame rate cap, the frame rate line, the launcher and the NVIDIA file
-fetcher. The foxhound line carries the descriptor slots, the
-compares on the card, the interface plane and the face network in its own
-form. The black-blob scrub, the graphics card picker and the ray-tracing
-builder path are in this repository's history, and come over as this base
-turns out to need them.
-
-### The base since 2026-11-26: foxhound
-
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
-twice the frame rate of what this fork had, at a higher resolution, so its
-tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
-[docs/findings.md](docs/findings.md).
-
-What foxhound brings:
-
-- the Series X profile at a native 2560x1440;
-- DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
-  loaded when the game runs (nothing of NVIDIA's is needed to build);
-- an estimate of indirect light and of reflections in place of the title's ray
-  tracing, and fewer stalls at scene cuts.
-
-What this fork has on top of it is under
-[What this fork brings](#what-this-fork-brings) above.
-
-## Where it stands
-
-Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
-12 GB**; the title's Xbox Series build v1.0.2.1, Series X profile, 2560x1440
-output, DLSS Quality. Frame rates are the layer's own count, in the opening
-rooms.
-
-| | |
-|---|---|
-| Opening rooms | mostly 26-30 frames a second rendered (33-38 ms a frame) |
-| Frame generation | 2x to 6x on top of that: by Streamline's own count, exactly 2, 4 and 6 frames shown for each one rendered |
-| Device losses, crashes | none in the measured runs |
-| Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
-
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
-
-What is known to be wrong:
-
-- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
-- **Frame generation needs room in the card's memory.** The layer fills the
-  card with textures up to its budget; with frame generation on from the start
-  the launcher holds a fifth of the budget back (a little less while it is only
-  ready), so a few more textures can come late. Switched on from the menu on a
-  full 12 GB card it can still say that memory is past the budget; it then
-  runs, perhaps unevenly.
-- **Frames are only generated while the game's window has the focus**, and
-  about a second passes after a change before they come.
-- **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
-- "SAVE AND RESTART NOW" can leave the old game's process behind without a
-  window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
-  cutscenes) applies here too.
-
-## How to run it
-
-You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
-Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build v1.0.2.1 (the folder with
-`game_scarlett_master.exe`).
-
-The translated shaders need a D3D12 runtime and GPU driver that support Shader
-Model 6.6 with directly indexed descriptor heaps. Parts of the world drawn with
-mesh shaders also require GPU support (`D3D12_OPTIONS7`). GeForce RTX 20 series
-and later have this feature. GeForce GTX 10 series cards lack it even with the
-Agility SDK installed.
+Run synthetic regressions from the repository root in a fresh PowerShell
+session without title paths or experimental runtime overrides. Use the
+repository's generated fixtures. Some GPU tests need a working Direct3D 12
+adapter, and tests that require external inputs can skip when those inputs
+are absent. Leave ignored tests opt-in and check their prerequisites before
+running them individually.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
-.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
-.\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+cargo test --locked --release -p victory-shader
+cargo test --locked --release -p victory-gpu --lib
+cargo test --locked --workspace --release --no-fail-fast
 ```
 
-The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets
-NVIDIA's files from
-[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
-`nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
-are saved beside them; this repository does not carry them and may not. Nothing
-is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
-folder if you have the Streamline SDK already.
+For an authorized workload that needs separate writable paths, set the
+following variables for the current PowerShell session. Keep all workload
+inputs and generated output outside the checkout, and keep persistent data
+outside the disposable cache.
 
-`scripts\play-nvidia.ps1` is `scripts\play-foxhound.ps1` under the name this
-fork has always had; its options:
+```powershell
+$env:VICTORY_CACHE_DIR = 'D:\victory-test\cache'
+$env:VICTORY_DATA_DIR = 'D:\victory-test\data'
+```
 
-| Option | What |
-|---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
-| `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-Fps 60` | a frame rate cap (30 is the title's own) |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
-| `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
-| `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
-| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
-| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
-| `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
+Alternatively, copy [victory.example.toml](victory.example.toml) to
+`victory.toml` and edit `[paths]`, or use `VICTORY_CONFIG` to select an
+existing config file. Nonempty path environment variables take precedence
+over the file. Leave `game_dir` and `test_titles` unset for synthetic-only
+work. For separately authorized title-dependent checks, `VICTORY_GAME_DIR`
+sets the primary input directory and `VICTORY_TEST_TITLES` supplies
+semicolon-separated directories to tools that read it. The NVIDIA
+PowerShell launcher clears inherited `VICTORY_*` overrides except its
+listed path and SDK variables, so run the Cargo regressions directly.
 
-The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
-when set, or in the repository folder by default. Rename that file to restore
-the script defaults. To switch to full screen, start the game and run
-`.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
-full screen; exclusive full screen isn't used. The launcher prints its
-log path at startup. Run `victory.exe config` to see the active save directory.
+For work that specifically needs the diagnostics feature, build it with
+the separate Cargo profile. The checkout launcher can select
+`target\diag\victory.exe` with `-Build diag`.
 
-`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
-that checks the PC first (commit room, a game process left behind, fast and slow
-cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
-run's log into frame rate, stalls and memory numbers, so settings can be compared.
-See [docs/rig-launcher.md](docs/rig-launcher.md).
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+```
 
-If the menu works but loading a scene closes the game, see the
-[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
-to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
+## Development audit and historical results
+
+| Latest deduplicated audit | Total |
+| --- | ---: |
+| Attempts | 177 |
+| Valid launches | 166 |
+| Measured runtime | 14,583 seconds |
+
+These totals describe the development audit. The audit tracks launch
+validity and elapsed runtime. Compatibility, rendering correctness and
+performance require their own verification.
+
+**Historical FPS observations (unverified for current public builds).**
+Earlier private runs reported roughly 26–30 rendered FPS in the opening
+rooms on an RTX 5070 12 GB at 1440p with the Series X profile and DLSS
+Quality, and 15–17 rendered FPS in the same rooms on an earlier Series S
+configuration. The earlier comparison changed the base and the render
+profile. Historical Streamline multipliers came from its own counters.
+Generated frames and rendered FPS are separate measurements.
+
+The public build exposes F1 settings, F3 counters, Series S and Series X
+profiles, and optional vendor upscaling and frame generation. The default
+renderer uses estimates for indirect light and reflections with the title's
+ray tracing disabled. Shader compilation can cause stutter on first use.
+Private diagnostic builds, laptop memory experiments and synthetic
+measurements apply to their recorded revisions, hardware and workloads.
+Public release behavior and gameplay performance need release-specific
+measurements.
+
+## Upstream and project history
+
+The project compared Leonida, Marvisak's VIctory, fxceless's fork, the
+7900 XTX fork, Belobug's and DexNom's forks, CGBJ's cool_fox, Kelvaroq's,
+Neptune, xcl and foxhound. On 2026-11-26 the fork adopted foxhound
+(`02fc18a`, GPL-3.0-or-later) as its base and kept its history. The fork
+adds its launcher and SDK fetchers, F1 and F3 controls, a water lighting
+toggle, and frame-generation controls. Foxhound's README documents the
+base renderer and its known limitations. [Foxhound README](docs/README-foxhound.md)
 
 ## How it works, and the findings
 
