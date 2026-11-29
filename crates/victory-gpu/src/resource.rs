@@ -3006,8 +3006,20 @@ pub(crate) fn let_go_idle() {
     if sweep_unmapped_on() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut looked, mut next) = (0, 0);
+        // Cap the incremental once-per-second VirtualQuery sweep on the
+        // submitting thread to ~2 ms so 156k+ placed textures do not cause
+        // 140-230 ms frame hitches every second; resume at `next` next tick.
+        let deadline = (flush == 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(2));
+        let (mut looked, mut next, mut stopped_early) = (0, 0, false);
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            if let Some(limit) = deadline
+                && looked != 0
+                && looked & 63 == 0
+                && std::time::Instant::now() >= limit
+            {
+                stopped_early = true;
+                break;
+            }
             looked += 1;
             next = at + 1;
             // SAFETY: as below.
@@ -3052,7 +3064,7 @@ pub(crate) fn let_go_idle() {
                 crate::host::retire(host);
             }
         }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        FROM.store(if looked == PART || stopped_early { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -3084,8 +3096,17 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let sweep_deadline = (part == PART).then(|| began + std::time::Duration::from_millis(2));
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        if let Some(limit) = sweep_deadline
+            && looked != 0
+            && looked & 63 == 0
+            && std::time::Instant::now() >= limit
+        {
+            FROM.store(at, Relaxed);
             break;
         }
         looked += 1;

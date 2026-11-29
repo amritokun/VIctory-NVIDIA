@@ -751,14 +751,39 @@ fn compute_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
-/// Makes `p` on this thread if it is not made yet (waiting for a worker
-/// that is making it); whether it has a host pipeline.
-pub(crate) fn now(p: &Arc<Pending>) -> bool {
+/// Outcome of [`now_state`]: `Ready` (host pipeline exists), `Deferred`
+/// (postponed by the memory guard — retryable once commit recovers), or
+/// `Refused` (left out or permanently rejected by the translator or driver).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildState {
+    Ready,
+    Deferred,
+    Refused,
+}
+
+fn state_of(p: &Pending) -> BuildState {
     if p.left_out.is_some() {
-        return false;
+        return BuildState::Refused;
+    }
+    match p.made.get() {
+        Some(Some(_)) => BuildState::Ready,
+        Some(None) => BuildState::Refused,
+        None => BuildState::Deferred,
+    }
+}
+
+/// Makes `p` on this thread if it is not made yet (waiting for a worker
+/// that is making it) unless the memory guard recently deferred it; returns
+/// whether it is ready, temporarily deferred for memory, or permanently refused.
+pub(crate) fn now_state(p: &Arc<Pending>) -> BuildState {
+    if p.left_out.is_some() {
+        return BuildState::Refused;
+    }
+    if p.made.get().is_none() && p.retry_waits() {
+        return BuildState::Deferred;
     }
     p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    state_of(p)
 }
 
 /// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
@@ -994,7 +1019,7 @@ fn screen_wait_once() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
-    if screen && p.ran_out.load(Ordering::Relaxed) {
+    if (screen && p.ran_out.load(Ordering::Relaxed)) || p.retry_waits() {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -1038,7 +1063,12 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // Stop waiting if the memory guard deferred this compile while we were
+    // waiting: `make_with` stores `retry_at` before acquiring `DONE` and
+    // notifying, so without checking `retry_waits()` here a deferred screen
+    // pass slept for the full 10 s `screen_budget` every frame while nobody
+    // was building it.
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1046,6 +1076,7 @@ fn wait(p: &Pending, frame: u64) {
         let _span = crate::timeline::span("wait for demanded pipeline");
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
+    let deferred = p.made.get().is_none() && p.retry_waits();
     drop(held);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
         boost(p, false);
@@ -1053,6 +1084,7 @@ fn wait(p: &Pending, frame: u64) {
     let waited = started.elapsed().min(left);
     if screen
         && screen_wait_once()
+        && !deferred
         && p.made.get().is_none()
         && !p.ran_out.swap(true, Ordering::Relaxed)
     {
@@ -1927,6 +1959,34 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
     }
 
+    /// A waiter blocked on a screen pass wakes up as soon as a worker defers
+    /// that compile for low memory, instead of sleeping for the 10 s screen
+    /// budget on every frame while nobody is building it.
+    #[test]
+    fn a_screen_pass_wait_ends_when_the_memory_guard_defers_its_compile() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        let p = Arc::new(p);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let worker_p = Arc::clone(&p);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            worker_p.make_with(|| {
+                let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+                crate::memguard::refuse_compile("screen defer test", crate::memguard::Verdict::Commit, low);
+                None
+            });
+        });
+        let began = Instant::now();
+        wait(&p, 987_654_321);
+        let elapsed = began.elapsed();
+        worker.join().unwrap();
+        assert!(p.made.get().is_none(), "deferred, not permanently refused");
+        assert!(p.retry_waits(), "paused for retry");
+        assert!(!p.ran_out.load(Ordering::Relaxed), "deferred compile did not exhaust wait budget");
+        assert!(elapsed < Duration::from_secs(2), "woke on defer instead of sleeping 10 s (took {elapsed:?})");
+    }
+
     /// A panic after a compile was put off on the thread is a failure of its
     /// own, recorded, not a pause.
     #[test]
@@ -1986,7 +2046,7 @@ mod tests {
         let before = LEFT_OUT.load(Ordering::Relaxed);
         assert!(ready(&p).is_none());
         assert!(ready(&p).is_none());
-        assert!(!now(&p));
+        assert_eq!(now_state(&p), BuildState::Refused);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         assert!(p.made.get().is_none());
         assert!(LEFT_OUT.load(Ordering::Relaxed) >= before + 2);
@@ -2480,5 +2540,39 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn build_state_distinguishes_memory_deferral_from_permanent_refusal() {
+        // Memory-guard deferral leaves `made` unset (`Deferred`), whereas a
+        // host/translator failure records `Some(None)` (`Refused`), and a
+        // left-out pipeline is immediately `Refused`.
+        let deferred = Pending::new(Vec::new(), None);
+        deferred.make_with(|| {
+            crate::memguard::refuse_compile("bvh-builder-test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        assert_eq!(state_of(&deferred), BuildState::Deferred);
+        assert!(deferred.retry_waits());
+
+        let refused = Pending::new(Vec::new(), None);
+        refused.make_with(|| None);
+        assert_eq!(state_of(&refused), BuildState::Refused);
+
+        let left_out = Pending::new_with(
+            vec![Arc::new(Shader {
+                stage: "compute",
+                hash: "1122334455667788".to_owned(),
+                container: b"CSComputeSkinningRigidVelocity_1".to_vec(),
+                ambient: None,
+                mirror: None,
+                translated: OnceLock::from(None),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })],
+            None,
+            DeadRtPolicy { skip_dead: true, skip_gather_copy: false },
+        );
+        assert_eq!(state_of(&left_out), BuildState::Refused);
     }
 }

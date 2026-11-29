@@ -3986,6 +3986,7 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
@@ -3996,7 +3997,7 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, critical, usize::MAX, catchup && room && !critical);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4088,10 +4089,12 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        // A backlog (a scene's first minutes: thousands of slots due, which at
+        // 8 ms a frame took 2 minutes of unloaded models/textures on 32 GB PCs
+        // where `pressured` stayed true despite 18+ GiB free commit) scales
+        // budget and pass time whenever VRAM has room and commit is not
+        // critical; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        let catchup_active = catchup && on_time >= 512 && room && !critical;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4110,7 +4113,7 @@ impl State {
             crate::residency::prefetch_limit(
                 bytes_at_most,
                 pressured,
-                crate::residency::critical_commit(),
+                critical,
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
@@ -4124,7 +4127,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, critical, on_time, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -6166,20 +6169,29 @@ impl State {
     /// it patches the image for it): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output target (2560x1440 on 16:9,
+    /// 3440x1440 on 21:9, etc., via `VICTORY_NATIVE_OUTPUT`). The scissor
+    /// and target stay at the native output size. From DexNom's fork
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
-            || self.depth != 0
-        {
+        static TARGET: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+        let (target_w, target_h) = (*TARGET.get_or_init(|| {
+            if std::env::var("VICTORY_NATIVE_1440P").as_deref() != Ok("1") {
+                return None;
+            }
+            let parsed = std::env::var("VICTORY_NATIVE_OUTPUT").ok().and_then(|v| {
+                let (w, h) = v.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse::<u32>().ok()? as f32, h.trim().parse::<u32>().ok()? as f32))
+            });
+            Some(parsed.unwrap_or((2560.0, 1440.0)))
+        }))?;
+        if self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, target_w, target_h) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -7828,26 +7840,30 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 /// Effective per-frame texture pass cap in milliseconds from the configured
 /// `VICTORY_TEXSPK_PASS_MS` baseline.
 ///
-/// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
-/// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`on_time >= 1024`, `room`, not pressured) triples the baseline cap
-/// instead of being clamped back down to the calm-frame cap. Cards at
-/// `<= 12 GiB`, full cards (`!room`), or pressured host RAM keep the baseline
-/// cap.
+/// Calm frames keep `base_cap_ms` (doubled on > 12 GiB cards with free room
+/// and unpressured RAM). During a streaming or world-load backlog
+/// (`catchup_active`, gated on VRAM room and non-critical commit rather than
+/// soft physical-RAM pressure so 32 GiB hosts do not crawl for minutes), the
+/// cap expands to `3x` (at least 24 ms) for medium backlogs and `6x` (at least
+/// 48 ms) for heavy backlogs (`>= 2048` due slots), clamped at 1000 ms.
 fn texspk_cap_ms(
     base_cap_ms: u64,
     vram_budget: Option<u64>,
     room: bool,
     pressured: bool,
+    critical: bool,
+    backlog: usize,
     catchup_active: bool,
 ) -> u64 {
     const GIB: u64 = 1 << 30;
-    if !room || pressured {
+    if !room || critical {
         return base_cap_ms;
     }
-    let scaled = if catchup_active {
-        base_cap_ms.saturating_mul(3)
-    } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
+    let scaled = if catchup_active && backlog >= 2048 {
+        base_cap_ms.saturating_mul(6).max(48)
+    } else if catchup_active {
+        base_cap_ms.saturating_mul(3).max(24)
+    } else if !pressured && vram_budget.is_some_and(|b| b > 12 * GIB) {
         base_cap_ms.saturating_mul(2)
     } else {
         base_cap_ms
@@ -8019,17 +8035,20 @@ mod tests {
     fn texspk_cap_scales_with_vram_and_catchup() {
         use super::texspk_cap_ms;
         const GIB: u64 = 1 << 30;
-        // 12 GiB baseline keeps 8 ms when calm and scales to 24 ms on catchup.
-        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 8);
-        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 24);
-        // >12 GiB (e.g. 16 GiB RTX 5080) with room doubles calm cap to 16 ms, 24 ms on catchup.
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
-        // Full card or host-RAM pressure never expands the cap.
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 8);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);
+        // 12 GiB baseline keeps 8 ms when calm, 24 ms on medium backlog, 48 ms on heavy backlog.
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false, 0, false), 8);
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false, 1024, true), 24);
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false, 4096, true), 48);
+        // >12 GiB (e.g. 16-24 GiB) with room doubles calm cap to 16 ms when unpressured.
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false, 0, false), 16);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, false, 0, false), 8);
+        // Non-critical physical pressure still allows catch-up so world loading drains quickly.
+        assert_eq!(texspk_cap_ms(8, Some(24 * GIB), true, true, false, 4096, true), 48);
+        // Full card or critical commit pressure never expands the cap.
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, false, 4096, true), 8);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true, 4096, true), 8);
         // Clamped at 1000 ms.
-        assert_eq!(texspk_cap_ms(600, Some(16 * GIB), true, false, true), 1000);
+        assert_eq!(texspk_cap_ms(600, Some(16 * GIB), true, false, false, 4096, true), 1000);
     }
 
     #[test]

@@ -416,14 +416,37 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
-    if !missing.is_empty() {
+    let mut refused: Vec<String> = Vec::new();
+    let mut deferred = 0usize;
+    for p in &b.pipelines {
+        match make::now_state(p) {
+            make::BuildState::Ready => {}
+            make::BuildState::Deferred => {
+                deferred += 1;
+                // Stop building further stages synchronously while the memory
+                // guard is tripped; retry automatically after commit recovers.
+                break;
+            }
+            make::BuildState::Refused => refused.push(make::hashes(p)),
+        }
+    }
+    if !refused.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
-            missing = missing.len(),
+            missing = refused.len(),
             of = b.pipelines.len(),
-            which = ?missing,
+            which = ?refused,
             "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
+        );
+        return false;
+    }
+    if deferred > 0 {
+        b.rests = crate::frame::current() + 60;
+        tracing::warn!(
+            deferred,
+            of = b.pipelines.len(),
+            retry_frame = b.rests,
+            "the ray-tracing structure builder waits: memory guard deferred its programs, retrying in 60 frames"
         );
         return false;
     }

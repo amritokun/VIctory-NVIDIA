@@ -131,7 +131,46 @@ const SETTINGS: &[(&str, &str)] = &[
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
+    ("VICTORY_ALLOCATOR_TRIM_S", "15"),
+    ("VICTORY_LIST_LAZY", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Phase 1 memory reductions (2026-11-29): keep two-sided shadow CPU mirrors
+    // in pageable process memory instead of D3D12 L0 shared memory, grow loose
+    // windows in 256 KiB steps instead of fixed 6 MiB allocations, reclaim idle
+    // card windows after 15 s instead of 5 min, cap spare 64 MiB texture blocks
+    // at 512 MiB, and keep a 1.5 GiB commit floor so shader compiles are not
+    // starved on 32 GB PCs while still guarding against ptxas OOM.
+    ("VICTORY_CARD_CPU_HEAP", "1"),
+    ("VICTORY_WINDOW_GROW", "1"),
+    ("VICTORY_CARD_WINDOWS_IDLE_MS", "15000"),
+    ("VICTORY_SPARE_BLOCKS", "8"),
+    ("VICTORY_COMMIT_FLOOR_MB", "1536"),
+    // Phase 1b + Phase 3 loading & CPU pipeline optimizations (2026-11-29):
+    // cap parallel driver pipeline compiles at 4 general workers (+2 screen)
+    // and lower soft physical-RAM compile throttle to 512 MiB so 32 GB hosts
+    // with 18+ GiB free commit do not serialize compiles 1-at-a-time; pre-sift
+    // the ~86% no-op buffer refreshes in parallel before GetWriteWatch; index
+    // the texture queue by due frame; and pipeline submission sending and
+    // upload copies off the submitting thread.
+    ("VICTORY_PIPELINE_WORKERS", "4"),
+    ("VICTORY_MEMORY_FLOOR_MB", "512"),
+    ("VICTORY_FLUSH_SIFT", "1"),
+    ("VICTORY_FRONT_SIFT", "1"),
+    ("VICTORY_DUE_INDEX", "1"),
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    // Phase 3 Wave 2 stutter & CPU elimination (2026-11-29): wait for
+    // residency on texture blocks only (cuts 24k plain-buffer waits / 17.7 s
+    // of stalls), skip OS zeroing of title-filled textures, disable the
+    // 1.3 s/5 s VirtualQuery VAD-lock walk in release play, raise the
+    // in-flight list cap to 512 for 240-357-list Series X frames, avoid
+    // blocking RT recording threads on write-watch mutex convoys, and cap
+    // synchronous compute-pipeline compile waits to 250 ms.
+    ("VICTORY_WAIT_RESIDENT", "textures"),
+    ("VICTORY_NOT_ZEROED", "1"),
+    ("VICTORY_PROCESS_MEMORY", "0"),
+    ("VICTORY_LATE_WAIT_LISTS", "512"),
+    ("VICTORY_MEMORY_NO_WAIT", "1"),
+    ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "250"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

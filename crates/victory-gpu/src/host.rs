@@ -1505,6 +1505,13 @@ fn create() -> anyhow::Result<Host> {
             .ok();
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
+        let vram_budget = adapter.as_ref().and_then(|a| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()
+                .map(|()| info.Budget)
+        });
+        crate::memory::init_arena_bytes(vram_budget);
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -1959,8 +1966,9 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// The most preludes [`PRELUDES`] keeps (capped at 64: each prelude owns a
+/// D3D12 command allocator whose driver private commit stays until drop).
+const PRELUDES_KEPT: usize = 64;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7055,11 +7063,28 @@ impl Host {
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
+            const CHUNK_STREAM_THRESHOLD: u64 = 64 << 20;
+            let private_bytes: u64 = if own.is_none() && !upcheck::on() {
+                dirty
+                    .iter()
+                    .filter_map(|(shadow, ranges)| {
+                        let (staging, _, _) = shadow.card_sides()?;
+                        (staging.is_none() && !ranges.is_empty())
+                            .then(|| ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>())
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let streamed_private = private_bytes > CHUNK_STREAM_THRESHOLD;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
+                    if streamed_private {
+                        self.stream_private_ranges(allocator, list, &dirty, private_bytes)?;
+                    }
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
@@ -7090,7 +7115,8 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && !ranges.is_empty() {
+                        let copied_earlier = staging.is_none() && streamed_private;
+                        if own.is_none() && !copied_earlier && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
@@ -7105,7 +7131,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !copied_earlier && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -7465,6 +7491,131 @@ impl Host {
             plan.lists.push((true, check));
         }
         Some(plan)
+    }
+
+    /// Streams a large burst of dirty ranges from private CPU mirrors into
+    /// their card buffers through one reusable 64 MiB upload buffer, closing,
+    /// executing, and waiting on a local fence between chunks.
+    ///
+    /// Why: when the title enters the world and populates ~2 GiB of carded
+    /// buffers in one submission, allocating a single packed upload buffer or
+    /// one snapshot per shadow spikes Windows commit by 2–4 GiB, triggering
+    /// `E_OUTOFMEMORY`, deferring pipeline builds, and thrashing the pagefile.
+    ///
+    /// # Safety
+    /// The caller holds exclusive access to `self.queue` (as in `card_record`)
+    /// and owns `(allocator, list)`, which is idle before this call. Every
+    /// private shadow in `dirty` has live `buffer` and `card_data` covering
+    /// its ranges.
+    unsafe fn stream_private_ranges(
+        &self,
+        allocator: &ID3D12CommandAllocator,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<crate::shadow::Shadow>, crate::shadow::DirtyRanges)],
+        total_bytes: u64,
+    ) -> windows::core::Result<()> {
+        const CHUNK: usize = 64 << 20;
+        let cap = (total_bytes as usize).min(CHUNK);
+        let (upload, mapped) = self.upload_buffer(cap as u64).unwrap_or_else(|| {
+            fail(format_args!("could not allocate {cap}-byte chunked upload buffer for {total_bytes} dirty bytes"))
+        });
+        name(&upload, || "chunked private mirror upload".into());
+        // SAFETY: plain fence and auto-reset event local to this burst.
+        let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        // SAFETY: CreateEventW with default security, auto-reset, non-signalled, unnamed.
+        let event = unsafe { CreateEventW(None, false, false, None)? };
+        struct EventGuard(HANDLE);
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                // SAFETY: owned Win32 event handle created by CreateEventW above.
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+        let _event_guard = EventGuard(event);
+
+        let mut fence_value = 0u64;
+        let mut chunks = 0u64;
+        let mut used = 0usize;
+        let mut open = false;
+        let mut waited_residency = false;
+
+        let flush = |used: &mut usize,
+                     open: &mut bool,
+                     fence_value: &mut u64,
+                     chunks: &mut u64,
+                     waited_residency: &mut bool|
+         -> windows::core::Result<()> {
+            if !*open {
+                return Ok(());
+            }
+            // SAFETY: open list owned by caller; `upload` and all shadows stay
+            // alive until the local fence wait completes below.
+            unsafe {
+                list.Close()?;
+                if !*waited_residency {
+                    before_send(&self.queue);
+                    *waited_residency = true;
+                }
+                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                *fence_value += 1;
+                self.queue.Signal(&fence, *fence_value)?;
+                if fence.GetCompletedValue() < *fence_value {
+                    fence.SetEventOnCompletion(*fence_value, event)?;
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+            *used = 0;
+            *open = false;
+            *chunks += 1;
+            Ok(())
+        };
+
+        let began = Instant::now();
+        for (shadow, ranges) in dirty {
+            let Some((staging, _, _)) = shadow.card_sides() else {
+                continue;
+            };
+            if staging.is_some() || ranges.is_empty() {
+                continue;
+            }
+            let src = shadow.card_data();
+            for &(a, b) in ranges.iter() {
+                let mut pos = a;
+                while pos < b {
+                    if used == cap {
+                        flush(&mut used, &mut open, &mut fence_value, &mut chunks, &mut waited_residency)?;
+                    }
+                    if !open {
+                        // SAFETY: previous chunk (or prior submission) finished on `fence`.
+                        unsafe {
+                            allocator.Reset()?;
+                            list.Reset(allocator, None)?;
+                        }
+                        open = true;
+                    }
+                    let take = (b - pos).min(cap - used);
+                    // SAFETY: `pos..pos+take` is within `shadow.card_data()`,
+                    // `used..used+take` is within `mapped[..cap]`, and `upload`
+                    // is idle while recording until `flush` waits on `fence`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.add(pos), mapped.add(used), take);
+                        list.CopyBufferRegion(&shadow.buffer, pos as u64, &upload, used as u64, take as u64);
+                    }
+                    used += take;
+                    pos += take;
+                }
+            }
+        }
+        flush(&mut used, &mut open, &mut fence_value, &mut chunks, &mut waited_residency)?;
+        tracing::info!(
+            mb = total_bytes >> 20,
+            chunks,
+            ms = began.elapsed().as_millis() as u64,
+            "streamed large private buffer update in bounded upload chunks"
+        );
+        Ok(())
     }
 
     /// Fallback when the packed upload cannot be allocated. Snapshot only the dirty
@@ -8771,11 +8922,11 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut sub_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
-                timing.next(name);
+            if let Some(sub_timing) = &mut sub_timing {
+                sub_timing.next(name);
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -8831,6 +8982,7 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
+        let own_slots = own.as_mut().and_then(card_steps::Taken::slots);
         ahead.part(12);
         next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -9079,8 +9231,27 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
+        let mut publish = publish;
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            let taken = self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())));
+            // If `send::take` declined a huge >128 MiB burst (so `own` is
+            // `None`), `card_record` will read directly from `shadow.card_data()`
+            // in bounded 64 MiB chunks. Demote this one submission from
+            // `publish` to inline send so the next submission's refreshes
+            // cannot race with the chunked upload.
+            if taken.as_ref().is_some_and(|t| t.own.is_none() && !t.dirty.is_empty()) {
+                publish = false;
+                wait_sent();
+                if flown && self.card_results_low() {
+                    snapped(&mut snapping);
+                    let settling = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_MOST);
+                    settled += settling.elapsed();
+                }
+                (taken.and_then(|t| self.card_record(t, None, flown)), None)
+            } else {
+                (None, taken)
+            }
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
@@ -9123,7 +9294,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
-                slots: own.as_mut().and_then(card_steps::Taken::slots),
+                slots: own_slots,
             };
             let sent = Sent {
                 number: this_submission,
@@ -9147,6 +9318,11 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // If a published submission was demoted to inline send above, flush
+        // any off-line card-step slots here just as `send_published` does.
+        if let Some(slots) = own_slots {
+            slots.write();
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");

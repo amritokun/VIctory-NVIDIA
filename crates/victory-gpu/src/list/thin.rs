@@ -443,6 +443,11 @@ impl Recording {
     }
 }
 
+/// Maximum idle backing lists kept in [`BACKS`]: without a cap, a loading
+/// burst left hundreds of `List` boxes (and their host command allocators)
+/// alive for the entire run.
+const BACKS_MOST: usize = 128;
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +458,20 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            #[cfg(not(test))]
+            super::clear_back(inner.back as This);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_MOST {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                #[cfg(not(test))]
+                // SAFETY: `inner.back` came from `Box::into_raw(super::boxed_lazy(..))`,
+                // is owned exclusively by this `Recording`, and was not returned to `BACKS`.
+                unsafe {
+                    drop(Box::from_raw(inner.back as *mut List));
+                }
+            }
         }
     }
 }
@@ -474,7 +492,8 @@ fn back_list(_kind: u32) -> This {
     std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed (starts with no host command list; the recording's
+/// initial `RESET` takes one lazily from `fresh_list`).
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
@@ -482,13 +501,23 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_lazy(kind, std::ptr::null())).cast_const().cast()
+}
+
+fn default_threads(logical_cpus: usize) -> usize {
+    // Match physical-core count (~half logical threads on SMT CPUs), clamped
+    // to 4..=8 so 6c/12t CPUs do not oversubscribe frame threads while 16+
+    // thread CPUs keep 8 workers.
+    (logical_cpus / 2).clamp(4, 8)
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_threads(cpus))
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");

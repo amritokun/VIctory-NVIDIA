@@ -212,6 +212,25 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+/// Largest power-of-two upload buffer rounding size; larger allocations round
+/// to [`LARGE_ALLOC_STEP`] so a 65 MiB or multi-GiB spike never doubles to
+/// 128 MiB or 4 GiB.
+const MAX_POW2_ALLOC: u64 = 64 << 20;
+const LARGE_ALLOC_STEP: u64 = 16 << 20;
+/// Above this size, [`take`] declines a single monolithic upload buffer so
+/// `Host::card_record` streams the burst through one bounded 64 MiB chunk
+/// buffer instead of spiking Windows commit by gigabytes on world entry.
+const MAX_SINGLE_SEND: u64 = 128 << 20;
+
+fn alloc_size(size: u64) -> u64 {
+    let min = size.max(8 << 20);
+    if min <= MAX_POW2_ALLOC {
+        min.next_power_of_two()
+    } else {
+        min.next_multiple_of(LARGE_ALLOC_STEP)
+    }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,9 +239,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // By doubles up to 64 MiB so steady-state submissions reuse spares cleanly,
+    // then in 16 MiB steps above that.
+    let size = alloc_size(size);
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -371,7 +390,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
-    if at == 0 {
+    if at == 0 || at > MAX_SINGLE_SEND {
         return None;
     }
     let memory = memory(host, at)?;
@@ -555,7 +574,19 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, pack_copy_tasks};
+    use super::{COPY_TASK_BYTES, LARGE_ALLOC_STEP, MAX_POW2_ALLOC, alloc_size, pack_copy_tasks};
+
+    #[test]
+    fn alloc_size_caps_power_of_two_growth_and_bounds_large_steps() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(alloc_size(1), 8 * MIB);
+        assert_eq!(alloc_size(8 * MIB), 8 * MIB);
+        assert_eq!(alloc_size(9 * MIB), 16 * MIB);
+        assert_eq!(alloc_size(33 * MIB), MAX_POW2_ALLOC);
+        assert_eq!(alloc_size(MAX_POW2_ALLOC + 1), MAX_POW2_ALLOC + LARGE_ALLOC_STEP);
+        assert_eq!(alloc_size(120 * MIB), 128 * MIB);
+        assert_eq!(alloc_size(2100 * MIB), 2112 * MIB, "a 2.1 GiB burst must not round up to 4 GiB");
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {

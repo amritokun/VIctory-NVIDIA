@@ -339,11 +339,12 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep
+/// profile cpu-1; 512 kept up to ~2 GB of NVIDIA driver command-allocator
+/// commit alive simultaneously), and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (192, 128 << 20);
 
 /// For the memory bench (`crate::host::membench`): the host lists idle in
 /// [`IDLE`] and the scratch bytes they keep.
@@ -413,18 +414,19 @@ fn pools() -> bool {
 }
 
 /// Whether a submitted list is left without a host list until the title
-/// resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
-/// with two command allocators that keep their largest recording over a
-/// reset. Left without one, the lists the title keeps and does not reset
-/// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
+/// resets it (on by default; `VICTORY_LIST_LAZY=0` gives it a new one at
+/// once, as before). Every title list and every pooled `thin::BACKS` list
+/// otherwise held a live D3D12 command allocator at all times, recording or
+/// not (1,398 alive host lists grew private commit by 6.6 GB on an RTX 3090,
+/// 2026-11-29). Left without one, dormant lists hold nothing and [`IDLE_MOST`]
+/// caps the rest.
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_LIST_LAZY").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
+            tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY=0: eager)");
         }
         on
     })
@@ -469,11 +471,27 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude and read-backs serve another list.
-            host.give_prelude();
-            host.recycle_read_backs();
-            continue;
+        let now = crate::host::now_ms();
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(secs) = idle_trim() {
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+                if n > 0 {
+                    let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                    idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                    TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    drop(idle);
+                    drop(gone);
+                    idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if idle.0.len() >= IDLE_MOST.0 {
+                drop(idle);
+                // Its submission has run: its prelude and read-backs serve another list.
+                host.give_prelude();
+                host.recycle_read_backs();
+                continue;
+            }
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
@@ -481,21 +499,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
-            }
+        } else {
+            drop(idle);
+            host.give_prelude();
+            host.recycle_read_backs();
         }
     }
 }
@@ -804,8 +813,37 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_inner(kind, pipeline, thin, !thin)
+}
+
+/// A backing list for `thin::BACKS`: uses the standard recording vtable, but
+/// starts with no host command list (`reset()` acquires one from `fresh_list`
+/// on first use) so idle or newly-created backing lists hold no D3D12
+/// command allocator.
+#[cfg(windows)]
+fn boxed_lazy(kind: u32, pipeline: This) -> Box<List> {
+    boxed_inner(kind, pipeline, false, false)
+}
+
+/// Strips a `thin` backing list before returning it to `thin::BACKS` so an
+/// idle entry never retains a D3D12 command allocator, cut parts, or uploads.
+#[cfg(windows)]
+fn clear_back(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a backing `List` owned exclusively by `Recording::drop`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.host = None;
+    list.earlier.clear();
+    list.gate.clear();
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *list.state.lock().unwrap_or_else(|e| e.into_inner()) = crate::draw::State::default();
+}
+
+fn boxed_inner(kind: u32, pipeline: This, thin: bool, eager_host: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, eager_host);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -826,7 +864,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| eager_host).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -4426,5 +4464,18 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lazy_back_lists_start_without_a_host_list_and_clear_strips_state() {
+        let mut back = boxed_lazy(0, std::ptr::null());
+        assert!(back.host.is_none(), "lazy backing list starts with no host command list");
+        back.gate.push(ValueWait { address: 0x1000, comparison: 0, reference: 1, wide: false });
+        let raw: This = (&raw mut *back).cast_const().cast();
+        clear_back(raw);
+        assert!(back.host.is_none());
+        assert!(back.gate.is_empty());
+        assert!(back.earlier.is_empty());
     }
 }

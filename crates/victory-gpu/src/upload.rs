@@ -125,8 +125,9 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
 /// one reservation of 3.2 GB the submissions' write-watch askings ran
 /// across the arenas in single long walks, 2 ms a frame more.
 static EARLY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// The size of an [`EARLY`] piece: `memory.rs`'s `ARENA`.
+/// The piece size of [`POOL`]; [`EARLY`] uses `memory::arena_bytes()`.
 const EARLY_PIECE: usize = 64 << 20;
+static EARLY_PIECE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(EARLY_PIECE);
 
 /// Reserves [`EARLY`]; once, as early as the host is made.
 pub(crate) fn reserve_early() {
@@ -134,13 +135,15 @@ pub(crate) fn reserve_early() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let piece = crate::memory::arena_bytes() as usize;
+        EARLY_PIECE_BYTES.store(piece, std::sync::atomic::Ordering::Relaxed);
         let mb = std::env::var("VICTORY_LOW_EARLY_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if builder { 3200 } else { 0 });
         let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..(mb << 20) / EARLY_PIECE {
-            let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH) else {
+        for _ in 0..(mb << 20) / piece {
+            let Ok(at) = allocate_in_window(piece, MEM_RESERVE | MEM_WRITE_WATCH) else {
                 break;
             };
             early.push(at);
@@ -148,7 +151,12 @@ pub(crate) fn reserve_early() {
         // The lowest first.
         early.sort_unstable_by(|a, b| b.cmp(a));
         if mb > 0 {
-            tracing::info!(mb, pieces = early.len(), "low memory reserved early (VICTORY_LOW_EARLY_MB)");
+            tracing::info!(
+                mb,
+                piece_mb = piece >> 20,
+                pieces = early.len(),
+                "low memory reserved early (VICTORY_LOW_EARLY_MB)"
+            );
         }
     });
 }
@@ -156,7 +164,7 @@ pub(crate) fn reserve_early() {
 /// A whole [`EARLY`] piece, committed, for a request of its size.
 fn from_early(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-    if len != EARLY_PIECE {
+    if len != EARLY_PIECE_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     commit_early_piece(&EARLY, |at| {

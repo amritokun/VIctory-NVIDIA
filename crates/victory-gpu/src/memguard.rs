@@ -98,10 +98,17 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     Verdict::Allow
 }
 
-/// The system's figures now (`crate::residency`'s own query).
+/// The system's figures now (`crate::residency`'s own query), counting
+/// expandable pagefile room (`available_commit`) just as `residency` does so
+/// an unexpanded custom or system-managed pagefile does not falsely defer
+/// shader and BVH-builder compiles while gigabytes of commit remain available.
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: crate::residency::available_commit(&m),
+    })
 }
 
 /// The floors of this run.
