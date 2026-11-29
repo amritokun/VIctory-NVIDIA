@@ -35,7 +35,12 @@ pub fn count_shader_records(bytes: &[u8]) -> (u64, bool) {
         if at + 37 > bytes.len() {
             return (n, true);
         }
-        let size = u32::from_le_bytes([bytes[at + 33], bytes[at + 34], bytes[at + 35], bytes[at + 36]]) as usize;
+        let size = u32::from_le_bytes([
+            bytes[at + 33],
+            bytes[at + 34],
+            bytes[at + 35],
+            bytes[at + 36],
+        ]) as usize;
         if at + 37 + size > bytes.len() {
             return (n, true);
         }
@@ -52,7 +57,8 @@ pub fn count_pipeline_records(bytes: &[u8]) -> (u64, bool) {
         if at + 4 > bytes.len() {
             return (n, true);
         }
-        let len = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let len =
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
         if at + 4 + len > bytes.len() {
             return (n, true);
         }
@@ -70,13 +76,19 @@ fn read_all(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn line_count(path: &Path) -> u64 {
-    fs::read_to_string(path).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64).unwrap_or(0)
+    fs::read_to_string(path)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+        .unwrap_or(0)
 }
 
 /// Inspects `dir` without writing anything. The pipeline folder is `dir/pipelines`
 /// when present, else `dir` itself (both layouts are accepted, and reported).
 pub fn inspect(dir: &Path) -> CacheIdentity {
-    let base = if dir.join("pipelines").is_dir() { dir.join("pipelines") } else { dir.to_path_buf() };
+    let base = if dir.join("pipelines").is_dir() {
+        dir.join("pipelines")
+    } else {
+        dir.to_path_buf()
+    };
     let shaders = read_all(&base.join("known-shaders.bin"));
     let pipelines = read_all(&base.join("known-pipelines.bin"));
     let (sb, sn, st) = shaders.as_deref().map_or((0, 0, false), |b| {
@@ -159,10 +171,21 @@ mod tests {
     #[test]
     fn empty_dir_is_cold_and_inspect_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let before: Vec<_> = fs::read_dir(dir.path()).unwrap().count().to_string().into_bytes();
+        let before: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .count()
+            .to_string()
+            .into_bytes();
         let id = inspect(dir.path());
         assert_eq!(id.state, "COLD");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count().to_string().into_bytes(), before);
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .count()
+                .to_string()
+                .into_bytes(),
+            before
+        );
     }
 
     #[test]
@@ -191,7 +214,11 @@ mod tests {
         let mut s = shader_record(b"abc");
         s.truncate(s.len() - 1);
         fs::write(dir.path().join("known-shaders.bin"), &s).unwrap();
-        fs::write(dir.path().join("known-pipelines.bin"), pipeline_record(b"0123")).unwrap();
+        fs::write(
+            dir.path().join("known-pipelines.bin"),
+            pipeline_record(b"0123"),
+        )
+        .unwrap();
         let id = inspect(dir.path());
         assert_eq!(id.state, "UNKNOWN");
         assert!(id.truncated);

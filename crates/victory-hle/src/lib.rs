@@ -52,22 +52,22 @@ pub use victory_gpu::console;
 /// at its call (`VICTORY_BVH_SIZE_ANSWER`).
 #[cfg(windows)]
 pub use victory_gpu::dxr;
-/// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::replay;
 #[cfg(windows)]
-pub use victory_gpu::streamline;
+pub use victory_gpu::reserve_upload_space;
 pub use victory_gpu::save_share;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use victory_gpu::start_notice;
+/// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
-pub use victory_gpu::reserve_upload_space;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
+pub use victory_gpu::streamline;
 
 #[cfg(windows)]
-pub use victory_gpu::pipeline::known as known_pipelines;
-#[cfg(windows)]
 pub use victory_gpu::heap_hooks;
+#[cfg(windows)]
+pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

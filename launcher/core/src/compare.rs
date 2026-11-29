@@ -54,7 +54,10 @@ pub fn compare(ma: &RunManifest, ra: &RunResult, mb: &RunManifest, rb: &RunResul
         blockers.push("different game executable (SHA-256)".into());
     }
     if ma.game.console != mb.game.console {
-        blockers.push(format!("different console: {} vs {}", ma.game.console, mb.game.console));
+        blockers.push(format!(
+            "different console: {} vs {}",
+            ma.game.console, mb.game.console
+        ));
     }
     for (label, m) in [("A", ma), ("B", mb)] {
         if m.build.victory_sha256.is_empty() {
@@ -62,14 +65,19 @@ pub fn compare(ma: &RunManifest, ra: &RunResult, mb: &RunManifest, rb: &RunResul
         }
     }
     if ma.cache.state != mb.cache.state {
-        blockers.push(format!("cache state differs: {} vs {}", ma.cache.state, mb.cache.state));
+        blockers.push(format!(
+            "cache state differs: {} vs {}",
+            ma.cache.state, mb.cache.state
+        ));
     }
     if ma.schema != mb.schema || ra.schema != rb.schema {
         blockers.push("schema differs".into());
     }
 
     if ma.build.source_ref == "UNKNOWN" || mb.build.source_ref == "UNKNOWN" {
-        limitations.push("source reference unknown for at least one build (SHA-256 still identifies it)".into());
+        limitations.push(
+            "source reference unknown for at least one build (SHA-256 still identifies it)".into(),
+        );
     }
     if ma.cache.state == "UNKNOWN" || mb.cache.state == "UNKNOWN" {
         limitations.push("cache state UNKNOWN for at least one run".into());
@@ -95,7 +103,10 @@ pub fn compare(ma: &RunManifest, ra: &RunResult, mb: &RunManifest, rb: &RunResul
     let verdict = if status == Status::NotComparable {
         "NOT_DECLARED".into()
     } else if !both_complete {
-        limitations.push(format!("render not complete on both sides ({} vs {}): no faster verdict", ra.render_status, rb.render_status));
+        limitations.push(format!(
+            "render not complete on both sides ({} vs {}): no faster verdict",
+            ra.render_status, rb.render_status
+        ));
         "NOT_DECLARED".into()
     } else if !visual_equal {
         "NOT_DECLARED".into()
@@ -131,7 +142,10 @@ pub fn compare(ma: &RunManifest, ra: &RunResult, mb: &RunManifest, rb: &RunResul
 
 /// Writes `comparison_report.json` once, into `dir` (created exclusively by the
 /// caller, typically under `runs/`). Read-only after writing; never overwrites.
-pub fn write_comparison(dir: &std::path::Path, c: &Comparison) -> Result<std::path::PathBuf, String> {
+pub fn write_comparison(
+    dir: &std::path::Path,
+    c: &Comparison,
+) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
     let path = dir.join("comparison_report.json");
     let text = serde_json::to_string_pretty(c).map_err(|e| e.to_string())?;
@@ -142,7 +156,9 @@ pub fn write_comparison(dir: &std::path::Path, c: &Comparison) -> Result<std::pa
         .map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(f);
-    let mut perms = std::fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
+    let mut perms = std::fs::metadata(&path)
+        .map_err(|e| e.to_string())?
+        .permissions();
     perms.set_readonly(true);
     std::fs::set_permissions(&path, perms).map_err(|e| e.to_string())?;
     Ok(path)
@@ -151,7 +167,10 @@ pub fn write_comparison(dir: &std::path::Path, c: &Comparison) -> Result<std::pa
 /// Every variable that differs, with its value and origin on each side.
 fn config_delta(ma: &RunManifest, mb: &RunManifest) -> Vec<ConfigDelta> {
     let index = |m: &RunManifest| -> BTreeMap<String, (String, String)> {
-        m.env.iter().map(|e| (e.name.clone(), (e.value.clone(), e.origin.clone()))).collect()
+        m.env
+            .iter()
+            .map(|e| (e.name.clone(), (e.value.clone(), e.origin.clone())))
+            .collect()
     };
     let (ia, ib) = (index(ma), index(mb));
     let mut names: Vec<&String> = ia.keys().chain(ib.keys()).collect();
@@ -186,10 +205,23 @@ mod tests {
             schema: crate::manifest::MANIFEST_SCHEMA.into(),
             run_id: id.into(),
             started_utc: "t".into(),
-            build: BuildIdentity { victory_sha256: "b".into(), label: "DIAGNOSTICS".into(), source_ref: "COMMIT".into(), source_ref_value: "abc".into() },
-            game: GameIdentity { exe_sha256: "g".into(), game_dir: "d".into(), console: "series-x".into() },
+            build: BuildIdentity {
+                victory_sha256: "b".into(),
+                label: "DIAGNOSTICS".into(),
+                source_ref: "COMMIT".into(),
+                source_ref_value: "abc".into(),
+            },
+            game: GameIdentity {
+                exe_sha256: "g".into(),
+                game_dir: "d".into(),
+                console: "series-x".into(),
+            },
             command_preview: "".into(),
-            env: vec![EnvEntry { name: "VICTORY_LEAVE_OUT".into(), value: "".into(), origin: "profile".into() }],
+            env: vec![EnvEntry {
+                name: "VICTORY_LEAVE_OUT".into(),
+                value: "".into(),
+                origin: "profile".into(),
+            }],
             config_hash: "c".into(),
             visual_config_hash: "v".into(),
             cache: CacheIdentity {
@@ -206,7 +238,11 @@ mod tests {
             },
             diagnostics_level: "BASIC".into(),
             telemetry_dir: "t".into(),
-            limits: Limits { telemetry_max_mb: 256, long_frame_ms: 100.0, memory_pressure_mb: None },
+            limits: Limits {
+                telemetry_max_mb: 256,
+                long_frame_ms: 100.0,
+                memory_pressure_mb: None,
+            },
             environment: "".into(),
         }
     }
@@ -253,7 +289,12 @@ mod tests {
         let a = manifest("a");
         let mut b = manifest("b");
         b.game.console = "series-s".into();
-        let c = compare(&a, &result("a", "COMPLETE", Some(30.0)), &b, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(30.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         assert_eq!(c.status, Status::NotComparable);
         assert_eq!(c.verdict, "NOT_DECLARED");
     }
@@ -263,7 +304,12 @@ mod tests {
         let a = manifest("a");
         let mut b = manifest("b");
         b.cache.state = "COLD".into();
-        let c = compare(&a, &result("a", "COMPLETE", Some(30.0)), &b, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(30.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         assert_eq!(c.status, Status::NotComparable);
         assert!(c.blockers.iter().any(|x| x.contains("cache state")));
     }
@@ -273,7 +319,12 @@ mod tests {
         let a = manifest("a");
         let mut b = manifest("b");
         b.build.victory_sha256 = String::new();
-        let c = compare(&a, &result("a", "COMPLETE", Some(30.0)), &b, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(30.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         assert_eq!(c.status, Status::NotComparable);
     }
 
@@ -282,7 +333,12 @@ mod tests {
         let a = manifest("a");
         let mut b = manifest("b");
         b.visual_config_hash = "other".into();
-        let c = compare(&a, &result("a", "COMPLETE", Some(30.0)), &b, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(30.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         assert_eq!(c.status, Status::PartiallyComparable);
         assert_eq!(c.verdict, "NOT_DECLARED");
     }
@@ -291,7 +347,12 @@ mod tests {
     fn incomplete_render_never_wins_on_frame_time() {
         let a = manifest("a");
         let b = manifest("b");
-        let c = compare(&a, &result("a", "INCOMPLETE", Some(10.0)), &b, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "INCOMPLETE", Some(10.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         assert_ne!(c.verdict, "FASTER_A");
         assert_eq!(c.verdict, "NOT_DECLARED");
     }
@@ -300,7 +361,12 @@ mod tests {
     fn two_complete_runs_with_same_visuals_can_be_compared_for_speed() {
         let a = manifest("a");
         let b = manifest("b");
-        let c = compare(&a, &result("a", "COMPLETE", Some(20.0)), &b, &result("b", "COMPLETE", Some(30.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(20.0)),
+            &b,
+            &result("b", "COMPLETE", Some(30.0)),
+        );
         assert_eq!(c.verdict, "FASTER_A");
     }
 
@@ -308,10 +374,18 @@ mod tests {
     fn comparison_is_written_once_and_read_only() {
         let dir = tempfile::tempdir().unwrap();
         let a = manifest("a");
-        let c = compare(&a, &result("a", "COMPLETE", Some(20.0)), &a, &result("b", "COMPLETE", Some(20.0)));
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(20.0)),
+            &a,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
         let p = write_comparison(dir.path(), &c).unwrap();
         assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
-        assert!(write_comparison(dir.path(), &c).is_err(), "never overwritten");
+        assert!(
+            write_comparison(dir.path(), &c).is_err(),
+            "never overwritten"
+        );
     }
 
     #[test]
@@ -320,8 +394,17 @@ mod tests {
         let mut b = manifest("b");
         b.env[0].value = "02384a".into();
         b.env[0].origin = "launcher".into();
-        let c = compare(&a, &result("a", "COMPLETE", Some(30.0)), &b, &result("b", "COMPLETE", Some(20.0)));
-        let d = c.config_diff.iter().find(|x| x.name == "VICTORY_LEAVE_OUT").unwrap();
+        let c = compare(
+            &a,
+            &result("a", "COMPLETE", Some(30.0)),
+            &b,
+            &result("b", "COMPLETE", Some(20.0)),
+        );
+        let d = c
+            .config_diff
+            .iter()
+            .find(|x| x.name == "VICTORY_LEAVE_OUT")
+            .unwrap();
         assert_eq!(d.a.as_deref(), Some(""));
         assert_eq!(d.b_origin.as_deref(), Some("launcher"));
         assert!(d.visual);

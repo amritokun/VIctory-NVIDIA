@@ -77,7 +77,9 @@ mod tests {
     fn every_rewrite_has_a_switch_in_the_fingerprint() {
         for (r, name) in SWITCHES {
             assert!(
-                env!("VICTORY_SHADER_SWITCHES").split(',').any(|n| n == name),
+                env!("VICTORY_SHADER_SWITCHES")
+                    .split(',')
+                    .any(|n| n == name),
                 "{r:?}: {name}"
             );
         }

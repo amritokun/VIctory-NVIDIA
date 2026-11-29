@@ -141,7 +141,8 @@ pub fn run_result(manifest: &RunManifest, events: &[Event], session_closed: bool
         accounting_tolerance: 0,
         render_status: String::new(),
     };
-    let (mut sum_requested, mut sum_executed, mut sum_unintentional, mut sum_skips, mut sum_rt) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut sum_requested, mut sum_executed, mut sum_unintentional, mut sum_skips, mut sum_rt) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     for e in events {
         match e {
             Event::Header { .. } => r.header_count += 1,
@@ -182,7 +183,8 @@ pub fn run_result(manifest: &RunManifest, events: &[Event], session_closed: bool
                 sum_rt += int(v, "rt_left_out");
                 if let Some(m) = v.get("drop_reason_counts").and_then(Value::as_object) {
                     for (k, n) in m {
-                        *r.drop_reason_counts.entry(k.clone()).or_insert(0) += n.as_u64().unwrap_or(0);
+                        *r.drop_reason_counts.entry(k.clone()).or_insert(0) +=
+                            n.as_u64().unwrap_or(0);
                     }
                 }
                 if let Some(s) = v.get("gpu_frame_ms").and_then(Value::as_str) {
@@ -198,7 +200,12 @@ pub fn run_result(manifest: &RunManifest, events: &[Event], session_closed: bool
     let accounted = sum_executed + sum_unintentional + sum_skips + sum_rt;
     r.accounting_residual = sum_requested as i64 - accounted as i64;
     r.accounting_tolerance = (sum_requested / 1000).max(64);
-    r.fps_median = median(&mut frame_ms.iter().map(|ms| 1e3 / ms.max(1e-9)).collect::<Vec<_>>());
+    r.fps_median = median(
+        &mut frame_ms
+            .iter()
+            .map(|ms| 1e3 / ms.max(1e-9))
+            .collect::<Vec<_>>(),
+    );
     r.frame_ms_p95 = p95(&mut frame_ms.clone());
     r.frame_ms_median = median(&mut frame_ms);
     r.cpu_prepare_ms_median = median(&mut prep);
@@ -230,23 +237,46 @@ pub fn render_status(r: &RunResult) -> String {
 
 /// Builds the agent report: facts first, hypotheses separately, unmeasured listed.
 pub fn agent_report(manifest: &RunManifest, result: &RunResult) -> AgentReport {
-    let mut top_drops: Vec<(String, u64)> = result.drop_reason_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let mut top_drops: Vec<(String, u64)> = result
+        .drop_reason_counts
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
     top_drops.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let failures: Vec<(String, u64)> = top_drops
         .iter()
-        .filter(|(k, _)| k.contains("TRANSLATION") || k.contains("WAVE64") || k.contains("OPCODE") || k.contains("REFUSED") || k.contains("PENDING") || k.contains("MISSING"))
+        .filter(|(k, _)| {
+            k.contains("TRANSLATION")
+                || k.contains("WAVE64")
+                || k.contains("OPCODE")
+                || k.contains("REFUSED")
+                || k.contains("PENDING")
+                || k.contains("MISSING")
+        })
         .cloned()
         .collect();
     let mut claims = vec![Claim {
         kind: "FACT".into(),
-        text: format!("render_status={} frames={} drops_unintentional={} rt_left_out={}", result.render_status, result.frames, result.drops_unintentional, result.rt_left_out),
+        text: format!(
+            "render_status={} frames={} drops_unintentional={} rt_left_out={}",
+            result.render_status, result.frames, result.drops_unintentional, result.rt_left_out
+        ),
     }];
     if result.render_status == "INCOMPLETE" {
-        claims.push(Claim { kind: "FACT".into(), text: "frame rate must not be read as a valid result: the render is incomplete".into() });
+        claims.push(Claim {
+            kind: "FACT".into(),
+            text: "frame rate must not be read as a valid result: the render is incomplete".into(),
+        });
     }
     if let Some((k, n)) = top_drops.first() {
-        claims.push(Claim { kind: "FACT".into(), text: format!("largest drop reason in this run: {k} ({n})") });
-        claims.push(Claim { kind: "HYPOTHESIS".into(), text: format!("check the code path behind {k} before changing anything") });
+        claims.push(Claim {
+            kind: "FACT".into(),
+            text: format!("largest drop reason in this run: {k} ({n})"),
+        });
+        claims.push(Claim {
+            kind: "HYPOTHESIS".into(),
+            text: format!("check the code path behind {k} before changing anything"),
+        });
     }
     let mut unavailable = Vec::new();
     if result.fps_median.is_none() {
@@ -293,16 +323,25 @@ pub fn agent_report(manifest: &RunManifest, result: &RunResult) -> AgentReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{BuildIdentity, GameIdentity, Limits, RunManifest};
     use crate::cache::CacheIdentity;
+    use crate::manifest::{BuildIdentity, GameIdentity, Limits, RunManifest};
 
     fn manifest() -> RunManifest {
         RunManifest {
             schema: crate::manifest::MANIFEST_SCHEMA.into(),
             run_id: "r-t".into(),
             started_utc: "2026-11-28T00:00:00Z".into(),
-            build: BuildIdentity { victory_sha256: "a".into(), label: "DIAGNOSTICS".into(), source_ref: "UNKNOWN".into(), source_ref_value: "".into() },
-            game: GameIdentity { exe_sha256: "g".into(), game_dir: "d".into(), console: "series-x".into() },
+            build: BuildIdentity {
+                victory_sha256: "a".into(),
+                label: "DIAGNOSTICS".into(),
+                source_ref: "UNKNOWN".into(),
+                source_ref_value: "".into(),
+            },
+            game: GameIdentity {
+                exe_sha256: "g".into(),
+                game_dir: "d".into(),
+                console: "series-x".into(),
+            },
             command_preview: "".into(),
             env: vec![],
             config_hash: "c".into(),
@@ -321,7 +360,11 @@ mod tests {
             },
             diagnostics_level: "BASIC".into(),
             telemetry_dir: "t".into(),
-            limits: Limits { telemetry_max_mb: 256, long_frame_ms: 100.0, memory_pressure_mb: None },
+            limits: Limits {
+                telemetry_max_mb: 256,
+                long_frame_ms: 100.0,
+                memory_pressure_mb: None,
+            },
             environment: "".into(),
         }
     }
@@ -332,7 +375,13 @@ mod tests {
 
     #[test]
     fn unmeasured_values_stay_none_not_zero() {
-        let r = run_result(&manifest(), &[frame(serde_json::json!({"frame_ms": 40.0, "draws_requested": 5, "draws_executed": 5}))], true);
+        let r = run_result(
+            &manifest(),
+            &[frame(
+                serde_json::json!({"frame_ms": 40.0, "draws_requested": 5, "draws_executed": 5}),
+            )],
+            true,
+        );
         assert_eq!(r.cpu_prepare_ms_median, None);
         assert_eq!(r.gpu_frame_ms, "GPU_TIMING_UNAVAILABLE");
         assert!(r.fps_median.is_some());
@@ -347,21 +396,32 @@ mod tests {
         let r = run_result(&manifest(), &[f], true);
         assert_eq!(r.render_status, "INCOMPLETE");
         let a = agent_report(&manifest(), &r);
-        assert!(a.claims.iter().any(|c| c.text.contains("not be read as a valid result")));
+        assert!(
+            a.claims
+                .iter()
+                .any(|c| c.text.contains("not be read as a valid result"))
+        );
     }
 
     #[test]
     fn complete_render_is_marked_complete_and_hypotheses_are_labelled() {
-        let f = frame(serde_json::json!({"frame_ms": 20.0, "draws_requested": 3, "draws_executed": 3}));
+        let f =
+            frame(serde_json::json!({"frame_ms": 20.0, "draws_requested": 3, "draws_executed": 3}));
         let r = run_result(&manifest(), &[f], true);
         assert_eq!(r.render_status, "COMPLETE");
         let a = agent_report(&manifest(), &r);
-        assert!(a.claims.iter().all(|c| c.kind == "FACT" || c.kind == "HYPOTHESIS"));
+        assert!(
+            a.claims
+                .iter()
+                .all(|c| c.kind == "FACT" || c.kind == "HYPOTHESIS")
+        );
     }
 
     #[test]
     fn mismatch_and_accounting_error_make_the_render_incomplete() {
-        let f = frame(serde_json::json!({"frame_ms": 20.0, "requested_total": 1000, "executed_total": 500, "error": "DROP_ACCOUNTING_MISMATCH"}));
+        let f = frame(
+            serde_json::json!({"frame_ms": 20.0, "requested_total": 1000, "executed_total": 500, "error": "DROP_ACCOUNTING_MISMATCH"}),
+        );
         let r = run_result(&manifest(), &[f], false);
         assert_eq!(r.render_status, "INCOMPLETE");
         assert_eq!(r.accounting_residual, 500);

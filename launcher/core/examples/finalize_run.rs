@@ -6,7 +6,9 @@ use victory_launcher_core::manifest::RunManifest;
 use victory_launcher_core::prepare::finalize_run;
 
 fn main() {
-    let dir = std::env::args().nth(1).expect("usage: finalize_run <run_dir>");
+    let dir = std::env::args()
+        .nth(1)
+        .expect("usage: finalize_run <run_dir>");
     let dir = Path::new(&dir);
     let text = std::fs::read_to_string(dir.join("run_manifest.json")).expect("run_manifest.json");
     let manifest: RunManifest = serde_json::from_str(&text).expect("manifest parses");

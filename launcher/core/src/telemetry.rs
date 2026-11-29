@@ -14,23 +14,52 @@ pub const KNOWN_SCHEMA: &str = "victory.diag.v2";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Header { session_id: String, build_hash: String, config_hash: String, visual_config_hash: String },
+    Header {
+        session_id: String,
+        build_hash: String,
+        config_hash: String,
+        visual_config_hash: String,
+    },
     Frame(Value),
     UnknownSchema(String),
-    Malformed { file: String, line: u64, reason: String },
-    Truncated { file: String },
-    MismatchHeader { field: &'static str, expected: String, found: String },
+    Malformed {
+        file: String,
+        line: u64,
+        reason: String,
+    },
+    Truncated {
+        file: String,
+    },
+    MismatchHeader {
+        field: &'static str,
+        expected: String,
+        found: String,
+    },
 }
 
 /// Parses one complete line. `file` and `line` are for the diagnostic only.
 pub fn parse_line(text: &str, file: &str, line: u64) -> Event {
     let v: Value = match serde_json::from_str(text) {
         Ok(v) => v,
-        Err(e) => return Event::Malformed { file: file.into(), line, reason: e.to_string() },
+        Err(e) => {
+            return Event::Malformed {
+                file: file.into(),
+                line,
+                reason: e.to_string(),
+            };
+        }
     };
-    let schema = v.get("schema").and_then(Value::as_str).unwrap_or("").to_string();
+    let schema = v
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if schema != KNOWN_SCHEMA {
-        return Event::UnknownSchema(if schema.is_empty() { "<missing>".into() } else { schema });
+        return Event::UnknownSchema(if schema.is_empty() {
+            "<missing>".into()
+        } else {
+            schema
+        });
     }
     match v.get("event").and_then(Value::as_str) {
         Some("SESSION_HEADER") => {
@@ -43,7 +72,11 @@ pub fn parse_line(text: &str, file: &str, line: u64) -> Event {
             }
         }
         Some("FRAME") => Event::Frame(v),
-        _ => Event::Malformed { file: file.into(), line, reason: "missing or unknown event".into() },
+        _ => Event::Malformed {
+            file: file.into(),
+            line,
+            reason: "missing or unknown event".into(),
+        },
     }
 }
 
@@ -57,15 +90,31 @@ pub struct Expected {
 
 /// Checks one header against the manifest. Empty means it agrees.
 pub fn check_header(e: &Expected, h: &Event) -> Vec<Event> {
-    let Event::Header { build_hash, config_hash, visual_config_hash, .. } = h else { return vec![] };
+    let Event::Header {
+        build_hash,
+        config_hash,
+        visual_config_hash,
+        ..
+    } = h
+    else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for (field, expected, found) in [
         ("build_hash", &e.build_hash, build_hash),
         ("config_hash", &e.config_hash, config_hash),
-        ("visual_config_hash", &e.visual_config_hash, visual_config_hash),
+        (
+            "visual_config_hash",
+            &e.visual_config_hash,
+            visual_config_hash,
+        ),
     ] {
         if expected != found {
-            out.push(Event::MismatchHeader { field, expected: expected.clone(), found: found.clone() });
+            out.push(Event::MismatchHeader {
+                field,
+                expected: expected.clone(),
+                found: found.clone(),
+            });
         }
     }
     out
@@ -81,7 +130,12 @@ pub struct Tail {
 
 impl Tail {
     pub fn new(dir: &Path) -> Tail {
-        Tail { dir: dir.to_path_buf(), offsets: BTreeMap::new(), partial: BTreeMap::new(), line_no: BTreeMap::new() }
+        Tail {
+            dir: dir.to_path_buf(),
+            offsets: BTreeMap::new(),
+            partial: BTreeMap::new(),
+            line_no: BTreeMap::new(),
+        }
     }
 
     /// Telemetry files in order: `telemetry.jsonl`, `telemetry.1.jsonl`, ...
@@ -89,7 +143,11 @@ impl Tail {
         let mut out = Vec::new();
         let mut n = 0u32;
         loop {
-            let name = if n == 0 { "telemetry.jsonl".to_string() } else { format!("telemetry.{n}.jsonl") };
+            let name = if n == 0 {
+                "telemetry.jsonl".to_string()
+            } else {
+                format!("telemetry.{n}.jsonl")
+            };
             if !self.dir.join(&name).exists() {
                 break;
             }
@@ -153,17 +211,33 @@ mod tests {
     fn parses_header_frame_unknown_and_malformed() {
         assert!(matches!(parse_line(HEADER, "f", 1), Event::Header { .. }));
         assert!(matches!(parse_line(FRAME, "f", 2), Event::Frame(_)));
-        assert!(matches!(parse_line(&FRAME.replace("v2", "v9"), "f", 3), Event::UnknownSchema(_)));
-        assert!(matches!(parse_line("{broken", "f", 4), Event::Malformed { line: 4, .. }));
+        assert!(matches!(
+            parse_line(&FRAME.replace("v2", "v9"), "f", 3),
+            Event::UnknownSchema(_)
+        ));
+        assert!(matches!(
+            parse_line("{broken", "f", 4),
+            Event::Malformed { line: 4, .. }
+        ));
     }
 
     #[test]
     fn mismatch_is_reported_per_field() {
-        let exp = Expected { build_hash: "b".into(), config_hash: "X".into(), visual_config_hash: "v".into() };
+        let exp = Expected {
+            build_hash: "b".into(),
+            config_hash: "X".into(),
+            visual_config_hash: "v".into(),
+        };
         let h = parse_line(HEADER, "f", 1);
         let m = check_header(&exp, &h);
         assert_eq!(m.len(), 1);
-        assert!(matches!(&m[0], Event::MismatchHeader { field: "config_hash", .. }));
+        assert!(matches!(
+            &m[0],
+            Event::MismatchHeader {
+                field: "config_hash",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -184,10 +258,20 @@ mod tests {
     fn rotation_is_followed_in_order() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("telemetry.jsonl"), format!("{HEADER}\n")).unwrap();
-        fs::write(dir.path().join("telemetry.1.jsonl"), format!("{HEADER}\n{FRAME}\n")).unwrap();
+        fs::write(
+            dir.path().join("telemetry.1.jsonl"),
+            format!("{HEADER}\n{FRAME}\n"),
+        )
+        .unwrap();
         let mut t = Tail::new(dir.path());
         let ev = t.poll();
-        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Header { .. })).count(), 2, "repeated header per file");
+        assert_eq!(
+            ev.iter()
+                .filter(|e| matches!(e, Event::Header { .. }))
+                .count(),
+            2,
+            "repeated header per file"
+        );
         assert!(ev.iter().any(|e| matches!(e, Event::Frame(_))));
     }
 

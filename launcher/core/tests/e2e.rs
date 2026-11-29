@@ -5,10 +5,12 @@
 
 use std::fs;
 use victory_launcher_core::cache::CacheIdentity;
-use victory_launcher_core::compare::{compare, Status};
-use victory_launcher_core::manifest::{BuildIdentity, GameIdentity, Limits, RunManifest, MANIFEST_SCHEMA};
-use victory_launcher_core::report::{agent_report, run_result, RunResult};
-use victory_launcher_core::telemetry::{check_header, parse_line, Event, Expected, Tail};
+use victory_launcher_core::compare::{Status, compare};
+use victory_launcher_core::manifest::{
+    BuildIdentity, GameIdentity, Limits, MANIFEST_SCHEMA, RunManifest,
+};
+use victory_launcher_core::report::{RunResult, agent_report, run_result};
+use victory_launcher_core::telemetry::{Event, Expected, Tail, check_header, parse_line};
 
 const BUILD: &str = "45f72203fcdb95bc01cef0ab308eefb1e17a3be17318aac37ffb3d1705026f2d6";
 const CFG: &str = "cfg-a";
@@ -34,8 +36,17 @@ fn manifest(id: &str, cache_state: &str) -> RunManifest {
         schema: MANIFEST_SCHEMA.into(),
         run_id: id.into(),
         started_utc: "2026-11-28T19:30:00Z".into(),
-        build: BuildIdentity { victory_sha256: BUILD.into(), label: "DIAGNOSTICS".into(), source_ref: "UNKNOWN".into(), source_ref_value: String::new() },
-        game: GameIdentity { exe_sha256: "e950".into(), game_dir: "g".into(), console: "series-x".into() },
+        build: BuildIdentity {
+            victory_sha256: BUILD.into(),
+            label: "DIAGNOSTICS".into(),
+            source_ref: "UNKNOWN".into(),
+            source_ref_value: String::new(),
+        },
+        game: GameIdentity {
+            exe_sha256: "e950".into(),
+            game_dir: "g".into(),
+            console: "series-x".into(),
+        },
         command_preview: "run".into(),
         env: vec![],
         config_hash: CFG.into(),
@@ -43,7 +54,11 @@ fn manifest(id: &str, cache_state: &str) -> RunManifest {
         cache: cache(cache_state),
         diagnostics_level: "BASIC".into(),
         telemetry_dir: "t".into(),
-        limits: Limits { telemetry_max_mb: 256, long_frame_ms: 100.0, memory_pressure_mb: None },
+        limits: Limits {
+            telemetry_max_mb: 256,
+            long_frame_ms: 100.0,
+            memory_pressure_mb: None,
+        },
         environment: "fixture".into(),
     }
 }
@@ -71,8 +86,16 @@ fn chain(text: &str, closed: bool, m: &RunManifest) -> (Vec<Event>, RunResult) {
     }
     let mut tail = Tail::new(dir.path());
     let mut events = tail.poll();
-    let exp = Expected { build_hash: m.build.victory_sha256.clone(), config_hash: m.config_hash.clone(), visual_config_hash: m.visual_config_hash.clone() };
-    let headers: Vec<Event> = events.iter().filter(|e| matches!(e, Event::Header { .. })).cloned().collect();
+    let exp = Expected {
+        build_hash: m.build.victory_sha256.clone(),
+        config_hash: m.config_hash.clone(),
+        visual_config_hash: m.visual_config_hash.clone(),
+    };
+    let headers: Vec<Event> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Header { .. }))
+        .cloned()
+        .collect();
     for h in &headers {
         events.extend(check_header(&exp, h));
     }
@@ -83,11 +106,19 @@ fn chain(text: &str, closed: bool, m: &RunManifest) -> (Vec<Event>, RunResult) {
 
 #[test]
 fn perfect_run_is_complete_and_unmeasured_values_stay_absent() {
-    let text = format!("{}\n{}\n{}\n", header(BUILD, CFG, VIS), frame(10, 10, ""), frame(10, 10, ""));
+    let text = format!(
+        "{}\n{}\n{}\n",
+        header(BUILD, CFG, VIS),
+        frame(10, 10, ""),
+        frame(10, 10, "")
+    );
     let (_, r) = chain(&text, true, &manifest("a", "WARM"));
     assert_eq!(r.render_status, "COMPLETE");
     assert!(r.fps_median.is_some());
-    assert_eq!(r.cpu_prepare_ms_median, None, "not in the fixture: absent, not zero");
+    assert_eq!(
+        r.cpu_prepare_ms_median, None,
+        "not in the fixture: absent, not zero"
+    );
     assert_eq!(r.gpu_frame_ms, "GPU_TIMING_UNAVAILABLE");
     assert!(r.session_closed);
 }
@@ -105,8 +136,15 @@ fn three_hundred_eighty_four_drops_are_named_and_never_green() {
     assert_eq!(r.render_status, "INCOMPLETE");
     assert_eq!(r.drop_reason_counts.get("PIPELINE_PENDING"), Some(&384));
     let a = agent_report(&m, &r);
-    assert_eq!(a.top_drop_reasons.first().map(|x| x.0.as_str()), Some("PIPELINE_PENDING"));
-    assert!(a.claims.iter().any(|c| c.text.contains("not be read as a valid result")));
+    assert_eq!(
+        a.top_drop_reasons.first().map(|x| x.0.as_str()),
+        Some("PIPELINE_PENDING")
+    );
+    assert!(
+        a.claims
+            .iter()
+            .any(|c| c.text.contains("not be read as a valid result"))
+    );
 }
 
 #[test]
@@ -120,7 +158,11 @@ fn wave64_failure_shows_up_as_a_render_failure_not_a_hidden_drop() {
     let m = manifest("c", "WARM");
     let (_, r) = chain(&text, true, &m);
     let a = agent_report(&m, &r);
-    assert!(a.top_render_failures.iter().any(|x| x.0 == "WAVE64_NO_LOWERING" && x.1 == 10));
+    assert!(
+        a.top_render_failures
+            .iter()
+            .any(|x| x.0 == "WAVE64_NO_LOWERING" && x.1 == 10)
+    );
     assert_eq!(r.render_status, "INCOMPLETE");
 }
 
@@ -170,11 +212,21 @@ fn cold_versus_warm_is_blocked_in_the_comparator() {
 
 #[test]
 fn config_and_visual_mismatch_are_counted_and_block_a_faster_verdict() {
-    let text = format!("{}\n{}\n", header(BUILD, "other-cfg", "other-vis"), frame(10, 10, ""));
+    let text = format!(
+        "{}\n{}\n",
+        header(BUILD, "other-cfg", "other-vis"),
+        frame(10, 10, "")
+    );
     let m = manifest("h", "WARM");
     let (events, r) = chain(&text, true, &m);
     assert_eq!(r.mismatch_count, 2, "config and visual both differ");
-    assert!(events.iter().any(|e| matches!(e, Event::MismatchHeader { field: "config_hash", .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::MismatchHeader {
+            field: "config_hash",
+            ..
+        }
+    )));
     assert_eq!(r.render_status, "INCOMPLETE");
 }
 
@@ -184,7 +236,11 @@ fn gpu_timing_unavailable_is_a_string_never_a_zero() {
     let (_, r) = chain(&text, true, &manifest("i", "WARM"));
     assert_eq!(r.gpu_frame_ms, "GPU_TIMING_UNAVAILABLE");
     let a = agent_report(&manifest("i", "WARM"), &r);
-    assert!(a.unavailable.iter().any(|x| x.contains("GPU_TIMING_UNAVAILABLE")));
+    assert!(
+        a.unavailable
+            .iter()
+            .any(|x| x.contains("GPU_TIMING_UNAVAILABLE"))
+    );
 }
 
 #[test]
@@ -221,18 +277,31 @@ fn indirect_rt_omitted_counts_as_rt_and_incomplete() {
     let m = manifest("m", "WARM");
     let (_, r) = chain(&text, true, &m);
     assert_eq!(r.rt_left_out, 8);
-    assert_eq!(r.render_status, "INCOMPLETE", "omitted RT is a fidelity loss, never green");
+    assert_eq!(
+        r.render_status, "INCOMPLETE",
+        "omitted RT is a fidelity loss, never green"
+    );
 }
 
 #[test]
 fn frame_boundary_skew_that_closes_over_the_session_is_not_a_mismatch() {
     // Frame A requests 8 more than it accounts for; frame B accounts for them.
-    let a = format!("{{\"schema\":\"victory.diag.v2\",\"event\":\"FRAME\",\"frame_ms\":20.0,\"requested_total\":100,\"executed_total\":92,\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":8}}");
-    let b = format!("{{\"schema\":\"victory.diag.v2\",\"event\":\"FRAME\",\"frame_ms\":20.0,\"requested_total\":100,\"executed_total\":108,\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":-8}}");
+    let a = format!(
+        "{{\"schema\":\"victory.diag.v2\",\"event\":\"FRAME\",\"frame_ms\":20.0,\"requested_total\":100,\"executed_total\":92,\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":8}}"
+    );
+    let b = format!(
+        "{{\"schema\":\"victory.diag.v2\",\"event\":\"FRAME\",\"frame_ms\":20.0,\"requested_total\":100,\"executed_total\":108,\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":-8}}"
+    );
     let text = format!("{}\n{}\n{}\n", header(BUILD, CFG, VIS), a, b);
     let (_, r) = chain(&text, true, &manifest("n", "WARM"));
-    assert_eq!(r.accounting_residual, 0, "the two frames close over the session");
-    assert_eq!(r.accounting_mismatch_frames, 2, "still reported per frame as skew");
+    assert_eq!(
+        r.accounting_residual, 0,
+        "the two frames close over the session"
+    );
+    assert_eq!(
+        r.accounting_mismatch_frames, 2,
+        "still reported per frame as skew"
+    );
     assert_eq!(r.render_status, "COMPLETE");
 }
 
@@ -240,7 +309,11 @@ fn frame_boundary_skew_that_closes_over_the_session_is_not_a_mismatch() {
 fn two_complete_warm_runs_can_be_declared_faster() {
     let ma = manifest("k1", "WARM");
     let mb = manifest("k2", "WARM");
-    let fast = format!("{}\n{}\n", header(BUILD, CFG, VIS), frame(10, 10, "").replace("33.3", "20.0"));
+    let fast = format!(
+        "{}\n{}\n",
+        header(BUILD, CFG, VIS),
+        frame(10, 10, "").replace("33.3", "20.0")
+    );
     let slow = format!("{}\n{}\n", header(BUILD, CFG, VIS), frame(10, 10, ""));
     let (_, ra) = chain(&fast, true, &ma);
     let (_, rb) = chain(&slow, true, &mb);

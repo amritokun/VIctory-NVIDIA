@@ -116,12 +116,19 @@ pub struct RunManifest {
 impl RunManifest {
     pub fn env_from(vars: &[EffectiveVar]) -> Vec<EnvEntry> {
         vars.iter()
-            .map(|v| EnvEntry { name: v.name.clone(), value: v.value.clone(), origin: v.origin.label().to_string() })
+            .map(|v| EnvEntry {
+                name: v.name.clone(),
+                value: v.value.clone(),
+                origin: v.origin.label().to_string(),
+            })
             .collect()
     }
 
     pub fn pairs(&self) -> Vec<(String, String)> {
-        self.env.iter().map(|e| (e.name.clone(), e.value.clone())).collect()
+        self.env
+            .iter()
+            .map(|e| (e.name.clone(), e.value.clone()))
+            .collect()
     }
 }
 
@@ -150,7 +157,9 @@ impl std::fmt::Display for AreaError {
 
 impl RunArea {
     pub fn new(runs_root: &Path) -> RunArea {
-        RunArea { root: runs_root.to_path_buf() }
+        RunArea {
+            root: runs_root.to_path_buf(),
+        }
     }
 
     /// Creates `runs/<run_id>/` exclusively. Fails if it already exists.
@@ -196,9 +205,12 @@ impl RunArea {
                     AreaError::Io(e.to_string())
                 }
             })?;
-        f.write_all(text.as_bytes()).map_err(|e| AreaError::Io(e.to_string()))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| AreaError::Io(e.to_string()))?;
         drop(f);
-        let mut perms = std::fs::metadata(&path).map_err(|e| AreaError::Io(e.to_string()))?.permissions();
+        let mut perms = std::fs::metadata(&path)
+            .map_err(|e| AreaError::Io(e.to_string()))?
+            .permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&path, perms).map_err(|e| AreaError::Io(e.to_string()))?;
         Ok(path)
@@ -210,7 +222,9 @@ mod tests {
     use super::*;
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -233,9 +247,15 @@ mod tests {
     }
 
     /// Golden pair set shared with the Diagnostics crate (its test asserts the same hashes).
-    pub const GOLDEN_PAIRS: &[(&str, &str)] = &[("VICTORY_DLSS", "1"), ("VICTORY_WAVE_LOCAL", "0"), ("VICTORY_PIPELINE_WORKERS", "12")];
-    pub const GOLDEN_CONFIG_HASH: &str = "59c77d52022a4909dff4bb847013df8941ca6330242ec27bb12631af9126a76c";
-    pub const GOLDEN_VISUAL_HASH: &str = "7e8324185915d9f867e1294f28f59483cb4fedb4f8af6162f1424e3ec3df56c2";
+    pub const GOLDEN_PAIRS: &[(&str, &str)] = &[
+        ("VICTORY_DLSS", "1"),
+        ("VICTORY_WAVE_LOCAL", "0"),
+        ("VICTORY_PIPELINE_WORKERS", "12"),
+    ];
+    pub const GOLDEN_CONFIG_HASH: &str =
+        "59c77d52022a4909dff4bb847013df8941ca6330242ec27bb12631af9126a76c";
+    pub const GOLDEN_VISUAL_HASH: &str =
+        "7e8324185915d9f867e1294f28f59483cb4fedb4f8af6162f1424e3ec3df56c2";
 
     #[test]
     fn golden_hashes_match_the_diagnostics_crate() {
@@ -246,7 +266,10 @@ mod tests {
 
     #[test]
     fn run_id_format_is_stable() {
-        assert_eq!(run_id("20261128-193000", 7412, 1), "r-20261128-193000-7412-1");
+        assert_eq!(
+            run_id("20261128-193000", 7412, 1),
+            "r-20261128-193000-7412-1"
+        );
     }
 
     #[test]
@@ -262,9 +285,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let area = RunArea::new(&dir.path().join("runs"));
         let run = area.create_run("r-b").unwrap();
-        assert!(matches!(area.resolve(&run, "../escape.txt"), Err(AreaError::Escape(_))));
-        assert!(matches!(area.resolve(&run, "sub/../../x"), Err(AreaError::Escape(_))));
-        assert!(matches!(area.resolve(&run, "C:/abs.txt"), Err(AreaError::Escape(_))) || cfg!(not(windows)));
+        assert!(matches!(
+            area.resolve(&run, "../escape.txt"),
+            Err(AreaError::Escape(_))
+        ));
+        assert!(matches!(
+            area.resolve(&run, "sub/../../x"),
+            Err(AreaError::Escape(_))
+        ));
+        assert!(
+            matches!(area.resolve(&run, "C:/abs.txt"), Err(AreaError::Escape(_)))
+                || cfg!(not(windows))
+        );
         assert!(area.resolve(&run, "ok/file.json").is_ok());
     }
 
@@ -275,7 +307,10 @@ mod tests {
         let run = area.create_run("r-c").unwrap();
         let p = area.write_new(&run, "run_manifest.json", "{}").unwrap();
         assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
-        assert!(matches!(area.write_new(&run, "run_manifest.json", "{\"x\":1}"), Err(AreaError::Exists(_))));
+        assert!(matches!(
+            area.write_new(&run, "run_manifest.json", "{\"x\":1}"),
+            Err(AreaError::Exists(_))
+        ));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
     }
 }

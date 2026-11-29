@@ -9,7 +9,7 @@ pub mod compare;
 pub mod hash;
 pub mod manifest;
 pub mod prepare;
-pub mod reconcile;
 pub mod profile;
+pub mod reconcile;
 pub mod report;
 pub mod telemetry;

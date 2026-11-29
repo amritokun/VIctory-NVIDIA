@@ -67,14 +67,17 @@ impl std::fmt::Display for ProfileError {
             ProfileError::Json(e) => write!(f, "profile is not valid JSON: {e}"),
             ProfileError::Schema(s) => write!(f, "unsupported profile schema {s:?}"),
             ProfileError::Field(name, why) => write!(f, "field {name}: {why}"),
-            ProfileError::NonVictoryVariable(k) => write!(f, "env entry {k:?} is not a VICTORY_* variable"),
+            ProfileError::NonVictoryVariable(k) => {
+                write!(f, "env entry {k:?} is not a VICTORY_* variable")
+            }
         }
     }
 }
 
 impl Profile {
     pub fn parse(text: &str) -> Result<Profile, ProfileError> {
-        let p: Profile = serde_json::from_str(text).map_err(|e| ProfileError::Json(e.to_string()))?;
+        let p: Profile =
+            serde_json::from_str(text).map_err(|e| ProfileError::Json(e.to_string()))?;
         p.validate()?;
         Ok(p)
     }
@@ -86,19 +89,38 @@ impl Profile {
         if self.name.trim().is_empty() {
             return Err(ProfileError::Field("name", "empty".into()));
         }
-        for (field, v) in [("victory_exe", &self.victory_exe), ("game_exe", &self.game_exe), ("game_dir", &self.game_dir)] {
+        for (field, v) in [
+            ("victory_exe", &self.victory_exe),
+            ("game_exe", &self.game_exe),
+            ("game_dir", &self.game_dir),
+        ] {
             if v.trim().is_empty() {
                 return Err(ProfileError::Field(field, "empty".into()));
             }
         }
         if !matches!(self.console.as_str(), "series-x" | "series-s") {
-            return Err(ProfileError::Field("console", format!("{:?} is not series-x or series-s", self.console)));
+            return Err(ProfileError::Field(
+                "console",
+                format!("{:?} is not series-x or series-s", self.console),
+            ));
         }
-        if !matches!(self.diagnostics_level.as_str(), "DISABLED" | "BASIC" | "DETAILED") {
-            return Err(ProfileError::Field("diagnostics_level", format!("{:?} is unknown", self.diagnostics_level)));
+        if !matches!(
+            self.diagnostics_level.as_str(),
+            "DISABLED" | "BASIC" | "DETAILED"
+        ) {
+            return Err(ProfileError::Field(
+                "diagnostics_level",
+                format!("{:?} is unknown", self.diagnostics_level),
+            ));
         }
-        if !matches!(self.cache.mode.as_str(), "USE_EXISTING" | "NEW_CLEAN_CACHE" | "WARM") {
-            return Err(ProfileError::Field("cache.mode", format!("{:?} is unknown", self.cache.mode)));
+        if !matches!(
+            self.cache.mode.as_str(),
+            "USE_EXISTING" | "NEW_CLEAN_CACHE" | "WARM"
+        ) {
+            return Err(ProfileError::Field(
+                "cache.mode",
+                format!("{:?} is unknown", self.cache.mode),
+            ));
         }
         for k in self.env.keys() {
             if !k.starts_with("VICTORY_") {
@@ -111,13 +133,30 @@ impl Profile {
 
 /// The effective environment: launcher defaults first, then the profile's own
 /// variables on top (each one tagged with where it came from). Sorted by name.
-pub fn effective_env(launcher_defaults: &[(String, String)], profile: &Profile) -> Vec<EffectiveVar> {
+pub fn effective_env(
+    launcher_defaults: &[(String, String)],
+    profile: &Profile,
+) -> Vec<EffectiveVar> {
     let mut map: BTreeMap<String, EffectiveVar> = BTreeMap::new();
     for (k, v) in launcher_defaults {
-        map.insert(k.clone(), EffectiveVar { name: k.clone(), value: v.clone(), origin: Origin::Launcher });
+        map.insert(
+            k.clone(),
+            EffectiveVar {
+                name: k.clone(),
+                value: v.clone(),
+                origin: Origin::Launcher,
+            },
+        );
     }
     for (k, v) in &profile.env {
-        map.insert(k.clone(), EffectiveVar { name: k.clone(), value: v.clone(), origin: Origin::Profile });
+        map.insert(
+            k.clone(),
+            EffectiveVar {
+                name: k.clone(),
+                value: v.clone(),
+                origin: Origin::Profile,
+            },
+        );
     }
     map.into_values().collect()
 }
@@ -126,7 +165,12 @@ pub fn effective_env(launcher_defaults: &[(String, String)], profile: &Profile) 
 pub fn command_preview(profile: &Profile, env: &[EffectiveVar]) -> String {
     let mut s = String::new();
     for v in env {
-        s.push_str(&format!("set {}={}   # {}\n", v.name, v.value, v.origin.label()));
+        s.push_str(&format!(
+            "set {}={}   # {}\n",
+            v.name,
+            v.value,
+            v.origin.label()
+        ));
     }
     let mut args = vec![
         format!("\"{}\"", profile.victory_exe),
@@ -137,7 +181,11 @@ pub fn command_preview(profile: &Profile, env: &[EffectiveVar]) -> String {
         "--execute".to_string(),
     ];
     args.extend(profile.args_extra.iter().cloned());
-    s.push_str(&format!("cd /d \"{}\"\n{}\n", profile.game_dir, args.join(" ")));
+    s.push_str(&format!(
+        "cd /d \"{}\"\n{}\n",
+        profile.game_dir,
+        args.join(" ")
+    ));
     s
 }
 
@@ -165,20 +213,35 @@ mod tests {
 
     #[test]
     fn rejects_wrong_schema_console_level_and_non_victory_env() {
-        assert!(matches!(Profile::parse(&GOOD.replace("profile.v1", "profile.v9")), Err(ProfileError::Schema(_))));
-        assert!(matches!(Profile::parse(&GOOD.replace("series-x", "xbox")), Err(ProfileError::Field("console", _))));
-        assert!(matches!(Profile::parse(&GOOD.replace("BASIC", "TRACE")), Err(ProfileError::Field("diagnostics_level", _))));
+        assert!(matches!(
+            Profile::parse(&GOOD.replace("profile.v1", "profile.v9")),
+            Err(ProfileError::Schema(_))
+        ));
+        assert!(matches!(
+            Profile::parse(&GOOD.replace("series-x", "xbox")),
+            Err(ProfileError::Field("console", _))
+        ));
+        assert!(matches!(
+            Profile::parse(&GOOD.replace("BASIC", "TRACE")),
+            Err(ProfileError::Field("diagnostics_level", _))
+        ));
         assert!(matches!(
             Profile::parse(&GOOD.replace("VICTORY_PIPELINE_BOOK", "PATH")),
             Err(ProfileError::NonVictoryVariable(_))
         ));
-        assert!(matches!(Profile::parse("{not json"), Err(ProfileError::Json(_))));
+        assert!(matches!(
+            Profile::parse("{not json"),
+            Err(ProfileError::Json(_))
+        ));
     }
 
     #[test]
     fn effective_env_keeps_origin_and_profile_wins() {
         let p = Profile::parse(GOOD).unwrap();
-        let defaults = vec![("VICTORY_LEAVE_OUT".to_string(), "02384a".to_string()), ("VICTORY_SOFT_VIEWS".to_string(), "copies".to_string())];
+        let defaults = vec![
+            ("VICTORY_LEAVE_OUT".to_string(), "02384a".to_string()),
+            ("VICTORY_SOFT_VIEWS".to_string(), "copies".to_string()),
+        ];
         let env = effective_env(&defaults, &p);
         let leave = env.iter().find(|v| v.name == "VICTORY_LEAVE_OUT").unwrap();
         assert_eq!(leave.value, "");
@@ -190,8 +253,14 @@ mod tests {
     #[test]
     fn env_order_does_not_depend_on_input_order() {
         let p = Profile::parse(GOOD).unwrap();
-        let a = vec![("VICTORY_A".to_string(), "1".to_string()), ("VICTORY_B".to_string(), "2".to_string())];
-        let b = vec![("VICTORY_B".to_string(), "2".to_string()), ("VICTORY_A".to_string(), "1".to_string())];
+        let a = vec![
+            ("VICTORY_A".to_string(), "1".to_string()),
+            ("VICTORY_B".to_string(), "2".to_string()),
+        ];
+        let b = vec![
+            ("VICTORY_B".to_string(), "2".to_string()),
+            ("VICTORY_A".to_string(), "1".to_string()),
+        ];
         assert_eq!(effective_env(&a, &p), effective_env(&b, &p));
     }
 

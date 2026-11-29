@@ -3,7 +3,7 @@
 //! Usage: golden_prepare <profile.json> <play-foxhound.ps1> <runs_root> <timestamp> <pid> <n>
 
 use std::path::Path;
-use victory_launcher_core::prepare::{prepare_run, PrepareRequest};
+use victory_launcher_core::prepare::{PrepareRequest, prepare_run};
 
 /// The launcher's literal `VICTORY_*` defaults (the same lines the launcher sets),
 /// with dynamic `$settings.` assignments left out.
@@ -17,7 +17,9 @@ fn launcher_defaults(script: &str) -> Vec<(String, String)> {
         let mut rest = line;
         while let Some(at) = rest.find("VICTORY_") {
             let tail = &rest[at..];
-            let name_end = tail.find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).unwrap_or(tail.len());
+            let name_end = tail
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
             let name = &tail[..name_end];
             let after = tail[name_end..].trim_start();
             if let Some(v) = after.strip_prefix('=') {
@@ -39,7 +41,9 @@ fn launcher_defaults(script: &str) -> Vec<(String, String)> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 7 {
-        eprintln!("usage: golden_prepare <profile.json> <play-foxhound.ps1> <runs_root> <timestamp> <pid> <n>");
+        eprintln!(
+            "usage: golden_prepare <profile.json> <play-foxhound.ps1> <runs_root> <timestamp> <pid> <n>"
+        );
         std::process::exit(2);
     }
     let profile = std::fs::read_to_string(&args[1]).expect("profile");
@@ -80,8 +84,18 @@ fn main() {
         "config_hash": p.manifest.config_hash,
         "visual_config_hash": p.manifest.visual_config_hash,
     });
-    area.write_new(dir, "environment_final.json", &serde_json::to_string_pretty(&env_final).unwrap()).expect("env");
-    area.write_new(dir, "cache_snapshot.json", &serde_json::to_string_pretty(&p.manifest.cache).unwrap()).expect("cache");
+    area.write_new(
+        dir,
+        "environment_final.json",
+        &serde_json::to_string_pretty(&env_final).unwrap(),
+    )
+    .expect("env");
+    area.write_new(
+        dir,
+        "cache_snapshot.json",
+        &serde_json::to_string_pretty(&p.manifest.cache).unwrap(),
+    )
+    .expect("cache");
     println!("run_id={}", p.run_id);
     println!("run_dir={}", dir.display());
     println!("cache_action={}", p.cache_action);

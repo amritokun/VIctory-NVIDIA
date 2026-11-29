@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 /// Schema of `telemetry.jsonl` and `session_summary.json`.
@@ -183,11 +183,18 @@ pub enum AccountingStatus {
 impl Frame {
     /// Drops that are failures (not intentional).
     pub fn unintentional(&self) -> u64 {
-        (0..CODES).filter(|&i| !intentional_index(i)).map(|i| self.drops[i] + self.ind_drops[i]).sum()
+        (0..CODES)
+            .filter(|&i| !intentional_index(i))
+            .map(|i| self.drops[i] + self.ind_drops[i])
+            .sum()
     }
     /// Omitted on purpose: the intentional codes (direct and indirect), plus direct RT left out.
     pub fn skips_intentional(&self) -> u64 {
-        (0..CODES).filter(|&i| intentional_index(i)).map(|i| self.drops[i] + self.ind_drops[i]).sum::<u64>() + self.rt_left_out
+        (0..CODES)
+            .filter(|&i| intentional_index(i))
+            .map(|i| self.drops[i] + self.ind_drops[i])
+            .sum::<u64>()
+            + self.rt_left_out
     }
     /// Ray-tracing omissions, direct and indirect (the indirect ones are the RT code).
     pub fn rt_left_out_total(&self) -> u64 {
@@ -209,7 +216,11 @@ impl Frame {
     pub fn accounting(&self) -> Option<i64> {
         let requested = self.total_requested();
         let accounted = self.total_executed() + self.unintentional() + self.skips_intentional();
-        if accounted == requested { None } else { Some(requested as i64 - accounted as i64) }
+        if accounted == requested {
+            None
+        } else {
+            Some(requested as i64 - accounted as i64)
+        }
     }
     /// Draws, dispatches and known indirect commands asked for (derived). Indirect
     /// calls with an unknown count add nothing here.
@@ -304,7 +315,11 @@ pub fn shader_failed(hash: &str, stage: &str, error: &str) {
 
 /// Attribution class of a failed shader: the wave64 gate, or any other translation failure.
 fn failure_class(error: &str) -> &'static str {
-    if error.contains("wave32 lowering") { "WAVE64_NO_LOWERING" } else { "SHADER_TRANSLATION_FAILED" }
+    if error.contains("wave32 lowering") {
+        "WAVE64_NO_LOWERING"
+    } else {
+        "SHADER_TRANSLATION_FAILED"
+    }
 }
 
 /// The per-pipeline and per-shader part of the summary (top 20 pipelines by drops, and
@@ -314,7 +329,9 @@ fn detailed_json(counts: &[AtomicU32]) -> String {
     let fails = SHADER_FAILS.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows: Vec<(u64, usize)> = Vec::new();
     for idx in 0..reg.len() {
-        let total: u64 = (0..CODES).map(|c| u64::from(counts[idx * CODES + c].load(Relaxed))).sum();
+        let total: u64 = (0..CODES)
+            .map(|c| u64::from(counts[idx * CODES + c].load(Relaxed)))
+            .sum();
         if total > 0 {
             rows.push((total, idx));
         }
@@ -368,7 +385,10 @@ fn detailed_json(counts: &[AtomicU32]) -> String {
         let mut drops = 0u64;
         for (idx, p) in reg.iter().enumerate() {
             if p.shaders.iter().any(|(s, h)| h == hash && s == stage) {
-                for c in [Drop::PipelinePending as usize, Drop::PipelineRefused as usize] {
+                for c in [
+                    Drop::PipelinePending as usize,
+                    Drop::PipelineRefused as usize,
+                ] {
                     drops += u64::from(counts[idx * CODES + c].load(Relaxed));
                 }
             }
@@ -437,9 +457,17 @@ pub fn end_frame(input: FrameIn) {
     let start = *START.get_or_init(Instant::now);
     let now_ns = start.elapsed().as_nanos() as u64;
     let last = LAST_NS.swap(now_ns, Relaxed);
-    let frame_ms = if last == 0 { None } else { Some((now_ns - last) as f64 / 1e6) };
+    let frame_ms = if last == 0 {
+        None
+    } else {
+        Some((now_ns - last) as f64 / 1e6)
+    };
     let frame = take_frame();
-    let _ = sender().send(Msg::Frame(Box::new(Sent { frame, frame_ms, input })));
+    let _ = sender().send(Msg::Frame(Box::new(Sent {
+        frame,
+        frame_ms,
+        input,
+    })));
 }
 
 /// Ends the session: the writer writes the final summary and closes the file.
@@ -461,7 +489,10 @@ fn frame_line(f: &Frame, frame_ms: Option<f64>, i: &FrameIn, mismatch: Option<i6
     let mut s = String::with_capacity(512);
     s.push_str(&format!("{{\"schema\":\"{SCHEMA}\",\"event\":\"FRAME\""));
     if let Some(ms) = frame_ms {
-        s.push_str(&format!(",\"frame_ms\":{ms:.2},\"fps\":{:.2}", 1e3 / ms.max(1e-9)));
+        s.push_str(&format!(
+            ",\"frame_ms\":{ms:.2},\"fps\":{:.2}",
+            1e3 / ms.max(1e-9)
+        ));
     }
     s.push_str(",\"gpu_frame_ms\":\"GPU_TIMING_UNAVAILABLE\"");
     for (name, v) in [
@@ -510,7 +541,9 @@ fn frame_line(f: &Frame, frame_ms: Option<f64>, i: &FrameIn, mismatch: Option<i6
     }
     s.push('}');
     if let Some(d) = mismatch {
-        s.push_str(&format!(",\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":{d}"));
+        s.push_str(&format!(
+            ",\"error\":\"DROP_ACCOUNTING_MISMATCH\",\"difference\":{d}"
+        ));
     }
     s.push('}');
     s
@@ -534,7 +567,10 @@ impl Session {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("VICTORY_HOME").map(|h| PathBuf::from(h).join("diag")))
             .unwrap_or_else(|| std::env::temp_dir().join("victory-diag"));
-        let max_mb: u64 = std::env::var("VICTORY_DIAG_MAX_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let max_mb: u64 = std::env::var("VICTORY_DIAG_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -547,12 +583,19 @@ impl Session {
         // of any default list.
         let mut env = env_pairs();
         env.sort();
-        let mut body = format!("{{\"schema\":\"victory.diag.env.v1\",\"session_id\":{},\"vars\":[", json_str(&session_id));
+        let mut body = format!(
+            "{{\"schema\":\"victory.diag.env.v1\",\"session_id\":{},\"vars\":[",
+            json_str(&session_id)
+        );
         for (i, (k, v)) in env.iter().enumerate() {
             if i > 0 {
                 body.push(',');
             }
-            body.push_str(&format!("{{\"name\":{},\"value\":{}}}", json_str(k), json_str(v)));
+            body.push_str(&format!(
+                "{{\"name\":{},\"value\":{}}}",
+                json_str(k),
+                json_str(v)
+            ));
         }
         body.push_str("]}");
         let _ = fs::write(dir.join("effective_env.json"), body);
@@ -563,11 +606,24 @@ impl Session {
             visual_config_hash(),
             std::process::id()
         );
-        Session { dir, max_bytes: max_mb * 1024 * 1024, file: None, written: 0, frames: 0, totals: [0; CODES], seen: 0, header }
+        Session {
+            dir,
+            max_bytes: max_mb * 1024 * 1024,
+            file: None,
+            written: 0,
+            frames: 0,
+            totals: [0; CODES],
+            seen: 0,
+            header,
+        }
     }
 
     fn file_path(&self, n: u32) -> PathBuf {
-        if n == 0 { self.dir.join("telemetry.jsonl") } else { self.dir.join(format!("telemetry.{n}.jsonl")) }
+        if n == 0 {
+            self.dir.join("telemetry.jsonl")
+        } else {
+            self.dir.join(format!("telemetry.{n}.jsonl"))
+        }
     }
 
     fn write_line(&mut self, line: &str) {
@@ -594,7 +650,10 @@ impl Session {
     }
 
     fn summary(&self, closed: bool) -> String {
-        let mut s = format!("{{\"schema\":\"{SCHEMA}\",\"closed\":{closed},\"frames\":{},\"drop_totals\":{{", self.frames);
+        let mut s = format!(
+            "{{\"schema\":\"{SCHEMA}\",\"closed\":{closed},\"frames\":{},\"drop_totals\":{{",
+            self.frames
+        );
         let mut first = true;
         for c in 0..CODES {
             if self.totals[c] > 0 {
@@ -632,7 +691,10 @@ impl Session {
             }
         }
         if let Some(d) = mismatch {
-            alerts.push(format!("DROP_ACCOUNTING_MISMATCH difference {d} in frame {}", self.frames));
+            alerts.push(format!(
+                "DROP_ACCOUNTING_MISMATCH difference {d} in frame {}",
+                self.frames
+            ));
         }
         self.write_line(&line);
         alerts
@@ -651,7 +713,8 @@ impl Session {
                     }
                     if self.frames % 60 == 0 {
                         tracing::info!(target: "victory::diag", "{}", console_line(&sent.frame, sent.frame_ms, self.frames));
-                        let _ = fs::write(self.dir.join("session_summary.json"), self.summary(false));
+                        let _ =
+                            fs::write(self.dir.join("session_summary.json"), self.summary(false));
                     }
                 }
                 Msg::Finish => {
@@ -660,7 +723,10 @@ impl Session {
                 }
             }
         }
-        let _ = fs::write(self.dir.join("session_summary.json"), self.summary(finished));
+        let _ = fs::write(
+            self.dir.join("session_summary.json"),
+            self.summary(finished),
+        );
         if finished {
             let _ = fs::remove_file(self.dir.join("session.open"));
         }
@@ -704,7 +770,10 @@ fn build_hash() -> String {
         .map(|b| {
             let mut h = Sha256::new();
             h.update(&b);
-            h.finalize().iter().map(|x| format!("{x:02x}")).collect::<String>()
+            h.finalize()
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
         })
         .unwrap_or_else(|| "unknown".into())
 }
@@ -763,7 +832,9 @@ fn hash_pairs<'a>(pairs: impl Iterator<Item = &'a (String, String)>) -> String {
 }
 
 fn env_pairs() -> Vec<(String, String)> {
-    std::env::vars().filter(|(k, _)| k.starts_with("VICTORY_")).collect()
+    std::env::vars()
+        .filter(|(k, _)| k.starts_with("VICTORY_"))
+        .collect()
 }
 
 fn config_hash() -> String {
@@ -780,7 +851,11 @@ mod tests {
 
     #[test]
     fn accounting_closes_when_every_draw_is_counted_once() {
-        let mut f = Frame { requested: 10, executed: 6, ..Frame::default() };
+        let mut f = Frame {
+            requested: 10,
+            executed: 6,
+            ..Frame::default()
+        };
         f.drops[Drop::PipelinePending as usize] = 2;
         f.drops[Drop::IntentionalLeaveOut as usize] = 1;
         f.rt_left_out = 1;
@@ -789,7 +864,11 @@ mod tests {
 
     #[test]
     fn rt_and_leave_out_are_not_failures() {
-        let mut f = Frame { requested: 4, executed: 1, ..Frame::default() };
+        let mut f = Frame {
+            requested: 4,
+            executed: 1,
+            ..Frame::default()
+        };
         f.drops[Drop::IntentionalLeaveOut as usize] = 1;
         f.rt_left_out = 2;
         assert_eq!(f.unintentional(), 0);
@@ -799,7 +878,11 @@ mod tests {
 
     #[test]
     fn mismatch_is_reported_with_its_difference() {
-        let f = Frame { requested: 5, executed: 3, ..Frame::default() };
+        let f = Frame {
+            requested: 5,
+            executed: 3,
+            ..Frame::default()
+        };
         assert_eq!(f.accounting(), Some(2));
     }
 
@@ -823,16 +906,29 @@ mod tests {
 
     #[test]
     fn frame_line_carries_codes_and_omits_unmeasured_fields() {
-        let mut f = Frame { requested: 3, executed: 1, ..Frame::default() };
+        let mut f = Frame {
+            requested: 3,
+            executed: 1,
+            ..Frame::default()
+        };
         f.drops[Drop::PipelineRefused as usize] = 2;
-        let input = FrameIn { cpu_prepare_ms: Some(1.0), ..FrameIn::default() };
+        let input = FrameIn {
+            cpu_prepare_ms: Some(1.0),
+            ..FrameIn::default()
+        };
         let line = frame_line(&f, Some(40.0), &input, f.accounting());
         assert!(line.starts_with('{') && line.ends_with('}'));
         assert!(line.contains("\"PIPELINE_REFUSED\":2"));
         assert!(line.contains("\"draws_requested\":3"));
         assert!(line.contains("\"gpu_frame_ms\":\"GPU_TIMING_UNAVAILABLE\""));
-        assert!(!line.contains("copy_ms"), "unmeasured fields are omitted, not zero");
-        assert_eq!(line.contains("DROP_ACCOUNTING_MISMATCH"), f.accounting().is_some());
+        assert!(
+            !line.contains("copy_ms"),
+            "unmeasured fields are omitted, not zero"
+        );
+        assert_eq!(
+            line.contains("DROP_ACCOUNTING_MISMATCH"),
+            f.accounting().is_some()
+        );
     }
 
     #[test]
@@ -877,11 +973,20 @@ mod tests {
             header: "{\"event\":\"SESSION_HEADER\"}".into(),
         };
         for i in 0..20 {
-            s.write_line(&format!("{{\"i\":{i},\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}}"));
+            s.write_line(&format!(
+                "{{\"i\":{i},\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}}"
+            ));
         }
-        let files: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
         assert!(files.len() > 1, "expected rotation");
-        for p in files.iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl")) {
+        for p in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        {
             let text = fs::read_to_string(p).unwrap();
             assert!(text.lines().next().unwrap().contains("SESSION_HEADER"));
             for line in text.lines() {
@@ -905,33 +1010,59 @@ mod tests {
     }
 
     fn sent_with(drops: &[(Drop, u64)], requested: u64, executed: u64) -> Sent {
-        let mut f = Frame { requested, executed, ..Frame::default() };
+        let mut f = Frame {
+            requested,
+            executed,
+            ..Frame::default()
+        };
         for (c, n) in drops {
             f.drops[*c as usize] = *n;
         }
-        Sent { frame: f, frame_ms: Some(16.6), input: FrameIn::default() }
+        Sent {
+            frame: f,
+            frame_ms: Some(16.6),
+            input: FrameIn::default(),
+        }
     }
 
     #[test]
     fn first_occurrence_alerts_once_per_code() {
-        let mut s = test_session(std::env::temp_dir().join(format!("victory-diag-dedup-{}", std::process::id())));
+        let mut s = test_session(
+            std::env::temp_dir().join(format!("victory-diag-dedup-{}", std::process::id())),
+        );
         let a = s.accept(&sent_with(&[(Drop::PipelinePending, 3)], 3, 0));
         let b = s.accept(&sent_with(&[(Drop::PipelinePending, 5)], 5, 0));
-        assert_eq!(a.iter().filter(|x| x.starts_with("NEW PIPELINE_PENDING")).count(), 1);
-        assert_eq!(b.iter().filter(|x| x.starts_with("NEW PIPELINE_PENDING")).count(), 0);
+        assert_eq!(
+            a.iter()
+                .filter(|x| x.starts_with("NEW PIPELINE_PENDING"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            b.iter()
+                .filter(|x| x.starts_with("NEW PIPELINE_PENDING"))
+                .count(),
+            0
+        );
         assert_eq!(s.totals[Drop::PipelinePending as usize], 8);
     }
 
     #[test]
     fn mismatch_alert_is_raised_each_frame_it_happens() {
-        let mut s = test_session(std::env::temp_dir().join(format!("victory-diag-mis-{}", std::process::id())));
+        let mut s = test_session(
+            std::env::temp_dir().join(format!("victory-diag-mis-{}", std::process::id())),
+        );
         let a = s.accept(&sent_with(&[], 5, 3));
-        assert!(a.iter().any(|x| x.starts_with("DROP_ACCOUNTING_MISMATCH difference 2")));
+        assert!(
+            a.iter()
+                .any(|x| x.starts_with("DROP_ACCOUNTING_MISMATCH difference 2"))
+        );
     }
 
     #[test]
     fn unexpected_end_is_not_reported_as_closed() {
-        let dir = std::env::temp_dir().join(format!("victory-diag-unexpected-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("victory-diag-unexpected-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("session.open"), "s-test").unwrap();
@@ -943,7 +1074,10 @@ mod tests {
         handle.join().unwrap();
         let summary = fs::read_to_string(dir.join("session_summary.json")).unwrap();
         assert!(summary.contains("\"closed\":false"));
-        assert!(dir.join("session.open").exists(), "the marker stays for the next run to see");
+        assert!(
+            dir.join("session.open").exists(),
+            "the marker stays for the next run to see"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -965,7 +1099,9 @@ mod tests {
     }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -994,7 +1130,13 @@ mod tests {
 
     #[test]
     fn indirect_known_counts_close_and_stay_complete() {
-        let mut f = Frame { ind_calls: 2, ind_max: 14, ind_requested: 14, ind_executed: 6, ..Frame::default() };
+        let mut f = Frame {
+            ind_calls: 2,
+            ind_max: 14,
+            ind_requested: 14,
+            ind_executed: 6,
+            ..Frame::default()
+        };
         f.ind_drops[Drop::PipelinePending as usize] = 4;
         f.ind_drops[Drop::RtUnavailable as usize] = 4;
         assert_eq!(f.accounting(), None);
@@ -1004,33 +1146,55 @@ mod tests {
 
     #[test]
     fn unknown_indirect_count_is_partial_never_a_mismatch() {
-        let f = Frame { ind_calls: 1, ind_max: 64, ind_count_unknown: 1, ..Frame::default() };
+        let f = Frame {
+            ind_calls: 1,
+            ind_max: 64,
+            ind_count_unknown: 1,
+            ..Frame::default()
+        };
         assert_eq!(f.accounting(), None, "no requested count was added");
         assert_eq!(f.accounting_status(), AccountingStatus::Partial);
     }
 
     #[test]
     fn direct_complete_and_indirect_partial_is_partial() {
-        let f = Frame { requested: 10, executed: 10, ind_calls: 1, ind_count_unknown: 1, ..Frame::default() };
+        let f = Frame {
+            requested: 10,
+            executed: 10,
+            ind_calls: 1,
+            ind_count_unknown: 1,
+            ..Frame::default()
+        };
         assert_eq!(f.accounting_status(), AccountingStatus::Partial);
     }
 
     #[test]
     fn zero_commands_is_complete() {
-        let f = Frame { ind_calls: 1, ind_max: 0, ..Frame::default() };
+        let f = Frame {
+            ind_calls: 1,
+            ind_max: 0,
+            ..Frame::default()
+        };
         assert_eq!(f.accounting_status(), AccountingStatus::Complete);
     }
 
     #[test]
     fn real_indirect_mismatch_is_reported() {
-        let f = Frame { ind_requested: 5, ind_executed: 3, ..Frame::default() };
+        let f = Frame {
+            ind_requested: 5,
+            ind_executed: 3,
+            ..Frame::default()
+        };
         assert_eq!(f.accounting(), Some(2));
         assert_eq!(f.accounting_status(), AccountingStatus::Mismatch);
     }
 
     #[test]
     fn indirect_unintentional_drop_counts_as_failure_not_skip() {
-        let mut f = Frame { ind_requested: 4, ..Frame::default() };
+        let mut f = Frame {
+            ind_requested: 4,
+            ..Frame::default()
+        };
         f.ind_drops[Drop::PipelineRefused as usize] = 4;
         assert_eq!(f.unintentional(), 4);
         assert_eq!(f.skips_intentional(), 0);
@@ -1048,22 +1212,45 @@ mod tests {
 
     #[test]
     fn drops_attribute_to_their_pipeline_and_failed_shader() {
-        let idx = register_pipeline("aa".repeat(16), vec![("compute".into(), "deadbeef00000001".into())]);
+        let idx = register_pipeline(
+            "aa".repeat(16),
+            vec![("compute".into(), "deadbeef00000001".into())],
+        );
         count_pipeline(idx, Drop::PipelinePending);
         count_pipeline(idx, Drop::PipelinePending);
-        shader_failed("deadbeef00000001", "compute", "no wave32 lowering for this wave64 program is not supported");
+        shader_failed(
+            "deadbeef00000001",
+            "compute",
+            "no wave32 lowering for this wave64 program is not supported",
+        );
         let json = detailed_json(pipe_counts());
-        assert!(json.contains("\"WAVE64_NO_LOWERING\""), "failed shader classified: {json}");
-        assert!(json.contains("\"pending_or_refused_drops\":2"), "its pipelines' drops: {json}");
+        assert!(
+            json.contains("\"WAVE64_NO_LOWERING\""),
+            "failed shader classified: {json}"
+        );
+        assert!(
+            json.contains("\"pending_or_refused_drops\":2"),
+            "its pipelines' drops: {json}"
+        );
         assert!(json.contains(&"aa".repeat(16)), "pipeline id present");
     }
 
     /// Golden vector shared with `launcher/core` (`manifest::tests::golden_hashes_match_the_diagnostics_crate`).
     #[test]
     fn golden_hashes_match_the_launcher_crate() {
-        let p = pairs(&[("VICTORY_DLSS", "1"), ("VICTORY_WAVE_LOCAL", "0"), ("VICTORY_PIPELINE_WORKERS", "12")]);
-        assert_eq!(config_hash_of(&p), "59c77d52022a4909dff4bb847013df8941ca6330242ec27bb12631af9126a76c");
-        assert_eq!(visual_config_hash_of(&p), "7e8324185915d9f867e1294f28f59483cb4fedb4f8af6162f1424e3ec3df56c2");
+        let p = pairs(&[
+            ("VICTORY_DLSS", "1"),
+            ("VICTORY_WAVE_LOCAL", "0"),
+            ("VICTORY_PIPELINE_WORKERS", "12"),
+        ]);
+        assert_eq!(
+            config_hash_of(&p),
+            "59c77d52022a4909dff4bb847013df8941ca6330242ec27bb12631af9126a76c"
+        );
+        assert_eq!(
+            visual_config_hash_of(&p),
+            "7e8324185915d9f867e1294f28f59483cb4fedb4f8af6162f1424e3ec3df56c2"
+        );
     }
 
     #[test]
@@ -1104,7 +1291,12 @@ mod tests {
         }
         let on = t.elapsed();
         let per_frame_us = (on.as_secs_f64() - base.as_secs_f64()) * 1e6 / f64::from(FRAMES);
-        println!("BENCH per-frame overhead: {per_frame_us:.2} us ({DRAWS} draws/frame, {FRAMES} frames)");
-        assert!(per_frame_us / 1e3 < 0.1, "overhead above 0.1 ms per frame: {per_frame_us:.2} us");
+        println!(
+            "BENCH per-frame overhead: {per_frame_us:.2} us ({DRAWS} draws/frame, {FRAMES} frames)"
+        );
+        assert!(
+            per_frame_us / 1e3 < 0.1,
+            "overhead above 0.1 ms per frame: {per_frame_us:.2} us"
+        );
     }
 }
