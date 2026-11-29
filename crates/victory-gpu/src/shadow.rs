@@ -6281,13 +6281,23 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        let n = self.update_ranges(address, len);
+        let n = self.update_ranges(address, len, None);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
 
-    fn update_ranges(&self, address: usize, len: usize) -> usize {
+    /// Like [`Shadow::update`], using a pre-snapshotted `ahead` slice and
+    /// `ahead_asked` epoch so parallel refresh workers avoid locking `JOURNAL`
+    /// and allocating per-refresh `written` vectors.
+    pub(crate) fn update_with_ahead(&self, ahead: &[(usize, usize)], ahead_asked: u64, address: usize, len: usize) -> usize {
+        let n = self.update_ranges(address, len, Some((ahead, ahead_asked)));
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        n
+    }
+
+    fn update_ranges(&self, address: usize, len: usize, ahead: Option<(&[(usize, usize)], u64)>) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -6314,17 +6324,17 @@ impl Shadow {
                 let (mut at, mut bytes) = (from, 0);
                 for (a, e) in busy {
                     if a > at {
-                        bytes += self.update_free(at, a);
+                        bytes += self.update_free(at, a, ahead);
                     }
                     at = at.max(e);
                 }
                 if at < to {
-                    bytes += self.update_free(at, to);
+                    bytes += self.update_free(at, to, ahead);
                 }
                 return bytes;
             }
         }
-        self.update_free(from, to)
+        self.update_free(from, to, ahead)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -6458,9 +6468,26 @@ impl Shadow {
     }
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(&self, from: usize, to: usize, ahead: Option<(&[(usize, usize)], u64)>) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
+            if let Some((ahead, ahead_asked)) = ahead
+                && let Some(now) = crate::watch::writes_known_epoch(ahead, ahead_asked, from, to, true)
+            {
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
+                let copied = self.copy_stale_with(from, to, now, |page| crate::watch::page_write_epoch(page));
+                self.refresh_check(from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+                return copied;
+            }
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
@@ -6589,9 +6616,22 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let mut writes = written.iter().peekable();
+        self.copy_stale_with(from, to, now, |page| match writes.peek() {
+            Some(&&(p, w)) if p == page => {
+                writes.next();
+                w
+            }
+            _ => 0,
+        })
+    }
+
+    /// Core implementation of [`Shadow::copy_stale`], parameterized over how
+    /// each page's latest write epoch is looked up (sorted slice vs lock-free
+    /// `WRITTEN_EPOCHS`).
+    fn copy_stale_with(&self, from: usize, to: usize, now: u64, mut write_of: impl FnMut(usize) -> u64) -> usize {
         let base = self.start as usize / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
@@ -6607,13 +6647,7 @@ impl Shadow {
         let mut stamp: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
+            let write = write_of(page);
             let cur = self.copied[page - base].load(Ordering::Relaxed);
             let taken = cur.max(ranged);
             if taken == 0 || write > taken {

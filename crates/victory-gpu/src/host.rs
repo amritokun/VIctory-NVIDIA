@@ -12564,6 +12564,26 @@ impl Batch {
         crate::cores::log::note(crate::cores::log::COPIES, us);
     }
 
+    /// Like [`Self::update`], passing a pre-snapshotted `ahead` list and epoch
+    /// so parallel workers read `WRITTEN_EPOCHS` without locking `JOURNAL`.
+    fn update_with_ahead(
+        ahead: &[(usize, usize)],
+        ahead_asked: u64,
+        shadow: &crate::shadow::Shadow,
+        from: usize,
+        to: usize,
+    ) {
+        let started = std::time::Instant::now();
+        let _one = crate::timeline::span("a copy's refresh");
+        let copied = shadow.update_with_ahead(ahead, ahead_asked, from, to - from);
+        let us = started.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::range(from, to - from, us, 0);
+        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        crate::cores::log::note(crate::cores::log::COPIES, us);
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -12673,9 +12693,11 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
+        let ahead_asked = if ahead {
+            crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap)
+        } else {
+            0
+        };
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
@@ -12692,7 +12714,7 @@ impl Batch {
                     noops += 1;
                     continue;
                 }
-                Self::update(shadow, *from, *to);
+                Self::update_with_ahead(ahead_snap, ahead_asked, shadow, *from, *to);
             }
             if noops > 0 {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -12829,9 +12851,11 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        if light && (self.refreshes.len() <= FEW || batch) {
+        let mut ahead_asked = 0u64;
+        let mut pre_sifted = false;
+        if light && (self.refreshes.len() <= FEW || batch || (!kept && !flush_sift())) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            ahead_asked = crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
@@ -12843,13 +12867,14 @@ impl Batch {
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            pre_sifted = true;
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
-        let sifted = many && flush_sift();
+        let sifted = many && !pre_sifted && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            ahead_asked = crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap);
             self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes), &self.ahead_snap);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -12887,9 +12912,9 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
-                let check_noop = (self.refreshes.len() > FEW && !sifted && !batch) || ahead;
-                if check_noop {
-                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                let check_noop = (self.refreshes.len() > FEW && !pre_sifted && !sifted && !batch) || ahead;
+                if check_noop || ahead_asked == 0 {
+                    ahead_asked = crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap);
                 }
                 let ahead_snap = &self.ahead_snap;
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
@@ -12899,7 +12924,7 @@ impl Batch {
                             noops += 1;
                             continue;
                         }
-                        Self::update(shadow, *from, *to);
+                        Self::update_with_ahead(ahead_snap, ahead_asked, shadow, *from, *to);
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -12917,8 +12942,18 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+            if light && !self.refreshes.is_empty() && (ahead || ahead_asked == 0) {
+                ahead_asked = crate::watch::ahead_snapshot_with_epoch(&mut self.ahead_snap);
+            }
+            if light {
+                let ahead_snap = &self.ahead_snap;
+                for (shadow, from, to) in self.refreshes.drain(..) {
+                    Self::update_with_ahead(ahead_snap, ahead_asked, &shadow, from, to);
+                }
+            } else {
+                for (shadow, from, to) in self.refreshes.drain(..) {
+                    Self::update(&shadow, from, to);
+                }
             }
         }
         if many {
