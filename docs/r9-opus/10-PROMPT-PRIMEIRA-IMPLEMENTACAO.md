@@ -158,3 +158,41 @@ Só itens com prova de que a memória está morta. Para cada um, verifique no c�
 - `cargo xtask policy --staged`.
 
 Não coloque o switch no F1 antes de aceito.
+
+## Resultado da primeira execu??o do V1 (29/11/2026)
+
+**O ?rbitro permanece desligado por padr?o.** A execu??o com
+`VICTORY_VRAM_ARBITER=1` carregou o mundo na RTX 4070 em Series S, com
+frame generation desligado. A compara??o abaixo usa as medianas das
+amostras a partir de 2.000 draws/frame (44 com o ?rbitro desligado e 20
+com ele ligado). As sess?es n?o repetiram o mesmo percurso, portanto os
+n?meros n?o isolam o efeito de cada mudan?a.
+
+| Mediana | ?rbitro desligado | ?rbitro ligado |
+|---|---:|---:|
+| FPS | 9,2 | 8,15 |
+| Commit do processo | 22,7 GiB | 26,8 GiB |
+| VRAM local usada | 7,4 GiB | 9,7 GiB |
+| Uso DXGI n?o local | 7,0 GiB | 8,6 GiB |
+| Janelas retidas | 4,35 GiB | 4,39 GiB |
+| Estoque de buffers antecipados na RAM | 208 MiB | 38 MiB |
+
+- **E1.** O cruzamento entre o mapa e os endere?os mapeados vinculou
+  3.708 MiB dos blocos privados de 6 MiB ?s janelas e 46 MiB a upload.
+  Na mesma amostra, 13.716 MiB privados do host ficaram sem v?nculo com
+  os pools rastreados. A meta de atribui??o continua pendente.
+- **E2.** Os n?veis sob demanda foram ativados. O ?ltimo contador registrou
+  315 uploads que deixaram um n?vel solicitado sem tiles. O log n?o
+  estabelece por quanto tempo um n?vel ficou indispon?vel.
+- **E3 (`52ee6a45`).** O estoque antecipado caiu 170 MiB. As janelas
+  retidas ficaram pr?ximas nos dois logs. O staging continua sujeito ?
+  libera??o por ociosidade porque o caminho de atualiza??o ainda usa os
+  metadados da entrada de staging.
+- **E4 (`e84bbdff`).** Os tetos usam o calor agregado por classe e se
+  aplicam a novas admiss?es. A meta de reduzir o commit em pelo menos
+  3 GB n?o foi atingida e a execu??o n?o demonstrou melhora geral.
+
+Logs locais das sess?es de refer?ncia e de teste, respectivamente,
+`victory-nvidia-play-20261129-144906-9220.log` e
+`victory-nvidia-play-20261129-152007-27084.log`, sob
+`%LOCALAPPDATA%/victory/logs`.
