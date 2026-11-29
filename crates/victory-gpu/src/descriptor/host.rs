@@ -4099,6 +4099,8 @@ impl HostHeap {
             let mut again = None;
             if let Some(made) = views.made.get(&words) {
                 if made.recording == recording {
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::table_stats(5, 1, 0);
                     return Some(emit(made, views));
                 }
                 if made.identity.is_some() && made.identity == buffer_identity(&made.view) {
@@ -4110,6 +4112,8 @@ impl HostHeap {
                     if let Some(owner) = views.owners.get_mut(pair) {
                         owner.1 = recording;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::table_stats(6, 1, 0);
                     return Some(emit(&views.made[&words], views));
                 }
                 again = Some(made.at);
@@ -4134,6 +4138,8 @@ impl HostHeap {
             }
             let twin = twinned(&view);
             let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            #[cfg(feature = "diagnostics")]
+            crate::draw::table_stats(7, 1, 0);
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),

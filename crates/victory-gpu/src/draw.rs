@@ -5016,6 +5016,8 @@ impl State {
     }
 
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+        #[cfg(feature = "diagnostics")]
+        table_stats(2, 1, 0);
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5136,6 +5138,8 @@ impl State {
                 stores: STORES.get(),
                 depth: false,
             };
+            #[cfg(feature = "diagnostics")]
+            table_stats(if self.fresh_tables.contains_key(&key) { 0 } else { 1 }, 1, u64::from(n));
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -6317,6 +6321,29 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+/// Diagnostics: per second, fresh tables found made (0) or made anew (1)
+/// with their slots, direct table entries (2), and [`make_listed`]'s
+/// outcomes (5 same recording, 6 an earlier one's view kept, 7 made).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table_stats(what: usize, count: u64, slots: u64) {
+    use std::sync::atomic::AtomicU64;
+    static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    STATS[what].fetch_add(count, Ordering::Relaxed);
+    if what < 2 {
+        STATS[3 + what].fetch_add(slots, Ordering::Relaxed);
+    }
+    let now = crate::host::now_ms();
+    let last = LOGGED.load(Ordering::Relaxed);
+    if now >= last + 1000 && LOGGED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && last != 0 {
+        let s = STATS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "descriptor tables per second: fresh found {} ({} slots), fresh made {} ({} slots), direct entries {}; listed views: same recording {}, kept from an earlier one {}, made {}",
+            s[0], s[3], s[1], s[4], s[2], s[5], s[6], s[7]
+        );
     }
 }
 
