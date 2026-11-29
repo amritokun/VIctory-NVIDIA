@@ -1542,6 +1542,26 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Of [`DROPPED`], since the start, those skipped on purpose: a pipeline left
+/// out ([`crate::pipeline::left_out`]) and the structure builder's stages while
+/// it is off. With ray tracing off these were most of a frame's drops, and the
+/// F2 explainer called them shaders that "cannot be converted yet" while the
+/// log said none failed to translate (RTX 5080, Series X, 2026-11-29).
+static DROPPED_ON_PURPOSE: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a draw or dispatch not run on the host.
+fn count_dropped(on_purpose: bool) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    if on_purpose {
+        DROPPED_ON_PURPOSE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Draws and dispatches dropped since the start that were not skipped on
+/// purpose (for the F2 explainer).
+pub(crate) fn dropped_not_on_purpose() -> u64 {
+    DROPPED.load(Ordering::Relaxed).saturating_sub(DROPPED_ON_PURPOSE.load(Ordering::Relaxed))
+}
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -4690,13 +4710,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(true);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(true);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4709,7 +4729,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4725,7 +4745,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out(self.pipeline as This));
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5456,7 +5476,7 @@ impl State {
             false
         };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6127,7 +6147,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6311,7 +6331,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::left_out(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
