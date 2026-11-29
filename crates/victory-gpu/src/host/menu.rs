@@ -145,6 +145,7 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
+const ASPECT: &str = "VICTORY_MENU_ASPECT";
 const S_RES: &str = "VICTORY_MENU_S_RES";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
@@ -174,9 +175,26 @@ struct Item {
 }
 
 impl Item {
-    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
-        if self.var == ADAPTER { adapters() } else { self.values }
+        match self.var {
+            ADAPTER => adapters(),
+            ASPECT => aspect_values(&get("VICTORY_MENU_ASPECT_CHOICES")),
+            _ => self.values,
+        }
+    }
+}
+
+const MATCH_MONITOR: (&str, &str) = ("auto", "MATCH MONITOR");
+const STANDARD_ASPECT: (&str, &str) = ("16:9", "16:9");
+const WIDE_ASPECT: (&str, &str) = ("21:9", "21:9");
+const SUPERWIDE_ASPECT: (&str, &str) = ("32:9", "32:9");
+
+fn aspect_values(supported: &str) -> &'static [(&'static str, &'static str)] {
+    match supported {
+        "21:9,32:9" => &[MATCH_MONITOR, STANDARD_ASPECT, WIDE_ASPECT, SUPERWIDE_ASPECT],
+        "21:9" => &[MATCH_MONITOR, STANDARD_ASPECT, WIDE_ASPECT],
+        "32:9" => &[MATCH_MONITOR, STANDARD_ASPECT, SUPERWIDE_ASPECT],
+        _ => &[MATCH_MONITOR, STANDARD_ASPECT],
     }
 }
 
@@ -255,7 +273,8 @@ const ITEMS: &[Item] = &[
     // The PC's cards (`adapters`): the list here is only a stand-in.
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "NATIVE OUTPUT"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: ASPECT, label: "ASPECT RATIO", values: &[MATCH_MONITOR, STANDARD_ASPECT], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
@@ -305,9 +324,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
         ],
         DLSS => [
-            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
-            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
-            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+            "DLSS UPSCALES A SMALLER PICTURE ON RTX CARDS.",
+            "DLAA RENDERS AT OUTPUT SIZE. LARGE ULTRAWIDE SCENES",
+            "GET LARGER MEMORY BUDGETS AUTOMATICALLY ON RESTART.",
         ],
         FRAMEGEN => [
             "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
@@ -385,9 +404,14 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "SMALLER CARDS.",
         ],
         X_RES => [
-            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
-            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
-            "",
+            "NATIVE OUTPUT FOLLOWS THE ASPECT RATIO SETTING.",
+            "1080P TO 1440P USES A LOWER RENDER SCALE.",
+            "3840X2160 USES THE STOCK SERIES X OUTPUT.",
+        ],
+        ASPECT => [
+            "MATCH MONITOR FOLLOWS THE DESKTOP ASPECT RATIO.",
+            "WIDE CHOICES DEPEND ON MODES OF THE PRIMARY DISPLAY.",
+            "SAVE AND RESTART TO APPLY.",
         ],
         S_RES => ABOUT_S_RES,
         "VICTORY_DLSS_PRESET" => [
@@ -721,7 +745,7 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+    if matches!(item.var, "VICTORY_SHADOW_LIFT" | ASPECT) && value.is_empty() {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
@@ -960,10 +984,15 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
+    /// Hide options outside the selected console and picture profile.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|item| match item.var {
+            X_RES => series_s,
+            S_RES => !series_s,
+            ASPECT => series_s || self.value(X_RES) == "4k",
+            _ => false,
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -2124,6 +2153,7 @@ mod tests {
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
+        let aspect = at(ASPECT);
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
@@ -2131,10 +2161,15 @@ mod tests {
         menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
+        assert!(menu.rows().contains(&aspect));
+        "4k".clone_into(&mut menu.values[x]);
+        assert!(!menu.rows().contains(&aspect));
+        "1440".clone_into(&mut menu.values[x]);
         "series-s".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
+        assert!(!menu.rows().contains(&aspect));
         // the size and DLSS's mode follow each other on Series S
         "quality".clone_into(&mut menu.values[dlss]);
         "720".clone_into(&mut menu.values[s]);
@@ -2172,6 +2207,19 @@ mod tests {
         assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_aspect_row_only_offers_ratios_reported_by_the_launcher() {
+        for (supported, expected) in [
+            ("", &["auto", "16:9"][..]),
+            ("21:9", &["auto", "16:9", "21:9"][..]),
+            ("32:9", &["auto", "16:9", "32:9"][..]),
+            ("21:9,32:9", &["auto", "16:9", "21:9", "32:9"][..]),
+        ] {
+            let values = aspect_values(supported).iter().map(|(value, _)| *value).collect::<Vec<_>>();
+            assert_eq!(values, expected);
         }
     }
 
