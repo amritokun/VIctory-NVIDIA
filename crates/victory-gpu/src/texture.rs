@@ -96,6 +96,9 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Cached memory watch kind (`0` unknown, `1` kernel write-watch, `2` view-guarded)
+    /// so guarded textures skip guaranteed-fail `GetWriteWatch` probes on every refresh.
+    watch_kind: std::sync::atomic::AtomicU8,
     /// Detiled on the card (`crate::gpudetile`, `VICTORY_GPU_DETILE`):
     /// `buffer` then holds the title's bytes as they lie in its memory
     /// (and the levels' mask and the pattern tables after them), and this
@@ -1045,10 +1048,79 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2_stripes(blocks: &[u8]) -> [u64; 4] {
+    use std::arch::x86_64::*;
+    const K0: [i64; 4] = [
+        0xa076_1d64_78bd_642f_u64 as i64,
+        0xe703_7ed1_a0b4_28db_u64 as i64,
+        0x8ebc_6af0_9c88_c6e3_u64 as i64,
+        0x5899_65cc_7537_4cc3_u64 as i64,
+    ];
+    const K1: [i64; 4] = [
+        0x1d8e_4e27_c47d_124f_u64 as i64,
+        0xeb44_acca_b455_d165_u64 as i64,
+        0x9e37_79b9_7f4a_7c15_u64 as i64,
+        0xc2b2_ae3d_27d4_eb4f_u64 as i64,
+    ];
+    macro_rules! mix_lane {
+        ($acc:expr, $data:expr, $key:expr) => {{
+            let d = _mm256_xor_si256($data, $key);
+            let acc_hi = _mm256_srli_epi64::<32>($acc);
+            let prod_lo = _mm256_mul_epu32(d, _mm256_xor_si256($acc, $key));
+            let d_hi = _mm256_srli_epi64::<32>(d);
+            let prod_hi = _mm256_mul_epu32(d_hi, _mm256_add_epi64(acc_hi, $key));
+            let rotated = _mm256_or_si256(_mm256_slli_epi64::<23>($acc), _mm256_srli_epi64::<41>($acc));
+            let mixed = _mm256_add_epi64(prod_lo, _mm256_xor_si256(prod_hi, rotated));
+            _mm256_xor_si256(mixed, _mm256_add_epi64($data, acc_hi))
+        }};
+    }
+    // SAFETY: `target_feature(enable = "avx2")` is active on this function;
+    // `blocks.len()` is a multiple of 128 bytes so all unaligned loads stay in bounds.
+    unsafe {
+        let k0 = _mm256_loadu_si256(K0.as_ptr().cast());
+        let k1 = _mm256_loadu_si256(K1.as_ptr().cast());
+        let k2 = _mm256_xor_si256(k0, _mm256_slli_epi64::<17>(k1));
+        let k3 = _mm256_add_epi64(k1, _mm256_srli_epi64::<19>(k0));
+        let (mut v0, mut v1, mut v2, mut v3) = (k0, k1, k2, k3);
+        let mut ptr = blocks.as_ptr();
+        let end = ptr.add(blocks.len());
+        while ptr < end {
+            let x0 = _mm256_loadu_si256(ptr.cast());
+            let x1 = _mm256_loadu_si256(ptr.add(32).cast());
+            let x2 = _mm256_loadu_si256(ptr.add(64).cast());
+            let x3 = _mm256_loadu_si256(ptr.add(96).cast());
+            v0 = mix_lane!(v0, x0, k0);
+            v1 = mix_lane!(v1, x1, k1);
+            v2 = mix_lane!(v2, x2, k2);
+            v3 = mix_lane!(v3, x3, k3);
+            ptr = ptr.add(128);
+        }
+        let mut raw = [0u64; 16];
+        _mm256_storeu_si256(raw.as_mut_ptr().cast(), v0);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(4).cast(), v1);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(8).cast(), v2);
+        _mm256_storeu_si256(raw.as_mut_ptr().add(12).cast(), v3);
+        let fold = |a: u64, b: u64| {
+            let p = u128::from(a) * u128::from(b);
+            p as u64 ^ (p >> 64) as u64
+        };
+        let mut lanes = [K0[0] as u64, K0[1] as u64, K0[2] as u64, K0[3] as u64];
+        for i in 0..4 {
+            let a = fold(raw[i] ^ (K1[0] as u64), raw[i + 4].wrapping_add(K1[1] as u64));
+            let b = fold(raw[i + 8] ^ (K1[2] as u64), raw[i + 12].wrapping_add(K1[3] as u64));
+            lanes[i] = fold(lanes[i] ^ a, b.rotate_left(29)) ^ a.wrapping_add(b);
+        }
+        lanes
+    }
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// lanes of folded multiplications over 64 bytes at a time, with AVX2
+/// 128-byte stripes when available. (Not a cryptographic one, which took
+/// 0.27 ms a megabyte, four times the detiling it was to spare; nobody makes
+/// up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
@@ -1070,6 +1142,17 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         u64::from_le_bytes(w)
     };
     let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut tail = bytes;
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            let bulk = bytes.len() & !127;
+            // SAFETY: AVX2 availability verified above; `bulk` is a multiple of 128.
+            lanes = unsafe { digest_avx2_stripes(&bytes[..bulk]) };
+            tail = &bytes[bulk..];
+        }
+    }
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
@@ -1079,7 +1162,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
         }
     };
-    let mut blocks = bytes.chunks_exact(64);
+    let mut blocks = tail.chunks_exact(64);
     for block in &mut blocks {
         step(block.try_into().unwrap_or(&[0; 64]));
     }
@@ -1379,7 +1462,14 @@ impl PreludeUpload {
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        // Fast lock-free exit when already uploaded and not dirty (~99% of textures),
+        // skipping the global `HOST_WRITTEN` mutex lookup.
+        if self.staging.uploaded.load(Acquire) && !self.staging.dirty.load(Acquire) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            return None;
+        }
         // The host wrote the texture (a bake's copy into it) after this list
         // was recorded, on another recording thread: its title memory holds
         // what it held before, often another texture's bytes, and copying it
@@ -2038,6 +2128,7 @@ impl Staging {
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     fn forget(&self) {
+        self.watch_kind.store(0, std::sync::atomic::Ordering::Relaxed);
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
@@ -2155,20 +2246,32 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
-            if !exact && last.asked != 0 && !changed {
-                return 0;
+        const WATCH_UNKNOWN: u8 = 0;
+        const WATCH_KERNEL: u8 = 1;
+        const WATCH_GUARDED: u8 = 2;
+        let watch_kind = self.watch_kind.load(std::sync::atomic::Ordering::Relaxed);
+        if !alone && (watch_kind == WATCH_UNKNOWN || watch_kind == WATCH_KERNEL) {
+            if let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
+                if watch_kind != WATCH_KERNEL {
+                    self.watch_kind.store(WATCH_KERNEL, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !exact && last.asked != 0 && !changed {
+                    return 0;
+                }
+                last.asked = now;
+                // Read through the copy, which stands unmapped pages: memory of
+                // big pools is too slow to ask page by page.
+                with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    self.detile(read);
+                });
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                return size;
             }
-            last.asked = now;
-            // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
-            });
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            if watch_kind == WATCH_KERNEL {
+                self.watch_kind.store(WATCH_UNKNOWN, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -2185,28 +2288,40 @@ impl Staging {
         let mut blind = false;
         // The guard saw a write since the last check.
         let mut seen = false;
-        if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
-        {
-            const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && !changed;
-            last.asked = now;
-            let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+        let guard_on = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
+        if !alone && guard_on {
+            let guard_res = if last.asked != 0 && crate::watch::guarded_clean_since(start, start + size, last.asked) {
+                Some((last.asked, true))
+            } else {
+                waited(1, || crate::watch::writes_since(start, start + size, true, last.asked)).map(|(now, changed)| {
+                    let unwritten = last.asked != 0 && !changed;
+                    (now, unwritten)
+                })
+            };
+            if let Some((now, unwritten)) = guard_res {
+                if watch_kind != WATCH_GUARDED {
+                    self.watch_kind.store(WATCH_GUARDED, std::sync::atomic::Ordering::Relaxed);
+                }
+                const HASH_EVERY: u64 = 8;
+                last.asked = now;
+                let frame = crate::frame::current();
+                let turn = frame
+                    .wrapping_add(turn_phase(start))
+                    .is_multiple_of(HASH_EVERY);
+                // A texture starts hot: one written that way from its first
+                // frames on changes before the hash has ever caught it.
+                if last.hot_until == 0 {
+                    last.hot_until = frame + HOT_FRAMES;
+                }
+                let hot = hot_textures() && frame < last.hot_until;
+                if !exact && unwritten && !turn && !hot {
+                    return 0;
+                }
+                blind = unwritten;
+                seen = !unwritten && partial_written();
+            } else if watch_kind == WATCH_GUARDED {
+                self.watch_kind.store(WATCH_UNKNOWN, std::sync::atomic::Ordering::Relaxed);
             }
-            let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
-                return 0;
-            }
-            blind = unwritten;
-            seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -2270,7 +2385,7 @@ impl Staging {
         } else {
             waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
-        if !committed(self.memory, size) {
+        if !all_there(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -2330,6 +2445,9 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
             });
+        }
+        if crate::watch::soft().is_none() {
+            crate::watch::materialize(start, size);
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
@@ -3109,6 +3227,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        watch_kind: std::sync::atomic::AtomicU8::new(0),
         gpu,
     });
     map.insert(resource as usize, s.clone());
@@ -3472,6 +3591,32 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+
+        // Exercise AVX2 128-byte stripes + cross-stripe boundaries.
+        let big: Vec<u8> = (0..1024u32).map(|i| ((i * 73 + 17) & 0xff) as u8).collect();
+        let mut big_seen: Vec<super::Digest> = Vec::new();
+        for len in [127, 128, 129, 255, 256, 257, 512, 1024] {
+            big_seen.push(digest(&big[..len]));
+        }
+        for at in [0, 31, 32, 63, 64, 95, 96, 127, 128, 255, 256, 511, 1023] {
+            let mut flipped = big.clone();
+            flipped[at] ^= 0x01;
+            big_seen.push(digest(&flipped));
+            let mut flipped_hi = big.clone();
+            flipped_hi[at] ^= 0x80;
+            big_seen.push(digest(&flipped_hi));
+        }
+        for at in [31, 63, 95, 127, 255, 511] {
+            let mut swapped = big.clone();
+            swapped.swap(at, at + 1);
+            if swapped != big {
+                big_seen.push(digest(&swapped));
+            }
+        }
+        let m = big_seen.len();
+        big_seen.sort_unstable_by_key(|d| d.0);
+        big_seen.dedup();
+        assert_eq!(big_seen.len(), m);
     }
 
     /// What a texture met for the first time costs, by step, in

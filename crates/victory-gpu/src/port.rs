@@ -306,11 +306,21 @@ fn touches(at: usize, len: usize) -> bool {
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
 
-/// A fill of upload memory read `len` bytes at `src` on the CPU.
-pub(crate) fn filled(src: usize, len: usize) {
-    if touches(src, len) {
-        STATS[9].fetch_add(1, Ordering::Relaxed);
-        STATS[10].fetch_add(len as u64, Ordering::Relaxed);
+/// Snapshot of ported address bounds `(lo, hi)` (`hi == 0` when none) so hot loops
+/// can batch [`note_filled_batch`] instead of doing per-fill atomic updates.
+pub(crate) fn bounds_snapshot() -> (u64, u64) {
+    let hi = BOUNDS[1].load(Ordering::Relaxed);
+    if hi == 0 {
+        return (0, 0);
+    }
+    (BOUNDS[0].load(Ordering::Relaxed), hi)
+}
+
+/// Batched version of [`filled`] for a command list's CPU fills.
+pub(crate) fn note_filled_batch(count: u64, bytes: u64) {
+    if count != 0 {
+        STATS[9].fetch_add(count, Ordering::Relaxed);
+        STATS[10].fetch_add(bytes, Ordering::Relaxed);
     }
 }
 

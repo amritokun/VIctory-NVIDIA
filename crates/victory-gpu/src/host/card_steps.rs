@@ -1118,6 +1118,7 @@ static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    lists: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// Copies of earlier flights it brought into other host copies, held
     /// so their host copies live as long as the list that copies them.
@@ -1442,6 +1443,11 @@ impl Taken {
     /// to the queue.
     pub(super) fn slots(&mut self) -> Option<Slots> {
         self.slots.take()
+    }
+
+    /// Whether any step of `list` is done by this.
+    pub(super) fn has_list(&self, list: &HostList) -> bool {
+        self.lists.contains(&(std::ptr::from_ref(list) as usize))
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -1831,9 +1837,12 @@ impl Host {
         }
         let mut steps = steps;
         steps.extend(put_off);
+        let lists: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+            steps.iter().map(|&(list, _)| list).collect();
         Ok(Some(Taken {
             own,
             steps,
+            lists,
             copied,
             _forwards: forwards,
             sent,
