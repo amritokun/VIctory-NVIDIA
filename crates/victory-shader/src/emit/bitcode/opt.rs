@@ -1874,6 +1874,14 @@ impl Module {
                             barriers.reset();
                         }
                     }
+                    Op::VolatileLoad(ptr) => {
+                        if passes & BARRIERS != 0 {
+                            let (root, _) = self.trace_ptr(ptr, &escaped);
+                            barriers.on_load(root);
+                        } else {
+                            barriers.reset();
+                        }
+                    }
                     Op::Store(ptr, val) => {
                         if passes & LOADS != 0 {
                             let val_ty = self.type_of(val);
@@ -4493,6 +4501,45 @@ mod tests {
             "only strictly covered adjacent barriers should drop"
         );
         assert_eq!(barrier_modes(next), vec![9], "cross-block barrier must stay");
+        k.m.write();
+    }
+
+    #[test]
+    fn volatile_load_resets_barrier_adjacency_without_deduplicating() {
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let arr = k.m.array(4, i32t);
+        let lds = k.m.global("lds", arr, 3);
+        let (k0, k9, k11, k80) = (k.m.i32(0), k.m.i32(9), k.m.i32(11), k.m.i32(80));
+        let p0 = k.m.element(k.b, lds, k0);
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        let v1 = k.m.load_volatile(k.b, p0);
+        let v2 = k.m.load_volatile(k.b, p0);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        k.m.call(k.b, k.writes, vec![v1, v2]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(BARRIERS | LOADS);
+        let modes: Vec<u64> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&id| match &k.m.insts[id as usize].op {
+                Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.barrier" => {
+                    k.m.int_k(args[1]).map(|(_, m)| m)
+                }
+                _ => None,
+            })
+            .collect();
+        let volatile_loads = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::VolatileLoad(_)))
+            .count();
+        assert_eq!(modes, vec![11, 9], "volatile load must prevent dropping the following barrier");
+        assert_eq!(volatile_loads, 2, "volatile loads must not be deduplicated by LOADS");
         k.m.write();
     }
 
