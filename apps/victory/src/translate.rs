@@ -13,7 +13,7 @@ use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
+    Container, HwStage, NativeProgram, RootType, ShaderError, container_programs, ir, program_part,
 };
 use victory_shader::{io, resource};
 
@@ -649,7 +649,7 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
+    let Some(dxil) = program_part(&container).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -682,7 +682,7 @@ fn translate(
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    let programs = match container_programs(&container).expect("a program part") {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };

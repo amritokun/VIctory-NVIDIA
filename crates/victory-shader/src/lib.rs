@@ -18,12 +18,13 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod vpp1;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, LooseMetadata, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
-    loose_compute, loose_metadata, native_programs,
+    container_programs, loose_compute, loose_metadata, native_programs, program_part,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
