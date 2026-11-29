@@ -253,7 +253,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{connected, hid_paths, pads, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -401,6 +401,12 @@ mod host {
             .iter()
             .filter_map(|pad| Some((pad.id, pad.state?)))
             .collect()
+    }
+
+    /// Whether a Sony pad has answered with a current state. Calling this
+    /// also starts the same background scan used by the input slots.
+    pub(in super::super) fn connected() -> bool {
+        !pads().is_empty()
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at

@@ -23,6 +23,8 @@ pub mod fidelityfx;
 pub mod files;
 pub mod gameinput;
 #[cfg(windows)]
+pub(crate) mod glyphs;
+#[cfg(windows)]
 pub mod icon;
 pub mod kernel;
 #[cfg(windows)]

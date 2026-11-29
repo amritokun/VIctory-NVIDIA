@@ -2125,6 +2125,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // The title's one button-prompt movie. A PlayStation replacement is
+    // served inflated, so the archive and its table of contents stay intact.
+    if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
+        && let Some(movie) = glyph_movie(request)
+    {
+        return into_destination(request, size, |out| {
+            let n = movie.len().min(out.len());
+            out[..n].copy_from_slice(&movie[..n]);
+            out[n..].fill(0);
+            Ok(out.len())
+        });
+    }
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -2157,6 +2169,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// The replacement for the title's button-prompt movie, when this request
+/// identifies that movie and PlayStation prompts are selected.
+fn glyph_movie(request: &Request) -> Option<&'static [u8]> {
+    super::glyphs::replacement(
+        source_path(request),
+        request.offset,
+        request.destination_size,
+        super::gameinput::prompt_family,
+    )
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
