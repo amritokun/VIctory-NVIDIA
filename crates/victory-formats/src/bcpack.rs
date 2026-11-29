@@ -1814,7 +1814,8 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    // Original reference implementation kept verbatim as a bit-exact test oracle.
+    // Original reference implementation kept as a bit-exact test oracle, with
+    // format corrections applied to both decoders.
     mod ref_oracle {
         use super::*;
 
@@ -1940,8 +1941,9 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // Match the BC7 dictionary layout corrected in f9de61c5:
+                        // the word immediately after the widths is index 0.
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)
@@ -3702,6 +3704,30 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    /// A synthetic dictionary entry distinguishes the widths-adjacent word
+    /// from the next index, and checks that all 32 words are consumed in order.
+    #[test]
+    fn bc7_oracle_dictionary_word_order() {
+        const ENTRY: usize = 50 + 66;
+        let mut raw = tables();
+        let start = TABLES_SIZE - DICTIONARY * ENTRY + ENTRY;
+        raw[start + 50] = 3;
+        let expected: [i16; 32] = std::array::from_fn(|i| (i + 3) as i16);
+        for (i, value) in expected.iter().enumerate() {
+            let at = start + 52 + i * 2;
+            raw[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let t = Tables::parse(&raw).unwrap();
+        let rt = ref_oracle::RefTables::parse(&raw).unwrap();
+        for ix in [&t.bc7[1].1, &rt.bc7[1].1] {
+            assert_eq!(ix.bits, [3, 0]);
+            assert_eq!(ix.ix.as_flattened(), &expected);
+        }
+        assert_eq!(t.bc7[2].1.ix, [[0; 16]; 2]);
+        assert_eq!(rt.bc7[2].1.ix, [[0; 16]; 2]);
     }
 
     /// Dictionary entries as Microsoft's decoder reads them (checked against
