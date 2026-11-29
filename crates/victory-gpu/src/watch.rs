@@ -1269,7 +1269,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// those that overlap or touch as one range, as [`writes`] guards a range, and
 /// notes the blocks found written in the journal; the ranges then stand as the
 /// submission's asking does for write-watched memory ([`ask_once`]): [`writes`]
-/// and [`nothing_new`] answer inside them from the journal, with no lock but
+/// and [`nothing_new_with`] answer inside them from the journal, with no lock but
 /// the journal's, until [`ask_once_end`]. What the title writes there after
 /// the guarding faults as before, and is seen by the next submission's asking,
 /// as a write to write-watched memory after the submission's asking is (what a
