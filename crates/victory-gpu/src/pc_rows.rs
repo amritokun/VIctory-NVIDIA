@@ -9,10 +9,17 @@
 //! name) and edits that member in the menu's working copy of the settings:
 //! the `field` the stubs pass (`[widget+0x50]`) is resolutionFullscreen's
 //! `{w, h}`, refreshRate's `{num, den}`, adapterIndex's u32 (Window Mode)
-//! or vSync's u32. Accept commits the working copy, but the session's
-//! output size is fixed when the image is prepared: the Resolution row
-//! keeps its choice for the next start (`resolution=WxH` in VIctory's
-//! settings file) and never writes the settings.
+//! or vSync's u32. Leaving the menu with its changes kept commits the
+//! working copy. The Resolution row writes its member too where the
+//! session's output follows it live (the native output path with the rows,
+//! Series X: [`follow_output_live`]): the menu's apply then makes the size
+//! the output, and the game resets its device to it ([`output_applied`],
+//! which also saves it for the next start). Elsewhere the output is fixed
+//! when the image is prepared: the row keeps its choice for the next start
+//! and never writes the settings. That choice is saved when the menu is
+//! left and dropped when it reverts its changes: hooks at the menu's close
+//! and revert (`apps/victory/src/pc_settings.rs`) call
+//! [`victory_settings_closed`] and [`victory_settings_reverted`].
 //!
 //! The stepper shows its value looked up as a text key, so the stubs step
 //! through keys: a row's value at an index is shown as the key
@@ -23,7 +30,7 @@
 //! None of them panics or unwinds into the title: every index is bounded,
 //! every lookup checked, a file that cannot be written logged.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Once};
 
 use crate::display_settings::{self, WINDOW_MODE_NAMES};
@@ -41,16 +48,23 @@ pub const VSYNC: u32 = 0xe9e6_7b25;
 /// The VSync row's values, the game's vSync 0..=2.
 const VSYNC_NAMES: [&str; 3] = ["Off", "Every Refresh", "Every Second Refresh"];
 
-/// The resolution chosen in the row this session, packed `w | h << 32`
-/// (0: none yet).
+/// The resolution chosen in the row and not saved yet, packed `w | h << 32`
+/// (0: none): saved with the menu's settings ([`save_resolution`]) or
+/// dropped when the menu reverts them ([`victory_settings_reverted`]).
 static CHOSEN: AtomicU64 = AtomicU64::new(0);
-/// The resolution saved in an earlier session (`resolution=` in VIctory's
-/// settings file, read at the first look), when the row offers it.
-static SAVED: LazyLock<Option<(u32, u32)>> = LazyLock::new(|| {
-    let file = display_settings::settings_file()?;
-    display_settings::parse_size(&display_settings::saved_value(file, "resolution")?)
-        .filter(|size| display_settings::modes().contains(size))
+/// The resolution the next start runs at as far as this session knows,
+/// packed (0: none saved — the session's own): `resolution=` in VIctory's
+/// settings file, read at the first look when the row offers it, then each
+/// one saved.
+static SAVED: LazyLock<AtomicU64> = LazyLock::new(|| {
+    let saved = display_settings::settings_file()
+        .and_then(|file| display_settings::parse_size(&display_settings::saved_value(file, "resolution")?))
+        .filter(|size| display_settings::modes().contains(size));
+    AtomicU64::new(saved.map_or(0, pack))
 });
+/// Whether the session's output follows the Resolution row live
+/// ([`follow_output_live`]).
+static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// One of the rows; its value is its member's name hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,14 +110,16 @@ impl Row {
     }
 
     /// The index of the value it shows for its member at `field`.
-    /// Resolution: the size pending for the next start
-    /// ([`pending_resolution`]), else the session's own — resolutionFullscreen
-    /// in the working copy, which the native output path's settings-store
-    /// stub keeps at the output size and the stock path starts at the
-    /// reported display size. Refresh Rate: the offered rate nearest the
-    /// member's. Window Mode: the member, a value past the three shown as
-    /// Windowed. VSync: the member, a value past the three shown as every
-    /// second refresh (as the layer takes it).
+    /// Resolution: where the output follows it live, the member —
+    /// resolutionFullscreen in the working copy, the output or the size
+    /// picked and not applied yet; elsewhere the size chosen and not saved
+    /// yet, else the one saved for the next start ([`shown_resolution`]),
+    /// else the session's own, the member (which the native output path's
+    /// settings-store stub keeps at the output size and the stock path
+    /// starts at the reported display size). Refresh Rate: the offered
+    /// rate nearest the member's. Window Mode: the member, a value past the
+    /// three shown as Windowed. VSync: the member, a value past the three
+    /// shown as every second refresh (as the layer takes it).
     ///
     /// # Safety
     ///
@@ -113,7 +129,8 @@ impl Row {
         match self {
             Row::Resolution => {
                 // SAFETY: the caller's promise.
-                let size = pending_resolution().unwrap_or_else(|| unsafe { read_pair(field) });
+                let member = || unsafe { read_pair(field) };
+                let size = if LIVE.load(Ordering::Relaxed) { member() } else { shown_resolution().unwrap_or_else(member) };
                 resolution_index(display_settings::modes(), size)
             }
             Row::RefreshRate => {
@@ -162,10 +179,11 @@ pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8,
 /// The set (slot 1 of the table at `widget+0x60`): the row named
 /// `name_hash` was stepped to `index` (past its values: its last). Refresh
 /// Rate, Window Mode and VSync write the value into `field`, the working
-/// copy Accept commits — a rate as `{hz, 1}`, and only when it is another
-/// rate than the member's. Resolution keeps it for the next start
-/// ([`choose_resolution`]) and leaves the settings alone. Nothing for a
-/// row that is not ours. `widget` is only logged.
+/// copy the menu commits — a rate as `{hz, 1}`, and only when it is another
+/// rate than the member's — and so does Resolution where the output follows
+/// it live. Elsewhere Resolution keeps its choice until the menu is left
+/// ([`choose_resolution`]) and leaves the settings alone. Nothing for a row
+/// that is not ours. `widget` is only logged.
 ///
 /// # Safety
 ///
@@ -182,7 +200,14 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
     match row {
         Row::Resolution => {
             if let Some(&size) = display_settings::modes().get(index) {
-                choose_resolution(size);
+                // SAFETY: the caller's promise.
+                let member = unsafe { read_pair(field) };
+                if !LIVE.load(Ordering::Relaxed) {
+                    choose_resolution(size, member);
+                } else if member != size {
+                    // SAFETY: the caller's promise.
+                    unsafe { write_pair(field, size) };
+                }
             }
         }
         Row::RefreshRate => {
@@ -250,38 +275,96 @@ fn register_names() {
         tracing::info!(
             resolutions = display_settings::modes().len(),
             refresh_rates = display_settings::refresh_rates().len(),
-            "settings rows: the Resolution, Refresh Rate, Window Mode and VSync values are named"
+            "settings rows: the rows' values are named"
         );
     });
 }
 
-/// The size the Resolution row shows when one is pending for the next
-/// start: chosen in the row this session, else saved in an earlier one
-/// ([`SAVED`]). None: the session's own size is shown.
-fn pending_resolution() -> Option<(u32, u32)> {
-    match CHOSEN.load(Ordering::Relaxed) {
-        0 => *SAVED,
-        packed => Some((packed as u32, (packed >> 32) as u32)),
-    }
+/// The size the Resolution row shows when it is not the session's: chosen
+/// and not saved yet, else saved for the next start. None: the session's
+/// own size is shown.
+fn shown_resolution() -> Option<(u32, u32)> {
+    unpack(CHOSEN.load(Ordering::Relaxed)).or_else(|| unpack(SAVED.load(Ordering::Relaxed)))
 }
 
-/// Keeps `(w, h)` as the Resolution row's choice: shown from now on and
-/// saved as `resolution=WxH`, the output size of the next start (Series X).
-/// Logged, not fatal, when the file cannot be written.
-fn choose_resolution((w, h): (u32, u32)) {
-    if pending_resolution() == Some((w, h)) {
+/// Keeps `size` as the Resolution row's choice until the settings are
+/// saved or reverted; no choice when it is the size the next start runs at
+/// already (the saved one, else `session`, the session's own).
+fn choose_resolution(size: (u32, u32), session: (u32, u32)) {
+    let next_start = unpack(SAVED.load(Ordering::Relaxed)).unwrap_or(session);
+    CHOSEN.store(if size == next_start { 0 } else { pack(size) }, Ordering::Relaxed);
+}
+
+/// Saves the Resolution row's choice, when there is one (only where the
+/// output does not follow the row live): shown as the saved size from now
+/// on, and the output size of the next start.
+fn save_resolution() {
+    let Some(size) = unpack(CHOSEN.swap(0, Ordering::Relaxed)) else {
         return;
-    }
-    CHOSEN.store(u64::from(w) | u64::from(h) << 32, Ordering::Relaxed);
+    };
+    save_size(size, "the next start runs at it");
+}
+
+/// Writes `size` as `resolution=WxH`, the output size of the next start
+/// (Series X), with `then` in the log line. Logged, not fatal, when the
+/// file cannot be written.
+fn save_size((w, h): (u32, u32), then: &str) {
+    SAVED.store(pack((w, h)), Ordering::Relaxed);
     let Some(file) = display_settings::settings_file() else {
         return;
     };
     match display_settings::save_value(file, "resolution", &format!("{w}x{h}")) {
-        Ok(()) => tracing::info!("settings rows: Resolution {w}x{h} saved; the next start runs at it"),
+        Ok(()) => tracing::info!("settings rows: Resolution {w}x{h} saved; {then}"),
         Err(error) => {
             tracing::warn!(%error, path = %file.display(), "settings rows: the resolution choice was not saved");
         }
     }
+}
+
+/// The session's output follows the Resolution row live from now on
+/// (`apps/victory`'s native output path, with the rows): the row edits
+/// resolutionFullscreen in the menu's working copy, as the other rows edit
+/// theirs, and the menu's apply makes it the output ([`output_applied`]).
+pub fn follow_output_live() {
+    LIVE.store(true, Ordering::Relaxed);
+}
+
+/// The menu's apply made `size` the session's output, before it hands its
+/// working copy to the game's SetSettings, whose device reset makes the
+/// output at that size; saved for the next start too.
+pub fn output_applied(size: (u32, u32)) {
+    save_size(size, "the game resets its device to it now");
+}
+
+/// The menu's apply found a resolutionFullscreen the Resolution row does
+/// not offer in its working copy (none the row writes): the output stays.
+pub fn output_refused((w, h): (u32, u32)) {
+    tracing::warn!("settings rows: the menu applied a resolution of {w}x{h}, which the Resolution row does not offer: the output stays");
+}
+
+/// The menu reverts its changes (NO to keeping them): the Resolution row's
+/// choice goes with them.
+pub extern "win64" fn victory_settings_reverted() {
+    if let Some((w, h)) = unpack(CHOSEN.swap(0, Ordering::Relaxed)) {
+        tracing::info!("settings rows: the Resolution choice {w}x{h} is dropped with the menu's other changes");
+    }
+}
+
+/// The menu closes: a Resolution choice still pending is saved, as the game
+/// saves its own settings when the menu is left (and a NO has dropped it
+/// already).
+pub extern "win64" fn victory_settings_closed() {
+    save_resolution();
+}
+
+/// `(w, h)` as one qword, `w | h << 32`.
+fn pack((w, h): (u32, u32)) -> u64 {
+    u64::from(w) | u64::from(h) << 32
+}
+
+/// [`pack`] undone; None for 0 (no size).
+fn unpack(packed: u64) -> Option<(u32, u32)> {
+    (packed != 0).then_some((packed as u32, (packed >> 32) as u32))
 }
 
 /// The index of the entry of `list` nearest by `distance` (the first of
@@ -469,26 +552,51 @@ mod tests {
         assert_eq!(member, written);
     }
 
-    /// Resolution shows the session's size until a choice is made, then the
-    /// choice — and never writes its member. (No settings file is bound in
-    /// the tests: the choice is only kept.)
+    /// Resolution, where the output does not follow it live, shows the
+    /// session's size until a choice is made, then the choice — and never
+    /// writes its member. A choice is kept until the menu is left (saved,
+    /// then shown as the next start's) or reverts its changes (dropped); the
+    /// size the next start runs at already is none. (No settings file is
+    /// bound in the tests: a saved choice is only kept.)
     #[test]
-    fn resolution_keeps_its_choice_off_the_settings() {
+    fn resolution_keeps_its_choice_until_the_menu_is_left() {
         let modes = display_settings::modes();
         let session = modes.iter().position(|size| *size == (2560, 1440)).unwrap() as u32;
         let last = modes.len() as u32 - 1;
+        let other = if session == 0 { 1 } else { 0 };
         let mut member = [2560u32, 1440];
         let field = member.as_mut_ptr().cast::<u8>();
-        // SAFETY: `member` is 8 bytes, readable and writable.
-        unsafe {
-            assert_eq!(victory_row_get(RESOLUTION, null(), field), session);
-            victory_row_set(RESOLUTION, null_mut(), last, field);
-            assert_eq!(victory_row_get(RESOLUTION, null(), field), last);
-            victory_row_set(RESOLUTION, null_mut(), u32::MAX, field);
-            assert_eq!(victory_row_get(RESOLUTION, null(), field), last);
-        }
+        let shown = || {
+            // SAFETY: `member` is 8 bytes, readable and writable.
+            unsafe { victory_row_get(RESOLUTION, null(), field) }
+        };
+        let set = |index: u32| {
+            // SAFETY: as above.
+            unsafe { victory_row_set(RESOLUTION, null_mut(), index, field) }
+        };
+        let chosen = || unpack(CHOSEN.load(Ordering::Relaxed));
+        let size = |index: u32| Some(modes[index as usize]);
+        assert_eq!((shown(), chosen()), (session, None));
+        set(last);
+        assert_eq!((shown(), chosen()), (last, size(last)));
+        set(u32::MAX);
+        assert_eq!(shown(), last, "past the values: the last");
+        set(session);
+        assert_eq!((shown(), chosen()), (session, None), "back at the session's: no choice");
+        set(last);
+        victory_settings_reverted();
+        assert_eq!((shown(), chosen()), (session, None), "reverted: dropped");
+        set(last);
+        victory_settings_closed();
+        assert_eq!((shown(), chosen()), (last, None), "leaving the menu saves it: shown as the next start's");
+        set(session);
+        assert_eq!(chosen(), size(session), "the session's size is a change from the saved one");
+        set(last);
+        assert_eq!(chosen(), None, "back at the saved one");
+        set(other);
+        victory_settings_closed();
+        assert_eq!((shown(), chosen()), (other, None), "leaving the menu saves it again");
         assert_eq!(member, [2560, 1440]);
-        assert_eq!(pending_resolution(), modes.last().copied());
     }
 
     /// Every value's name is answered under the key the stub binds.

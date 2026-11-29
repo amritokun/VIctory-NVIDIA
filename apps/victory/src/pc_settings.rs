@@ -11,10 +11,21 @@
 //! `victory_gpu::pc_rows`. The stepper shows its Value looked up as a text
 //! key, so the stubs step through the keys of the row's value names. The
 //! title's text resolver asks `victory_gpu::pc_text` first, which names the
-//! rows, their values and the tab. On the native output path (`native_1440p`) the
-//! settings-store stub that path needs is written here too. All of it is
-//! written after the image is mapped, like `victory_loader::frame_rate::apply`,
-//! before any of the title runs.
+//! rows, their values and the tab. On the native output path (`native_1440p`)
+//! the settings-store stub that path needs is written here too, and with
+//! the rows what changes the output live: the menu's apply makes the size
+//! the Resolution row put in its working copy the output (APPLY), so that
+//! the game's own SetSettings resets the device for it; the stub writes
+//! that output into every store, the temporal pass takes its scale from
+//! the page (TEMPORAL), and the reset's callback makes the output targets
+//! again for a new size (TARGETS). All of it is written after the image is
+//! mapped, like `victory_loader::frame_rate::apply`, before any of the
+//! title runs.
+//!
+//! The menu's revert (NO to keeping its changes) and close (leaving it)
+//! are hooked too, so that the Resolution row's choice, kept host-side
+//! where the output does not change live, follows the menu
+//! (`victory_gpu::pc_rows`): saved when the menu is left, dropped by a NO.
 //!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
@@ -25,8 +36,12 @@
 //! build-identical because no absolute address is ever baked into it.
 
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use victory_gpu::{pc_rows, pc_text};
+
+use crate::run::native_1440p::{self, Scene};
 
 /// VIctory's own settings file in its home folder: `key=value` lines,
 /// `resolution=WxH` (the Resolution row's, `victory_gpu::pc_rows`) and the
@@ -129,6 +144,56 @@ const RANGE_SIZE: u32 = 0x3790_f4f2;
 /// text it shows.
 const STEPPER: u32 = 0xe870_16bd;
 
+// The menu's places.
+/// The menu's revert (`0x23A7180`, the controller in `rcx`: NO to keeping
+/// its changes puts the snapshot back in the working copy and applies it),
+/// its prologue, and past it.
+const MENU_REVERT: u32 = 0x023a_7180;
+const MENU_REVERT_NEXT: u32 = 0x023a_7189;
+/// The menu's close (`0x23A59A0`): its tail jump, and where it goes.
+const MENU_CLOSE_TAIL: u32 = 0x023a_5a46;
+const MENU_CLOSE_NEXT: u32 = 0x023a_5a90;
+/// The menu's apply of its working copy (`0x23A5A50`, the controller in
+/// `rcx`), and where the controller keeps that working copy.
+const MENU_APPLY: u32 = 0x023a_5a50;
+const CTRL_WORKING: u8 = 0x10;
+
+// The live output's places (the native output path with the rows).
+/// Past the menu's apply's prologue (`MENU_APPLY`: `push rsi; push rdi;
+/// sub rsp, 0x28`, 6 bytes). Every apply of the menu's working copy goes
+/// through it — SAVE SETTINGS? YES, leaving the menu, and a NO's revert —
+/// and hands the copy (the controller `+0x10`) to SetSettings.
+const MENU_APPLY_NEXT: u32 = 0x023a_5a56;
+/// resolutionFullscreen (`{w, h}`) in a settings object.
+const RES_FS: usize = 0x654;
+/// The temporal pass's scale setter (`0x28F1E70`, the pass in `rcx`): its
+/// store of the scale (`mov dword [rcx+0x90], imm32`, 10 bytes, the
+/// immediate `native_1440p::TEMPORAL_SCALE`), and past it. The device reset
+/// sets the scale again (through `0x7E92F0`, the output-size callback's)
+/// before it sizes the scene with it.
+const SCALE_STORE: u32 = 0x028f_1e78;
+const SCALE_STORE_NEXT: u32 = 0x028f_1e82;
+/// The device reset's callback that makes the output targets again
+/// (`0x248D810`, through the UI setup `0x247AD10`): its copy of the output
+/// size they are made at (`call 0x5EB24F0`: `0x75E6FE0` := nWidth|nHeight,
+/// `0xA9438CC`) and its load of the legacy UI targets (`mov rax,
+/// [0xA9439B8]`), 12 bytes; past them its look at whether the legacy UI
+/// flag changed (`cmp qword [rax], 0`), and its making them again.
+const TARGETS_SITE: u32 = 0x0248_d816;
+const TARGETS_FLAG_LOOK: u32 = 0x0248_d822;
+const TARGETS_MAKE: u32 = 0x0248_d835;
+const TARGET_SIZE_COPY: u32 = 0x05eb_24f0;
+const TARGET_SIZE: u32 = 0x075e_6fe0;
+const OUTPUT_SIZE: u32 = 0x0a94_38cc;
+const LEGACY_TARGETS: u32 = 0x0a94_39b8;
+/// Its skip of freeing the legacy UI surfaces while the legacy UI flag is
+/// set (`cmp byte [flag], 0; jnz`, 9 bytes): the UI pool goes back with the
+/// first of them, so they are freed for a new output size too. It becomes
+/// a 9-byte NOP ([`NOP9`]); when the flag has just been set their list is
+/// still empty, and an empty slot is freed as nothing.
+const LEGACY_FREE: u32 = 0x0248_d8c1;
+const NOP9: [u8; 9] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
+
 // Cave offsets inside the page.
 const C1: usize = 0x000; // widget factory's type-12 name gate
 const C4: usize = 0x040; // outputIndex Get tail: the Monitor row hidden
@@ -137,16 +202,27 @@ const ACCEPT: usize = 0x080; // Accept applies the graphics and video rows
 const SETTINGS: usize = 0x0e0; // settings-store stub (native output path)
 const TAB: usize = 0x120; // ninth (Graphics) tab registration
 const C2: usize = 0x160; // u32 builder exit: the rows' vtables and template
-const TEXT: usize = 0x1c0; // text resolver entry: VIctory's text first
-const STUB_COUNT: usize = 0x200; // the rows' count slot
-const STUB_GET: usize = 0x270; // their get slot
-const STUB_SET: usize = 0x340; // their set slot
-const VTABLES: usize = 0x390; // their vtables: the u32 widget's, with the stubs
-const LABELS: usize = 0x400; // widget ctor tail: keys for the rows without a label
-const LABEL_TABLE: usize = 0x460; // its table: member name hash, label key, description key
+const TEXT: usize = 0x1e0; // text resolver entry: VIctory's text first
+const STUB_COUNT: usize = 0x220; // the rows' count slot
+const STUB_GET: usize = 0x290; // their get slot
+const STUB_SET: usize = 0x360; // their set slot
+const VTABLES: usize = 0x3b0; // their vtables: the u32 widget's, with the stubs
+const LABELS: usize = 0x420; // widget ctor tail: keys for the rows without a label
+const LABEL_TABLE: usize = 0x480; // its table: member name hash, label key, description key
 /// One entry of [`LABEL_TABLE`], three dwords; a zero name hash ends it.
 const LABEL_ENTRY: usize = 12;
-const PAGE_USED: usize = LABEL_TABLE + (pc_text::LABELS.len() + 1) * LABEL_ENTRY;
+const LABEL_TABLE_END: usize = LABEL_TABLE + (pc_text::LABELS.len() + 1) * LABEL_ENTRY;
+const REVERT: usize = 0x4e0; // the menu's revert: the choices dropped
+const CLOSE: usize = 0x510; // the menu's close: a choice still pending saved
+// The live output's part of the page, clear of the rows' above.
+const OUTPUT: usize = 0x540; // a qword: the output size every settings store writes (w | h << 32)
+const SCALE: usize = 0x548; // a dword: the temporal scene scale (f32)
+const TEMPORAL: usize = 0x550; // the temporal pass's scale setter: the scale from SCALE
+const APPLY: usize = 0x570; // the menu's apply: the Resolution row's size made the output
+const TARGETS: usize = 0x5a0; // the device reset's output targets: made again for another size
+const PAGE_USED: usize = TARGETS + 0x40;
+const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live output's");
+const _: () = assert!(LABEL_TABLE_END <= REVERT, "the label table runs into the menu's revert and close caves");
 const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS, "the rows' vtables run into the labels cave");
 const PAGE_LEN: usize = 0x1000;
 
@@ -185,6 +261,8 @@ const ROWS: &[Stock] = &[
         len: pc_text::TEXT_SITE_STOCK.len(),
         hash: "183c2e9371bdb2479ec808a3091bdc67e0d41f3d7299f28b4d4df551ded062f5",
     },
+    Stock { rva: MENU_REVERT, len: 9, hash: "d38a245da1555c686a0e497fce4506c1046419aa125fc9ee2bc5f004506746ab" },
+    Stock { rva: MENU_CLOSE_TAIL, len: 5, hash: "482868dbf3990dbd48100bc7f5d8a03d96ef791747aefc2463300857a237bf11" },
 ];
 
 /// The Resolution and Refresh Rate rows' sites ([`STRUCT_ROWS`]).
@@ -198,6 +276,17 @@ const STRUCT_ROW_SITES: &[Stock] = &[
 /// The settings copy's last store and `vzeroupper`.
 const SETTINGS_STORE: Stock =
     Stock { rva: SETTINGS_STORE_SITE, len: 11, hash: "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038" };
+
+/// The live output's sites: the menu's apply's prologue, the temporal
+/// scale's store up to its immediate (which `native_1440p` patched before
+/// mapping: the session's starting scale), the output-target callback's
+/// copy and load, and its skip of the legacy surfaces' freeing.
+const LIVE_SITES: &[Stock] = &[
+    Stock { rva: MENU_APPLY, len: 6, hash: "f66cd1c11b5a3cd775838060b59ad9ad32ab5b989b885dc10615c1ae28800a22" },
+    Stock { rva: SCALE_STORE, len: 6, hash: "2d1732df2dcd8489b8f03fd983cd090251aa9f30a660a85d044f0aeef7e535f3" },
+    Stock { rva: TARGETS_SITE, len: 12, hash: "2f353043a01da862bcb6451f0bb3afb31abf5113368667f2f83f322a436ed9f8" },
+    Stock { rva: LEGACY_FREE, len: 9, hash: "92f8e765d0fd568e203ab055e5c9efa3367df46e5e5528cb89d1d2daf63af808" },
+];
 
 /// The u32 widget's vtable slots: the main table's 10, then the `+0x60`
 /// table's 2, as the image lays them out.
@@ -226,6 +315,10 @@ struct Host {
     row_text: usize,
     /// `victory_gpu::pc_text::victory_text`.
     text: usize,
+    /// The menu's revert and close: `victory_gpu::pc_rows`' reverted and
+    /// closed.
+    settings_reverted: usize,
+    settings_closed: usize,
 }
 
 impl Host {
@@ -237,6 +330,8 @@ impl Host {
             row_set: pc_rows::victory_row_set as *const () as usize,
             row_text: pc_rows::victory_row_text as *const () as usize,
             text: pc_text::victory_text as *const () as usize,
+            settings_reverted: pc_rows::victory_settings_reverted as *const () as usize,
+            settings_closed: pc_rows::victory_settings_closed as *const () as usize,
         }
     }
 }
@@ -256,11 +351,61 @@ struct Rows {
 pub(crate) struct Parts {
     /// The Settings > DISPLAY rows.
     pub(crate) rows: bool,
-    /// The native output path's size, which its settings-store stub keeps
-    /// in resFS. None on the stock output path, whose settings copy is left
-    /// as it is: the stub's legacy UI values would overflow the stock UI
-    /// pool (`int3` at `0x56A2AFD`).
-    pub(crate) native_output: Option<(u32, u32)>,
+    /// The native output path's starting size, which its settings-store
+    /// stub keeps in resFS until the Resolution row changes it live (with
+    /// the rows), and how its scene follows the output. None on the stock
+    /// output path, whose settings copy is left as it is: the stub's legacy
+    /// UI values would overflow the stock UI pool (`int3` at `0x56A2AFD`).
+    pub(crate) native_output: Option<((u32, u32), Scene)>,
+}
+
+/// The live output's words in the page, and how the scene follows the
+/// output; set once their caves are written.
+struct LiveOutput {
+    /// [`OUTPUT`]: the size every settings store writes into resFS.
+    output: &'static AtomicU64,
+    /// [`SCALE`]: the temporal scene scale's bits.
+    scale: &'static AtomicU32,
+    scene: Scene,
+}
+
+static LIVE_OUTPUT: OnceLock<LiveOutput> = OnceLock::new();
+
+/// APPLY's call, as the menu applies `settings` — its working copy, which it
+/// hands SetSettings next — on the title's UI thread. A resolutionFullscreen
+/// the Resolution row put there that is not the output becomes it: the size
+/// every settings store writes from now on (the copy SetSettings keeps for
+/// its device reset among them), with its scene's share as the temporal
+/// scale, which the reset sets before it sizes the scene. SetSettings then
+/// finds a new output size, resets the device for it, and the reset makes
+/// the output targets (TARGETS) and the scene's again at that size. A size
+/// the row does not offer (none it writes) is put back to the output.
+///
+/// # Safety
+/// `settings` is a settings object, resolutionFullscreen at [`RES_FS`],
+/// this thread's to read and write.
+unsafe extern "win64" fn victory_output_apply(settings: *mut u8) {
+    let Some(live) = LIVE_OUTPUT.get() else {
+        return;
+    };
+    // SAFETY: the caller's promise.
+    let field = unsafe { settings.add(RES_FS) }.cast::<u64>();
+    let output = live.output.load(Ordering::Relaxed);
+    // SAFETY: the caller's promise.
+    let asked = unsafe { field.read_unaligned() };
+    if asked == output {
+        return;
+    }
+    let size = (asked as u32, (asked >> 32) as u32);
+    if !victory_gpu::display_settings::modes().contains(&size) {
+        pc_rows::output_refused(size);
+        // SAFETY: the caller's promise.
+        unsafe { field.write_unaligned(output) };
+        return;
+    }
+    live.scale.store(live.scene.scale(size.0, size.1).to_bits(), Ordering::Relaxed);
+    live.output.store(asked, Ordering::Relaxed);
+    pc_rows::output_applied(size);
 }
 
 /// The resolution chosen in the game's Settings > DISPLAY rows
@@ -461,18 +606,17 @@ fn cave_accept(image_base: usize, cave: usize) -> Vec<u8> {
 /// version of the in-image cave the native path had (upstream #541).
 /// Replays the overwritten store, writes the legacy UI flag and UI size as
 /// Series S's preset has them — what the native path's UI pool is sized
-/// for — and the session's output size into resFS on every store, so a
-/// Resolution-row choice never reaches SetSettings live; then the
-/// `vzeroupper` and back. `rsi` is the destination collection; only `rax`
-/// and the flags change (`rcx`/`rdx` are the next call's arguments).
-fn cave_settings(image_base: usize, cave: usize, (out_w, out_h): (u32, u32)) -> Vec<u8> {
+/// for — and the output size kept at `output` (OUTPUT, which only the
+/// menu's apply changes) into resFS on every store; then the `vzeroupper`
+/// and back. `rsi` is the destination collection; only `rax` and the flags
+/// change (`rcx`/`rdx` are the next call's arguments).
+fn cave_settings(image_base: usize, cave: usize, output: usize) -> Vec<u8> {
     let mut c = vec![0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00]; // vmovups [rsi+0x638], ymm0 (the stock store)
     c.extend([0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+0x638], 1 (legacy UI flag)
     c.extend([0x48, 0xb8]); // mov rax, legacy UI size
     c.extend(pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
     c.extend([0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+0x63c], rax
-    c.extend([0x48, 0xb8]); // mov rax, the session's output size
-    c.extend(pair(out_w, out_h));
+    branch(&mut c, cave, &[0x48, 0x8b, 0x05], output); // mov rax, [rip+output]
     c.extend([0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+0x654], rax (resFS)
     c.extend([0xc5, 0xf8, 0x77]); // vzeroupper
     c.extend(jmp(cave + c.len(), image_base + SETTINGS_STORE_NEXT as usize).expect("cave out of rel32 reach"));
@@ -719,25 +863,123 @@ fn label_table() -> Vec<u8> {
     entries.chain([0; 3]).flat_map(u32::to_le_bytes).collect()
 }
 
+/// Appends `op` and the rel32 from the end of the instruction (the
+/// operand last) to `to`, for code being written at `cave`.
+fn branch(c: &mut Vec<u8>, cave: usize, op: &[u8], to: usize) {
+    c.extend(op);
+    c.extend(rel32(cave + c.len() + 4, to).expect("cave out of rel32 reach"));
+}
+
+/// REVERT: the menu's revert, at its entry (`rcx` the controller): tells
+/// `reverted` (the choices the rows keep host-side are dropped), then the
+/// prologue the jump displaced and on past it.
+fn cave_revert(image_base: usize, cave: usize, reverted: usize) -> Vec<u8> {
+    let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20]; // push rcx; sub rsp, 0x20
+    call_abs(&mut c, reverted);
+    c.extend([0x48, 0x83, 0xc4, 0x20, 0x59]); // add rsp, 0x20; pop rcx
+    c.extend([0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x71, 0x10]); // push rsi; sub rsp, 0x20; lea rsi, [rcx+0x10]
+    branch(&mut c, cave, &[0xe9], image_base + MENU_REVERT_NEXT as usize);
+    c
+}
+
+/// CLOSE: the menu's close, at its tail jump (`rcx` its argument, `rsp` as
+/// at the close's entry): tells `closed` (a choice still pending is
+/// saved), then the tail jump.
+fn cave_close(image_base: usize, cave: usize, closed: usize) -> Vec<u8> {
+    let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20]; // push rcx; sub rsp, 0x20
+    call_abs(&mut c, closed);
+    c.extend([0x48, 0x83, 0xc4, 0x20, 0x59]); // add rsp, 0x20; pop rcx
+    branch(&mut c, cave, &[0xe9], image_base + MENU_CLOSE_NEXT as usize);
+    c
+}
+
+/// TEMPORAL: the temporal pass's scale setter, at its store of the scale
+/// (`rcx` the pass): the scale kept at `scale` (SCALE) instead of the
+/// immediate, so the scale a live output change sets is the one the device
+/// reset sizes the scene with. `eax` is free: the setter's next call
+/// answers in `xmm0`.
+fn cave_temporal(image_base: usize, cave: usize, scale: usize) -> Vec<u8> {
+    let mut c = Vec::new();
+    branch(&mut c, cave, &[0x8b, 0x05], scale); // mov eax, [rip+scale]
+    c.extend([0x89, 0x81, 0x90, 0x00, 0x00, 0x00]); // mov [rcx+0x90], eax
+    branch(&mut c, cave, &[0xe9], image_base + SCALE_STORE_NEXT as usize);
+    c
+}
+
+/// APPLY: the menu's apply, at its entry (`rcx` the controller, its working
+/// copy at `+0x10`): `apply` ([`victory_output_apply`]) takes the copy's
+/// resolutionFullscreen as the output before the apply hands the copy to
+/// SetSettings. Then the prologue the jump displaced and on past it.
+fn cave_apply(image_base: usize, cave: usize, apply: usize) -> Vec<u8> {
+    let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x49, CTRL_WORKING]; // push rcx; sub rsp, 0x20; lea rcx, [rcx+working]
+    call_abs(&mut c, apply);
+    c.extend([0x48, 0x83, 0xc4, 0x20, 0x59]); // add rsp, 0x20; pop rcx
+    c.extend([0x56, 0x57, 0x48, 0x83, 0xec, 0x28]); // push rsi; push rdi; sub rsp, 0x28 (displaced)
+    branch(&mut c, cave, &[0xe9], image_base + MENU_APPLY_NEXT as usize);
+    c
+}
+
+/// TARGETS: the device reset's output-target callback (`0x248D810`), at its
+/// copy of the output size the targets are made at (`rsp` as aligned as at
+/// the call it displaces; `rdi` the caller's, saved by the prologue and set
+/// before its own use). The stock callback makes the targets again only
+/// when the legacy UI flag changed; this one also when the output size the
+/// settings' apply set (nWidth|nHeight) is not the one they were made at —
+/// the copy's last value, read before the copy runs again. Then the copy,
+/// and the stock look at the flag or the making again.
+fn cave_targets(image_base: usize, cave: usize) -> Vec<u8> {
+    let at = |rva: u32| image_base + rva as usize;
+    let mut c = Vec::new();
+    branch(&mut c, cave, &[0x48, 0x8b, 0x05], at(TARGET_SIZE)); // mov rax, [rip+target size]
+    c.extend([0x31, 0xff]); // xor edi, edi
+    branch(&mut c, cave, &[0x48, 0x3b, 0x05], at(OUTPUT_SIZE)); // cmp rax, [rip+output size]
+    c.extend([0x40, 0x0f, 0x95, 0xc7]); // setne dil
+    branch(&mut c, cave, &[0xe8], at(TARGET_SIZE_COPY)); // call: target size := output size (displaced)
+    c.extend([0x85, 0xff]); // test edi, edi
+    let resized = c.len();
+    c.extend([0x75, 0x00]); // jnz .make
+    branch(&mut c, cave, &[0x48, 0x8b, 0x05], at(LEGACY_TARGETS)); // mov rax, [rip+legacy targets] (displaced)
+    branch(&mut c, cave, &[0xe9], at(TARGETS_FLAG_LOOK)); // jmp the look at the flag
+    let make = c.len();
+    branch(&mut c, cave, &[0xe9], at(TARGETS_MAKE)); // .make: jmp the making again
+    short(&mut c, resized, make);
+    c
+}
+
 /// Copies `code` into the page image at `offset`.
 fn put(caves: &mut [u8], offset: usize, code: &[u8]) {
     caves[offset..offset + code.len()].copy_from_slice(code);
 }
 
+/// The native output's part of the page: the size it starts at, and with
+/// the rows what changes it live.
+#[derive(Clone, Copy, Debug)]
+struct Native {
+    size: (u32, u32),
+    live: Option<Live>,
+}
+
+/// What a live output change needs besides the image's addresses.
+#[derive(Clone, Copy, Debug)]
+struct Live {
+    /// The temporal scale the session starts at (an `f32`'s bits): the
+    /// immediate `native_1440p` patched in before mapping.
+    scale: u32,
+    /// [`victory_output_apply`]'s address.
+    apply: usize,
+}
+
 /// The page's bytes and the site patches (RVA, bytes, in the order they
 /// are written) for an image mapped at `image_base` with its caves at
 /// `page`: the rows' with `rows`, the native output's settings-store stub
-/// with `native_output`. The game's adapterIndex consumers are neutralised
-/// before the row that sets it is shown, the caves are in the page before
-/// any jump to them, the text hook, the widgets' vtable swap and their
-/// labels come before the rows that need them, and the factory's entry
-/// after the rows it builds. Pure: the tests call it with chosen addresses.
-fn build(
-    image_base: usize,
-    page: usize,
-    rows: Option<&Rows>,
-    native_output: Option<(u32, u32)>,
-) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+/// and live change with `native`. The game's adapterIndex consumers are
+/// neutralised before the row that sets it is shown, the caves are in the
+/// page before any jump to them, the text hook, the widgets' vtable swap
+/// and their labels come before the rows that need them, the factory's
+/// entry after the rows it builds, and the menu's apply that changes the
+/// output after what carries a change. Pure: the tests call it with chosen
+/// addresses.
+fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Native>) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     let mut caves = vec![0xcc; PAGE_USED];
     let mut patches = Vec::new();
     let hook = |rva: u32, cave: usize, len: usize| (rva, jump_patch(image_base + rva as usize, page + cave, len));
@@ -755,6 +997,8 @@ fn build(
         put(&mut caves, VTABLES, &row_vtables(&rows.vtables, page));
         put(&mut caves, LABELS, &cave_labels(page + LABELS, page + LABEL_TABLE));
         put(&mut caves, LABEL_TABLE, &label_table());
+        put(&mut caves, REVERT, &cave_revert(image_base, page + REVERT, rows.host.settings_reverted));
+        put(&mut caves, CLOSE, &cave_close(image_base, page + CLOSE, rows.host.settings_closed));
         patches.extend([
             // The game must not act on the Window Mode value: the
             // apply-time setter becomes `xor ecx, ecx`, the packed
@@ -777,6 +1021,10 @@ fn build(
             (VIDEO_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
             (WINDOW_MODE_LABEL, 0xe445_328c_u32.to_le_bytes().to_vec()),
             (WINDOW_MODE_DESC, 0xa1c7_1d90_u32.to_le_bytes().to_vec()),
+            // The choices the rows keep host-side follow the menu's revert
+            // and close.
+            hook(MENU_REVERT, REVERT, 9),
+            hook(MENU_CLOSE_TAIL, CLOSE, 5),
         ]);
         if rows.struct_rows {
             put(&mut caves, C1, &cave_c1(image_base, page + C1));
@@ -792,9 +1040,26 @@ fn build(
             ]);
         }
     }
-    if let Some(size) = native_output {
-        put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, size));
+    if let Some(native) = native {
+        put(&mut caves, OUTPUT, &pair(native.size.0, native.size.1));
+        put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, page + OUTPUT));
         patches.push(hook(SETTINGS_STORE_SITE, SETTINGS, 11));
+        if let Some(live) = native.live {
+            put(&mut caves, SCALE, &live.scale.to_le_bytes());
+            put(&mut caves, TEMPORAL, &cave_temporal(image_base, page + TEMPORAL, page + SCALE));
+            put(&mut caves, TARGETS, &cave_targets(image_base, page + TARGETS));
+            put(&mut caves, APPLY, &cave_apply(image_base, page + APPLY, live.apply));
+            patches.extend([
+                // The scene's scale from the page; the output targets made
+                // again for a new size, the legacy surfaces (and the pool
+                // with the first of them) freed for it too; last the apply
+                // that sets a new size.
+                hook(SCALE_STORE, TEMPORAL, 10),
+                (LEGACY_FREE, NOP9.to_vec()),
+                hook(TARGETS_SITE, TARGETS, 12),
+                hook(MENU_APPLY, APPLY, 6),
+            ]);
+        }
     }
     (caves, patches)
 }
@@ -843,7 +1108,11 @@ fn stock_vtables<'a>(
 /// The native output's settings-store stub cannot be skipped — the image
 /// was patched for it before it was mapped, and the title's UI setup
 /// asserts without it — so it failing, or any site failing to be written,
-/// is the error.
+/// is the error. Its live change comes with the Resolution row, and is
+/// left out with one log line when a site of its own is not the retail
+/// bytes, or when the scene is DLAA's full-size one, which the title has no
+/// room for past its own 2560x1440: the output then stays the one the
+/// session starts at, and a Resolution pick waits for the next start.
 #[cfg(windows)]
 pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Result<bool> {
     let bytes_at = |rva: u32, len: usize| -> Option<&'static [u8]> {
@@ -865,21 +1134,45 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
     } else {
         None
     };
-    if let Some((w, h)) = parts.native_output {
+    if let Some(((w, h), _)) = parts.native_output {
         check_stock(bytes_at, [&SETTINGS_STORE])
             .map_err(|why| anyhow::anyhow!("the {w}x{h} output's settings-store stub: {why}"))?;
     }
+    let live = match (parts.native_output, &rows) {
+        (Some((_, scene)), Some(rows)) if rows.struct_rows && scene.full_size() => {
+            println!("display        the output stays the one the session starts at: DLAA's scene is the output's full size");
+            None
+        }
+        (Some(_), Some(rows)) if rows.struct_rows => match check_stock(bytes_at, LIVE_SITES) {
+            Ok(()) => bytes_at(native_1440p::TEMPORAL_SCALE, 4)
+                .and_then(|scale| scale.try_into().ok())
+                .map(|scale| Live { scale: u32::from_le_bytes(scale), apply: victory_output_apply as *const () as usize }),
+            Err(why) => {
+                println!("display        the output stays the one the session starts at: {why}");
+                None
+            }
+        },
+        _ => None,
+    };
     if rows.is_none() && parts.native_output.is_none() {
         return Ok(false);
     }
     let Some(page) = near(image_base) else {
-        if let Some((w, h)) = parts.native_output {
+        if let Some(((w, h), _)) = parts.native_output {
             anyhow::bail!("no memory within rel32 reach of the image for the {w}x{h} output's settings-store stub");
         }
         println!("pc settings    skipped: no RWX page within reach of the image");
         return Ok(false);
     };
-    let (caves, patches) = build(image_base, page, rows.as_ref(), parts.native_output);
+    let native = parts.native_output.map(|(size, _)| Native { size, live });
+    let (caves, patches) = build(image_base, page, rows.as_ref(), native);
+    if let (Some(_), Some((_, scene))) = (live, parts.native_output) {
+        // SAFETY: the page's own words, aligned (OUTPUT to 8, SCALE to 4),
+        // which stay for the life of the process; the title reads them with
+        // plain loads.
+        let words = unsafe { (&*((page + OUTPUT) as *const AtomicU64), &*((page + SCALE) as *const AtomicU32)) };
+        let _ = LIVE_OUTPUT.set(LiveOutput { output: words.0, scale: words.1, scene });
+    }
     // SAFETY: our own fresh RWX page, written before anything can run it.
     unsafe { std::ptr::copy_nonoverlapping(caves.as_ptr(), page as *mut u8, caves.len()) };
     for (rva, bytes) in &patches {
@@ -889,8 +1182,15 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         let names = if rows.struct_rows { "Resolution, Refresh Rate, Window Mode, VSync" } else { "Window Mode, VSync" };
         println!("pc settings    Display rows ({names}) and their text, Graphics tab (caves at {page:#x})");
     }
-    if let Some((w, h)) = parts.native_output {
-        println!("display        every settings store keeps the {w}x{h} output and the legacy UI (stub at {:#x})", page + SETTINGS);
+    if let Some(((w, h), _)) = parts.native_output {
+        println!(
+            "display        every settings store keeps the output, {w}x{h} to start, and the legacy UI (stub at {:#x})",
+            page + SETTINGS
+        );
+    }
+    if live.is_some() {
+        pc_rows::follow_output_live();
+        println!("display        the Resolution row changes the output live, through the game's device reset");
     }
     Ok(rows.is_some())
 }
@@ -909,7 +1209,63 @@ mod tests {
         row_set: 0x7ff6_1000_0030,
         row_text: 0x7ff6_1000_0040,
         text: 0x7ff6_1000_0050,
+        settings_reverted: 0x7ff6_1000_0060,
+        settings_closed: 0x7ff6_1000_0070,
     };
+
+    /// The menu's revert and close caves are this code (checked by a
+    /// disassembler round trip): every branch and call aimed at its place,
+    /// each cave fitting its room, and what each displaces the stock bytes
+    /// of its site (its jump rebuilt from the place it goes to).
+    #[test]
+    fn the_revert_and_close_caves_are_the_designed_code() {
+        let game = |rva: u32| TEST_BASE + rva as usize;
+        // rel32 operands (offset, instruction end, target) and imm64 calls
+        // (offset, target) are checked, then zeroed for the design.
+        let check = |code: &[u8], cave: usize, rels: &[(usize, usize, usize)], calls: &[(usize, usize)], design: &str, room: usize| {
+            let mut zeroed = code.to_vec();
+            for &(at, end, target) in rels {
+                assert_eq!(rel_target(code, at, end, TEST_PAGE + cave), target, "the rel32 at {at:#x} of {cave:#x}");
+                zeroed[at..at + 4].fill(0);
+            }
+            for &(at, target) in calls {
+                assert_eq!(imm64(code, at), target, "the call at {at:#x} of {cave:#x}");
+                zeroed[at..at + 8].fill(0);
+            }
+            let design: Vec<u8> = design.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+            assert_eq!(zeroed, design, "cave {cave:#x}");
+            assert!(code.len() <= room, "cave {cave:#x}");
+        };
+        let stock = |rva: u32| ROWS.iter().find(|s| s.rva == rva).unwrap();
+        let jmp_to = |site: u32, to: u32| [&[0xe9][..], &(to - (site + 5)).to_le_bytes()].concat();
+
+        let revert = cave_revert(TEST_BASE, TEST_PAGE + REVERT, TEST_HOST.settings_reverted);
+        check(
+            &revert,
+            REVERT,
+            &[(32, 36, game(MENU_REVERT_NEXT))],
+            &[(7, TEST_HOST.settings_reverted)],
+            "51 48 83 ec 20 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 56 48 83 ec 20 48 8d 71 10 e9 00 00 00 00",
+            CLOSE - REVERT,
+        );
+        assert_eq!(MENU_REVERT_NEXT, MENU_REVERT + 9);
+        assert_eq!(check_site(stock(MENU_REVERT), Some(&revert[22..31])), Ok(()), "the prologue it displaces");
+
+        let close = cave_close(TEST_BASE, TEST_PAGE + CLOSE, TEST_HOST.settings_closed);
+        check(
+            &close,
+            CLOSE,
+            &[(23, 27, game(MENU_CLOSE_NEXT))],
+            &[(7, TEST_HOST.settings_closed)],
+            "51 48 83 ec 20 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 e9 00 00 00 00",
+            OUTPUT - CLOSE,
+        );
+        assert_eq!(check_site(stock(MENU_CLOSE_TAIL), Some(&jmp_to(MENU_CLOSE_TAIL, MENU_CLOSE_NEXT))), Ok(()));
+
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
+        assert_eq!(caves.len(), PAGE_USED);
+    }
+
     /// The u32 widget's vtable slots as RVAs, the main table's 0..=9 then
     /// the `+0x60` table's 0..=1: at the preferred base, the bytes
     /// [`VTABLES_STOCK`] hashes.
@@ -968,15 +1324,19 @@ mod tests {
         let base = TEST_BASE;
         let at = |rva: u32| base + rva as usize;
 
-        let s = cave_settings(base, TEST_PAGE + SETTINGS, (3440, 1440));
+        let s = cave_settings(base, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT);
         assert_eq!(&s[..8], &[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00], "the replayed stock store");
         assert_eq!(s[s.len() - 5], 0xe9);
         assert_eq!(branch_target(&s, s.len() - 5, TEST_PAGE + SETTINGS), at(SETTINGS_STORE_NEXT));
         let imm: Vec<usize> = s.windows(2).enumerate().filter_map(|(i, w)| (w == [0x48, 0xb8]).then_some(i + 2)).collect();
-        assert_eq!(imm.len(), 2);
+        assert_eq!(imm.len(), 1);
         assert_eq!(s[imm[0]..imm[0] + 8], pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
-        assert_eq!(s[imm[1]..imm[1] + 8], pair(3440, 1440));
+        // The output size is the page's word, into resFS.
+        let load = s.windows(3).position(|w| w == [0x48, 0x8b, 0x05]).unwrap();
+        assert_eq!(rel_target(&s, load + 3, load + 7, TEST_PAGE + SETTINGS), TEST_PAGE + OUTPUT);
+        assert_eq!(&s[load + 7..load + 14], &[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00], "mov [rsi+0x654], rax");
         assert_eq!(&s[s.len() - 8..s.len() - 5], &[0xc5, 0xf8, 0x77], "vzeroupper before the jump back");
+        assert!(s.len() <= TAB - SETTINGS);
 
         let a = cave_accept(base, TEST_PAGE + ACCEPT);
         // The copy goes from the working copy (rsi-based) into newobj (r14-based).
@@ -1040,7 +1400,7 @@ mod tests {
         assert!(c2.len() <= TEXT - C2);
 
         // The factory's entry is an offset from the jump table itself.
-        let (_, patches) = build(base, TEST_PAGE, Some(&rows(true)), Some((2560, 1440)));
+        let (_, patches) = build(base, TEST_PAGE, Some(&rows(true)), Some(native(false)));
         let (_, entry) = patches.iter().find(|(rva, _)| *rva == FACTORY_STRUCT_ENTRY).unwrap();
         let entry = i32::from_le_bytes(entry[..].try_into().unwrap());
         assert_eq!(at(FACTORY_TABLE).wrapping_add_signed(entry as isize), TEST_PAGE + C1);
@@ -1115,7 +1475,7 @@ mod tests {
         let site = ROWS.iter().find(|s| s.rva == WIDGET_CTOR_TAIL).unwrap();
         assert_eq!(check_site(site, Some(&code[code.len() - site.len..])), Ok(()), "the tail it displaces");
         let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
-        let entries: Vec<[u32; 3]> = caves[LABEL_TABLE..PAGE_USED]
+        let entries: Vec<[u32; 3]> = caves[LABEL_TABLE..LABEL_TABLE_END]
             .chunks_exact(LABEL_ENTRY)
             .map(|e| std::array::from_fn(|i| u32::from_le_bytes(e[4 * i..4 * i + 4].try_into().unwrap())))
             .collect();
@@ -1203,11 +1563,106 @@ mod tests {
         }
     }
 
+    /// The native output's part as the builder tests take it: 2560x1440 to
+    /// start, with or without the live change (its scale 1.0, its apply a
+    /// chosen host address).
+    fn native(live: bool) -> Native {
+        Native { size: (2560, 1440), live: live.then_some(Live { scale: 1.0f32.to_bits(), apply: 0x7ff6_1000_00a0 }) }
+    }
+
+    /// The live output's caves are this code: every rip-relative operand,
+    /// branch and call aimed at its place, each fitting its room, and what
+    /// each displaces the stock bytes of its site (rebuilt from the places
+    /// they reach), or past them where the hook jumps back.
+    #[test]
+    fn the_live_output_caves_are_the_designed_code() {
+        let game = |rva: u32| TEST_BASE + rva as usize;
+        let check = |code: &[u8], cave: usize, rels: &[(usize, usize, usize)], calls: &[(usize, usize)], design: &str, room: usize| {
+            let mut zeroed = code.to_vec();
+            for &(at, end, target) in rels {
+                assert_eq!(rel_target(code, at, end, TEST_PAGE + cave), target, "the rel32 at {at:#x} of {cave:#x}");
+                zeroed[at..at + 4].fill(0);
+            }
+            for &(at, target) in calls {
+                assert_eq!(imm64(code, at), target, "the call at {at:#x} of {cave:#x}");
+                zeroed[at..at + 8].fill(0);
+            }
+            let design: Vec<u8> = design.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+            assert_eq!(zeroed, design, "cave {cave:#x}");
+            assert!(code.len() <= room, "cave {cave:#x}");
+        };
+        let stock = |rva: u32| LIVE_SITES.iter().find(|s| s.rva == rva).unwrap();
+        let rel = |from: u32, to: u32| to.wrapping_sub(from).to_le_bytes();
+
+        let temporal = cave_temporal(TEST_BASE, TEST_PAGE + TEMPORAL, TEST_PAGE + SCALE);
+        check(
+            &temporal,
+            TEMPORAL,
+            &[(2, 6, TEST_PAGE + SCALE), (13, 17, game(SCALE_STORE_NEXT))],
+            &[],
+            "8b 05 00 00 00 00 89 81 90 00 00 00 e9 00 00 00 00",
+            APPLY - TEMPORAL,
+        );
+        // The store it takes over, up to its immediate (the session's scale).
+        assert_eq!(check_site(stock(SCALE_STORE), Some(&[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00])), Ok(()));
+        assert_eq!((SCALE_STORE + 6, SCALE_STORE_NEXT), (native_1440p::TEMPORAL_SCALE, SCALE_STORE + 10));
+
+        let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, 0x7ff6_1000_00a0);
+        check(
+            &apply,
+            APPLY,
+            &[(33, 37, game(MENU_APPLY_NEXT))],
+            &[(11, 0x7ff6_1000_00a0)],
+            "51 48 83 ec 20 48 8d 49 10 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 56 57 48 83 ec 28 e9 00 00 00 00",
+            TARGETS - APPLY,
+        );
+        assert_eq!(check_site(stock(MENU_APPLY), Some(&apply[26..32])), Ok(()), "the prologue it displaces");
+        assert_eq!(MENU_APPLY_NEXT, MENU_APPLY + 6);
+
+        let targets = cave_targets(TEST_BASE, TEST_PAGE + TARGETS);
+        check(
+            &targets,
+            TARGETS,
+            &[
+                (3, 7, game(TARGET_SIZE)),
+                (12, 16, game(OUTPUT_SIZE)),
+                (21, 25, game(TARGET_SIZE_COPY)),
+                (32, 36, game(LEGACY_TARGETS)),
+                (37, 41, game(TARGETS_FLAG_LOOK)),
+                (42, 46, game(TARGETS_MAKE)),
+            ],
+            &[],
+            "48 8b 05 00 00 00 00 31 ff 48 3b 05 00 00 00 00 40 0f 95 c7 e8 00 00 00 00 85 ff 75 0c \
+             48 8b 05 00 00 00 00 e9 00 00 00 00 e9 00 00 00 00",
+            PAGE_USED - TARGETS,
+        );
+        // The call and the load it displaces, rebuilt from where they reach.
+        let site = [
+            &[0xe8][..],
+            &rel(TARGETS_SITE + 5, TARGET_SIZE_COPY),
+            &[0x48, 0x8b, 0x05],
+            &rel(TARGETS_SITE + 12, LEGACY_TARGETS),
+        ]
+        .concat();
+        assert_eq!(check_site(stock(TARGETS_SITE), Some(&site)), Ok(()));
+        assert_eq!(TARGETS_FLAG_LOOK, TARGETS_SITE + 12);
+        // The legacy surfaces' skip: `cmp byte [uiOverlay], 0; jnz` past
+        // their freeing (the flag at 0xA9438F4, the freeing's end 0x248D92B).
+        let skip = [&[0x80, 0x3d][..], &rel(LEGACY_FREE + 7, 0x0a94_38f4), &[0x00, 0x75], &[(0x0248_d92b - (LEGACY_FREE + 9)) as u8]].concat();
+        assert_eq!(check_site(stock(LEGACY_FREE), Some(&skip)), Ok(()));
+
+        // The words start as the session's output and scale.
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
+        assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
+        assert_eq!(caves[SCALE..SCALE + 4], 1.0f32.to_le_bytes());
+        assert_eq!(OUTPUT % 8 + SCALE % 4, 0, "the words are aligned for the atomics that write them");
+    }
+
     /// The page's caves sit where the hooks jump, and the hidden cond is
     /// the never-visible instance.
     #[test]
     fn hooks_jump_into_their_caves() {
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some((2560, 1440)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
         assert_eq!(caves[HIDDEN..HIDDEN + 4], HIDDEN_COND);
         for (rva, cave) in [
             (MONITOR_GET_TAIL, C4),
@@ -1217,6 +1672,11 @@ mod tests {
             (BUILDER_EXIT, C2),
             (WIDGET_CTOR_TAIL, LABELS),
             (pc_text::TEXT_SITE_RVA, TEXT),
+            (MENU_REVERT, REVERT),
+            (MENU_CLOSE_TAIL, CLOSE),
+            (SCALE_STORE, TEMPORAL),
+            (TARGETS_SITE, TARGETS),
+            (MENU_APPLY, APPLY),
         ] {
             let (_, bytes) = patches.iter().find(|(r, _)| *r == rva).unwrap();
             assert_eq!(branch_target(bytes, 0, TEST_BASE + rva as usize), TEST_PAGE + cave, "site {rva:#x}");
@@ -1226,16 +1686,22 @@ mod tests {
     }
 
     /// The stock output path leaves the settings copy alone (its stub's
-    /// legacy UI values would overflow the stock UI pool), and with the
-    /// rows off only the native path's stub is written.
+    /// legacy UI values would overflow the stock UI pool), with the rows off
+    /// only the native path's stub (and its output word) is written, and
+    /// the live change only with it asked for.
     #[test]
     fn the_settings_store_goes_with_the_native_output_only() {
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(false)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != SETTINGS_STORE_SITE));
         assert!(caves[SETTINGS..TAB].iter().all(|b| *b == 0xcc));
-        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some((1920, 1080)));
+        let (caves, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(false)));
         assert_eq!(patches.iter().map(|(rva, _)| *rva).collect::<Vec<_>>(), [SETTINGS_STORE_SITE]);
-        assert!(caves[C2..].iter().all(|b| *b == 0xcc), "no widget, text, vtables or labels without the rows");
+        assert!(caves[C2..OUTPUT].iter().all(|b| *b == 0xcc), "no widget, text, vtables or labels without the rows");
+        assert_eq!(caves[OUTPUT..OUTPUT + 8], pair(2560, 1440));
+        assert!(caves[SCALE..].iter().all(|b| *b == 0xcc), "no live change without it");
+        let (_, patches) = build(TEST_BASE, TEST_PAGE, None, Some(native(true)));
+        let live: Vec<u32> = patches.iter().map(|(rva, _)| *rva).filter(|rva| *rva != SETTINGS_STORE_SITE).collect();
+        assert_eq!(live, [SCALE_STORE, LEGACY_FREE, TARGETS_SITE, MENU_APPLY], "the menu's apply last");
     }
 
     /// The struct rows are written with their switch only; Window Mode's
@@ -1263,16 +1729,18 @@ mod tests {
         assert!(check_stock(|_, _| None, [&SETTINGS_STORE]).is_err());
     }
 
-    /// Every patch covers a stock site with exactly its length, and every
-    /// stock site is patched.
+    /// Every patch covers a stock site with exactly its length (the
+    /// temporal scale's store also its immediate, which `native_1440p`
+    /// patched), and every stock site is patched.
     #[test]
     fn patches_cover_the_stock_sites() {
-        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some((2560, 1440)));
-        let stock: Vec<&Stock> = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE]).collect();
+        let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
+        let stock: Vec<&Stock> = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE]).chain(LIVE_SITES).collect();
         assert_eq!(patches.len(), stock.len());
         for (rva, bytes) in &patches {
             let site = stock.iter().find(|s| s.rva == *rva).expect("patch without a stock site");
-            assert_eq!(site.len, bytes.len(), "site {rva:#x}");
+            let len = if *rva == SCALE_STORE { site.len + 4 } else { site.len };
+            assert_eq!(len, bytes.len(), "site {rva:#x}");
         }
     }
 
@@ -1291,7 +1759,8 @@ mod tests {
             let offset = image.info.rva_to_file_offset(rva)? as usize;
             image.bytes.get(offset..offset + len)
         };
-        check_stock(bytes_at, ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE, &VTABLES_STOCK])).unwrap();
+        let sites = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE, &VTABLES_STOCK]).chain(LIVE_SITES);
+        check_stock(bytes_at, sites).unwrap();
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
     }

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
-mod native_1440p;
+pub(crate) mod native_1440p;
 
 #[path = "heap_budget.rs"]
 mod heap_budget;
@@ -488,21 +488,32 @@ pub fn run(
     let pc_settings = pc_settings_file.filter(|_| hash.as_str() == native_1440p::RETAIL_BUILD);
     let saved_resolution = saved_resolution.filter(|_| pc_settings.is_some());
 
-    // A non-stock SDR output instead of the Series X's 4K one
+    // A native SDR output instead of the Series X's stock 4K one
     // (`native_1440p`): the patched image goes to a folder of its own,
-    // beside the stock one. The output is the resolution last chosen in
-    // the game's own Settings rows, or with VICTORY_NATIVE_1440P=1
-    // (VICTORY_RENDER_1080P=1 for a 1080-line scene) `native_1440p::size`'s:
-    // VICTORY_NATIVE_SIZE, else 2560x1440 on a 16:9 monitor and the
-    // monitor's shape on another; 3840x2160 is the stock output — no patch
-    // at all then, whatever the flags say.
+    // beside the stock one. The output starts at the resolution last chosen
+    // in the game's own Settings rows, else with VICTORY_NATIVE_1440P=1
+    // (VICTORY_RENDER_1080P=1 for a 1080-line scene) at `native_1440p::size`'s
+    // (VICTORY_NATIVE_SIZE, else 2560x1440 on a 16:9 monitor and the
+    // monitor's shape on another), else — with the rows, Series X — at the
+    // stock 3840x2160 (its scene the stock 2560x1440), on the native path
+    // all the same: the Resolution row changes it live from there. That
+    // last one leaves the stock path to VICTORY_NATIVE_4K=1 (no upscaler),
+    // whose full-size scene is the stock path's. Without the rows or those
+    // switches the output is the stock one, no patch at all.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let native_4k = upscaler.is_none() && std::env::var("VICTORY_NATIVE_4K").as_deref() == Ok("1");
     let native_output = match saved_resolution {
-        Some((3840, 2160)) => None,
         Some(size) => Some(size),
-        None => native_1440p.then(native_1440p::size),
+        None if native_1440p => Some(native_1440p::size()),
+        None => pc_settings
+            .as_ref()
+            .filter(|_| matches!(console, Console::SeriesX) && !native_4k)
+            .map(|_| native_1440p::STOCK_OUTPUT),
     };
+    // How the scene follows the output, for a live change: as `prepare`
+    // sizes it, or an upscaler mode's share.
+    let mut scene = native_1440p::Scene::Native { render_1080p: false };
     let images = if let Some((out_w, out_h)) = native_output {
         anyhow::ensure!(matches!(console, Console::SeriesX), "a non-stock display output needs the Series X profile");
         if saved_resolution.is_some() {
@@ -514,6 +525,7 @@ pub fn run(
         // VICTORY_RENDER_1080P asks for a 1080-line scene only when the
         // output has more lines (`native_1440p::scene_size` decides).
         let scene_1080p = render_1080p && upscaler.is_none();
+        scene = native_1440p::Scene::Native { render_1080p: scene_1080p };
         let (w, h) = native_1440p::prepare(&mut prepared, out_w, out_h, scene_1080p)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // With the rows on, the display mode reported to the title
@@ -530,6 +542,7 @@ pub fn run(
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
+                scene = native_1440p::Scene::Upscaled(mode.scale());
                 let [rw, rh] = mode.render_size([out_w, out_h]);
                 println!(
                     "display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
@@ -571,7 +584,7 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
-    } else if std::env::var("VICTORY_NATIVE_4K").as_deref() == Ok("1") && matches!(console, Console::SeriesX) {
+    } else if native_4k && matches!(console, Console::SeriesX) {
         // The scene at the output's size with no upscaler at all: the stock
         // path, its temporal pass at scale 1 (`prepare_native_scene`). With
         // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
@@ -605,14 +618,28 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    // The scene pool: as big as VICTORY_SCENE_POOL_MB asks, and on the
+    // native output path at least as big as the scene of the largest output
+    // it can change to takes (`native_1440p::scene_pool_units`), which needs
+    // no folder of its own: the native path's images always have it.
+    let pool_asked = heap_budget::scene_pool_asked().filter(|_| series_x);
+    let pool_native = native_output.map(|(w, h)| native_1440p::scene_pool_units(w, h)).transpose()?;
+    let images = match pool_asked.max(pool_native) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
-                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
-                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+                let asked = pool_asked == Some(units);
+                println!(
+                    "memory         scene pool {} MB (stock 710 MB){}, its array of units in a new section at +{array:#x}",
+                    units / 16,
+                    if asked { "" } else { " for the native output's largest scene" }
+                );
+                if asked { image_folder_with(&images, &format!("scenepool{}", units / 16))? } else { images }
             }
             Err(e) => {
-                println!("memory         the scene pool was not made bigger: {e:#}");
+                println!(
+                    "memory         the scene pool was not made bigger: {e:#}{}",
+                    if pool_native.is_some() { " (a native output whose scene is larger than 2560x1440 stops the title at +0x2473e88)" } else { "" }
+                );
                 images
             }
         },
@@ -826,10 +853,11 @@ pub fn run(
     // checked against the retail stock bytes first (a mismatch skips them
     // with one log line), and on the native output path the settings-store
     // stub its pre-map patch needs — that one cannot be skipped, the
-    // title's UI setup would assert without it. The stock output path's
-    // settings copy is left as it is.
+    // title's UI setup would assert without it — with, given the rows, what
+    // lets the Resolution row change the output live. The stock output
+    // path's settings copy is left as it is.
     let size = image.info().size_of_image as usize;
-    let parts = crate::pc_settings::Parts { rows: pc_settings.is_some(), native_output };
+    let parts = crate::pc_settings::Parts { rows: pc_settings.is_some(), native_output: native_output.map(|size| (size, scene)) };
     let rows = crate::pc_settings::apply(image.base(), size, parts)?;
     // The layer reads what the rows commit (Window Mode, VSync) and keeps
     // its vsync choice in the same file: only once the rows — and the

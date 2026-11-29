@@ -74,7 +74,8 @@ pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<(
 /// <Series X>`, 10 bytes): the Series X count is its last four bytes.
 const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
 const STOCK_SCENE_POOL: &str = "24ee573f2d52472e3a964bcf583618cb9f02f00ec4d9d98735fdab6bd3034a88";
-const STOCK_UNITS: u32 = 0x2c60;
+/// The Series X's stock count of units, 710 MB (`native_1440p` grows it too).
+pub(super) const STOCK_UNITS: u32 = 0x2c60;
 
 /// `VICTORY_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
 /// units (more than the stock 710 MB, less than 4,096 MB).

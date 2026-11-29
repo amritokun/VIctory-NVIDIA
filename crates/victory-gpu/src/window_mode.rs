@@ -143,15 +143,23 @@ fn packed((num, den): (u32, u32)) -> u64 {
 }
 
 /// The size the swap chain presents at, from the present thread at each
-/// present: Borderless follows it (asked again when it changes).
+/// present: Borderless follows it (asked again when it changes), and so
+/// does Windowed — the output its client area — when it changes from one
+/// present to a later one (the Resolution row changes the output live),
+/// while the row is followed.
 pub fn set_presented_size(width: u32, height: u32) {
     let packed = u64::from(width) | (u64::from(height) << 32);
-    if OUTPUT.load(Ordering::Relaxed) == packed {
+    let before = OUTPUT.load(Ordering::Relaxed);
+    if before == packed {
         return;
     }
     OUTPUT.store(packed, Ordering::Relaxed);
-    if REQUESTED.load(Ordering::Relaxed) == BORDERLESS {
-        post(TARGET.load(Ordering::Relaxed), BORDERLESS);
+    match REQUESTED.load(Ordering::Relaxed) {
+        BORDERLESS => post(TARGET.load(Ordering::Relaxed), BORDERLESS),
+        WINDOWED if before != 0 && crate::display_settings::window().is_some() => {
+            post(TARGET.load(Ordering::Relaxed), WINDOWED);
+        }
+        _ => {}
     }
 }
 

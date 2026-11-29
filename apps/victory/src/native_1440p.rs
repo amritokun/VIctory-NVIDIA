@@ -1,25 +1,31 @@
 //! A non-stock SDR display for the supported Series X retail image (the game,
 //! 1.0.2.1): the title presents at 3840x2160 on Series X, its scene drawn at
-//! a smaller size and scaled up by its own temporal pass. With a non-stock
-//! output asked for (`VICTORY_NATIVE_1440P=1` for [`size`]'s: 2560x1440 on a
-//! 16:9 monitor, `VICTORY_RENDER_1080P=1` for a 1080-line scene scaled up,
-//! or the resolution last chosen in the game's own Settings rows), the
-//! title's own settings get what Series S's preset gives them, with that
-//! output size, and the UI memory pool and the temporal scene scale are
-//! patched before the image is mapped. The SDR display mode stays at stock
-//! 3840x2160, as Series S keeps it. The title then makes the output, lays
-//! its UI and pause map out on the 3840x2160 size they are authored for,
-//! scales them onto the output targets, and runs no 4K pass.
+//! a smaller size and scaled up by its own temporal pass. With a native
+//! output (the resolution chosen in the game's own Settings rows, else
+//! `VICTORY_NATIVE_1440P=1` for [`size`]'s, 2560x1440 on a 16:9 monitor, or
+//! `VICTORY_RENDER_1080P=1` for a 1080-line scene scaled up), the title's own
+//! settings get what Series S's preset gives them, with that output size,
+//! and the UI memory pool and the temporal scene scale are patched before
+//! the image is mapped, as is the scene pool (`heap_budget`, for
+//! [`scene_pool_units`]). The SDR display mode stays at stock 3840x2160, as
+//! Series S keeps it. The title then makes the output, lays its UI and
+//! pause map out on the 3840x2160 size they are authored for, scales them
+//! onto the output targets, and runs no 4K pass.
 //!
-//! The output size is a parameter: it is baked into the pre-map
-//! immediates (the UI pool must hold two legacy 3840x2160 surfaces and two
-//! output surfaces — the title asserts the leftover at `0x247AF25` — and
-//! the temporal scale is the scene's share of the output), so it is fixed
-//! for the whole session. The settings store keeps reporting it: the
-//! near-page stub `pc_settings::apply` writes after mapping puts the legacy
-//! UI values and the session's output size into the settings on every
-//! store, so a Resolution-row choice never reaches SetSettings live. The
-//! patched image needs that stub: without it the UI setup asserts.
+//! The pre-map patches hold every output the Resolution row offers, so the
+//! output can change live (`pc_settings`): the UI pool (two legacy
+//! 3840x2160 surfaces and two output surfaces) and the scene pool are sized
+//! for the largest, 3840x2160 (or the starting output, where it is larger),
+//! the pool's check of what is left over (`0x247AF25`) no longer stops a
+//! smaller output, and the title keeps two output buffers whatever its
+//! tripleBuffered setting says (three make three of each surface, more
+//! than the pool holds). The session's starting output takes the place of
+//! 2560x1440 in the title's own table of display modes, which it snaps its
+//! first output size to, and the temporal scale starts at the scene's share
+//! of it. The settings store keeps reporting the output: the near-page stub
+//! `pc_settings::apply` writes after mapping puts the legacy UI values and
+//! the output size into the settings on every store. The patched image
+//! needs that stub: without it the UI setup asserts.
 //!
 //! Series S's preset sets three video settings: the legacy UI flag (1), the
 //! legacy UI size (3840x2160) and the output size (1920x1080). Every reader
@@ -36,6 +42,8 @@ use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
+
+use super::heap_budget::STOCK_UNITS;
 
 /// Whether `bytes` are the stock ones whose BLAKE3 hash (hex) is `hash`.
 /// The stock bytes of each place patched are kept as their hash only: no
@@ -118,6 +126,14 @@ fn monitor_size() -> Option<(u32, u32)> {
     None
 }
 
+/// The stock Series X scene, two thirds of the stock output: the size the
+/// title's memory is laid out for, and a display mode of its table
+/// ([`MODE_1440`]).
+const STOCK_SCENE: (u32, u32) = (2560, 1440);
+/// The stock Series X output, whose scene is [`STOCK_SCENE`]; also the
+/// largest output the Resolution row offers (`display_settings::modes` keeps
+/// to it), which the UI pool and the scene pool are sized for.
+pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const LEGACY_UI_WIDTH: u32 = 3840;
@@ -126,7 +142,37 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
-const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+/// The UI setup's check of what its pool has left over once its surfaces
+/// are made (`cmp rax, 0x1FFFFF; jbe` past an `int3`, 9 bytes): sized for
+/// the largest output, the pool leaves more over for a smaller one. Its
+/// `jbe` (at +6) becomes a `jmp`.
+const UI_POOL_LEFTOVER: u32 = 0x0247_af25;
+const STOCK_UI_POOL_LEFTOVER: &str = "a82361972f2771864a7cf22c0b00e9e84aef1572c945d0c5d93dc3a24177f5b2";
+/// Where the title takes its count of output buffers from its
+/// tripleBuffered setting (`movzx eax, byte [reg+0x20C]; or eax, 2`, 10
+/// bytes): the device setup (`0x1E0FB30`) at the start, and the settings'
+/// apply (`0x22434A0`), whose count the UI setup makes its surfaces with
+/// when the output changes. Three buffers would make three legacy UI
+/// surfaces and three output targets, more than the UI pool holds: the
+/// count stays two (`mov eax, 2` and a 5-byte NOP). The Triple Buffering
+/// row keeps its meaning for VIctory's own swap chain.
+const BUFFER_COUNTS: [(u32, &str); 2] = [
+    (0x01e0_fc9a, "0de411067ef2251365ad7dad0fdb01c26feea15f095a51e8671ad6e019afc092"),
+    (0x0224_35f2, "0b341d47ec5cd5e6ca692556bfe67046b7d575c403e4583d961627a3ba911057"),
+];
+const TWO_BUFFERS: [u8; 10] = [0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00];
+/// The temporal scene scale: the 4-byte immediate of `mov dword [rcx+0x90],
+/// imm32` in the temporal pass's scale setter (`0x28F1E70`).
+pub(crate) const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+/// The title's display modes, 16 bytes each (width, height, refresh
+/// numerator and denominator) from `0x615C0C0` on: 1280x720, 1664x936,
+/// 1920x1080, 2560x1440 and 3840x2160 ([`SDR_MODE`]), all at 60 Hz. Its
+/// output's mode list is made of them (`0x5A38910`), and the device setup
+/// (`0x1E0FB30`) replaces the settings' output size with the nearest
+/// (`0x5C46EB0`) before the window and the UI targets are first made. This
+/// is the 2560x1440 one. (A later change of the settings' output size is
+/// taken as it is: the settings' apply, `0x22434A0`, does not snap.)
+const MODE_1440: u32 = 0x0615_c0f0;
 // The settings collection's copy (`0x1D70750`), which every settings store
 // goes through (the init's apply, the runtime updates, the backups): its
 // last store of the video block and the `vzeroupper` after it (11 bytes,
@@ -135,7 +181,16 @@ const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 // UI size at `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at
 // `+0x654/+0x658` (`+0x204/+0x208`). The near-page stub in `pc_settings`
 // takes that site's place: the replayed store, then the legacy UI values
-// and the session's output size, baked into it when it is written.
+// and the output size, which the page keeps.
+
+/// A display mode as the title's table has it: `width`x`height` at 60 Hz.
+fn display_mode(width: u32, height: u32) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    for (at, value) in bytes.chunks_exact_mut(4).zip([width, height, 60, 1]) {
+        at.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
 
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
 fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
@@ -155,8 +210,7 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
 
 /// The UI memory pool's size for an output: with the legacy UI flag set,
 /// the UI setup makes two 3840x2160 legacy UI surfaces and two output-size
-/// UI targets in one pool, and asserts that no more than 0x1FFFFF of it is
-/// left over (`0x247AF25`). Rounded to 2 MiB.
+/// UI targets in one pool. Rounded to 2 MiB.
 fn ui_pool_size(out_w: u32, out_h: u32) -> Result<u32> {
     Ok(u32::try_from(
         (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(out_w, out_h)? * 2)
@@ -164,17 +218,79 @@ fn ui_pool_size(out_w: u32, out_h: u32) -> Result<u32> {
     )?)
 }
 
-/// The scene's size for an output: the output itself, or with
-/// `render_1080p` 1080 lines when the output has more (1920x1080 for a
-/// 16:9 output). The title scales both sides by the one temporal scale.
-fn scene_size(out_w: u32, out_h: u32, render_1080p: bool) -> (u32, u32) {
-    if render_1080p && out_h > 1080 { (out_w * 1080 / out_h, 1080) } else { (out_w, out_h) }
+/// The scene pool's 64 KiB units an output's scene takes at most (its scene
+/// is never larger than the output): the stock 710 MiB ([`STOCK_UNITS`],
+/// sized for the stock scene), grown with the output's area past
+/// 2560x1440's, each side rounded up to whole 256 pixels (the widest edge of
+/// a 64 KiB tile). 2560x1600's targets took 722.6 MiB, more than the stock
+/// 710 MiB; units not used cost no memory (`XMemAllocatePhysicalPages`
+/// reserves).
+fn scene_units(out_w: u32, out_h: u32) -> Result<u32> {
+    let area = |w: u32, h: u32| u64::from(w.next_multiple_of(256)) * u64::from(h.next_multiple_of(256));
+    let grown = (u64::from(STOCK_UNITS) * area(out_w, out_h)).div_ceil(area(STOCK_SCENE.0, STOCK_SCENE.1));
+    Ok(u32::try_from(grown.max(u64::from(STOCK_UNITS)))?)
 }
 
-/// Patches `image` for an `out_w`x`out_h` output; the scene is drawn at the
-/// output's size, or 1080 lines high with `render_1080p` when the output
-/// has more. Returns the scene's size. The settings-store stub that goes
-/// with it is written after mapping (`pc_settings::apply`).
+/// The scene pool a native output starting at `out_w`x`out_h` needs, in
+/// 64 KiB units: room for the scene of every output it can change to — up
+/// to the largest the Resolution row offers, [`STOCK_OUTPUT`] — and of the
+/// start's, where that is more (`VICTORY_NATIVE_SIZE` may ask for a larger
+/// output); 1,597 MiB for 3840x2160. `run` makes the pool that big with
+/// `heap_budget::prepare_scene_pool`, which also moves the pool's array of
+/// one entry per unit, sized in the title's data for the stock count, to a
+/// section of its own: more units ran past it.
+pub(super) fn scene_pool_units(out_w: u32, out_h: u32) -> Result<u32> {
+    Ok(scene_units(STOCK_OUTPUT.0, STOCK_OUTPUT.1)?.max(scene_units(out_w, out_h)?))
+}
+
+/// The scene's size for an output: with `render_1080p` 1080 lines when the
+/// output has more (1920x1080 for a 16:9 output), else the stock 2560x1440
+/// for the stock 3840x2160 output, as the stock image draws it, else the
+/// output itself. The title scales both sides by the one temporal scale.
+fn scene_size(out_w: u32, out_h: u32, render_1080p: bool) -> (u32, u32) {
+    if render_1080p && out_h > 1080 {
+        (out_w * 1080 / out_h, 1080)
+    } else if (out_w, out_h) == STOCK_OUTPUT {
+        STOCK_SCENE
+    } else {
+        (out_w, out_h)
+    }
+}
+
+/// How the scene's size follows the output's: what the temporal scale
+/// becomes when the output changes live (`pc_settings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scene {
+    /// [`scene_size`]'s, with or without `render_1080p`.
+    Native { render_1080p: bool },
+    /// An upscaler mode's share of any output ([`prepare_upscaler`]).
+    Upscaled(f32),
+}
+
+impl Scene {
+    /// The temporal scale for an `out_w`x`out_h` output: its scene's share
+    /// of it.
+    pub(crate) fn scale(self, out_w: u32, out_h: u32) -> f32 {
+        match self {
+            Scene::Native { render_1080p } => scene_size(out_w, out_h, render_1080p).1 as f32 / out_h as f32,
+            Scene::Upscaled(scale) => scale,
+        }
+    }
+
+    /// Whether the scene is the output's full size whatever the output:
+    /// DLAA's (scale 1), which the title has no room for past its own
+    /// 2560x1440 (`run` keeps DLAA where the starting output allows it).
+    pub(crate) fn full_size(self) -> bool {
+        matches!(self, Scene::Upscaled(scale) if scale >= 1.0)
+    }
+}
+
+/// Patches `image` for a native output that starts at `out_w`x`out_h` and
+/// can change to any size the Resolution row offers; the scene is drawn as
+/// [`scene_size`] has it. Returns the starting scene's size. The
+/// settings-store stub that goes with it is written after mapping
+/// (`pc_settings::apply`), with what a live change needs, and the scene
+/// pool is made bigger by `run` ([`scene_pool_units`]).
 pub(super) fn prepare(image: &mut PreparedImage, out_w: u32, out_h: u32, render_1080p: bool) -> Result<(u32, u32)> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
@@ -186,32 +302,46 @@ pub(super) fn prepare(image: &mut PreparedImage, out_w: u32, out_h: u32, render_
     // Series S. Only checked here.
     ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
 
-    // The UI targets are 2560x1440 at every output size (the device setup
-    // snaps the output to the nearest mode of the title's table first), so
-    // the pool is sized for them: 0x5E00000 (94 MiB). Sized for a wider
-    // output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was left over
-    // and every start stopped at the pool's check (`int3` at `0x247AF2D`).
-    // The stock Series X 64 MiB had no room for the legacy surfaces (the
-    // title's allocator asserted, `int3` at `0x56A2AFD`).
-    let pool_size = ui_pool_size(DEFAULT.0, DEFAULT.1)?;
+    // The pool for the largest output, 0x8000000 (128 MiB) for 3840x2160, or
+    // the starting output's where that is more; the stock Series X 64 MiB
+    // had no room for the legacy surfaces (the title's allocator asserted,
+    // `int3` at `0x56A2AFD`). The UI setup makes it again, with the
+    // surfaces, when the output changes.
+    let pool_size = ui_pool_size(STOCK_OUTPUT.0, STOCK_OUTPUT.1)?.max(ui_pool_size(out_w, out_h)?);
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
+    let leftover = field::<9>(image, UI_POOL_LEFTOVER)?;
+    ensure!(same(&leftover[..], STOCK_UI_POOL_LEFTOVER), "unexpected UI pool check");
+    leftover[6] = 0xeb; // jbe -> jmp
+    for (rva, hash) in BUFFER_COUNTS {
+        let count = field::<10>(image, rva)?;
+        ensure!(same(&count[..], hash), "unexpected output buffer count at {rva:#x}");
+        *count = TWO_BUFFERS;
+    }
+
+    // The UI targets are first made at the display mode the title snaps its
+    // output size to, the nearest in its table: 2560x1600 became 2560x1440,
+    // whose targets left more of the pool over than the title allowed. The
+    // starting output takes 2560x1440's place, so it is matched exactly. A
+    // size the table has already (1920x1080) is then in it twice; the match
+    // takes the first, the same size.
+    let mode = field::<16>(image, MODE_1440)?;
+    ensure!(*mode == display_mode(STOCK_SCENE.0, STOCK_SCENE.1), "unexpected Series X display mode table");
+    *mode = display_mode(out_w, out_h);
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
     // legacy UI size 3840x2160) are written into the title's settings each
     // time they are stored — by the `pc_settings` near-page stub, which
-    // also writes the session's output size into resFS so the game's own
-    // Resolution row cannot change it live. The rest of the preset stays
+    // also writes the output size into resFS. The rest of the preset stays
     // Series X.
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = scene_size(out_w, out_h, render_1080p);
-    *scale = (render_height as f32 / out_h as f32).to_le_bytes();
+    *scale = Scene::Native { render_1080p }.scale(out_w, out_h).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
-    Ok((render_width, render_height))
+    Ok(scene_size(out_w, out_h, render_1080p))
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -329,22 +459,26 @@ mod tests {
     /// rounded up to 2 MiB — for every output size the rows can pick.
     #[test]
     fn ui_pool_covers_two_of_each_surface() {
-        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+        for (w, h) in [(1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160)] {
             let surfaces = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT).unwrap() * 2
                 + ui_surface_bytes(w, h).unwrap() * 2;
             assert_eq!(ui_pool_size(w, h).unwrap(), u32::try_from(surfaces.next_multiple_of(2 << 20)).unwrap());
         }
-        // The known 1440p value the stock check was written against.
+        // The known 1440p value the stock check was written against, and the
+        // largest output's, which the image is patched with.
         assert_eq!(ui_pool_size(DEFAULT.0, DEFAULT.1).unwrap(), 0x05e0_0000);
+        assert_eq!(ui_pool_size(STOCK_OUTPUT.0, STOCK_OUTPUT.1).unwrap(), 0x0800_0000);
     }
 
-    /// The scene is the output's size, or 1080 lines with `render_1080p`
-    /// when the output has more: one scale for both sides, 3/4 for a 1440p
-    /// output (the 1080p-to-1440p image's own).
+    /// The scene is the output's size, the stock 2560x1440 for the stock
+    /// 3840x2160 output, or 1080 lines with `render_1080p` when the output
+    /// has more: one scale for both sides, 3/4 for a 1440p output (the
+    /// 1080p-to-1440p image's own).
     #[test]
     fn scene_follows_the_output() {
         for (w, h) in [(1920, 1080), (2560, 1080), (2560, 1440), (3440, 1440), (2560, 1600), (3840, 2160)] {
-            assert_eq!(scene_size(w, h, false), (w, h));
+            let native = if (w, h) == STOCK_OUTPUT { STOCK_SCENE } else { (w, h) };
+            assert_eq!(scene_size(w, h, false), native);
             let (sw, sh) = scene_size(w, h, true);
             if h > 1080 {
                 assert_eq!((sw, sh), (w * 1080 / h, 1080));
@@ -354,6 +488,55 @@ mod tests {
         }
         assert_eq!(scene_size(2560, 1440, true), (1920, 1080));
         assert_eq!(scene_size(3440, 1440, true), (2580, 1080));
+    }
+
+    /// A live output change takes the scene's share of the new output as
+    /// the temporal scale; an upscaler's stays its mode's.
+    #[test]
+    fn the_temporal_scale_is_the_scenes_share() {
+        let native = Scene::Native { render_1080p: false };
+        assert_eq!(native.scale(2560, 1600), 1.0);
+        assert_eq!(native.scale(1920, 1080), 1.0);
+        assert_eq!(native.scale(3840, 2160), 2.0 / 3.0);
+        let scene_1080p = Scene::Native { render_1080p: true };
+        assert_eq!(scene_1080p.scale(2560, 1440), 0.75);
+        assert_eq!(scene_1080p.scale(1920, 1080), 1.0);
+        assert_eq!(scene_1080p.scale(3840, 2160), 0.5);
+        let upscaled = Scene::Upscaled(Mode::Performance.scale());
+        assert_eq!(upscaled.scale(2560, 1600), Mode::Performance.scale());
+        assert_eq!(upscaled.scale(1920, 1200), Mode::Performance.scale());
+        // Only DLAA's scene is the output's full size whatever the output.
+        assert!(Scene::Upscaled(Mode::Dlaa.scale()).full_size());
+        assert!(!upscaled.full_size() && !native.full_size() && !scene_1080p.full_size());
+    }
+
+    /// A table entry is four little-endian u32s: width, height, then the
+    /// refresh rate as 60/1.
+    #[test]
+    fn display_modes_are_laid_out_as_the_titles_table() {
+        let bytes = display_mode(2560, 1440);
+        assert_eq!(bytes[..8], [0x00, 0x0a, 0x00, 0x00, 0xa0, 0x05, 0x00, 0x00]);
+        assert_eq!(bytes[8..], [60, 0, 0, 0, 1, 0, 0, 0]);
+    }
+
+    /// An output's scene takes the stock scene pool up to 2560x1440's area
+    /// and more past it: 2560x1600's (722.6 MiB, seen when the stock 710 MiB
+    /// asserted) fits. The native path asks for the largest output's, or
+    /// the starting output's where that is more.
+    #[test]
+    fn the_scene_pool_holds_a_larger_scene() {
+        for (w, h) in [(1280, 720), (1920, 1080), (1920, 1200), (2048, 1536), (2560, 1440)] {
+            assert_eq!(scene_units(w, h).unwrap(), STOCK_UNITS, "{w}x{h}");
+        }
+        let seen_2560x1600 = 0x2d29_0000_u64.div_ceil(64 << 10);
+        assert!(u64::from(scene_units(2560, 1600).unwrap()) > seen_2560x1600);
+        assert!(scene_units(3440, 1440).unwrap() > scene_units(2560, 1600).unwrap());
+        let largest = scene_units(STOCK_OUTPUT.0, STOCK_OUTPUT.1).unwrap();
+        assert_eq!(largest, 25_560, "1,597.5 MiB");
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            assert_eq!(scene_pool_units(w, h).unwrap(), largest, "{w}x{h}");
+        }
+        assert_eq!(scene_pool_units(5120, 2160).unwrap(), scene_units(5120, 2160).unwrap());
     }
 
     #[test]
@@ -376,29 +559,40 @@ mod tests {
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
-    /// (not part of the repository): for each output size the pool holds two
-    /// legacy 3840x2160 surfaces and two 2560x1440 UI targets, the temporal
-    /// scale is the scene's share of the output, and the SDR mode stays stock;
-    /// without it, nothing is checked.
+    /// (not part of the repository): for each starting output size the UI
+    /// pool is the largest output's, the pool's leftover check no longer
+    /// stops, the title keeps two output buffers, the temporal scale is the
+    /// scene's share of the output, the output is in the display mode table
+    /// in 2560x1440's place and the SDR mode stays stock, and the scene pool
+    /// is then made bigger as `run` makes it; without it, nothing is checked.
     #[test]
     fn patches_the_retail_image_for_each_output_size() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (out_w, out_h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+        let sizes = [(1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160)];
+        for (out_w, out_h) in sizes {
             for render_1080p in [false, true] {
                 let mut image = victory_loader::prepare(&bytes).unwrap();
                 let (rw, rh) = prepare(&mut image, out_w, out_h, render_1080p).unwrap();
                 let scene = scene_size(out_w, out_h, render_1080p);
                 assert_eq!((rw, rh), scene);
                 assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+                assert_eq!(*field::<16>(&mut image, MODE_1440).unwrap(), display_mode(out_w, out_h));
                 let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
                 assert_eq!(scale, rh as f32 / out_h as f32);
-                // The UI pool holds two legacy surfaces and two 2560x1440 UI
-                // targets, whatever the output.
+                // The UI pool holds two legacy surfaces and two of the largest
+                // output's targets, whatever is left over of it.
                 let pool = u32::from_le_bytes(*field::<4>(&mut image, UI_POOL + 1).unwrap());
-                assert_eq!(pool, ui_pool_size(DEFAULT.0, DEFAULT.1).unwrap());
+                assert_eq!(pool, ui_pool_size(STOCK_OUTPUT.0, STOCK_OUTPUT.1).unwrap());
+                assert_eq!(field::<9>(&mut image, UI_POOL_LEFTOVER).unwrap()[6], 0xeb);
+                for (rva, _) in BUFFER_COUNTS {
+                    assert_eq!(*field::<10>(&mut image, rva).unwrap(), TWO_BUFFERS);
+                }
+                // None of it is the scene pool's: `heap_budget` finds its
+                // places stock.
+                super::super::heap_budget::prepare_scene_pool(&mut image, scene_pool_units(out_w, out_h).unwrap()).unwrap();
                 // Patched once, the image is no longer the stock one: refused.
                 assert!(prepare(&mut image, out_w, out_h, render_1080p).is_err());
             }

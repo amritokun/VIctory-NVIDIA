@@ -117,7 +117,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_resolution"), c"Resolution"),
     (
         joaat("vid_resolution_desc"),
-        c"Choose the resolution the game outputs. A new resolution takes effect the next time the game starts, with the Series X profile.",
+        c"Choose the resolution the game outputs. A new resolution takes effect when the settings are saved, with the Series X profile.",
     ),
     (joaat("vid_refresh"), c"Refresh Rate"),
     (
