@@ -2138,7 +2138,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate(&source, &mut packed)
+            .or_else(|hr| inflate_again(request, &source, &mut packed).ok_or(hr))
+            .map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
     } else {
@@ -2148,7 +2150,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out)
+            .or_else(|hr| inflate_again(request, &source, out).ok_or(hr))
+            .map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2157,6 +2161,90 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// A zlib request that failed, tried again before the title is told: the
+/// same source bytes inflated into a buffer of ours, else the source read
+/// once more, else read past the host's file cache; what came out is copied
+/// into `out` at once. Returns the bytes written, or `None` if all fail.
+///
+/// Why: in seven of nine runs from a local disk (2026-11-29) two to eight
+/// chunks a run failed as bad data, at random archives and offsets, often
+/// two neighbours at the same moment, and the title crashed on what they
+/// should have loaded (an access at null, or its own break) a few seconds
+/// later. Every one of those chunks inflates from the file, offline, and
+/// `inflate` gives them at every alignment of source and destination; 40,000
+/// chunks read twice by 28 threads outside the runtime matched. The first
+/// run with this retry said "the source read again gave other bytes" five
+/// times, and three requests (two neighbours among them) failed read again
+/// too: the bytes came wrong out of the host's file cache, so the last try
+/// goes past it. Each warning says how many source bytes differed and where.
+fn inflate_again(request: &Request, source: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut ours = Scratch::zeroed(out.len());
+    let mut said = String::new();
+    let mut n = inflate(source, &mut ours).ok().map(|n| (n, "the destination changed under the inflate"));
+    if n.is_none() {
+        let again = read_source(request).ok()?;
+        said = format!("read again: {}", differ(source, &again));
+        n = inflate(&again, &mut ours).ok().map(|n| (n, "the source read again gave other bytes"));
+        if n.is_none()
+            && let Some(disk) = read_uncached(request)
+        {
+            said = format!("{said}; past the file cache: {}", differ(&again, &disk));
+            n = inflate(&disk, &mut ours).ok().map(|n| (n, "the file cache gave other bytes than the disk"));
+        }
+    }
+    let Some((n, why)) = n else {
+        tracing::warn!(offset = request.offset, path = source_path(request), "dstorage: a zlib request failed every retry ({said})");
+        return None;
+    };
+    out[..n].copy_from_slice(&ours[..n]);
+    tracing::warn!(
+        offset = request.offset,
+        source_size = request.source_size,
+        destination_size = request.destination_size,
+        path = source_path(request),
+        "dstorage: a zlib request that failed came right when tried again: {why} ({said})"
+    );
+    Some(n)
+}
+
+/// How two reads of the same bytes differ, for the log: how many bytes, the
+/// first and last that do, and what the first held in each.
+fn differ(a: &[u8], b: &[u8]) -> String {
+    let at: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+    match (at.first(), at.last()) {
+        (Some(&first), Some(&last)) => format!(
+            "{} of {} bytes differ, {first:#x} to {last:#x}, first {:#04x} then {:#04x}",
+            at.len(),
+            a.len(),
+            a[first],
+            b[first]
+        ),
+        _ => format!("the same {} bytes", a.len()),
+    }
+}
+
+/// A file request's source read through a handle past the host's file cache
+/// (as `VICTORY_DSTORAGE_IO=direct` reads); `None` for a memory source or a
+/// read that fails.
+fn read_uncached(request: &Request) -> Option<Scratch> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let file = reopen(&files.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)?;
+    let mut bytes = Scratch::zeroed(request.source_size as usize);
+    let mut done = 0;
+    while done < bytes.len() {
+        match read_direct(&file, &mut bytes[done..], request.offset + done as u64) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => done += n,
+        }
+    }
+    Some(bytes)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2859,6 +2947,37 @@ mod tests {
         let source = [0u8; 4];
         let memory = request(ZLIB | MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), source.as_ptr().cast(), 0, 4);
         assert_eq!(source_path(&memory), "");
+    }
+
+    /// A failed zlib request is inflated again into a buffer of ours, then
+    /// from the file read once more; bad bytes in both still fail.
+    #[test]
+    fn a_failed_zlib_request_is_tried_again() {
+        let plain = pattern(70_000);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0u8; plain.len()];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+        // The same source again (the destination had changed under it).
+        assert_eq!(inflate_again(&r, &packed, &mut out), Some(plain.len()));
+        assert_eq!(out, plain);
+        // The source as first read was wrong: the file read again is right.
+        out.fill(0);
+        let mut wrong = packed.clone();
+        wrong[packed.len() / 2] ^= 0xff;
+        assert_eq!(inflate_again(&r, &wrong, &mut out), Some(plain.len()));
+        assert_eq!(out, plain);
+        // Past the file cache, at an offset and size of no sector's.
+        let mut part = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 3, packed.len() - 5);
+        assert_eq!(read_uncached(&part).as_deref(), Some(&packed[3..packed.len() - 2]));
+        part.options |= MEMORY_SOURCE;
+        assert!(read_uncached(&part).is_none());
+        assert_eq!(differ(&packed, &wrong), format!("1 of {} bytes differ, {:#x} to {:#x}, first {:#04x} then {:#04x}", packed.len(), packed.len() / 2, packed.len() / 2, packed[packed.len() / 2], wrong[packed.len() / 2]));
+        // Bad on the disk too: it fails.
+        let (_bad_dir, bad) = file_with(&wrong);
+        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), bad, 0, wrong.len());
+        assert_eq!(inflate_again(&r, &wrong, &mut out), None);
+        assert_eq!(execute(&r), Err(INVALID_DATA));
     }
 
     #[test]
