@@ -118,12 +118,13 @@ struct Gpu {
     recorded: std::sync::atomic::AtomicU64,
 }
 
+mod linear_spare;
+
 /// Device-local buffers of [`Gpu::linear`] nothing holds, by size.
-static SPARE_LINEAR: Mutex<(std::collections::BTreeMap<u64, Vec<SpareLinear>>, u64)> =
-    Mutex::new((std::collections::BTreeMap::new(), 0));
+static SPARE_LINEAR: Mutex<linear_spare::LinearSpares<SpareLinear>> =
+    Mutex::new(linear_spare::LinearSpares::new());
 
 const LINEAR_ITEM_MOST: u64 = 64 << 20;
-const LINEAR_POOL_MOST: u64 = 256 << 20;
 
 struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
@@ -137,17 +138,19 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
     if size > LINEAR_ITEM_MOST {
         return host.uav_buffer(total).map(|b| (b, 0));
     }
-    let spare = {
-        let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = all.0.get_mut(&size).and_then(Vec::pop);
-        if taken.is_some() {
-            all.1 -= size;
-        }
-        taken
-    };
+    let spare = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).take(size);
     match spare {
         Some(SpareLinear(buffer)) => Some((buffer, size)),
         None => host.uav_buffer(size).map(|b| (b, size)),
+    }
+}
+
+/// Pressure for device-local detiling spares, from the existing local DXGI sample.
+/// Live staging buffers, including ones held by lists, are outside this pool.
+pub(crate) fn linear_spare_room(video: Option<[u64; 4]>) {
+    if let Some([budget, used, ..]) = video {
+        let retired = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).room(budget, used);
+        drop(retired);
     }
 }
 
@@ -708,11 +711,10 @@ impl Drop for Staging {
         if let Some(gpu) = &self.gpu
             && gpu.pooled != 0
         {
-            let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
-                all.1 += gpu.pooled;
-                all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
-            }
+            SPARE_LINEAR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(gpu.pooled, || SpareLinear(gpu.linear.clone()));
         }
     }
 }

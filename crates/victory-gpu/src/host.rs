@@ -763,6 +763,7 @@ fn sweep() {
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
+    crate::texture::linear_spare_room(video);
     memory_now(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
