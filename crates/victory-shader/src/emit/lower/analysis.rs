@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
+    MASK_ELSEWHERE, NEEDS, Why, has_memory_or_export_side_effect,
     reads_mask_as_data,
 };
 use crate::gfx10::{Fields, NULL, Operand};
@@ -23,7 +23,25 @@ pub(in crate::emit) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, group)? {
+    for (_, region) in lane_regions_of(st, group, false)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
+}
+
+pub(super) fn all_lane_blocks_with_loop_exits(st: &Structured, loop_exits: bool) -> Option<Vec<bool>> {
+    all_lane_blocks_of_with_loop_exits(st, false, loop_exits)
+}
+
+pub(in crate::emit) fn all_lane_blocks_of_with_loop_exits(st: &Structured, group: bool, loop_exits: bool) -> Option<Vec<bool>> {
+    if !loop_exits {
+        return all_lane_blocks_of(st, group);
+    }
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in lane_regions_of(st, group, true)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -82,14 +100,18 @@ pub(in crate::emit) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 pub(in crate::emit) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, true)
+    control_regions(st, true, false)
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, !group)
+fn lane_regions_of(st: &Structured, group: bool, loop_exits: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    control_regions(st, !group, loop_exits)
+}
+
+pub(in crate::emit) fn loop_exits_on() -> bool {
+    std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
 }
 
 /// Blocks every thread of the group reaches: not inside any branch, wave-wide ones included.
@@ -97,7 +119,7 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
 pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in control_regions(st, false)? {
+    for (_, region) in control_regions(st, false, false)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -108,7 +130,7 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+fn control_regions(st: &Structured, skip_wide: bool, loop_exits: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -165,6 +187,14 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
         }
+        if loop_exits {
+            let loops = super::loop_regions::natural_loops(&succ);
+            for body in loops.iter().filter(|body| body[d] && succ[d].iter().any(|&s| !body[s])) {
+                for (divergent, &member) in seen.iter_mut().zip(body) {
+                    *divergent |= member;
+                }
+            }
+        }
         regions.push((d, seen));
     }
     Some(regions)
@@ -177,6 +207,20 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
 pub(in crate::emit) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     for (d, region) in lane_regions(st)? {
+        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
+            st.wave_any.get(d).copied().flatten()?;
+            out.push(d);
+        }
+    }
+    Some(out)
+}
+
+pub(in crate::emit) fn branches_around_with_loop_exits(st: &Structured, needs: &[usize], loop_exits: bool) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for (d, mut region) in lane_regions_of(st, false, loop_exits)? {
+        if !loop_exits {
+            region[d] = false;
+        }
         if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
             st.wave_any.get(d).copied().flatten()?;
             out.push(d);

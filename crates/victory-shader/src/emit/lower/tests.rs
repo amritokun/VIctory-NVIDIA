@@ -1141,3 +1141,13 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+/// The paired form's scope ([`super::with_paired_lanes`]) is restored when a translation
+/// panics inside it (fork pull request #1397).
+#[test]
+fn paired_lowering_scope_restores_on_unwind() {
+    assert!(!super::PAIRED.get());
+    let failed = std::panic::catch_unwind(|| super::with_paired_lanes(|| panic!("translation panic")));
+    assert!(failed.is_err());
+    assert!(!super::PAIRED.get());
+}
