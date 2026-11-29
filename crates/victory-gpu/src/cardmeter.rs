@@ -19,10 +19,10 @@
 //! line's card figures are of the frames of a moment ago: right for the
 //! usual frame, not for placing one long frame.
 //!
-//! On by default in every build, diagnostics or not (it is the card's time by kind of list that
-//! `VICTORY_GPU_TIMING` cannot give without changing the frame); `VICTORY_CARD_METER=0` turns it off. Two
-//! queries and a resolve a list. The frame-rate line is followed by the
-//! per-kind totals ([`line`]).
+//! Diagnostic builds enable list timing by default. For a production build,
+//! request it with `VICTORY_CARD_METER=1` or request per-pipeline spans with
+//! `VICTORY_CARD_METER_PIPELINES=1`. An explicit `VICTORY_CARD_METER=0`
+//! disables both. Each timed list adds two queries and a resolve.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -107,8 +107,7 @@ pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_CARD_METER") {
         Some(v) => v != "0",
-        // On in every build: two timestamps and a resolve a list.
-        None => true,
+        None => cfg!(feature = "diagnostics") || std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"),
     })
 }
 
