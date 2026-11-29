@@ -495,30 +495,67 @@ struct MouseLook {
     last: Option<(i64, i64)>,
     x: f32,
     y: f32,
+    radial: bool,
+    empty_polls: u8,
 }
 
 impl MouseLook {
-    fn pad(&mut self, mouse: Option<MouseState>, config: &LookConfig) -> PadState {
+    fn pad(&mut self, mouse: Option<MouseState>, config: &LookConfig, rmb_radial: bool) -> PadState {
         let Some(m) = mouse.filter(|_| config.on) else {
             *self = Self::default();
             return PadState::default();
         };
         let (dx, dy) = self.last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
         self.last = Some((m.position_x, m.position_y));
-        // Polls come every 8 ms and the host's samples do not line up with
-        // them: eased, a poll without motion between two with it does not
-        // drop the stick to the middle.
-        let ease = |held: f32, wanted: f32| held * 0.6 + wanted * 0.4;
+        let radial = rmb_radial && m.buttons & 0b10 != 0;
+        if self.radial != radial {
+            // When the right button changes modes, do not carry motion
+            // from the previous curve into the new one.
+            (self.x, self.y) = (0.0, 0.0);
+            self.radial = radial;
+            self.empty_polls = 0;
+        }
         let up = if config.invert_y { 1.0 } else { -1.0 };
-        self.x = ease(self.x, dx as f32 * config.sens);
-        self.y = ease(self.y, dy as f32 * config.sens * up);
+        let (x, y) = (dx as f32 * config.sens, dy as f32 * config.sens * up);
+        if radial {
+            if (dx, dy) != (0, 0) {
+                (self.x, self.y) = (x, y);
+                self.empty_polls = 0;
+            } else {
+                // Bridge two empty polls without carrying a vector into the next motion.
+                self.empty_polls = (self.empty_polls + 1).min(3);
+            }
+        } else {
+            // Ease motion: polls need not line up with the host's samples.
+            let ease = |held: f32, wanted: f32| held * 0.6 + wanted * 0.4;
+            self.x = ease(self.x, x);
+            self.y = ease(self.y, y);
+        }
+        let magnitude = |v: f32| config.floor + (1.0 - config.floor) * v.min(1.0);
         let shape = |v: f32| {
-            if v.abs() < 0.01 { 0.0 } else { v.signum() * (config.floor + (1.0 - config.floor) * v.abs().min(1.0)) }
+            if v.abs() < 0.01 { 0.0 } else { v.signum() * magnitude(v.abs()) }
+        };
+        let (right_x, right_y) = if radial {
+            let decay = match self.empty_polls {
+                0 => 1.0,
+                1 => 0.6,
+                2 => 0.36,
+                _ => 0.0,
+            };
+            let length = self.x.hypot(self.y) * decay;
+            if length.is_finite() && length >= 0.01 {
+                let scale = (magnitude(length) / length) * decay;
+                (self.x * scale, self.y * scale)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (shape(self.x), shape(self.y))
         };
         let held = |bit: u32| if m.buttons & bit != 0 { 1.0 } else { 0.0 };
         PadState {
-            right_x: shape(self.x),
-            right_y: shape(self.y),
+            right_x,
+            right_y,
             right_trigger: held(0b01),
             left_trigger: held(0b10),
             ..Default::default()
@@ -946,7 +983,7 @@ impl State {
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
         let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
+        let look = self.look.pad(mouse, &LOOK, victory_gpu::mouse_rmb_radial());
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
@@ -3503,21 +3540,66 @@ mod tests {
         let mut look = MouseLook::default();
         let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
         // The first sample only sets the reference.
-        assert_eq!(look.pad(at(100, 100, 0), &config), PadState::default());
+        assert_eq!(look.pad(at(100, 100, 0), &config, false), PadState::default());
         // Right and up: stick right and up, past the floor; left button: right trigger.
-        let p = look.pad(at(120, 90, 0b01), &config);
+        let p = look.pad(at(120, 90, 0b01), &config, false);
         assert!(p.right_x > 0.25 && p.right_y > 0.25, "{p:?}");
         assert_eq!((p.right_trigger, p.left_trigger), (1.0, 0.0));
         // The mouse at rest: the stick eases back to the middle.
-        for _ in 0..20 { look.pad(at(120, 90, 0), &config); }
-        let p = look.pad(at(120, 90, 0b10), &config);
+        for _ in 0..20 { look.pad(at(120, 90, 0), &config, false); }
+        let p = look.pad(at(120, 90, 0b10), &config, false);
         assert_eq!((p.right_x, p.right_y, p.left_trigger), (0.0, 0.0, 1.0));
         // No mouse (window not focused): nothing, and no jump when it comes back.
-        assert_eq!(look.pad(None, &config), PadState::default());
-        assert_eq!(look.pad(at(500, 500, 0), &config), PadState::default());
+        assert_eq!(look.pad(None, &config, false), PadState::default());
+        assert_eq!(look.pad(at(500, 500, 0), &config, false), PadState::default());
         // Switched off.
         let off = LookConfig { on: false, ..config };
-        assert_eq!(MouseLook::default().pad(at(0, 0, 1), &off), PadState::default());
+        assert_eq!(MouseLook::default().pad(at(0, 0, 1), &off, false), PadState::default());
+    }
+
+    #[test]
+    fn right_button_radial_motion_preserves_direction_on_the_first_poll() {
+        let config = LookConfig { on: true, sens: 0.06, floor: 0.25, invert_y: false };
+        let mut look = MouseLook::default();
+        let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
+
+        assert_eq!(look.pad(at(0, 0, 0), &config, true), PadState::default());
+        let navigation = look.pad(at(4, -1, 0), &config, true);
+        assert!(navigation.right_y / navigation.right_x > 0.25);
+        let aim = look.pad(at(8, -2, 3), &config, true);
+        assert!((aim.right_y / aim.right_x - 0.25).abs() < 1e-6);
+        assert!((aim.right_x.hypot(aim.right_y) - (0.25 + 0.75 * 0.24_f32.hypot(0.06))).abs() < 1e-6);
+        assert_eq!((aim.left_trigger, aim.right_trigger), (1.0, 1.0));
+
+        let still = look.pad(at(8, -2, 2), &config, true);
+        assert!(still.right_x > 0.0 && still.right_x < aim.right_x);
+        let large = look.pad(at(-92, -102, 2), &config, true);
+        assert!(large.right_x < 0.0 && large.right_y > 0.0);
+        assert!((large.right_x.hypot(large.right_y) - 1.0).abs() < 1e-6);
+        assert_eq!(look.pad(at(-92, -102, 0), &config, true), PadState::default());
+
+        let resumed = look.pad(at(-88, -103, 0), &config, true);
+        assert_eq!(resumed, navigation);
+    }
+
+    #[test]
+    fn radial_short_motion_has_a_two_poll_tail_and_clears_on_release() {
+        let config = LookConfig { on: true, sens: 0.06, floor: 0.25, invert_y: false };
+        let mut look = MouseLook::default();
+        let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
+
+        look.pad(at(0, 0, 2), &config, true);
+        let first = look.pad(at(4, -1, 2), &config, true);
+        let tail = look.pad(at(4, -1, 2), &config, true);
+        assert!((first.right_y / first.right_x - 0.25).abs() < 1e-6);
+        assert!(first.right_x > tail.right_x && tail.right_x > 0.0);
+        let last_tail = look.pad(at(4, -1, 2), &config, true);
+        assert!(last_tail.right_x > 0.0 && last_tail.right_x < tail.right_x);
+        let neutral = look.pad(at(4, -1, 2), &config, true);
+        assert_eq!(neutral, PadState { left_trigger: 1.0, ..Default::default() });
+
+        look.pad(at(8, -2, 2), &config, true);
+        assert_eq!(look.pad(at(8, -2, 0), &config, true), PadState::default());
     }
 
     #[test]

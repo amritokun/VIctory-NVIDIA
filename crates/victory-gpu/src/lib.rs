@@ -87,6 +87,19 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) const MOUSE_RMB_RADIAL_SETTING: &str = "VICTORY_MOUSE_RMB_RADIAL";
+pub(crate) static MOUSE_RMB_RADIAL: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(
+            std::env::var_os(MOUSE_RMB_RADIAL_SETTING).is_some_and(|value| value == "1"),
+        )
+    });
+
+/// Whether captured mouse motion while holding the right button uses the radial curve.
+pub fn mouse_rmb_radial() -> bool {
+    MOUSE_RMB_RADIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
