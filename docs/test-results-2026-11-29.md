@@ -386,3 +386,56 @@ Le log et le relevé de mémoire restent hors du dépôt, dans `%LOCALAPPDATA%\v
 `victory-nvidia-play-20261129-132325-5748.log` et `victory-mem-20261129-142324.csv`. Le résumé de `mem-watch.ps1` est vide sous
 Windows PowerShell 5.1 (`Measure-Object -Property { … }` n'y accepte pas de bloc) : privé max et RAM libre min ont été lus dans le
 CSV.
+
+## Partie K (29/11, 16:47) : la PR + `fix/texture-queue`, `fix/transitions` et `fix/reflections`
+
+Exe `D:\VIctory-NVIDIA-pr\target\release\victory.exe` construit sur `c670cd1f` (la PR et les trois branches fusionnées ; 939 tests
+de `victory-gpu` passent). On la compare à la partie de 16:20 : même exe sans les trois branches, mêmes `--set`
+(`REFRESH_CHECK=1`, `TEXTURE_ROOM_MARGIN_MB=768`, `TEXSPK_PASS_MS=8`, `WINDOW_KB=1024`, `WINDOW_TAILS=1`). Par rapport à elle,
+la partie K retire `VICTORY_RAYMISS_KEEP=1` et ajoute `VICTORY_SAMPLED_MARKS=1 VICTORY_HELD_HOT=1 VICTORY_RAYMISS_SKY=0.25`.
+**Plusieurs réglages changent à la fois**, à la demande de l'utilisateur. Firefox est fermé et il reste 6,6 Go de RAM libre au
+départ (7,3 Go à 16:20). Le jeu est fermé proprement (`end = closed`) après 5 min 58, dont 4 min 45 dans le monde : la partie
+dure moins que les 10 min du protocole.
+Pour les deux parties, les lignes fps et room ont été relevées par un script à part, parce que `bench.py` ne lit pas encore le
+format de cette base : on compte les lignes monde à partir de 1000 draws par image. Les autres lignes viennent de `bench.py`.
+
+| | 16:20 (sans les branches) | **K** |
+|---|---|---|
+| Lignes monde (5 s) | 54 | 54 |
+| fps p10 / médiane / p90 | 7,5 / 14,9 / 16,9 | **3,9 / 15,4 / 18,3** |
+| ms/image moyenne | 93 | **136** |
+| Copies ms / Mo par image (monde) | 47,5 / 63,6 | **76,2 / 67,1** |
+| Thread d'envoi ms/image (dont remises à jour) | 73,9 (38,6) | **76,1 (42,0)** |
+| Images dont les remises à jour dépassent 300 ms | 1 | **5** |
+| Relevés monde sous 5 fps | 4 (le plus bas 2,2) | **6 (0,8 à 16:50:54, 0,9 à 16:52:02)** |
+| Copies périmées (`REFRESH_CHECK`) | 0 | **0** |
+| Manques de VRAM | 0 | **0** |
+| Mémoire de carte moy. / max Mo (ligne de la file) | 6 035 / 6 811 (6 022) | **6 130 / 7 168 (6 099)** |
+| File des textures sans place | 55 / 62 | **56 / 65** |
+| Textures dues moy. / max | 19 124 / 31 729 | **22 280 / 31 330** |
+| « texture picked by index changed after its upload » | 185 | **44** |
+| Images de frame gen montrées /s | 17,3 | **21,9** |
+| Privé max / RAM libre min (`mem-watch.ps1`) | 20,9 Go / 70 Mo | **21,3 Go / 39 Mo** |
+
+- **Les deux freezes de K viennent des remises à jour du thread d'envoi, pas des trois branches.** À 16:50:54, une image dure
+  1,2 s : 1 169 ms de remises à jour copient 239 Mo. À 16:52:02, 380 ms de remises à jour copient 108 Mo. Ces deux images arrivent
+  quand la RAM libre tombe à 39 Mo : c'est le paging. Aucune des trois branches ne touche à ces copies (`fix/transitions` ne change
+  que le compte de `REFRESH_CHECK`). Ces deux images suffisent à faire tomber le p10 (3,9 contre 7,5) et à faire monter la moyenne
+  (136 ms contre 93).
+- **Hors freezes, K est un peu meilleure** : médiane 15,4 contre 14,9, p90 18,3 contre 16,9, et 21,9 images de frame gen par
+  seconde contre 17,3. Sur une seule partie de 5 min, l'écart reste dans le bruit.
+- **Textures** : les avertissements « texture changed after its upload with nothing to tell » passent de 185 à 44. La mémoire de
+  carte va plus haut (7 168 Mo au max, plus de 1 Go au-dessus de la ligne). C'est attendu avec `HELD_HOT`, qui fait revenir les
+  textures à l'écran même quand la carte n'a pas de place. Il n'y a eu aucun manque de VRAM. Les textures dues restent nombreuses
+  (22 000 en moyenne) : la file n'est pas plus courte. Faute de compteur dans le log, on ne sait pas combien de textures
+  `HELD_HOT` a fait revenir.
+- **Reflets** : la passe `RAYMISS_SKY` a bien tourné (« the reflections' sky scaled after the miss program, share=0.25 »). Aucun
+  relevé visuel n'a été fait pendant la partie : il reste à vérifier à l'œil que les taches de couleur ont disparu des vitres et
+  des carrosseries.
+- **Transitions** : 0 copie périmée avec le nouveau compte. L'intro n'a pas donné les 65 faux avertissements de 16:05.
+- **Ce qui limite cette partie** : elle est seule et courte, plusieurs réglages y changent ensemble, et il n'y a pas de relevé
+  visuel. Le goulot reste le même : la RAM (21,3 Go engagés sur 16 Go) et les copies du thread d'envoi.
+
+Le log et le relevé de mémoire restent hors du dépôt, dans `%LOCALAPPDATA%\victory\logs` :
+`victory-nvidia-play-20261129-154741-11008.log` et `victory-mem-20261129-164741.csv` (référence :
+`victory-nvidia-play-20261129-152010-27184.log` et `victory-mem-20261129-162009.csv`).
