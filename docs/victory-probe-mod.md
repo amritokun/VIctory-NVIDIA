@@ -412,6 +412,8 @@ variant and repeat it:
 3. runs the plan with `run-plan.ps1`;
 4. waits for the plan's `end` to close the game, and otherwise closes it
    itself, as the window's close button does (`WM_SYSCOMMAND`/`SC_CLOSE`).
+   The game is never killed: one that does not close in 90 seconds stops
+   the batch, and the summary says so.
 
 ```bat
 powershell -File tools\victory-probe-mod\run-bench.ps1 -Game D:\game -Plan tools\victory-probe-mod\plans\bench-example.txt -Variants base@victory-base.exe,fix@victory-fix.exe -Repeats 2

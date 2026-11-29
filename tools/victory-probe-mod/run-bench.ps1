@@ -53,9 +53,8 @@ function Close-Game([int]$waitSec = 90) {
     }
     $until = (Get-Date).AddSeconds($waitSec)
     while ((Get-Game).Count -and (Get-Date) -lt $until) { Start-Sleep 1 }
-    $left = Get-Game
-    foreach ($p in $left) { $p | Stop-Process -Force }
-    -not $left.Count
+    # The game is never killed (it may be saving); a game that does not close stops the batch instead.
+    -not (Get-Game).Count
 }
 function Start-Game([string]$keys, [string[]]$sets, [string]$exe) {
     $argv = @('play', $title) + $Options
@@ -77,7 +76,8 @@ function Median($xs) {
 
 if ((Get-Game).Count) { throw 'the game is running already: close it first' }
 $runs = New-Object System.Collections.Generic.List[object]
-foreach ($rep in 1..$Repeats) {
+$halt = $false
+:batch foreach ($rep in 1..$Repeats) {
     foreach ($spec in $Variants) {
         $head, $setText = $spec -split '=', 2
         $name, $exeName = $head -split '@', 2
@@ -102,7 +102,8 @@ foreach ($rep in 1..$Repeats) {
                 Start-Sleep 8
                 if ((Get-Game).Count -and -not $relaunched) {
                     Write-Host 'warm-up restart seen: starting again with the switches' -ForegroundColor Yellow
-                    Start-Sleep 15; [void](Close-Game 30)
+                    Start-Sleep 15
+                    if (-not (Close-Game 90)) { $note = 'the warmed-up game did not close: batch stopped, close it by hand'; $halt = $true; break }
                     $since = Get-Date; Set-Content -Path $keys -Value '' -NoNewline
                     $null = Start-Game $keys $sets $runExe; $relaunched = $true; Start-Sleep 12; continue
                 }
@@ -138,8 +139,9 @@ foreach ($rep in 1..$Repeats) {
         # A plan that ends with `end` closes the game itself; wait for that, else close it.
         $until = (Get-Date).AddSeconds(60)
         while ((Get-Game).Count -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
-        if ((Get-Game).Count -and -not (Close-Game 90)) { $note = ($note + ' killed after 90 s').Trim() }
+        if (-not $halt -and (Get-Game).Count -and -not (Close-Game 90)) { $note = ($note + ' the game did not close in 90 s: batch stopped, close it by hand').Trim(); $halt = $true }
         $runs.Add([pscustomobject]@{ Variant = $name; Run = $rep; Exe = Split-Path -Leaf $runExe; Sets = ($sets -join ' '); Report = $report; Result = "$result".Trim(); Note = $note })
+        if ($halt) { Write-Host $note -ForegroundColor Red; break batch }
         Start-Sleep 1
     }
 }
