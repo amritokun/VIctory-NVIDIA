@@ -287,14 +287,33 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new().fill(CARD).corner_radius(10.0).inner_margin(14.0).show(ui, add).inner
 }
 
-fn stat(ui: &mut egui::Ui, label: &str, value: String, colour: Color32) {
+fn stat(ui: &mut egui::Ui, width: f32, label: &str, value: &str, colour: Color32) {
     card(ui, |ui| {
-        ui.set_min_width(118.0);
+        ui.set_width(width);
         ui.vertical(|ui| {
             ui.label(RichText::new(label).color(DIM).small());
             ui.label(RichText::new(value).color(colour).size(26.0).strong());
         });
     });
+}
+
+/// The figures as cards of one width, in as many rows as the page's width asks for. (A row
+/// that wraps by itself does not wrap cards: one too long widened the whole page past the
+/// window, and everything under it was cut at the window's edge.)
+fn stats(ui: &mut egui::Ui, all: &[(&str, String, Color32)]) {
+    const LEAST: f32 = 150.0;
+    const MARGIN: f32 = 14.0;
+    let gap = ui.spacing().item_spacing.x;
+    let room = ui.available_width();
+    let columns = (((room + gap) / (LEAST + gap)).floor() as usize).clamp(1, all.len().max(1));
+    let outer = ((room - gap * (columns as f32 - 1.0)) / columns as f32).floor();
+    for row in all.chunks(columns) {
+        ui.horizontal(|ui| {
+            for (label, value, colour) in row {
+                stat(ui, outer - 2.0 * MARGIN, label, value, *colour);
+            }
+        });
+    }
 }
 
 /// Frame intervals as a line, with marks at 16.7, 33.3 and 100 ms.
@@ -648,17 +667,20 @@ impl Studio {
         ui.add_space(4.0);
         let recent = &frames[frames.len().saturating_sub(2000)..];
         let summary = model::summarise(recent);
-        ui.horizontal_wrapped(|ui| {
-            let fps = if now.running { now.fps } else { 0.0 };
-            stat(ui, "FRAME RATE", format!("{fps:.0}"), if fps >= 55.0 { GOOD } else if fps >= 30.0 { WARN } else { BAD });
-            stat(ui, "1% LOW", if recent.is_empty() { "-".into() } else { format!("{:.0}", summary.low1) }, Color32::WHITE);
-            stat(ui, "FRAME", if now.running { format!("{:.1} ms", now.ms) } else { "-".into() }, Color32::WHITE);
-            stat(ui, "DROPS >100 ms", format!("{}", summary.over_100), if summary.over_100 == 0 { GOOD } else { BAD });
-            stat(ui, "DRAWS", format!("{}", now.draws), Color32::WHITE);
-            stat(ui, "CARD", format!("{:.0}%", now.card), Color32::WHITE);
-            stat(ui, "VIDEO MEMORY", format!("{:.1} GB", now.vram_gb), if now.vram_gb > 30.0 { BAD } else { Color32::WHITE });
-            stat(ui, "POWER", format!("{:.0} W", now.watts), Color32::WHITE);
-        });
+        let fps = if now.running { now.fps } else { 0.0 };
+        stats(
+            ui,
+            &[
+                ("FRAME RATE", format!("{fps:.0}"), if fps >= 55.0 { GOOD } else if fps >= 30.0 { WARN } else { BAD }),
+                ("1% LOW", if recent.is_empty() { "-".into() } else { format!("{:.0}", summary.low1) }, Color32::WHITE),
+                ("FRAME", if now.running { format!("{:.1} ms", now.ms) } else { "-".into() }, Color32::WHITE),
+                ("DROPS >100 ms", format!("{}", summary.over_100), if summary.over_100 == 0 { GOOD } else { BAD }),
+                ("DRAWS", format!("{}", now.draws), Color32::WHITE),
+                ("CARD", format!("{:.0}%", now.card), Color32::WHITE),
+                ("VIDEO MEMORY", format!("{:.1} GB", now.vram_gb), if now.vram_gb > 30.0 { BAD } else { Color32::WHITE }),
+                ("POWER", format!("{:.0} W", now.watts), Color32::WHITE),
+            ],
+        );
         ui.add_space(6.0);
         ui.label(RichText::new(if recent.is_empty() { "FRAME TIMES (a layer that writes VICTORY_PRESENT_TRACE draws every frame here)" } else { "FRAME TIMES, LAST 2,000 FRAMES" }).color(DIM).small());
         graph(ui, recent, 150.0);
