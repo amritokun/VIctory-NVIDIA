@@ -583,6 +583,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_tile_append;
+mod wide_shadow_tiles;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
@@ -604,6 +605,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         })?;
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
+    }
+    if wide_shadow_tiles::on() {
+        wide_shadow_tiles::rewrite(c.digest, &mut native);
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
