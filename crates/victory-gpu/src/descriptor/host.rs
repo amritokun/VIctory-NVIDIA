@@ -227,11 +227,18 @@ pub(crate) struct HostHeap {
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
+    /// Address of the owning `descriptor::Heap` (`0` in standalone unit tests),
+    /// used to clear overwritten slots from `crate::sampled::EVICTED`.
+    owner: std::sync::atomic::AtomicUsize,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Slots,
+    /// Title slots holding constant buffer views (`View::Constant`), tracked so
+    /// [`crate::descriptor::rebind_taken_over`] can update `HostHeap::kept`
+    /// references when a backing shadow is replaced.
+    constants: Slots,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
@@ -748,11 +755,14 @@ impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
-        if let Some(&known) = self.sizes.get(desc) {
+        let mut key = *desc;
+        key[1] = 0;
+        key[13] = 0;
+        if let Some(&known) = self.sizes.get(&key) {
             return known;
         }
-        let bytes = crate::resource::placed_bytes(desc);
-        self.sizes.insert(*desc, bytes);
+        let bytes = crate::resource::placed_bytes(&key);
+        self.sizes.insert(key, bytes);
         bytes
     }
 
@@ -3149,7 +3159,9 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
+            owner: std::sync::atomic::AtomicUsize::new(0),
             buffers: Slots::new(count as usize),
+            constants: Slots::new(if sampler { 0 } else { count as usize }),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks_and_index(marks.clone(), due_index())),
             checking: Mutex::new(std::collections::HashSet::new()),
@@ -4607,9 +4619,19 @@ impl HostHeap {
         self.tabled_in(index, false, crate::frame::current());
     }
 
+    /// Records the owning `descriptor::Heap` address for eviction tracking.
+    pub(crate) fn set_owner(&self, owner: usize) {
+        self.owner.store(owner, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         self.buffers.all(|_| true)
+    }
+
+    /// The title slots that hold constant buffer views (`View::Constant`).
+    pub(crate) fn constant_slots(&self) -> Vec<u32> {
+        self.constants.all(|_| true)
     }
 
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
@@ -4666,6 +4688,12 @@ impl HostHeap {
     ) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
+        }
+        if !seen {
+            let owner = self.owner.load(std::sync::atomic::Ordering::Relaxed);
+            if owner != 0 {
+                crate::sampled::clear_evicted(owner, index);
+            }
         }
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
@@ -4772,6 +4800,11 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
+        if matches!(view, Some(View::Constant(..))) {
+            self.constants.put(index);
+        } else {
+            self.constants.remove(index);
+        }
         if was && !FOR_PASS.get() {
             self.changed.put(index);
         }

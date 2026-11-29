@@ -152,6 +152,8 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                #[cfg(windows)]
+                h.set_owner(std::ptr::from_ref::<Heap>(self) as usize);
                 {
                     let mut batch = host::QueueFlusher::new(&h);
                     for i in pending.drain(..) {
@@ -1176,6 +1178,7 @@ impl Drop for Heap {
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|&(_, _, h)| h != at);
         }
+        crate::sampled::forget_heap(at);
         crate::heap_hooks::let_go(self.start);
         if let Some(Some(host)) = self.host.get() {
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
@@ -2118,7 +2121,7 @@ pub(crate) fn rebind_taken_over() -> u64 {
         let Some(Some(host)) = heap.host.get() else {
             continue;
         };
-        let slots = host.buffer_slots();
+        let slots = host.buffer_slots().into_iter().chain(host.constant_slots());
         let mut batch = host::QueueFlusher::new(host);
         for index in slots {
             if !host.shows_taken_over(index) {

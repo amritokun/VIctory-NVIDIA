@@ -664,7 +664,13 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        const KEEP_CAP: usize = 4 << 20;
+        if read.capacity() > KEEP_CAP {
+            read.truncate(KEEP_CAP);
+            read.shrink_to(KEEP_CAP);
+        }
+        out
     })
 }
 
@@ -748,7 +754,21 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    let pressured = crate::residency::pressured();
+    let cap_ms = if pressured { 10_000 } else { 30_000 };
+    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()).min(cap_ms));
+    if pressured {
+        let gone = {
+            let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+            all.1 = 0;
+            std::mem::take(&mut all.0)
+        };
+        for (_, list) in gone {
+            for item in list {
+                crate::host::retire(item.0);
+            }
+        }
+    }
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.
@@ -1812,9 +1832,9 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
     }
-    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
     let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, len)) = &zeros.0
+    if let Some((buffer, len)) = &*zeros
         && *len >= size
     {
         return Some(buffer.clone());
@@ -1853,10 +1873,10 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
+    if let Some((outgrown, _)) = zeros.take() {
+        crate::host::retire(outgrown);
     }
-    zeros.0 = Some((buffer.clone(), len));
+    *zeros = Some((buffer.clone(), len));
     Some(buffer)
 }
 
@@ -2570,9 +2590,15 @@ impl Drop for DetileTimed {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            map.remove(&(resource as usize));
+        }
+    }
+    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(through) = through.as_mut() {
+        through.remove(&(resource as usize));
     }
 }
 

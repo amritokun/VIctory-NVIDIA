@@ -1021,6 +1021,7 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        victory_gpu::procmem::section_gone((self.pages * PAGE) as u64);
         if trace_sections() {
             tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
         }

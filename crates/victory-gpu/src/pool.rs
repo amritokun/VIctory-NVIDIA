@@ -59,9 +59,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    for textures in [&TEXTURES, &SMALL] {
+    for (textures, limit) in [(&TEXTURES, texture_limit), (&SMALL, texture_limit.min(SPARE))] {
         if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
+            pool.reclaim(tick, limit, true);
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
@@ -1185,9 +1185,9 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (pool, is_small) = pool_for(info.Alignment.max(1), small_apart());
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), || if is_small { Ripe::ALL } else { Ripe::now() }, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },

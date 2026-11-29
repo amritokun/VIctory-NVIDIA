@@ -3196,7 +3196,7 @@ pub(crate) fn let_go_idle() {
             let used = r.host.used.load(Relaxed);
             if used == 0
                 || fills(&r.desc)
-                || !r.host.placed.load(Relaxed)
+                || matches!(r.backing, Backing::Committed(_))
                 || !crate::host::long_ago(used, 30_000, 60)
                 || crate::texture::committed(r.data().cast_const(), 1)
             {
@@ -3204,10 +3204,15 @@ pub(crate) fn let_go_idle() {
             }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                let idle = made.as_ref().is_some_and(|(host, _)| {
+                let idle = made.as_ref().is_some_and(|(host, twin)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
+                        && twin.as_ref().is_none_or(|t| {
+                            std::sync::Arc::strong_count(t) == 1
+                                && crate::host::references(&t.colour.texture) == 1
+                                && t.plane.as_ref().is_none_or(|p| crate::host::references(&p.texture) == 1)
+                        })
                 });
                 if idle {
                     r.host.used.store(0, Relaxed);

@@ -164,6 +164,46 @@ pub(crate) fn evicted(heap: usize, index: u32) {
     }
 }
 
+/// Clears a slot from [`EVICTED`] when the title overwrites it directly.
+#[inline]
+pub(crate) fn clear_evicted(heap: usize, index: u32) {
+    if !EVICTED_ANY.load(Relaxed) {
+        return;
+    }
+    let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let std::collections::btree_map::Entry::Occupied(mut occ) = e.entry(index) {
+        let heaps = occ.get_mut();
+        heaps.retain(|&h| h != heap);
+        if heaps.is_empty() {
+            occ.remove();
+        }
+    }
+    if e.is_empty() {
+        EVICTED_ANY.store(false, Relaxed);
+    }
+}
+
+/// Removes all evicted and pending wake entries belonging to a dropped `Heap`.
+pub(crate) fn forget_heap(heap: usize) {
+    if EVICTED_ANY.load(Relaxed) {
+        let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+        e.retain(|_, heaps| {
+            heaps.retain(|&h| h != heap);
+            !heaps.is_empty()
+        });
+        if e.is_empty() {
+            EVICTED_ANY.store(false, Relaxed);
+        }
+    }
+    if PENDING_AGAIN_ANY.load(Relaxed) {
+        let mut pending = PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|&(h, _)| h != heap);
+        if pending.is_empty() {
+            PENDING_AGAIN_ANY.store(false, Relaxed);
+        }
+    }
+}
+
 /// Re-queues slots woken by the last readback, called after `Host::presenter`
 /// lock is released so `crate::descriptor::sampled_again` never nests under it.
 pub(crate) fn wake_pending() {
@@ -364,5 +404,27 @@ mod tests {
         // Across the wrap of the low 32 bits.
         assert!(seen_since(3, u64::from(u32::MAX) - 2));
         assert!(!seen_since(u32::MAX - 3, (1u64 << 32) + 2));
+    }
+
+    #[test]
+    fn clear_evicted_and_forget_heap_prune_evicted_tracking() {
+        use super::{EVICTED, EVICTED_ANY, Relaxed, clear_evicted, evicted, forget_heap};
+        let heap_a = 0xDEAD_1000usize;
+        let heap_b = 0xDEAD_2000usize;
+        evicted(heap_a, 77);
+        evicted(heap_b, 77);
+        evicted(heap_b, 88);
+        assert!(EVICTED_ANY.load(Relaxed));
+
+        clear_evicted(heap_a, 77);
+        assert_eq!(
+            EVICTED.lock().unwrap_or_else(|e| e.into_inner()).get(&77).cloned(),
+            Some(vec![heap_b])
+        );
+
+        forget_heap(heap_b);
+        let map = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!map.contains_key(&77));
+        assert!(!map.contains_key(&88));
     }
 }

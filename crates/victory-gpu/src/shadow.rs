@@ -1292,6 +1292,7 @@ fn demote_idle_card_buffers(idle_frames: u64) -> usize {
                 let eligible = !s.window
                     && s.len >= MIN_DEMOTE_BUFFER_BYTES
                     && (s.card.is_some() || s.mapped)
+                    && Arc::strong_count(s) == 1
                     && !s.written.load(Ordering::Relaxed)
                     && !s.has_pending.load(Ordering::Relaxed)
                     && crate::host::long_ago(used, idle_ms, idle_frames);
@@ -1323,6 +1324,7 @@ fn demote_idle_card_buffers(idle_frames: u64) -> usize {
         for (key, old, shadow) in made {
             if let Some(entry) = map.get_mut(&key)
                 && entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &old))
+                && Arc::strong_count(&old) == 2
                 && crate::host::long_ago(old.used.load(Ordering::Relaxed), idle_ms, idle_frames)
                 && !old.written.load(Ordering::Relaxed)
                 && !old.has_pending.load(Ordering::Relaxed)
@@ -1377,6 +1379,7 @@ fn promote_hot_buffers() -> usize {
                     && s.card.is_none()
                     && !s.mapped
                     && s.place.is_none()
+                    && Arc::strong_count(s) == 1
                     && !s.written.load(Ordering::Relaxed)
                     && !s.has_pending.load(Ordering::Relaxed)
                     && card_copy_size_allowed(size, least)
@@ -1419,6 +1422,7 @@ fn promote_hot_buffers() -> usize {
         for (key, old, shadow) in made {
             if let Some(entry) = map.get_mut(&key)
                 && entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &old))
+                && Arc::strong_count(&old) == 2
                 && !old.written.load(Ordering::Relaxed)
                 && !old.has_pending.load(Ordering::Relaxed)
             {
@@ -2511,6 +2515,25 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
+    drop(gone);
+}
+
+fn trim_snapshot_pool(max_bytes: usize) {
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        let (mut kept, mut total) = (0, 0usize);
+        for v in pool.iter() {
+            total = total.saturating_add(v.capacity());
+            if total > max_bytes {
+                break;
+            }
+            kept += 1;
+        }
+        pool.split_off(kept)
+    };
     drop(gone);
 }
 
@@ -5616,16 +5639,18 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    trim_exact_pool(crate::residency::pressured());
+    let pressured = crate::residency::pressured();
+    trim_exact_pool(pressured);
+    trim_snapshot_pool(if pressured { 0 } else { 32 << 20 });
     let_go_taken_over();
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             Vec::new()
         } else {
-            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
             let card_ms = card_windows_idle_ms();
             let idle: Vec<(u64, u64)> = map
                 .iter()
@@ -5647,12 +5672,48 @@ pub(crate) fn let_go_idle() {
             idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
     };
+    let idle_buf_keys: Vec<(u64, usize)> = {
+        let map = buffers_read();
+        map.iter()
+            .filter_map(|(&key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                let eligible = s.place.is_none()
+                    && s.card.is_none()
+                    && !s.mapped
+                    && !s.written.load(Ordering::Relaxed)
+                    && !s.has_pending.load(Ordering::Acquire)
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1;
+                eligible.then_some(key)
+            })
+            .collect()
+    };
+    if !idle_buf_keys.is_empty() {
+        let mut map = buffers();
+        for key in idle_buf_keys {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.shadow.as_ref().is_some_and(|s| {
+                    s.place.is_none()
+                        && s.card.is_none()
+                        && !s.mapped
+                        && !s.written.load(Ordering::Relaxed)
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+            {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
     let mut lru_moved = 0usize;
     lru_moved += demote_idle_card_windows(IDLE_FRAMES);
     lru_moved += card_late_windows();
     lru_moved += demote_idle_card_buffers(IDLE_FRAMES);
     lru_moved += promote_hot_buffers();
-    if lru_moved > 0 {
+    if lru_moved > 0 || any_taken_over() {
         // Rebind both active and cold descriptor slots pointing to replaced
         // shadows with no shadow locks held (`SHADER_HEAPS` -> `shadow`).
         crate::descriptor::rebind_taken_over();
@@ -6183,6 +6244,9 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        self.forward(address, len, |before, address, len| {
+            before.shader_writes(list, address, len, pipeline);
+        });
         if self.place.is_some() {
             return;
         }
@@ -8313,7 +8377,7 @@ mod land_tests {
         const MIB: usize = 1 << 20;
         const SIZE: usize = 32 * MIB;
         let host = crate::host::host().expect("D3D12 device for this measurement");
-        let expected_private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
+        let expected_private = CardCpu::private_enabled();
         let nonlocal = || host.video_memory_groups().expect("DXGI memory groups")[1][1];
         let before = nonlocal();
         let mut mirrors = Vec::new();
@@ -9782,10 +9846,12 @@ impl ExactStore {
         now_tick: u64,
         now_frame: u64,
         policy: ExactPolicy,
+        force: bool,
         sample_retired: impl FnOnce() -> u64,
     ) {
-        if self.count.load(Ordering::Relaxed) < policy.many
-            || now_tick < self.next_prune.load(Ordering::Relaxed)
+        let count = self.count.load(Ordering::Relaxed);
+        if (force && count == 0)
+            || (!force && (count < policy.many || now_tick < self.next_prune.load(Ordering::Relaxed)))
             || self
                 .pruning
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -9796,7 +9862,7 @@ impl ExactStore {
         let _guard = PruneGuard(&self.pruning);
         let dead: Vec<Arc<Shadow>> = {
             let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-            if map.len() < policy.many {
+            if !force && map.len() < policy.many {
                 self.count.store(map.len(), Ordering::Relaxed);
                 return;
             }
@@ -9892,7 +9958,7 @@ impl ExactStore {
             len.next_multiple_of(256)
         };
         let now_tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
-        self.maybe_prune(now_tick, now_frame, policy, sample_retired);
+        self.maybe_prune(now_tick, now_frame, policy, false, sample_retired);
 
         let pooled = if policy.pool_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -10000,8 +10066,23 @@ static EXACT: ExactStore = ExactStore::new();
 
 /// Called by [`let_go_idle`] during the once-per-second submission sweep.
 fn trim_exact_pool(pressured: bool) {
+    let now_frame = crate::frame::current();
+    EXACT.maybe_prune(
+        EXACT.tick.load(Ordering::Relaxed),
+        now_frame,
+        ExactPolicy {
+            many: EXACT_MANY,
+            pool_limit: if pressured { 0 } else { exact_pool_limit() },
+            count_global: true,
+        },
+        true,
+        || {
+            let (started, _) = crate::host::submissions();
+            started.saturating_add(crate::queue::queued())
+        },
+    );
     let (_, finished_sub) = crate::host::submissions();
-    EXACT.trim(crate::frame::current(), finished_sub, pressured);
+    EXACT.trim(now_frame, finished_sub, pressured);
 }
 
 /// A copy of the title memory `[address, address + len)` that starts at
@@ -11188,6 +11269,21 @@ mod vram_lru_tests {
         if now >> 32 != 0 {
             assert_eq!(new.frames.load(Ordering::Relaxed), frames_before + 1);
         }
+    }
+    #[test]
+    fn trim_snapshot_pool_shrinks_retained_snapshots() {
+        super::give_back(Vec::with_capacity(8 << 20));
+        super::give_back(Vec::with_capacity(8 << 20));
+        super::trim_snapshot_pool(8 << 20);
+        let total_after_cap: usize = super::POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(Vec::capacity)
+            .sum();
+        assert!(total_after_cap <= 8 << 20);
+        super::trim_snapshot_pool(0);
+        assert!(super::POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }
 

@@ -3108,10 +3108,10 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
             }
         }
     }
-    // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
-    if allocator_trim().is_some() {
+    // Every ten seconds (unless `VICTORY_ALLOCATOR_TRIM=0` disables it): the
+    // chunks kept all that while and never taken go too (memory stack by
+    // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    if std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0") {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
@@ -3293,12 +3293,14 @@ pub fn trim_spare_chunks() -> u64 {
 /// buffers in the same budget, the PC's memory the card may use, which can run out while the
 /// PC still has memory free. The bytes freed.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    uav_pool::trim_uav_spare_pressure();
+    let mut chunks: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
         spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
+        chunks.append(&mut spare.kept);
+    }
     let count = chunks.len() as u64;
     let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
