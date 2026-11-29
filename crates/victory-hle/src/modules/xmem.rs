@@ -148,12 +148,26 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 const TITLE_TOP_BITS: u32 = 37;
 
 /// Address space kept free for the title in [4 GiB, 2^37) from the start
-/// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the
-/// window is full by the time the title asks for its 6.5 GB heap
+/// (`VICTORY_TITLE_SPARE_MB`, [`TITLE_SPARE_MB`] by default, 0: none). On
+/// some PCs the window is full by the time the title asks for its 6.5 GB heap
 /// (`XMemVirtualAlloc refused size=6538919936 ... os error 8`, then the
 /// crash at +0x1e6c284): reservations made after ours take it. The spare
 /// is given back and the title's request is tried again.
 static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// The title's heap reservation that [`TITLE_SPARE`] keeps room for:
+/// 6,538,919,936 bytes.
+const TITLE_HEAP_MB: usize = 6236;
+
+/// The spare's default size: the heap and a little more, as it only has to
+/// hold the heap's room. 8,192 MiB was more than a tight window has: on an
+/// RTX 3090 PC where DLSS's driver already holds 36 + 28 GiB of the range
+/// (#2081, #2133), v2026.11.29.04 stopped for good in the start's
+/// shader-cache walk (19,000 of 27,591, no error, no window), while 6,300 MiB
+/// let the walk finish and still placed the heap, and 0 left the heap
+/// refused at start (#3273).
+const TITLE_SPARE_MB: usize = 6300;
+const _: () = assert!(TITLE_SPARE_MB > TITLE_HEAP_MB);
 
 /// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
 pub fn reserve_title_spare() {
@@ -161,7 +175,7 @@ pub fn reserve_title_spare() {
     let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(8192);
+        .unwrap_or(TITLE_SPARE_MB);
     if mb == 0 {
         return;
     }
