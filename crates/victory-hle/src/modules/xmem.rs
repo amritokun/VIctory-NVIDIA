@@ -328,6 +328,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        victory_gpu::procmem::title_virtual_asked(kind & MEM_COMMIT != 0, kind & MEM_RESERVE_PLACEHOLDER != 0, size as u64);
+    }
     at
 }
 

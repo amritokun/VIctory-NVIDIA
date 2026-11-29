@@ -2662,12 +2662,65 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
+    // Asked before the bytes are read: a write during or after the read is
+    // noted under a later asking. `None`: the memory is not write-watched
+    // (a view, say), and the bytes are read and hashed as before.
+    let asked = crate::watch::writes(memory as usize, memory as usize + size, false);
+    let key = (resource as usize, from, held, memory as usize, size);
+    let seen = SAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key.0))
+        .filter(|s| s.0 == key)
+        .map(|s| s.1);
+    if let Some((_, pages)) = &asked
+        && unwritten_since(seen, pages)
+    {
+        SAME_ASKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    SAME_ASKED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
-    })
+    });
+    let mut map = SAME.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    match asked.filter(|_| same) {
+        Some((now, _)) => {
+            // shortcut: entries of textures let go stay until the map is full.
+            if map.len() >= 1 << 16 {
+                map.clear();
+            }
+            map.insert(key.0, (key, now));
+        }
+        None => drop(map.remove(&key.0)),
+    }
+    same
+}
+
+/// For [`unchanged`]: by title texture, what its host copy held (the
+/// texture, first level, hash, memory and bytes) when its memory was found
+/// to hold the same bytes, with the write-watch asking made before that
+/// read. While no page of the memory has been noted written after that
+/// asking, the memory holds them still: the read and the hash are left out
+/// (959 ms of a 5-second line of the pass, on a list-translating thread:
+/// the 23:54 run of 2026-11-28).
+#[allow(clippy::type_complexity)]
+static SAME: Mutex<Option<HashMap<usize, ((usize, u32, Digest, usize, usize), u64)>>> = Mutex::new(None);
+
+/// Since the start: [`unchanged`]'s answers given by the write watch
+/// alone, and those read and hashed.
+pub(crate) static SAME_ASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether no page in `pages` (as [`crate::watch::writes`] lists them:
+/// page, asking that last found it written) was written after the asking
+/// `seen` (none: not known, so it may have been).
+fn unwritten_since(seen: Option<u64>, pages: &[(usize, u64)]) -> bool {
+    seen.is_some_and(|at| pages.iter().all(|&(_, write)| write <= at))
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -3932,5 +3985,25 @@ mod alias_copy_tests {
             }
             assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod same_tests {
+    use super::unwritten_since;
+
+    /// The bytes found the same at an asking stay so while no page of them
+    /// is noted written after it; not known, they are read again.
+    #[test]
+    fn found_the_same_stays_so_until_a_page_is_written() {
+        // Never found the same: read.
+        assert!(!unwritten_since(None, &[]));
+        // Found the same at asking 7, nothing written since tracking began.
+        assert!(unwritten_since(Some(7), &[]));
+        // Pages written at or before 7 (7: reported by the asking made
+        // before that read, so the read had them).
+        assert!(unwritten_since(Some(7), &[(3, 2), (4, 7)]));
+        // A page written after it: read again.
+        assert!(!unwritten_since(Some(7), &[(3, 2), (4, 8)]));
     }
 }
