@@ -3861,6 +3861,18 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
+
+    /// Invalidates only recorded entries whose title range overlaps `[dst, dst + len)`.
+    fn title_written_range(&mut self, dst: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        self.refreshed.retain(|&(_, at, n)| end <= at || at.saturating_add(n) <= dst);
+        self.gpu_written.retain(|&(_, at, n)| end <= at || at.saturating_add(n) <= dst);
+        self.filled.retain(|&(at, n), _| end <= at || at.saturating_add(n) <= dst);
+        self.constants.retain(|&(at, n), _| end <= at || at.saturating_add(n) <= dst);
+    }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
@@ -5550,6 +5562,19 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// Whether the `victory-late-wait` helper thread started successfully.
+static HELPER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Offload `land()` (resetting and recycling landed host command lists) to
+/// `late_helper` when `relay()` is active (`VICTORY_HELPER_LAND=0` restores
+/// synchronous recycling on the submitting thread).
+fn helper_land() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_LAND").is_none_or(|v| v != "0"))
+        && relay()
+        && HELPER_ALIVE.load(Ordering::Acquire)
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -5565,6 +5590,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    HELPER_ALIVE.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -8301,9 +8327,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // Published: the helper thread does it, poked by every landing
-        // ([`late_helper`]), and this one goes on to the next submission.
-        if !apart {
+        // Published or with `helper_land()`: `late_helper` (poked by `relay_land`)
+        // resets and recycles landed lists off the submitting thread; keep a
+        // high-water cap so bursts never pile up if the helper lags.
+        if !apart && (!helper_land() || line().landed.len() > 32) {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
@@ -8854,7 +8881,11 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            if asked_first.is_none() {
+                batch.copy_spans(runs);
+            } else if let Some(ref own_taken) = own {
+                batch.copy_spans_extend(own_taken.list());
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -10679,7 +10710,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_range(copy_dst, len);
         self.changed_something();
     }
 
@@ -11389,8 +11420,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_written();
+                    batch.title_written_range(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -11413,13 +11443,13 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
-                    if let Some(f) = batch.forwards.iter().find(|f| f.fill == (n, i))
-                        && let Some((_, from)) = batch.kept.iter().find(|k| k.0 == f.copy)
+                    if let Some((copy, at)) = batch.find_forward_fill(n, i)
+                        && let Some((_, from)) = batch.kept.iter().find(|k| k.0 == copy)
                     {
                         let started = std::time::Instant::now();
                         // SAFETY: the fill's upload memory, `len` bytes; its
                         // bytes lie inside the copy's.
-                        unsafe { std::ptr::copy_nonoverlapping(from[f.at..f.at + len].as_ptr(), dst as *mut u8, len) };
+                        unsafe { std::ptr::copy_nonoverlapping(from[at..at + len].as_ptr(), dst as *mut u8, len) };
                         place::STATS[4].fetch_add(1, Ordering::Relaxed);
                         (started, len)
                     } else if wide_fills() {
@@ -11438,11 +11468,10 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_range(p.dst, p.len);
                     }
-                    let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
+                    let kept = batch.has_forward_copy(n, i);
                     match p.prepare(free, kept) {
                         Some((bytes, true)) => {
                             if kept {
@@ -11508,7 +11537,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.staging_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -11924,9 +11953,13 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
+    /// Consecutive-copy cache `(shadow_ptr, index_in_refreshes)` for [`Batch::add`].
+    last_add: (usize, usize),
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Address spans of active entries in `textures`: `(ptr, mem_start, mem_end)`.
+    texture_ranges: Vec<(usize, usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -11937,10 +11970,14 @@ struct Batch {
     /// Fills that take a copy's bytes ([`place::forwards`]), and the bytes
     /// of those copies, by their place.
     forwards: Vec<place::Forward>,
+    forward_cursor: usize,
     kept: Vec<((usize, usize), Vec<u8>)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Title ranges `[from, to)` written since `refresh_front` (kept sorted
+    /// and merged) so unrelated entries in `ahead` survive `Step::Copy`.
+    title_writes: Vec<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -12271,13 +12308,17 @@ impl Batch {
     fn give_back(mut self) {
         self.refreshes.clear();
         self.index.clear();
+        self.last_add = (0, 0);
         self.textures.clear();
+        self.texture_ranges.clear();
         self.due.clear();
         self.placed.clear();
         self.forwards.clear();
+        self.forward_cursor = 0;
         self.kept.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.title_writes.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -12317,34 +12358,37 @@ impl Batch {
     /// shaders may be writing are looked at ([`Batch::stale_under_flights`]).
     /// One walk over the steps for both, where there were two, each with a
     /// table of its own.
+    fn copy_spans_extend(&mut self, list: &HostList) {
+        let mut last = (0, 0);
+        for step in &list.deferred().copies {
+            let Step::Refresh(shadow, address, len) = step else {
+                continue;
+            };
+            let (from, to) = (*address, *address + *len);
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = if last.0 == key && key != 0 {
+                last.1
+            } else {
+                match self.spans_at.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert(self.spans.len());
+                        self.spans.push((shadow.clone(), from, to));
+                        self.spans.len() - 1
+                    }
+                }
+            };
+            last = (key, at);
+            let span = &mut self.spans[at];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        }
+    }
+
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
-        // (Most come several times on end.)
-        let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
-                        }
-                    }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-            }
+            self.copy_spans_extend(list);
         }
     }
 
@@ -12358,16 +12402,26 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to)
+            && !touches(&self.title_writes, address, end)
+        {
+            return;
+        }
+        if self.last_add.0 == key && key != 0 && self.last_add.1 < self.refreshes.len() {
+            let r = &mut self.refreshes[self.last_add.1];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
             return;
         }
         match self.index.get(&key) {
             Some(&at) => {
+                self.last_add = (key, at);
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
+                self.last_add = (key, at);
                 self.refreshes.push((shadow.clone(), address, end));
             }
         }
@@ -12378,15 +12432,17 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
         }
         if self.refreshes.is_empty() {
             return;
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_add = (0, 0);
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -12421,12 +12477,130 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
+    fn staging_due(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        if self.texture_due(staging) {
+            let (at, len) = staging.memory();
+            self.texture_ranges.push((std::sync::Arc::as_ptr(staging) as usize, at, at.saturating_add(len)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find_forward_fill(&mut self, list_idx: usize, step_idx: usize) -> Option<((usize, usize), usize)> {
+        if self.forwards.is_empty() {
+            return None;
+        }
+        while self.forward_cursor < self.forwards.len() && self.forwards[self.forward_cursor].fill < (list_idx, step_idx) {
+            self.forward_cursor += 1;
+        }
+        self.forwards
+            .get(self.forward_cursor)
+            .filter(|f| f.fill == (list_idx, step_idx))
+            .map(|f| (f.copy, f.at))
+    }
+
+    fn has_forward_copy(&self, list_idx: usize, step_idx: usize) -> bool {
+        !self.forwards.is_empty() && self.forwards.iter().any(|f| f.copy == (list_idx, step_idx))
+    }
+
+    /// Before a step that writes arbitrary title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.title_writes.clear();
         self.textures.clear();
+        self.texture_ranges.clear();
+    }
+
+    /// Range-scoped invalidation for `Step::Copy` and `Step::Placed`: flushes
+    /// only pending fills, textures, and refreshes whose source overlaps
+    /// `[dst, dst + len)` and records the range so disjoint `ahead` entries
+    /// stay valid across the submission.
+    fn title_written_range(&mut self, dst: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        // 1. Flush only pending fills whose source overlaps `[dst, end)`.
+        if !self.fills.is_empty() {
+            let mut started = None;
+            let mut i = 0;
+            while i < self.fills.len() {
+                let (fdst, fsrc, flen) = self.fills[i];
+                if fsrc < end && dst < fsrc.saturating_add(flen) {
+                    started.get_or_insert_with(std::time::Instant::now);
+                    self.fills.swap_remove(i);
+                    copy_mapped(fdst as *mut u8, fsrc as *const u8, flen, false);
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(started) = started {
+                let took = started.elapsed();
+                PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+                SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        // 2. Refresh pending staging textures overlapping `[dst, end)` and
+        // drop only overlapping entries from `self.textures`.
+        if !self.due.is_empty() {
+            let mut i = 0;
+            while i < self.due.len() {
+                let (at, mlen) = self.due[i].memory();
+                if at < end && dst < at.saturating_add(mlen) {
+                    let staging = self.due.swap_remove(i);
+                    staging.refresh();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if !self.texture_ranges.is_empty() {
+            let mut i = 0;
+            while i < self.texture_ranges.len() {
+                let (ptr, at, mend) = self.texture_ranges[i];
+                if at < end && dst < mend {
+                    self.textures.remove(&ptr);
+                    self.texture_ranges.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // 3. Flush only pending refreshes overlapping `[dst, end)`.
+        if !self.refreshes.is_empty() {
+            let mut began = None;
+            let mut flushed = 0u64;
+            let mut i = 0;
+            let light = crate::watch::light();
+            while i < self.refreshes.len() {
+                let (_, from, to) = self.refreshes[i];
+                if from < end && dst < to {
+                    began.get_or_insert_with(std::time::Instant::now);
+                    self.last_add = (0, 0);
+                    let (shadow, from, to) = self.refreshes.swap_remove(i);
+                    self.index.remove(&(std::sync::Arc::as_ptr(&shadow) as usize));
+                    if let Some(moved) = self.refreshes.get(i) {
+                        self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+                    }
+                    if !(light && shadow.nothing_new(from, to - from)) {
+                        Self::update(&shadow, from, to);
+                    }
+                    flushed += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(began) = began {
+                SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(flushed, Ordering::Relaxed);
+            }
+        }
+        // 4. Record `[dst, end)` in sorted, non-overlapping `self.title_writes`.
+        join_ranges(&mut self.title_writes, [(dst, end)]);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -12450,7 +12624,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.staging_due(staging) {
                             due.push(staging.clone());
                         }
                     }
@@ -12524,7 +12698,6 @@ impl Batch {
         if ahead {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12544,9 +12717,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed_copies = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let summed_textures = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(summed_textures, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed_copies, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -12648,6 +12822,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_add = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }
@@ -17356,6 +17531,158 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    #[test]
+    fn deferred_title_written_range_keeps_disjoint_entries() {
+        let mut d = super::Deferred::default();
+        d.refreshed.insert((1, 0x1000, 0x100));
+        d.refreshed.insert((1, 0x1080, 0x100)); // overlaps [0x1100, 0x1200)
+        d.refreshed.insert((2, 0x1200, 0x100)); // adjacent after
+        d.refreshed.insert((2, 0x3000, 0x100)); // disjoint
+
+        d.gpu_written.insert((1, 0x10f0, 0x20)); // overlaps
+        d.gpu_written.insert((1, 0x1200, 0x40)); // disjoint
+
+        d.filled.insert((0x1100, 0x40), 10); // overlaps
+        d.filled.insert((0x4000, 0x40), 20); // disjoint
+
+        d.title_written_range(0x1100, 0x100);
+
+        assert!(d.refreshed.contains(&(1, 0x1000, 0x100)));
+        assert!(!d.refreshed.contains(&(1, 0x1080, 0x100)));
+        assert!(d.refreshed.contains(&(2, 0x1200, 0x100)));
+        assert!(d.refreshed.contains(&(2, 0x3000, 0x100)));
+
+        assert!(!d.gpu_written.contains(&(1, 0x10f0, 0x20)));
+        assert!(d.gpu_written.contains(&(1, 0x1200, 0x40)));
+
+        assert!(!d.filled.contains_key(&(0x1100, 0x40)));
+        assert_eq!(d.filled.get(&(0x4000, 0x40)), Some(&20));
+    }
+
+    #[test]
+    fn batch_range_writes_preserve_disjoint_ahead_and_flush_overlapping_work() {
+        let mut batch = Batch::default();
+        let mut src1 = [0xaa_u8; 256];
+        let mut dst1 = [0u8; 256];
+        let mut src2 = [0xbb_u8; 256];
+        let mut dst2 = [0u8; 256];
+
+        batch.fills.push((dst1.as_mut_ptr() as usize, src1.as_mut_ptr() as usize, 128));
+        batch.fills.push((dst2.as_mut_ptr() as usize, src2.as_mut_ptr() as usize, 128));
+
+        // Write overlapping only `src1` (adjacent after `src1` must not touch if disjoint).
+        batch.title_written_range(src1.as_mut_ptr() as usize + 64, 64);
+        assert_eq!(batch.fills.len(), 1);
+        assert_eq!(batch.fills[0].0, dst2.as_mut_ptr() as usize);
+        assert!(dst1[..128].iter().all(|&b| b == 0xaa));
+        assert!(dst2[..128].iter().all(|&b| b == 0));
+
+        // Also test Shadow-backed `ahead`, `refreshes`, and `title_writes` when a host GPU is available.
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 128 << 10;
+        // SAFETY: private committed test pages for registered Shadows.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let (addr1, addr2) = (base, base + (64 << 10));
+        crate::shadow::register(addr1, addr1 as u64, 4096);
+        crate::shadow::register(addr2, addr2 as u64, 4096);
+        let (Some(s1), Some(s2)) = (crate::shadow::find(addr1 as u64, 64), crate::shadow::find(addr2 as u64, 64)) else {
+            return;
+        };
+
+        let (k1, k2) = (Arc::as_ptr(&s1) as usize, Arc::as_ptr(&s2) as usize);
+        batch.ahead.insert(k1, (addr1, addr1 + 4096));
+        batch.ahead.insert(k2, (addr2, addr2 + 4096));
+
+        // Put both shadows directly in `refreshes`/`index` (simulating post-ahead queues)
+        // and write only to `[addr1, addr1 + 64)`.
+        batch.refreshes.push((s1.clone(), addr1, addr1 + 128));
+        batch.index.insert(k1, 0);
+        batch.refreshes.push((s2.clone(), addr2, addr2 + 128));
+        batch.index.insert(k2, 1);
+
+        batch.title_written_range(addr1, 64);
+
+        // Only `s1`'s overlapping pending refresh was flushed; `s2` stayed indexed at 0.
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(Arc::as_ptr(&batch.refreshes[0].0) as usize, k2);
+        assert_eq!(batch.index.get(&k1), None);
+        assert_eq!(batch.index.get(&k2), Some(&0));
+
+        // Disjoint `s2` still short-circuits via `ahead`, while overlapping `[addr1, addr1 + 64)`
+        // on `s1` is not skipped by `ahead` and queues a refresh; a disjoint subrange on `s1` still skips.
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.add(&s2, addr2, 256);
+        assert!(batch.refreshes.is_empty(), "disjoint shadow s2 should stay ahead-covered");
+        batch.add(&s1, addr1 + 512, 64);
+        assert!(batch.refreshes.is_empty(), "disjoint slice of s1 should stay ahead-covered");
+        batch.add(&s1, addr1, 32);
+        assert_eq!(batch.refreshes.len(), 1, "written slice of s1 must re-queue refresh");
+    }
+
+    /// Compares `title_written()` (wiping `ahead` and re-queuing all subsequent
+    /// `Batch::add` calls) vs `title_written_range()` across 300 submissions with
+    /// 4,000 `ahead` spans and 34 copy writes per frame.
+    /// Run with `cargo test --release -p victory-gpu --lib batch_range_writes_before_vs_after -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn batch_range_writes_before_vs_after() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const N_SHADOWS: usize = 1500;
+        const ADDS_PER_SUBMIT: usize = 150;
+        const WRITES_PER_FRAME: usize = 34;
+        const SUBMISSIONS: usize = 300;
+        const STRIDE: usize = 4096;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), N_SHADOWS * STRIDE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut shadows = Vec::with_capacity(N_SHADOWS);
+        for i in 0..N_SHADOWS {
+            let addr = base + i * STRIDE;
+            crate::shadow::register(addr, addr as u64, STRIDE as u64);
+            let Some(s) = crate::shadow::find(addr as u64, 64) else {
+                println!("no host GPU, skipping batch_range_writes_before_vs_after");
+                return;
+            };
+            shadows.push((s, addr));
+        }
+
+        let run = |range_scoped: bool| {
+            let mut batch = Batch::default();
+            for (s, addr) in &shadows {
+                batch.ahead.insert(Arc::as_ptr(s) as usize, (*addr, *addr + STRIDE));
+            }
+            let started = std::time::Instant::now();
+            let mut queued_total = 0usize;
+            for sub in 0..SUBMISSIONS {
+                for w in 0..(WRITES_PER_FRAME / 3).max(1) {
+                    let target = shadows[(sub * 13 + w * 7) % N_SHADOWS].1;
+                    if range_scoped {
+                        batch.title_written_range(target, 64);
+                    } else {
+                        batch.title_written();
+                    }
+                    for k in 0..ADDS_PER_SUBMIT {
+                        let (ref s, addr) = shadows[(sub * 29 + k) % N_SHADOWS];
+                        batch.add(s, addr + 128, 256);
+                    }
+                    queued_total += batch.refreshes.len();
+                }
+                batch.flush();
+            }
+            (started.elapsed(), queued_total)
+        };
+
+        let _ = run(true);
+        let (before, q_before) = run(false);
+        let (after, q_after) = run(true);
+        println!(
+            "batch range writes ({SUBMISSIONS} submits, {N_SHADOWS} ahead spans, {ADDS_PER_SUBMIT} adds/sub): \
+             before {before:?} ({q_before} re-queued) vs after {after:?} ({q_after} re-queued, {:.1}x)",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }
 
