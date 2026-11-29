@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use super::font::{colours, glyph};
 
-mod es;
+pub(super) mod es;
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);

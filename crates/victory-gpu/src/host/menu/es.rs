@@ -7,13 +7,14 @@
 //! Not `VICTORY_MENU_...`: `victory play` keeps those names to itself and
 //! does not pass them on from the settings file.
 //!
-//! Not translated: the stats panel, the advisor's line and the frame rate
+//! The F2 advisor is put into Spanish in `panel.rs` (`advice_in`).
+//! Not translated: the stats panel and the frame rate
 //! line (`panel.rs`), and names the PC gives (cards, keys, save files).
 
 use std::borrow::Cow;
 
 /// Whether the menu is shown in Spanish.
-pub(super) fn on() -> bool {
+pub(in crate::host) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LANG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("es")))
 }

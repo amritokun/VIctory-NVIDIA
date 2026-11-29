@@ -738,61 +738,110 @@ struct Sample {
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    advice_in(s, super::menu::es::on())
+}
+
+/// [`advice`], in Spanish if `es` (`VICTORY_LANG=es`, `menu/es.rs`).
+fn advice_in(s: &Sample, es: bool) -> Vec<String> {
+    let t = |english: &'static str, spanish: &'static str| if es { spanish } else { english };
+    let mut out = vec![if es {
+        format!("{:.0} FPS  ({:.1} MS POR FOTOGRAMA)", s.fps, s.ms)
+    } else {
+        format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)
+    }];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
-            out.push(format!("  TRY: {help}"));
+            out.push(format!("  {}: {help}", t("TRY", "PRUEBA")));
         }
     };
+    let (limit, also) = (t("LIMIT", "LIMITE"), t("ALSO", "ADEMAS"));
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
     let gpu_help = if s.rays {
-        "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+        t("TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE", "QUITA EL TRAZADO DE RAYOS EN F1, O BAJA EL MODO DE DLSS")
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        t("SET DLSS TO BALANCED OR PERFORMANCE IN F1", "PON DLSS EN EQUILIBRADO O RENDIMIENTO EN F1")
     } else if s.framegen < 2 {
-        "TURN ON FRAME GENERATION IN F1"
+        t("TURN ON FRAME GENERATION IN F1", "ACTIVA LA GENERACION DE FOTOGRAMAS EN F1")
     } else {
-        "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+        t("PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION", "ELIGE UN MODO DE DLSS MAS BAJO O MENOS RESOLUCION")
     };
-    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    let gpu_line = |lead: &str| {
+        if es {
+            format!("{lead}: TU TARJETA ESTA AL MAXIMO ({:.0} DE CADA {:.0} MS)", s.gpu_ms, s.ms)
+        } else {
+            format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms)
+        }
+    };
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
-            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+            if es {
+                format!("{limit}: {} SHADERS AUN COMPILANDO (TIRONES, FALTAN OBJETOS)", s.making)
+            } else {
+                format!("{limit}: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making)
+            },
+            t("WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING", "ESPERA, SE PASA SOLO. HAZ LA PRECARGA ANTES DE JUGAR"),
         );
         if gpu {
-            add(gpu_line("ALSO"), gpu_help);
+            add(gpu_line(also), gpu_help);
         }
     } else if capped {
-        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+        add(
+            if es {
+                format!("{limit}: EL TOPE DE FOTOGRAMAS ({:.0} FPS)", s.cap)
+            } else {
+                format!("{limit}: THE FRAME RATE CAP ({:.0} FPS)", s.cap)
+            },
+            t("RAISE FRAME RATE CAP IN F1", "SUBE EL LIMITE DE FPS EN F1"),
+        );
     } else if gpu {
-        add(gpu_line("LIMIT"), gpu_help);
+        add(gpu_line(limit), gpu_help);
     } else {
         let help = if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+            t("TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP", "ACTIVA GENERAR FOTOGRAMAS EN F1. BAJAR GRAFICOS NO AYUDA")
         } else {
-            "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
+            t("CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP", "CIERRA PROGRAMAS DE FONDO. BAJAR LOS GRAFICOS NO AYUDA")
         };
         let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        add(
+            if es {
+                format!("{limit}: TU CPU (LA TARJETA ESPERA {idle:.0} DE CADA {:.0} MS)", s.ms)
+            } else {
+                format!("{limit}: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms)
+            },
+            help,
+        );
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
         add(
-            format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
-            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+            if es {
+                format!("{also}: LA MEMORIA DE VIDEO ESTA LLENA ({:.1} DE {:.1} GB)", s.vram, s.budget)
+            } else {
+                format!("{also}: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget)
+            },
+            t("A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU", "DLSS MAS BAJO, O CIERRA PROGRAMAS QUE USEN LA TARJETA"),
         );
     }
     if s.making == 0 && s.dropped >= 1.0 {
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
-            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+            if es {
+                format!("NOTA: {:.0} DIBUJOS OMITIDOS, SUS SHADERS AUN NO SE CONVIERTEN", s.dropped)
+            } else {
+                format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped)
+            },
+            t("NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE", "NADA POR TU PARTE. UNA VERSION POSTERIOR LO ARREGLA"),
         );
     }
     out
 }
+
+/// What the first start says in Spanish ([`FIRST_START`]).
+const FIRST_START_ES: [&str; 2] = [
+    "SE MUESTRA 1 MINUTO EN EL PRIMER ARRANQUE DE UNA VERSION, PARA DECIR",
+    "QUE HACE EL JUEGO. PARA DEJARLO: F2, O F1 > QUE LIMITA LOS FPS (F2)",
+];
 
 /// The explainer at the top in the middle (`VICTORY_ADVISOR=1`, or F1): what limits the frame
 /// rate now (shaders being made, video memory, the card, the processor or the cap) and what
@@ -920,7 +969,7 @@ impl Advisor {
             let mut lines = self.lines.clone();
             lines.resize(ADVICE_LINES, String::new());
             if self.first && !advisor_shown().load(Ordering::Relaxed) {
-                lines.extend(FIRST_START.map(str::to_owned));
+                lines.extend(if super::menu::es::on() { FIRST_START_ES } else { FIRST_START }.map(str::to_owned));
             }
             lines.resize(ADVISOR.lines as usize, String::new());
             buffers.write(&lines, &[]);
@@ -1086,6 +1135,16 @@ mod tests {
         assert!(capped[1].contains("CAP"), "{capped:?}");
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
+        // In Spanish: the same lines, within the box.
+        let worst = Sample { fps: 999.0, ms: 999.9, gpu_ms: 999.0, cap: 999.0, vram: 99.9, budget: 99.9, making: 99999, dropped: 99999.0, ..base };
+        for sample in [base, worst, Sample { rays: false, ..worst }, Sample { making: 0, ..worst }, Sample { making: 0, cap: 0.0, ..worst }, Sample { making: 0, cap: 0.0, gpu_ms: 0.0, ..worst }, Sample { making: 0, cap: 0.0, gpu_ms: 0.0, framegen: 2, ..worst }] {
+            let (english, spanish) = (advice_in(&sample, false), advice_in(&sample, true));
+            assert_eq!(english.len(), spanish.len());
+            for line in spanish.iter().chain(FIRST_START_ES.map(str::to_owned).iter()) {
+                assert!(line.len() <= ADVISOR.columns as usize, "{line}");
+                assert!(line.bytes().all(|b| b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ./%-><*:_=()+,!?@ ".contains(&b)), "{line}");
+            }
+        }
         let first = FIRST_START.map(str::to_owned);
         for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
