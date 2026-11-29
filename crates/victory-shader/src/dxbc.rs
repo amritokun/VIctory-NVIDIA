@@ -19,6 +19,8 @@ impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// Native code another compiler made, in place of `DXIL` (VIctory upstream 0b35b7f).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
+    /// A native program in the `VPP1` layout ([`crate::vpp1`]).
+    pub const VPCS: FourCC = FourCC(*b"VPCS");
     pub const STAT: FourCC = FourCC(*b"STAT");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
     pub const PSV0: FourCC = FourCC(*b"PSV0");

@@ -243,21 +243,20 @@ impl Shader {
 
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
+        use victory_shader::Container;
         let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
+        victory_shader::container_programs(&c)?.ok()
     }
 }
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+    let programs = match victory_shader::container_programs(&c) {
+        Some(programs) => programs.map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let host = if masked {

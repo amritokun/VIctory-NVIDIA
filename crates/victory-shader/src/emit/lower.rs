@@ -2641,6 +2641,7 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
+            Input::FixedPosition => return self.fixed_position(),
             _ => return Val::Missing("a pixel system input"),
         };
         let free = self
@@ -2686,6 +2687,29 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// `POS_FIXED_PT`: the pixel's integer x in bits 0-15 and y in bits
+    /// 16-31, from `SV_Position` (the console's programs in the `VPP1` layout
+    /// read their position so, `crate::vpp1`).
+    fn fixed_position(&mut self) -> Val {
+        if !self.s.inputs.iter().any(|e| e.kind == 3) {
+            return Val::Missing("a pixel system input the signature lacks");
+        }
+        let entry = self.s.entry;
+        let mut xy = Vec::new();
+        for c in 0..2 {
+            let Val::I32(bits) = self.input(Input::Position(c)) else {
+                return Val::Missing("the pixel position for its fixed-point form");
+            };
+            let f = self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
+            xy.push(self.s.m.cast(entry, Cast::FpToUi, f, self.s.t.i32));
+        }
+        let low = self.s.m.i32(0xFFFF);
+        let x = self.s.m.bin(entry, Bin::And, xy[0], low);
+        let k16 = self.s.m.i32(16);
+        let y = self.s.m.bin(entry, Bin::Shl, xy[1], k16);
+        Val::I32(self.s.m.bin(entry, Bin::Or, x, y))
     }
 
     /// The sample mask's test at entry ([`with_pixel_mask`]): the pixel's
@@ -13377,7 +13401,12 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
+        // A compressed colour export carries two f16 values per dword (channel
+        // c in dword c / 2, odd channels in the high half): what programs
+        // without an export patch for the 32-bit format leave (`crate::vpp1`,
+        // colour format FP16_ABGR; the reader refuses the 16-bit integer and
+        // normalised ones). Each half is widened to the host's 32-bit float.
+        if e.compressed && !(self.s.pixel && matches!(e.target, Target::Color(_))) {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
@@ -13509,7 +13538,10 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                if e.compressed && outputs[id].comp != 9 {
+                    return Err("a compressed export to an integer target");
+                }
+                stores.push((id, col, value, e.compressed.then_some(ch % 2 == 1)));
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -13519,10 +13551,13 @@ impl<'a> Lower<'a> {
                 &mut l.s.outputs
             }
         }
-        if stores
-            .iter()
-            .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
-        {
+        // A colour target is declared 32-bit on the host, so a 16-bit one
+        // takes a 32-bit export as it is.
+        let pixel = self.s.pixel;
+        if stores.iter().any(|s| {
+            let el = &elements(self, primitive)[s.0];
+            s.3.is_none() && el.half && !(pixel && el.kind == 16)
+        }) {
             return Err("a 16-bit output the stage data does not mark");
         }
         // A mesh lane writes its own vertex or primitive, where it exports.

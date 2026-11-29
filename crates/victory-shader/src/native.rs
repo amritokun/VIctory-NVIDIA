@@ -437,6 +437,34 @@ pub struct UsedResource {
     pub slot: u8,
 }
 
+/// The native programs of a container's program part: a `DXIL` or `ACCC`
+/// part ([`native_programs`]), else a `VPCS` part ([`crate::vpp1`]); `None`
+/// without any of them.
+pub fn container_programs(
+    c: &crate::Container,
+) -> Option<Result<Vec<NativeProgram>, ShaderError>> {
+    use crate::FourCC;
+    if let Some(part) = program_part(c) {
+        if part.fourcc != FourCC::VPCS {
+            return Some(native_programs(part.data));
+        }
+        let sig = |f| c.part(f).map(|p| p.data);
+        return Some(
+            crate::vpp1::vpp1_program(part.data, sig(FourCC::ISG1), sig(FourCC::OSG1))
+                .map(|p| vec![p]),
+        );
+    }
+    None
+}
+
+/// The part [`container_programs`] reads the programs from.
+pub fn program_part<'c, 'a>(c: &'c crate::Container<'a>) -> Option<&'c crate::Part<'a>> {
+    use crate::FourCC;
+    c.part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .or(c.part(FourCC::VPCS))
+}
+
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
