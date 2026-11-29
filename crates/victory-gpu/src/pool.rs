@@ -28,6 +28,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Keep these free in finished blocks for the detail the title asks for later.
+const DETAIL_RESERVE: u64 = 2 * BLOCK;
+/// This lane is for the title's smaller versions, not a second general pool.
+const COARSE_MAX: u64 = 2 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -362,6 +366,25 @@ impl<B: Clone> Pool<B> {
                 None => self.failed_growth(now),
             }
         }
+        self.taken(i, start, len, ripe)
+    }
+
+    /// Reuse a finished block without growing the heap or touching the reserve.
+    fn take_coarse(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > COARSE_MAX {
+            return None;
+        }
+        self.rested(now);
+        let free: u64 = self.blocks.iter().flatten().filter(|block| block.made <= ripe.finished)
+            .flat_map(|block| block.free.0.values()).sum();
+        if free < DETAIL_RESERVE + len {
+            return None;
+        }
+        let (i, start) = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+            let block = block.as_mut().filter(|block| block.made <= ripe.finished)?;
+            Some((i, block.free.take(len, align)?))
+        })?;
+        self.free_bytes -= len;
         self.taken(i, start, len, ripe)
     }
 
@@ -1155,6 +1178,29 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: the caller supplies the same valid description.
+    unsafe { texture_in_pool(device, desc, state, false) }
+}
+
+/// Creates a texture using only space in an existing, finished block.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_coarse(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    // SAFETY: the caller supplies the same valid description.
+    unsafe { texture_in_pool(device, desc, state, true) }
+}
+
+unsafe fn texture_in_pool(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    coarse: bool,
+) -> Option<ID3D12Resource> {
     if !on() {
         return None;
     }
@@ -1186,8 +1232,7 @@ pub(crate) unsafe fn texture(
         0
     };
     let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let grow = || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1207,7 +1252,15 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    };
+    let align = info.Alignment.max(1);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = if coarse {
+        let ripe = Ripe::now();
+        lock(pool).take_coarse(info.SizeInBytes, align, now(), ripe)?
+    } else {
+        take_from(pool, info.SizeInBytes, align, Ripe::now, grow)?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1563,6 +1616,31 @@ mod tests {
         assert!(!small(4096, false));
         assert!(std::ptr::eq(pool_for(4096, true).0, &SMALL));
         assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
+    }
+
+    #[test]
+    fn coarse_textures_only_take_ripe_space_that_leaves_the_reserve() {
+        let mut pool = Pool::new(2);
+        let mip = 1 << 20;
+        assert!(pool.take_coarse(mip, 64 << 10, 0, Ripe::ALL).is_none());
+        for _ in 0..3 {
+            pool.add(7u32, 4);
+        }
+        let not_finished = Ripe { started: 5, finished: 3, ahead: 1 };
+        assert!(pool.take_coarse(mip, 64 << 10, 0, not_finished).is_none());
+        let finished = Ripe { finished: 4, ..not_finished };
+        let (piece, memory, reused) = pool.take_coarse(mip, 64 << 10, 0, finished).unwrap();
+        assert_eq!(piece.len, mip);
+        assert_eq!(memory, 7);
+        assert!(!reused);
+        assert!(pool.take_coarse(3 * mip, 64 << 10, 0, Ripe::ALL).is_none());
+        assert_eq!(pool.blocks(), 3);
+
+        let mut full = Pool::new(2);
+        full.add(1u32, 0);
+        full.add(1u32, 0);
+        assert!(full.take_coarse(mip, 64 << 10, 0, Ripe::ALL).is_none());
+        assert_eq!(full.blocks(), 2);
     }
 
     #[test]

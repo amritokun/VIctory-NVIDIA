@@ -2576,6 +2576,19 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// Takes only the staging of the copy that was recorded by the pressure pass.
+pub(crate) fn unstage_coarse(resource: This, serial: u64) -> u64 {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else { return 0 };
+    let address = resource as usize;
+    let Some(stage) = map.get(&address).filter(|stage| stage.serial == serial) else { return 0 };
+    let bytes = stage.bytes;
+    if stage.once.load(std::sync::atomic::Ordering::Relaxed) {
+        map.remove(&address);
+    }
+    bytes
+}
+
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());

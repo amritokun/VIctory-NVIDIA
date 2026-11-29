@@ -1390,6 +1390,8 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// This texture has been shown from a reduced copy admitted under pressure.
+    pressure_coarse: std::sync::atomic::AtomicBool,
     /// When [`slot_evict`] last let its host copy go with its slots
     /// (`crate::host::moment`; 0: not since it came back), and when a copy
     /// made after that came back: not taken so again for [`PROTECT_MS`].
@@ -1512,7 +1514,7 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    if this.is_null() || COARSE_COPY.get().is_some() || !held_only() {
         return;
     }
     let r = resource(this);
@@ -1867,12 +1869,115 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    if let Some(coarse) = COARSE_COPY.get() {
+        if coarse.resource != this as usize {
+            return None;
+        }
+        let made = hosted_for_view(this, false, None)?;
+        return (made.0.serial == coarse.serial && made.0.base > 0).then_some(made);
+    }
+    hosted_for_view(this, make, None)
+}
+
+/// At the pressure line, use only levels the console already exposes. A view
+/// requesting mip 0, or unknown demand, is ineligible for this fallback.
+#[cfg(any(windows, test))]
+fn coarse_first(asked: u32, wanted: u32, viewed: Option<u32>) -> Option<u32> {
+    let first = asked.min(wanted).min(viewed?);
+    (first > 0).then_some(first)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct CoarseCopy {
+    resource: usize,
+    pub(crate) serial: u64,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static COARSE_COPY: std::cell::Cell<Option<CoarseCopy>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+impl CoarseCopy {
+    pub(crate) fn new(resource: usize, serial: u64) -> Self {
+        Self { resource, serial }
+    }
+
+    /// During recording or publication only this already allocated copy may be used.
+    pub(crate) fn bind(self) -> impl Drop {
+        struct Guard(Option<CoarseCopy>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                COARSE_COPY.set(self.0);
+            }
+        }
+        Guard(COARSE_COPY.replace(Some(self)))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_coarse(this: This, first: u32) -> Option<CoarseCopy> {
+    let (copy, _) = hosted_for_view(this, true, Some(first))?;
+    (copy.base > 0).then_some(CoarseCopy::new(this as usize, copy.serial))
+}
+
+#[cfg(windows)]
+pub(crate) fn detail_retry(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let host = &resource(this).host;
+    host.pressure_coarse.load(Relaxed) && host.grown.load(Relaxed)
+}
+
+#[cfg(windows)]
+pub(crate) fn coarse_at_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::asked_for!("VICTORY_COARSE_AT_PRESSURE") && *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_none()
+            && lazy()
+            && held_only()
+            && crate::pool::on()
+    })
+}
+
+#[cfg(windows)]
+fn hosted_for_view(this: This, make: bool, coarse_view: Option<u32>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let coarse_base = if let Some(asked) = coarse_view {
+        let address = r.data() as u64;
+        let viewed = crate::descriptor::host::first_viewed(address);
+        let first = coarse_first(asked, r.host.wanted.load(Relaxed), viewed)?;
+        let base = base_level(&r.desc, first);
+        if base == 0 || !r.host.placed.load(Relaxed) || is_aliased(this) || !fills(&r.desc)
+            || r.desc.dimension != 3 || r.desc.depth_or_array_size != 1 || r.desc.sample_count > 1
+        {
+            return None;
+        }
+        let layout = texture_layout(&r.desc)?;
+        let layout = &layout.planes.first()?.layout;
+        let bytes = layout.bytes_from(base);
+        if bytes == 0
+            || !crate::texture::committed(r.data().cast_const(), bytes as usize)
+            || crate::descriptor::host::next_start(address, address.saturating_add(bytes)).is_some()
+        {
+            return None;
+        }
+        if made.as_ref().is_some_and(|(copy, _)| copy.base > base) {
+            return None;
+        }
+        Some(base)
+    } else {
+        None
+    };
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1897,7 +2002,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if coarse_base.is_none() && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1908,7 +2013,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None, false).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1923,7 +2028,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if coarse_base.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1932,17 +2037,26 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), None),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
+        let (texture, aliased_rt) = match (texture, coarse_base) {
+            (_, Some(level)) => {
+                base = level;
+                let (texture, _) =
+                    host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, None, true)?;
+                (Some(texture), None)
+            }
+            (Some(texture), None) => (Some(texture), None),
+            (None, None) => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias, false) {
                 Some((t, aliased_rt)) => (Some(t), aliased_rt),
                 None => (None, None),
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !detail_retry(this) {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
+        r.host.pressure_coarse.store(coarse_base.is_some(), Relaxed);
         r.host.twin_tried.store(false, Relaxed);
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match (tiled, aliased_rt) {
@@ -4054,7 +4168,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None, false).map(|(t, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -4066,6 +4180,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
+    coarse: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -4123,6 +4238,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
+    let make_pooled = if coarse { crate::pool::texture_coarse } else { crate::pool::texture };
     if !reserved
         && fills(desc)
         && d.sample_count <= 1
@@ -4130,7 +4246,7 @@ fn host_texture_as(
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
-            crate::pool::texture(
+            make_pooled(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
@@ -4141,6 +4257,9 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, None));
+    }
+    if coarse {
+        return None;
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4378,6 +4497,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            pressure_coarse: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
@@ -5114,6 +5234,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coarse_admission_keeps_mip_zero_and_requires_live_view_evidence() {
+        let unspecified = u32::MAX;
+        assert_eq!(coarse_first(3, unspecified, None), None);
+        assert_eq!(coarse_first(0, unspecified, Some(3)), None);
+        assert_eq!(coarse_first(3, unspecified, Some(0)), None);
+        assert_eq!(coarse_first(3, 0, Some(3)), None);
+        assert_eq!(coarse_first(3, unspecified, Some(2)), Some(2));
+        assert_eq!(coarse_first(3, 1, Some(3)), Some(1));
+    }
     use crate::object::slot;
 
     #[test]
@@ -7267,7 +7398,7 @@ float4 lit() : SV_Target { return 1.0; }
         const LEVELS: u16 = 11;
         let desc = texture(1024, 1024, 98, LEVELS);
         assert!(fills(&desc));
-        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true, None).expect("a reserved texture").0;
+        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true, None, false).expect("a reserved texture").0;
         assert!(
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"

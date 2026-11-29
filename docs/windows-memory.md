@@ -42,6 +42,16 @@ On a card with 4 GB or less, also set `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`:
 the 3,072 MiB default is never released on Series S, where the targets stay
 under 1.5 GiB (see *On a 4 GB card* below).
 
+## Reusing texture blocks when the queue is full
+
+Set `VICTORY_COARSE_AT_PRESSURE=1` to let eligible streamed 2D views use space
+in finished texture-pool blocks after normal admission refuses them. The view
+must already request lower-resolution levels. Requests for mip zero continue
+through normal admission. Each fallback copy uses at most 2 MiB and leaves
+128 MiB free in its pool. Publication waits for the upload of the exact copy.
+The log line `texture pressure fallback` reports attempted, queued and published
+copies separately.
+
 ## Reproduction on 32 GB RAM and an 8 GB RTX 3060 Ti
 
 On Windows 11 with NVIDIA driver 617.14, the Series S configuration above
