@@ -158,6 +158,26 @@ check, the tiles' look. A DXC fallback for them is in a pull request of its
 own. Don't install `d3dcompiler_47` with winetricks either: it is too old for
 these shaders.
 
+## AMD FSR files
+
+`Get-AMD-FSR.cmd` and the built-in download run Windows PowerShell too. Under
+Proton `victory play` still asks for AMD's files, and a yes names
+`scripts/get-amd-fsr.sh`, which does the same on Linux (curl): it fetches the
+three FidelityFX SDK v2.4.0 files (loader, frame generation and the PC
+upscaler), checks each against the SHA-256 values of `get-amd-fsr.ps1`, and
+puts them with AMD's licence in `%LOCALAPPDATA%\victory\amd-fidelityfx` in the
+prefix, where `victory.exe` looks. `--to` names another folder, as the
+PowerShell script's `-To` does.
+
+```sh
+scripts/get-amd-fsr.sh "$HOME/Games/victory-prefix"
+```
+
+Checked on 2026-11-29 with a Heroic prefix and a folder beside `victory.exe`:
+the three files arrived, a second run fetched nothing, a changed file was
+fetched again, and with one SHA-256 altered in a copy of the script the file
+was not kept.
+
 ## DLSS Super Resolution (checked without the title)
 
 `Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, which

@@ -50,6 +50,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
+/// AMD's PC upscaler, which `VICTORY_PC_FSR` (FSR 4 in F1) loads beside [`FSR_FILES`].
+const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
@@ -386,12 +389,13 @@ fn has_fsr(dir: &Path) -> bool {
 
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
-/// a repository's `amd-sdk`, or the files themselves).
-fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
+/// a repository's `amd-sdk`, or the files themselves). `upscaler`: AMD's
+/// PC upscaler has to be there too.
+fn fidelityfx_dir(here: &Path, upscaler: bool) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d) && (!upscaler || d.join(FSR_UPSCALER).is_file()))
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -649,6 +653,7 @@ fn offer_dlss(picked: bool) {
 
 /// Runs the AMD fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
 fn fetch_fsr(to: &Path) -> Result<()> {
+    anyhow::ensure!(!crate::on_wine(), "{FSR_ON_LINUX}");
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-amd-fsr.ps1");
     std::fs::write(&script, FETCH_FSR).with_context(|| format!("writing {}", script.display()))?;
@@ -660,9 +665,10 @@ fn fetch_fsr(to: &Path) -> Result<()> {
         .status()
         .context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
+    anyhow::ensure!(has_fsr(to), "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation");
     anyhow::ensure!(
-        status.success() && has_fsr(to),
-        "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+        status.success() && to.join(FSR_UPSCALER).is_file(),
+        "AMD's FSR 4 upscaler did not arrive (see above); FSR 3 frame generation works, FSR 4 leaves the upscaling to the title"
     );
     Ok(())
 }
@@ -675,6 +681,9 @@ pub(crate) fn get_fsr() -> Result<()> {
 }
 
 /// Asks once, at a start that would use FSR 3 without AMD's files, whether to fetch them.
+/// Under Wine and Proton, asked to fetch: the fetcher needs a Windows PowerShell they do not have.
+const FSR_ON_LINUX: &str = "No AMD FSR files: under Wine or Proton `scripts/get-amd-fsr.sh <wine prefix>` fetches them (Windows PowerShell, which `victory get-fsr` runs, is not there).";
+
 fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
@@ -683,13 +692,13 @@ fn offer_fsr(card: &str) {
         return;
     }
     if card.is_empty() {
-        println!("FSR 3 frame generation is chosen, and AMD's files for it are not on this PC yet.");
+        println!("AMD FSR is chosen, and AMD's files for it are not on this PC yet.");
     } else {
         println!("This card ({card}) has no DLSS frame generation (it needs an RTX 40 or later), but AMD's");
         println!("FSR 3 frame generation runs on it (2x). AMD's files for it are not on this PC yet.");
     }
     println!("They are AMD's own, under AMD's licence, and come from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK");
-    println!("(about 30 MB, once).");
+    println!("(about 85 MB, once).");
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
@@ -1228,15 +1237,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
+    // The PC upscaler in DLSS's place (`VICTORY_PC_FSR`) needs AMD's upscaler too.
+    let pc_upscaler = s.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+        if fidelityfx_dir(&here, pc_upscaler).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here) {
+        if let Some(dir) = fidelityfx_dir(&here, pc_upscaler) {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
