@@ -81,6 +81,8 @@ pub(crate) struct Pending {
     screen_dropped: AtomicU64,
     /// Draws dropped while it was not made yet ([`most_dropped`]).
     dropped_draws: AtomicU64,
+    /// A deferred builder stage the workers are preparing for the next launch.
+    builder_preparation: AtomicBool,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
 }
@@ -367,6 +369,7 @@ impl Pending {
             asked_frame: AtomicU64::new(0),
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
+            builder_preparation: AtomicBool::new(false),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -767,6 +770,10 @@ pub(super) fn prepare_builder(p: &Arc<Pending>, inline: bool) -> BuilderPipeline
         if inline && !p.retry_waits() {
             p.make();
         } else {
+            if !p.builder_preparation.swap(true, Ordering::Relaxed) {
+                // A stage can already be in the requested list at this point.
+                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).builder_requested = true;
+            }
             p.asked_frame.store(crate::frame::current(), Ordering::Relaxed);
             let _ = made_or_start(p);
         }
@@ -1258,6 +1265,10 @@ struct Queue {
     slow_now: usize,
     promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// The requested list may contain deferred builder stages.
+    builder_requested: bool,
+    /// Give the regular policy the next request after a builder promotion.
+    builder_promoted: bool,
     /// Early and slow pipelines being made ([`keep_free`]).
     unasked_now: usize,
     /// When a pipeline last went into a list other than the slow one.
@@ -1279,6 +1290,8 @@ impl Queue {
             slow_now: 0,
             promotions_since_sweep: 0,
             requested: VecDeque::new(),
+            builder_requested: false,
+            builder_promoted: false,
             unasked_now: 0,
             others_at: None,
             early_compute_now: 0,
@@ -1318,6 +1331,7 @@ impl Queue {
         } else if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
+            self.builder_requested |= p.builder_preparation.load(Ordering::Relaxed);
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
@@ -1328,6 +1342,25 @@ impl Queue {
             self.promotions_since_sweep += 1;
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// The whole builder stays disabled until restart. Its queued stages can
+    /// otherwise wait behind thousands of scene requests, so alternate their
+    /// promotion with regular requested work. Screen passes still come first.
+    fn pop_builder_request(&mut self) -> Option<Arc<Pending>> {
+        if !self.builder_requested || self.builder_promoted {
+            return None;
+        }
+        let mut queued = false;
+        let at = self.requested.iter().position(|p| {
+            let preparing = p.builder_preparation.load(Ordering::Relaxed)
+                && p.queue_state.load(Ordering::Relaxed) == REQUESTED
+                && p.made.get().is_none();
+            queued |= preparing;
+            preparing && !p.retry_waits()
+        });
+        self.builder_requested = queued;
+        self.requested.remove(at?)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
@@ -1359,12 +1392,17 @@ impl Queue {
         let mut p = self.screen.pop_front();
         let mut unasked = false;
         if p.is_none() && !screens_only {
-            if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
+            p = self.pop_builder_request();
+            let promoted = p.is_some();
+            if p.is_none() && compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
                 p = compute_ahead(&mut self.requested, super::library::slow_ms);
             }
             if p.is_none() {
                 p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
                     .map(|p| quickest(&mut self.requested, p));
+            }
+            if p.is_some() {
+                self.builder_promoted = promoted;
             }
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
@@ -1782,6 +1820,40 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_preparation_advances_alongside_scene_requests() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (scene_a, scene_b, builder_a, builder_b) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        for p in [&scene_a, &scene_b, &builder_a, &builder_b] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        // The builder is recognized after its pipelines have joined the backlog.
+        builder_a.builder_preparation.store(true, Ordering::Relaxed);
+        builder_b.builder_preparation.store(true, Ordering::Relaxed);
+        queue.builder_requested = true;
+        for expected in [&builder_a, &scene_a, &builder_b, &scene_b] {
+            assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), expected));
+        }
+        assert!(queue.pop(false, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn a_queued_builder_stage_regains_priority_after_its_cooldown() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (scene_a, scene_b, builder) = (new(), new(), new());
+        builder.builder_preparation.store(true, Ordering::Relaxed);
+        let mut queue = Queue::new();
+        for p in [&scene_a, &scene_b, &builder] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        builder.retry_at.store(u64::MAX, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &scene_a));
+        builder.retry_at.store(0, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &builder));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &scene_b));
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).
