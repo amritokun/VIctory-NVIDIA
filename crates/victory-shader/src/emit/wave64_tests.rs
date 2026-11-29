@@ -1086,20 +1086,40 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
 }
 
 /// Runs `shader` (one 64-thread group, one raw UAV of `out_dwords` dwords, root constant `s0`)
-/// on both the hardware SM 6.6 device (when waves are 32) and WARP, returning `(label, words)`.
+/// on the available SM 6.6 backends that accept explicit WaveSize(32).
 fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&'static str, Vec<u32>)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+
     let mut ran = Vec::new();
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
         };
-        let (root, pso) = match host.compute_pipeline(shader) {
+        let root = host
+            .root_signature_for(&[(shader, D3D12_SHADER_VISIBILITY_ALL)])
+            .unwrap_or_else(|e| panic!("{label}: root signature failed: {e}"));
+        let pso = match host.compute_pipeline_with(&root, &shader.dxil) {
             Ok(x) => x,
-            Err(e) => {
-                eprintln!("{label} device rejected compute pipeline (WaveSize(32)?): {e}; skipped");
-                continue;
+            Err(e) if warp => {
+                // Distinguish the software device's wave-size limitation from
+                // a failure specific to the shader under test.
+                let control = |wave_size| {
+                    let mut s = super::shader::Shader::new(false);
+                    s.threads = Some([64, 1, 1]);
+                    s.wave_size = wave_size;
+                    s.m.terminate(s.entry, super::bitcode::Term::Ret);
+                    s.finish()
+                };
+                host.compute_pipeline_with(&root, &control(None))
+                    .expect("WARP basic compute pipeline");
+                if let Err(reason) = host.compute_pipeline_with(&root, &control(Some(32))) {
+                    eprintln!("WARP cannot create an explicit WaveSize(32) pipeline: {reason}");
+                    continue;
+                }
+                panic!("{label}: compute pipeline failed: {e}");
             }
+            Err(e) => panic!("{label}: compute pipeline failed: {e}"),
         };
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
@@ -1121,7 +1141,9 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         ran.push((label, out[0][..out_dwords as usize].to_vec()));
     }
-    assert!(!ran.is_empty(), "neither hardware nor WARP SM 6.6 device available");
+    if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_some() {
+        assert!(ran.iter().any(|&(label, _)| label == "hardware"), "hardware Wave32 device required");
+    }
     ran
 }
 
