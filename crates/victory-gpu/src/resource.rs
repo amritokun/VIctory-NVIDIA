@@ -3273,6 +3273,7 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 #[cfg(windows)]
 static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+#[allow(dead_code)]
 #[cfg(windows)]
 pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
     [

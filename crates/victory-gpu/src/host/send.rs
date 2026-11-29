@@ -109,7 +109,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
-    gpu: u64,
+    _gpu: u64,
     size: u64,
 }
 
@@ -170,7 +170,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     Some(Memory {
         buffer,
         data: data as usize,
-        gpu,
+        _gpu: gpu,
         size,
     })
 }
