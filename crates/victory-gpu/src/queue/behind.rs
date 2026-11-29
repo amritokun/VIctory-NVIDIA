@@ -749,6 +749,11 @@ impl Work for Job {
             }
             Job::Run(queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
+                {
+                    let kind = super::use_of::kind_of(queue as This);
+                    super::use_of::sent(kind, order.len());
+                }
+                #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
@@ -758,6 +763,11 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let kind = super::use_of::kind_of(queue as This);
+                    super::use_of::sent(kind, order.len());
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())

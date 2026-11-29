@@ -353,11 +353,19 @@ pub(crate) enum Stage {
     Done = 2,
 }
 
+/// Diagnostics: whether the stages of signals are kept and logged
+/// (`VICTORY_FENCE_STAGES=1`; off by default).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FENCE_STAGES"))
+}
+
 /// Diagnostics: the signal of `value` on `fence` (the fence object) passed
 /// `stage` at `at`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stage(fence: This, value: u64, stage: Stage, at: std::time::Instant) {
-    if fence.is_null() {
+    if fence.is_null() || !stages_on() {
         return;
     }
     let mut logs = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -375,6 +383,9 @@ pub(crate) fn stage(fence: This, value: u64, stage: Stage, at: std::time::Instan
 /// stages ([`Stage`]): medians and 90th percentiles, milliseconds.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stage_line() {
+    if !stages_on() {
+        return;
+    }
     let mut guard = asks::LOGS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(logs) = guard.as_mut() else { return };
     let mut all: Vec<(u64, Vec<[f64; 5]>)> =
@@ -428,8 +439,11 @@ pub(crate) fn set(this: This, value: u64) {
                 _ => f64::NAN,
             };
             let reported = log.reported;
-            let asks: Vec<(u64, std::time::Instant)> =
-                log.asked.iter().filter(|a| a.0 > reported && a.0 <= value).map(|a| (a.0, a.2)).collect();
+            let asks: Vec<(u64, std::time::Instant)> = if stages_on() {
+                log.asked.iter().filter(|a| a.0 > reported && a.0 <= value).map(|a| (a.0, a.2)).collect()
+            } else {
+                Vec::new()
+            };
             for (v, asked) in asks {
                 let [started, sent, done] = log.stages.remove(&v).unwrap_or_default();
                 let way = [ms(Some(asked), started), ms(started, sent), ms(sent, done), ms(done, Some(now)), ms(Some(asked), Some(now))];

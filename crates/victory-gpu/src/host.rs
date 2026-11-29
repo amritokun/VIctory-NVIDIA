@@ -6809,6 +6809,8 @@ fn late_line(frames: f64) {
     fill_wait::log(frames);
     #[cfg(feature = "diagnostics")]
     crate::fence::stage_line();
+    #[cfg(feature = "diagnostics")]
+    crate::queue::use_of::line(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(

@@ -574,11 +574,17 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         busy += b.saturating_sub(a.max(reach));
         reach = reach.max(b);
     }
-    // Of the running: lists of ours outside the title's submissions, by what
-    // they do (`record::sent_ours`).
+    // Of the running, by what ran: the title's submissions by the kind of its
+    // queue (`Run::compute`), and lists of ours by what they do
+    // (`record::sent_ours`).
     let mut ours: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for r in runs.iter().filter(|r| r.name != "ExecuteCommandLists") {
-        let e = ours.entry(r.name).or_default();
+    for r in runs.iter() {
+        let name = match r.name {
+            "ExecuteCommandLists" if r.compute => "title compute",
+            "ExecuteCommandLists" => "title direct",
+            other => other,
+        };
+        let e = ours.entry(name).or_default();
         e.0 += r.on.1.clamp(start, stop).saturating_sub(r.on.0.clamp(start, stop));
         e.1 += 1;
     }
@@ -788,7 +794,11 @@ pub(super) fn chrome(
         }
     }
     for r in trace.runs.iter().filter(|r| r.on != (0, 0)) {
-        let name = if r.name == "ExecuteCommandLists" { format!("submission {}", r.fence) } else { escaped(r.name).to_string() };
+        let name = match r.name {
+            "ExecuteCommandLists" if r.compute => format!("submission {} compute", r.fence),
+            "ExecuteCommandLists" => format!("submission {}", r.fence),
+            other => escaped(other).to_string(),
+        };
         write!(
             out,
             ",\n{{\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"{name}\",\"args\":{{\"sent by\":{}}}}}",

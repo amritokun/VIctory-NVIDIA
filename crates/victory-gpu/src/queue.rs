@@ -676,6 +676,113 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// Diagnostics: how the title uses its queues. Per list type of a title
+/// queue (0 direct, 2 compute, 3 copy; others as 1): submissions and lists
+/// sent ([`behind`]), then waits for a fence by the kind of queue that
+/// waits and the kind that last signalled it, and whether the fence was
+/// there already.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod use_of {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::This;
+
+    /// Whether this is kept (`VICTORY_QUEUE_USE=1`; off by default): the
+    /// counts and the line. The kind of queue being sent is kept always (the
+    /// timeline names the card's runs by it).
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_QUEUE_USE"))
+    }
+
+    /// The list type of the title queue `this`.
+    pub(crate) fn kind_of(this: This) -> u32 {
+        if this.is_null() { 0 } else { super::queue(this).kind }
+    }
+
+    fn slot(kind: u32) -> usize {
+        match kind {
+            0 => 0,
+            2 => 2,
+            3 => 3,
+            _ => 1,
+        }
+    }
+
+    /// Submissions and lists sent, per kind.
+    static SENT: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+    pub(crate) fn sent(kind: u32, lists: usize) {
+        if !on() {
+            return;
+        }
+        SENT[slot(kind)][0].fetch_add(1, Relaxed);
+        SENT[slot(kind)][1].fetch_add(lists as u64, Relaxed);
+    }
+
+    /// The kind of queue that last signalled each fence.
+    static SIGNALLER: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+    /// Waits by (waiting kind, signalling kind, met at once).
+    static WAITS: Mutex<Option<HashMap<(u32, u32, bool), u64>>> = Mutex::new(None);
+
+    pub(crate) fn signalled(queue: This, fence: This) {
+        if !on() {
+            return;
+        }
+        SIGNALLER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(fence as usize, kind_of(queue));
+    }
+
+    pub(crate) fn waited(queue: This, fence: This, met: bool) {
+        if !on() {
+            return;
+        }
+        let by = SIGNALLER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.get(&(fence as usize)).copied());
+        let key = (kind_of(queue), by.unwrap_or(u32::MAX), met);
+        *WAITS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(key).or_default() += 1;
+    }
+
+    fn name(kind: u32) -> &'static str {
+        match kind {
+            0 => "direct",
+            2 => "compute",
+            3 => "copy",
+            u32::MAX => "the CPU or not seen",
+            _ => "other",
+        }
+    }
+
+    /// For the frame-rate line.
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let per = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
+        let sent: Vec<String> = [0usize, 2, 3, 1]
+            .iter()
+            .filter_map(|&k| {
+                let (n, lists) = (per(&SENT[k][0]), per(&SENT[k][1]));
+                (n > 0.0).then(|| format!("{} {n:.1} submissions, {lists:.0} lists", name(if k == 1 { 1 } else { k as u32 })))
+            })
+            .collect();
+        let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut waits: Vec<((u32, u32, bool), u64)> = waits.into_iter().collect();
+        waits.sort_unstable_by_key(|w| std::cmp::Reverse(w.1));
+        let waits: Vec<String> = waits
+            .iter()
+            .map(|((by, on, met), n)| {
+                format!("{} for {} {:.1} ({})", name(*by), name(*on), *n as f64 / frames, if *met { "there already" } else { "held" })
+            })
+            .collect();
+        tracing::info!(
+            "the title's queues per frame: {}; fence waits by queue, for the queue that signals: {}",
+            if sent.is_empty() { "nothing sent".to_string() } else { sent.join(", ") },
+            if waits.is_empty() { "none".to_string() } else { waits.join(", ") },
+        );
+    }
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,
@@ -987,6 +1094,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(feature = "diagnostics")]
     crate::fence::asked(fence, value);
+    #[cfg(feature = "diagnostics")]
+    use_of::signalled(this, fence);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -1029,6 +1138,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
+        #[cfg(feature = "diagnostics")]
+        use_of::waited(this, fence, now >= value);
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
