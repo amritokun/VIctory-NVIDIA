@@ -1787,6 +1787,42 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Held by every test here that sets or removes an environment variable the menu reads
+    /// (`VICTORY_MENU_FILE`, `VICTORY_HOME`, a setting's own variable). The test harness runs
+    /// tests on several threads, and `gray_shadow_lift_is_live_and_saved_as_a_percentage`
+    /// sets `VICTORY_MENU_FILE` while `a_change_is_saved_at_once_however_the_game_was_started`
+    /// removes it: run together, one of them saved where the other had pointed the menu and
+    /// failed, a different one each run.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts environment variables back as they were (set or unset) when dropped, also when an
+    /// assertion unwinds. Made after [`env_lock`], so it drops first and restores under the lock.
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Restore {
+        fn saving(keys: &[&'static str]) -> Self {
+            Restore(keys.iter().map(|&key| (key, std::env::var_os(key))).collect())
+        }
+    }
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                // SAFETY: the tests that change these hold `env_lock`, and this guard is dropped
+                // before it.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1812,21 +1848,8 @@ mod tests {
 
     #[test]
     fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    // SAFETY: restore the two variables changed by this Windows-only test.
-                    unsafe {
-                        match value {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
-                    }
-                }
-            }
-        }
-        let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
+        let _env = env_lock();
+        let _restore = Restore::saving(&["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"]);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
         // SAFETY: the focused test runs serially; Windows serializes environment access.
@@ -1941,9 +1964,11 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _env = env_lock();
+        let _restore = Restore::saving(&["VICTORY_MENU_FILE", "VICTORY_HOME"]);
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
+        // SAFETY: under `env_lock`; `_restore` puts both back.
         unsafe {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
@@ -2190,23 +2215,18 @@ mod tests {
 
     #[test]
     fn vehicle_auto_center_zero_is_normalized_to_off() {
+        let _env = env_lock();
         let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
         assert_eq!(shown_value(item, ""), "OFF");
         assert_eq!(shown_value(item, "1"), "ON");
-        // SAFETY: isolated env var check inside menu unit tests.
-        let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
+        let _restore = Restore::saving(&["VICTORY_VEHICLE_AUTO_CENTER"]);
+        // SAFETY: under `env_lock`; `_restore` puts it back.
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
         let menu = Menu::new();
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
         assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
-                None => std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER"),
-            }
-        }
     }
 
     #[test]
