@@ -137,9 +137,19 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
 | `VICTORY_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
+| `VICTORY_RAYMISS_CLEAR` | on (default) | where the reflections' miss program is left out (`VICTORY_RAYMISS_KEEP` unset), its image is cleared in its place: windows and glass no longer show another target's bytes (red, green and purple glitter on Series S); `0` leaves it as it was |
 | `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
+| `VICTORY_WAVE_FOLDED` | on | wave64 programs folded onto 32-lane waves before any other form (with folding off, v2026.11.29.02, an RTX 5060 Ti hung, `DEVICE_HUNG`, within 1-2 minutes in the world; main's default since v2026.11.29.03 folds only what the other forms do not take) |
+| `VICTORY_BVH_MISS`, `VICTORY_NAN_SCRUB` | on | as `victory play`: rays miss every node while the structure builder is off (no purple vegetation), and NaN or infinity written as colour becomes 0 (no black blobs); no card time on a replayed frame |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
+| `VICTORY_FAULT_UNLOCKED` | on | the title's write faults open guarded blocks without the guards' lock (fewer waits on the submitting thread) |
+| `VICTORY_WIDE_PIECES` | on | shader writes through the title's whole heap declared as the 64 KiB pieces found written (less to compare on the card, fewer card steps) |
+| `VICTORY_SUBMIT_SPLIT` | on | a submission prepared while a thread of ours sends the one before (the lists for copies in the card's memory, the compare, the sending) |
+| `VICTORY_GUARD_AHEAD` | off | experimental: a submission's view memory guarded once, up front (far fewer waits for the guards' lock; no faster frame standing or moving) |
+| `VICTORY_REFLEX_ASIDE` | on (with DLSS) | `slReflexSleep` on a thread of its own: Reflex, which frame generation needs, no longer sleeps in our present, on the thread that prepares the submissions |
+| `VICTORY_REFLEX_MODE` | `1` | Reflex's mode beside frame generation: 0 off (Streamline then reports Reflex not active at every present), 1 low latency, 2 with boost |
+| `VICTORY_SUBMIT_CORE` | off | experimental: the submitting thread on the last core alone, the process's other threads kept off it |
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |

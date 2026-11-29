@@ -261,6 +261,226 @@ used a stale size, or the trace does not tie them to their ask, is not settled b
 wave32 lowering, 5 with a descriptor read only as data. Two of the 22 were created in these
 runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
 
+# What was learned on an RTX 5060 Ti (2026-11-28)
+
+One PC: Ryzen 7 7700X (8 cores, 16 threads, 32 MB L3), 32 GB DDR5-5600, RTX 5060 Ti 16 GB
+(PCIe 4.0 x8, driver 617.42), Windows 11 26300; the repository on a hard disk. Series X,
+1440p output, DLSS Quality, the launcher's settings. Figures are medians of the per-second
+`frame times` lines over 150 s, standing at the save point after a load (about 3,800-4,100
+draws a frame); the same save every run, so runs can be compared.
+
+## Where a frame goes here
+
+Release build, as the launcher had it: **38.9 ms (25.7 fps)**. The submitting thread is busy
+38 ms of it; the card is 87 % busy by its own clock and idle 8-12 ms a frame behind that
+thread. `nvidia-smi` says 98-100 % "utilization" at 85-95 W of the card's 180: it is busy with
+little work at a time, not full.
+
+**Lowering what the card renders changes nothing**, as on the 5070 Ti Laptop: DLSS Balanced
+38.2 ms and Performance 37.6 ms against Quality's 37.8 (the card's busy share falls from 87 to
+79 %, its power from 93 to 81 W). The frame is the submitting thread's.
+
+Memory: the process holds 20 GB of the 32 (23 GB private), the system has about 1 GB free and
+pages in now and then (up to 23,000 pages a second in one sample). Of the resident 21.6 GB the
+title's own heaps and views are about 10 GB; ours about 10 (process heap 2.9, windows 2.6,
+write-combined buffers 1.5, other private 2.9). The card holds 9.5-10.8 GB of 16.
+
+## The title's threads on a PC's processors
+
+The title sets its threads' processor masks for the console's seven cores, and Windows takes
+them as they are (`SetThreadAffinityMask` is not ours): eight workers at `HIGHEST` on
+processors 0-7 (four cores), ten threads on 8-12, one at `TIME_CRITICAL` on processor 13 alone,
+the main thread on 0-13. Our threads may run anywhere and run at normal or above-normal
+priority, below the title's workers; the last core (14-15) is ours alone. The submitting
+thread ends up there, beside threads that translate lists.
+
+## The submitting thread, from a profile
+
+`VICTORY_PROFILE` (40 s, 10 ms, the diagnostics build; frames named with the PDB through
+DbgHelp): of the submitting thread's samples, 22 % wait for the threads a refresh is spread
+over, which themselves spend more than half of their working time waiting for the guards'
+lock (`watch::guards`, taken by `watch::writes` for every copy brought up to date, with
+`VirtualProtect` under it); 15 % ask which pages were written (`GetWriteWatch`, the guards);
+10 % `merge_under_writes`; 9 % the card's steps; about 12 % the heap (allocations); 8 % the
+frame recorder (diagnostics only). The threads that translate lists are half idle; of their
+work 83 % is `State::bind` (draws' descriptor tables, `make_listed`).
+
+## The card's frame, from a capture
+
+`VICTORY_RECORD` with the trigger file; replay with the game closed. The title's own watchdog
+(image +0x2215A60: a thread that wakes each second and writes address 0 after 30 seconds
+without the title's heartbeat) ended the first two captures, which stand the title still for
+longer than that here; writing 1 to its "disabled" byte (+0x71B6330) before the capture let
+the third finish (2 min 14 s). `VICTORY_NO_WATCHDOG`, which `play-gta.ps1` sets, is read
+nowhere in this tree.
+
+The frame on the card: **34.1 ms**; without our hash and compare passes (`--skip-hash-passes`)
+**27.2 ms**. Of their 6.9 ms nearly all is one thing: **15 submissions a frame end with a
+compare of the whole 174 MB heap** (2,752 pieces of 64 KiB each, at about 380 GB/s: the
+card's bandwidth). Each is a batch of skinning dispatches that writes through a view of the
+whole heap (`card_steps.rs` describes them), so the whole heap is declared written. The
+batches are not joined into one flight because each next one begins with a 480-byte copy out
+of the heap (a constant buffer, done on the card), which `joinable` refuses. The same declared
+range is why the title's ring of constants, in that heap, goes through `merge_under_writes` at
+every submission. Narrowing those writes, or comparing once for several flights, is the
+largest single gain left on both sides; neither is done here (when a flight's writes reach
+title memory against the fences the title is told of is what keeps geometry whole).
+
+The other 528 passes are small (1 to 20 pieces). A form of the compare that asks for 32 of
+each thread's 16-byte pieces at once and reads the 64 hashes nine at a time (the same hash,
+`torn::hash`; the WARP test compares them) took the frame from 34.7 to 33.6 ms in the replay
+(`--shaders-b`), and is the shader now.
+
+## Switches measured here
+
+The title saves itself while it stands there (`SARC0015`, its automatic save, a new version
+during most runs), so each run loads a later hour of the day than the one before: from the
+eighth run on the save point showed 4,400-4,850 draws a frame and ran faster, where the first
+seven had 3,800-4,100. Only runs next to each other compare; `VICTORY_AB` in one run is the
+better measure.
+
+| What (release, median of 150 s) | Frame | Next to |
+|---|---|---|
+| As the launcher had it | 38.9 ms | |
+| The new compare and `VICTORY_FAULT_UNLOCKED=1` | 37.8, again 37.5 | 38.9 |
+| and `VICTORY_SUBMIT_CORE=1` (the submitting thread on a core of its own) | 37.9 (more draws) | 37.8 |
+| and `VICTORY_WIDE_THREADS=3` (in place of 6) | 38.0 | 37.8 |
+| and DLSS Balanced / Performance | 38.2 / 37.6 | 37.5 |
+| and `VICTORY_WIDE_REFRESH=0` (which also turns off refreshing ahead and `JOIN_PARTS`) | 36.7; with `HELPER_PRIORITY=2` 38.2 | 35.0, 35.6 |
+| and `VICTORY_HELPER_PRIORITY=2` (`HIGHEST` for the submitting, translating and waited-for threads) | 34.8, again 35.6 | 35.0 |
+| `VICTORY_CARD_BUFFERS_MB=4096` | nothing: every title buffer of 64 KiB to 1 GiB was on the card at 2,048 already (2,183 MB), none was turned down | |
+
+In one diagnostics run with `VICTORY_AB` (four cycles of 30 s phases): none 39.4 ms, the own
+core 38.1, unlocked faults 38.4, both 37.5; refreshes 13 -> 11 ms with unlocked faults. A
+second, noisier run did not repeat the own core's gain, and a third (five cycles, unlocked
+faults on throughout) settled it: none 34.8 ms, the own core 35.2, `VICTORY_GUARD_HOT=50`
+38.5 (the blocks it leaves open are copied whole at every refresh: copies to the card 6.6 ->
+9.2 ms), both 38.4. The launcher now sets `VICTORY_FAULT_UNLOCKED=1`; the own core stays a
+switch, off.
+
+## Walking through the city
+
+Standing still says little of play. With the player walking through the city (5,400-8,800
+draws a frame, a different stretch each run, so read the rows as a range), release builds,
+150 s each; rendered frames are the title's, shown ones what DLSS Frame Generation presented:
+
+| Run | Rendered fps: mean (seconds' least - most) | Shown fps | Longest frame | Draws |
+|---|---|---|---|---|
+| Series X (first) | 16.0 (0.6 - 23.1) | | 1.7 s | 7,463 |
+| Frame generation 2x | 12.6 (5.4 - 19.3) | 25.1 | 0.5 s | 8,823 |
+| Frame generation 3x | 12.8 (3.5 - 16.7) | 38.4 | 1.5 s | 7,032 |
+| Series S | 19.0 (6.7 - 28.5) | | 1.3 s | 7,202 |
+| Series S, frame generation 2x | 18.3 (5.8 - 23.4) | 36.5 | 0.7 s | 6,971 |
+| Series X (last) | 18.2 (1.0 - 28.0) | | 1.7 s | 5,409 |
+
+Moving, the card waits on us less and we on it more: `on the GPU` 10-41 ms a frame at 7,000-
+10,600 draws, the submitting thread 35-44 ms, copies 60-90 MB and textures 30-50 MB a frame.
+On Series X frame generation costs a fifth of the rendered rate; on Series S almost nothing
+(its output is 1920x1080, these monitors' own size, where Series X makes 2560x1440).
+
+The stops of a second or more are memory, not pipelines (none were being made): in one run
+45,000 waits for new memory to be resident (`MakeResident`, `VICTORY_WAIT_RESIDENT`) took
+27.7 s, the longest 1.6 s, with the texture queue at 94.9 % of a 15 GB budget and the PC
+with about 1 GB of its 32 free. The wait is what keeps the device from faulting on textures
+not mapped yet (2026-11-25), so it stays; less memory in use is what would shorten it
+(Series S with frame generation held 11.5 GB of the card against 13-15).
+
+This PC's `victory-settings.txt` (the F1 menu's file) now asks for Series S with frame
+generation 2x.
+
+## The heap's declared writes narrowed (`VICTORY_WIDE_PIECES`)
+
+`crate::wide`: a declared range of 32 MiB or more of a copy in the card's memory is declared whole
+for the copy's first 64 frames, the pieces the compares find changed are noted, and from then on
+only those are declared; 32 MiB of the range a frame are compared in turn without being declared,
+and a piece found changed there is declared from then on. In the city: 1,914 MB a frame asked,
+82-234 MB declared, 282-315 pieces of 64 KiB found written in all (none new after the first
+minutes).
+
+Diagnostics A/B (30 s phases, Series S + FG 2x, the player moving through the city, 5,400-12,500
+draws a frame): at about 6,000 draws the submitting thread 36.0 -> 34.4 ms a frame (planning the
+card's steps 3.7 -> 1.1, the title's bytes under flights' writes 2.1 -> 1.1; but refreshes +1.1
+and copies to the card +9 MB: the title's ring of constants, no longer under declared writes, goes
+up by written 4 KiB parts where `merge_under_writes` sent the dwords that changed); at 10,000-12,500
+draws the frame 83.4 -> 76.0 ms (the card's compares were most of the difference: "on the GPU" 21
+-> 14 ms). Screenshots of both sides alike. On in the launcher.
+
+## Guarding a submission's view memory ahead (`VICTORY_GUARD_AHEAD`, off)
+
+In the heaviest stretches of that run the threads waited 77-121 ms a frame for the guards' lock
+(some 500 view ranges a frame guarded one at a time, 1,600 blocks made read-only). With the switch
+the submitting thread guards the submission's view ranges once, joined, ahead of its refreshes,
+and the journal answers for them (as `ask_once` does for write-watched memory). Diagnostics A/B at
+the save point (4,600-5,500 draws, 9 phases a side): waits for the guards' lock 17.2 -> 2.2 ms a
+frame, refreshes 11.2 -> 8.4, copies 14.4 -> 11.4; but the guarding is now on the submitting thread
+alone (+2.7 ms in its asking), so that thread is as long as before (36.2 ms) and so is the frame.
+Off until it is measured where the lock was the trouble (the city at 10,000 draws and more).
+
+Of that guarding, 57 % went to making the other views of the pages read-only (`cover`), a call a
+block; joining those into runs found almost nothing to join (0-2 runs a frame): the views that need
+it are blocks apart.
+
+What `VirtualProtect` costs here (64 KiB blocks of one view, a test program): 1 microsecond alone,
+1.2 with 14 other threads of the process running, but 4.3 with two threads changing protections at
+once and 30 with seven (fewer calls a second in all than one thread makes). Calls are dear when
+other memory calls of the process run beside them (the title's faults, which change protections
+too, its mappings): fewer calls help, more threads making them do not. In a timeline the title's
+own faults took about 1 ms a `VirtualProtect`.
+
+## Where the frame waits
+
+At the save point (4,700 draws) the submitting thread works 36 ms of a 47 ms frame, and a few
+milliseconds less of its work do not shorten the frame. The timeline's chain (`VICTORY_TIMELINE`)
+runs mostly through two of the title's threads, "outside our spans". The title keeps at most two
+frames in flight: before it begins one it waits for the frame before the last to be done on the
+card (image +0x2474740 calls +0x4fb0a50, a loop of `monitorx`/`mwaitx` on the fence's value and
+`Sleep(0)`: 21 % of its main thread's time in a profile, 1,308 sleeps in six frames), and the
+render thread waits for its five "Subrender" threads (+0x23cf4c0, 40 %). The fence it waits for
+is written when the relay has landed that frame: the frame is the whole chain (the submitting
+thread, the card, the landing), not the submitting thread alone. One frame of that chain went
+through "landing: read-backs, telling the title" for 18 ms.
+
+## Reflex's sleep in our present (`VICTORY_REFLEX_ASIDE`)
+
+With DLSS Frame Generation the present call is Streamline's, made on the line's thread
+(`crate::queue::behind`), the thread every submission is prepared on. In the release logs that call
+took 6-11 ms a frame, and a profile of that thread had it in the driver, in a loop of `SleepEx` and
+`QueryPerformanceCounter` under `sl.dlss_g`: Reflex's low-latency sleep, which the driver makes in
+the present when the app calls no `slReflexSleep` (Streamline's guide asks for one every frame; we
+called none). Calling `slReflexSleep` on that thread after the present moved the same sleep there
+(5.7 ms a frame, the present 0.1 ms). It holds back the thread the frame waits for, while the
+title's frames begin on the title's own threads, which Reflex does not pace: it costs frames and
+buys no latency here.
+
+What was tried (diagnostics A/B, 30 s phases, standing at the save point, 6,700-6,900 draws):
+
+| What | Median frame (mean) | Note |
+|---|---|---|
+| Reflex low latency off (`VICTORY_REFLEX_MODE=0`) | 43.5 -> 40.0 ms (46.1 -> 43.2) | Streamline logs at every present that Reflex must be on and active; frame generation's status 0x2 |
+| The present call on a thread of its own, Reflex on | 44.5 -> 44.1 ms (47.7 -> 46.1) | Reflex's sleep there grew to about 22 ms a frame: each frame shown that much later. Dropped |
+| `slReflexSleep` on a thread of its own (`VICTORY_REFLEX_ASIDE=1`) | **46.8 -> 42.2 ms (48.2 -> 44.0)** | the present 6.6 -> 0.1 ms; no errors; that thread sleeps 4-22 ms a frame, nothing waits for it |
+| The render-submit markers where our thread begins sending (release, apart) | 22.3 -> 21.7 fps | no gain. Dropped |
+
+Borderless full screen changed nothing of it (the sleep 4.2 ms a frame against 5.6 windowed).
+
+Moving through the city (diagnostics, `VICTORY_AB=30,VICTORY_REFLEX_ASIDE,VICTORY_GUARD_AHEAD`, the user
+playing 22 minutes, 44 phases in the world at 3,800-8,400 draws), each phase against the nearest ones
+with only that switch off: **`VICTORY_REFLEX_ASIDE` -20.9 ms a frame** (58.6 ms at 6,282 draws against
+86.4 at 6,562). Without it the phases' median frame sat at 71.4 ms (14 fps) whatever the draws, phase
+after phase: Reflex's sleep in the present held the frame there, on a 60 Hz screen. `VICTORY_GUARD_AHEAD`
++0.9 ms: no gain moving either, it stays off.
+
+With the sleep gone the card is what the frame waits for. Its own timestamps (`VICTORY_CARD_SPANS=1`)
+say it works 37-38 ms of a 42-44 ms frame on our submissions and stands idle 5-8 ms between them. A
+frame captured there and replayed (`victory replay --timing detailed`): **41.7 ms on the card**, of
+which ours about 1.5 ms (argument clamps 0.67, compares 0.46, copies); the title's own work the rest:
+draws 11.2 ms, mesh draws 9.2, dispatches 8.5, indirect dispatches 7.1, indirect draws 1.2, copies of
+textures 1.0; one compute pass (`1f1fbd86759b3da2`) takes 2.5 ms in a single dispatch, one mesh
+pipeline (`f0c7efd2aceb2aaa` / `7d85c9cab3c80721`) 4.1 ms in 348 draws.
+
+The processor is as full: in a diagnostics run the process used 633 ms of user and 134 ms of kernel
+time a frame on its threads (the 7700X has 16), and the lists the title records took our
+translating threads 186 ms a frame in release (370 in diagnostics), most of it `State::bind`.
 # What was learned on an RTX 5090 D (2026-11-28)
 
 One PC: Ryzen 7 9800X3D (8 cores, 16 threads), 48 GB, RTX 5090 D 32 GB (driver 621.14),
@@ -426,3 +646,104 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+## After the merge with main of 2026-11-29: the send spares let go every second
+
+The merged build (main 829188e9) stood at 14.8-17.1 fps at the save point where the branch had 22.3,
+the submitting thread 51-55 ms a frame against 36. A profile of that thread: 9.9 % of its samples in
+`ID3D12Resource::Map` of new send memory (`send::take` -> `upload_buffer_own`) and 7.2 % releasing it
+(`sweep` -> `send::trim`). The sweep, once a second, lets the spares of every pool go under host memory
+pressure (`residency::pressured`: under 3 GiB of RAM free), and with the title at 20 GB of a 32 GB PC the
+pressure never ends: the send memory every frame takes was released and made again each second. Now
+`send::trim` lets go only the spares no submission gave back since the sweep before (all of them when
+commit is critical, as before): 19.6 and 20.7 fps in two release runs (6,500-7,400 draws), copies in the
+card's memory 16.9 -> 9.6 ms a frame, the heaps' records and what is swept 6.8 -> 0.3-1.9 ms.
+
+There was no gap left: the save point had moved (the user played in between, and the title saves
+itself), and the branch before the merge run at the new one, beside the merged build in turns (release,
+its own pipeline cache), gave 18.7 and 20.4 fps (the submitting thread 45-48 ms) against the merged
+build's 23.2 and 23.3 (37 ms), at 5,000-5,150 draws.
+
+`VICTORY_SUBMIT_SPLIT` (main's port of Biskwit/VIctory-reloaded: a submission prepared while a thread of
+ours sends the one before), diagnostics A/B at the save point, 5 phases of each of four combinations:
+frame 44.6 -> 42.0 ms (median 42.7 -> 40.2), the submitting thread 41.6 -> 38.2 ms, screenshots alike;
+`VICTORY_GUARD_AHEAD` again nothing (44.6 / 44.5). On in the launcher.
+
+## Glitter in windows after the merge (`VICTORY_RAYMISS_CLEAR`)
+
+At the new save point the merged build drew car and shop windows with a red, green and purple glitter
+(Series S profile), which the branch before the merge did not (screenshots of the same spot, 2026-11-29).
+The cause came with main: e2d7854e (2026-11-27) leaves the reflections' miss program (`CS_RayMiss`) out for
+opaque and transparent surfaces, against the white grain it put on floors. Without the ray-tracing
+structures that program is what writes the texels of every reflection ray the screen-space passes resolve
+nothing for (it fills the half-size reflections image with the sky's light, and `CS_ResolveScreenSpace`
+writes over it where it finds something). Left out, those texels kept whatever the memory held, and with
+the transient render targets sharing memory (`VICTORY_ALIAS_TARGETS`, on by default) that is another
+target's bytes. Glass, which is smooth, shows that image sharpest. Upstream has the same reports (#2464,
+"Series S: red, green and purple speckle on all glass", Series X a white frost; #2139, #2233, #2440,
+#1976), with two workarounds: `VICTORY_ALIAS_TARGETS=0` (uploads 39 MB / 13 ms a frame -> 55 MB / 21.5 ms
+on an RTX 4080 SUPER) and `VICTORY_RAYMISS_KEEP=1` (the grain back on the floors).
+
+Now the image is cleared in the program's place where it is left out (`draw.rs`, `clear_sky_miss`;
+`ambient.rs`, `clear_miss`): those texels get no reflected light instead of old bytes. One run with
+`VICTORY_AB=8,VICTORY_RAYMISS_CLEAR` (diagnostics, a street corner at dusk, sixteen shots 5 s apart, the
+player standing): in the shots of the phases without it a shop window has a magenta patch and a glass door
+green and yellow speckle; in those with it the glass is clean, the rest of the picture alike. Frame times
+71.3 against 71.0 ms (means of the phases' medians, two outlying phases left out; within the noise).
+`VICTORY_RAYMISS_CLEAR=0` leaves the image as it was.
+
+Ruled out on the way, each in screenshots with the glitter: `VICTORY_WIDE_PIECES=0`; the texture switches
+as before the merge (`POOL_SMALL=0`, `LEVELS_ON_DEMAND=0`, `TEXTURE_STAGE_MS=16`, `CARD_AWAKE=1`,
+`RELAY=2`); the reflection estimate off (`VICTORY_AMBIENT_SPECULAR=0`); no wave-wide form
+(`VICTORY_WAVE_WIDE_FALLBACK=0`); rays missing every node (`VICTORY_BVH_MISS=1`), alone and with the NaN
+scrub (`VICTORY_NAN_SCRUB=1`).
+
+Seen on the way: `victory play` (`apps/victory/src/play.rs`) and `scripts/play-foxhound.ps1` no longer start
+the title alike (upstream #2323 found the same); measured in the next section.
+
+## The launcher against `victory play`, and main's hotfix without folding
+
+`victory play` sets what the launcher did not: `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`,
+`VICTORY_SAMPLED_MARKS=1`, `VICTORY_POOL_SMALL=0`, `VICTORY_TEXTURE_CATCHUP=1`, `VICTORY_TEXTURE_STAGE_MS=24`,
+`VICTORY_AMBIENT_AIR=1`, and the reflection estimate (`VICTORY_AMBIENT_SPECULAR`) off. Its
+`VICTORY_LEVELS_ON_DEMAND=0`, `VICTORY_SAMPLED_EVICT=0` and `VICTORY_RELAY=2` are what the launcher gets
+anyway on a 16 GB card (`auto` turns the levels on only up to an 8 GiB budget; the eviction is off unless
+asked for; the relay runs unless told not to).
+
+Release, the save point, in turns (2026-11-29, before main's hotfix): A, the launcher as it was, 18.3 and
+18.3 fps; B, with all of play.rs's switches but the reflection estimate kept, 14.0 and 9.7; C, play.rs's as
+they are, 6.9 and 7.2. B and C kept their translations in a cache of their own (`VICTORY_CACHE_DIR`). B took
+2.7 GB more of the card's memory (12.2 against 9.5 GB in use) and 3.5 GB more committed by the PC (29
+against 25.5 GB), with ten times the memory-pressure lines. C's figures say nothing: with the reflection
+estimate off the title runs passes it otherwise does not, whose pipelines no run had made, and frames took
+about a second each while they were made. Noisy even so: at this save point the camera moved on its own
+(1,300 to 10,900 draws within a run), and frame generation makes no frames while the window is not in front
+("DLSS-G disabled: window not focused").
+
+The shader switches alone, on the card, from one frame recorded at the save point (diagnostics,
+`docs/replay.md`): the frame's 1,394 shaders translated with each set (`--retranslate`, the title's files
+named with `VICTORY_GAME_DIR`) and run turn by turn against the launcher's (`--compare --shaders-b`, nine
+loops each): 37.37 ms against 37.16 with `BVH_MISS` and `NAN_SCRUB` (801 of the shaders differ); 37.86
+against 37.32 with `SAMPLED_MARKS`. Neither costs card time; the cost of the texture switches is memory.
+The replay says nothing of wave64 folding: of its 1,175 pipelines 135 refused the folder's shaders and ran
+as recorded, and its pictures are black (the present path is not in a capture).
+
+Main's hotfix v2026.11.29.02 turned wave64 folding off by default (5c262d7b: on many cards the folded
+programs cost much card time). Here every release run without it lost the device, `DXGI_ERROR_DEVICE_HUNG`
+43, 73 and 92 s into the world (one of them the build before the hotfix with `VICTORY_WAVE_FOLDED=0`), and
+none of ten with it on did; upstream #3050 has the same on an RTX 5080 (a hang every 40-190 s, 28.03
+stable). A run that lost its device goes on counting frames (every fence then reads `u64::MAX`), so its fps
+lines mean nothing: a "faster without folding" 21.3 fps was that.
+
+Main's v2026.11.29.03 (05d1c564) has since brought folding back by default for the programs that the plain
+retries and the local-wave idiom do not take, before the deep skips, wave-wide branches and approximate
+forms (foliage flickered from an empty cache). That default was not measured here; `VICTORY_WAVE_FOLDED=1`
+still folds first, which is what ran without a lost device.
+
+So the launcher now sets `VICTORY_WAVE_FOLDED=1`, `VICTORY_BVH_MISS=1` and `VICTORY_NAN_SCRUB=1`, and keeps its
+texture switches and the reflection estimate (the garbage colours that turned it off in play.rs came with
+the aliasing main has now turned off, 4ffb47bb, and with the miss image `VICTORY_RAYMISS_CLEAR` fills). With
+that, on the hotfix build (the cache preloaded first): three runs, 5, 5 and 2 minutes in the world, no device
+lost; 20.6 and 15.0 fps rendered (medians 21.2 and 19.3; the second with 8,800 draws a frame, the idle
+camera flying around the house), frame generation idle as the window had no focus. Eight screenshots:
+vegetation green, glass and water clean.

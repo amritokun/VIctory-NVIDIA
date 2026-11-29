@@ -151,8 +151,12 @@ Reflex low latency is on while frame generation is asked for (it needs it),
 and off while it is ready but off: its pacing put the submitting thread to
 sleep in the present, with the card idle behind it (first boat mission, RTX
 4080, 4K with DLSS Performance, frame generation ready but off: 25.0 frames a
-second with Reflex on, 26.8 with it off, three runs each); `slReflexSleep` is
-not called. On Series S, whose interface is a second plane, the scene plane is
+second with Reflex on, 26.8 with it off, three runs each). With frame
+generation on the same sleep stood in our present unless the app calls
+`slReflexSleep`: with `VICTORY_REFLEX_ASIDE=1` (the launcher sets it) it is
+called every frame on a thread of its own, which nothing waits for (RTX 5060
+Ti: 3-6 ms a frame standing, the frame held at 71.4 ms moving through the
+city without it; `docs/findings.md`). On Series S, whose interface is a second plane, the scene plane is
 the colour without the interface and the interface plane its colour and alpha
 (premultiplied, as our composer blends them).
 

@@ -3426,6 +3426,14 @@ fn take_card_jobs(n: u32, cap: u32, counted: &mut bool) -> Option<u32> {
 /// walked the piece before, 4,096 steps; the passes took 24.8 ms of a frame's
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
+///
+/// Each thread asks for 32 of its 64 pieces of 16 bytes at once (a whole
+/// piece in two waits for memory, not eight), and the one that hashes the 64
+/// hashes reads them nine at a time: the same steps in the same order, so the
+/// same hash (`torn::hash`). Most passes are of a few pieces, so a pass takes
+/// about the time of one piece: on an RTX 5060 Ti the 543 passes of a frame
+/// took 6.9 ms of 34.1 on the card (capture 1128-1, `--skip-hash-passes`),
+/// and this form took 1.1 ms off the frame (34.7 -> 33.6, `--shaders-b`).
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Span : register(b0) {
@@ -3442,6 +3450,11 @@ ByteAddressBuffer now : register(t0);
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
 groupshared uint4 parts[64];
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+uint4 step(uint4 h, uint4 v) {
+    h = (h ^ v) * MUL;
+    return h.yzwx ^ (h >> 15);
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -3453,47 +3466,53 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
-    // Eight loads at once: one after the other, each waits for memory.
+    // Thirty-two loads at once: a whole piece in two waits for memory.
+    [loop]
+    for (; at + 31744u < hi; at += 32768u) {
+        uint4 v[32];
+        [unroll]
+        for (uint i = 0u; i < 32u; ++i) {
+            v[i] = now.Load4(at + i * 1024u);
+        }
+        [unroll]
+        for (uint j = 0u; j < 32u; ++j) {
+            h = step(h, v[j]);
+        }
+    }
+    // What is left of a piece cut short, in the same order.
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
-        uint4 v0 = now.Load4(at + 0u);
-        uint4 v1 = now.Load4(at + 1024u);
-        uint4 v2 = now.Load4(at + 2048u);
-        uint4 v3 = now.Load4(at + 3072u);
-        uint4 v4 = now.Load4(at + 4096u);
-        uint4 v5 = now.Load4(at + 5120u);
-        uint4 v6 = now.Load4(at + 6144u);
-        uint4 v7 = now.Load4(at + 7168u);
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+        uint4 w[8];
+        [unroll]
+        for (uint i = 0u; i < 8u; ++i) {
+            w[i] = now.Load4(at + i * 1024u);
+        }
+        [unroll]
+        for (uint j = 0u; j < 8u; ++j) {
+            h = step(h, w[j]);
+        }
     }
     [loop]
     for (; at < hi; at += 1024u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+        h = step(h, now.Load4(at));
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    // The parts nine at a time: their reads wait for groupshared memory
+    // together, the steps follow one another as before.
+    [unroll]
+    for (uint b = 0u; b < 7u; ++b) {
+        uint4 p[9];
+        [unroll]
+        for (uint k = 0u; k < 9u; ++k) {
+            p[k] = parts[1u + b * 9u + k];
+        }
+        [unroll]
+        for (uint m = 0u; m < 9u; ++m) {
+            h = step(h, p[m]);
+        }
     }
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
@@ -3721,9 +3740,21 @@ impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
-        for r in self.ranges.iter().filter(|r| r.picked) {
-            let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
-            if let Some(p) = changed {
+        let flagged = |r: &CardRange, p: u32| r.compared && differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d));
+        for r in &self.ranges {
+            // Big ranges declared in pieces (`crate::wide`): every piece
+            // found changed, declared or looked at, is noted.
+            if crate::wide::on() && crate::wide::is_wide(&r.shadow) {
+                for p in (0..r.span.pieces).filter(|&p| flagged(r, p)) {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    crate::wide::found(&r.shadow, lo, hi);
+                }
+                continue;
+            }
+            if !r.picked {
+                continue;
+            }
+            if let Some(p) = (0..r.span.pieces).find(|&p| flagged(r, p)) {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
             }
         }
@@ -6283,6 +6314,10 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::picked::log(frames);
+    crate::wide::log(frames);
+    if let Some(line) = crate::watch::guarded_ahead(frames) {
+        tracing::info!("{line}");
+    }
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     #[cfg(feature = "diagnostics")]
@@ -8979,6 +9014,9 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // View memory, guarded once for the submission
+            // (`VICTORY_GUARD_AHEAD`; nothing to do without it).
+            crate::watch::guard_ahead(&batch.guarded);
             split.part(0);
             next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9071,11 +9109,14 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
-        let picked = crate::picked::declare(runs);
+        let mut picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = batch.take_declared();
+        // Big ranges declared in pieces: a part of the rest is looked at in
+        // turn (`crate::wide`).
+        picked.looked.extend(crate::wide::look(&declared));
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
@@ -12078,6 +12119,9 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+    /// What the submission refreshes of copies of view memory, each refresh's
+    /// range, for [`crate::watch::guard_ahead`] ([`Batch::copy_spans`]).
+    guarded: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -12406,6 +12450,7 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
+        self.guarded.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -12437,6 +12482,8 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.guarded.clear();
+        let guarded = crate::watch::guard_ahead_on();
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
@@ -12445,6 +12492,14 @@ impl Batch {
                     continue;
                 };
                 let (from, to) = (*address, *address + *len);
+                if guarded && shadow.guarded_ahead() {
+                    // (Copies cut a refresh to themselves: `Shadow::update`.)
+                    let (start, len) = shadow.span();
+                    let (start, end) = (start as usize, (start + len) as usize);
+                    if from.max(start) < to.min(end) {
+                        self.guarded.push((from.max(start), to.min(end)));
+                    }
+                }
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let at = if last.0 == key && key != 0 {
                     last.1

@@ -517,6 +517,26 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// The recording under way was asked for by its file ([`trigger`]).
+    by_file: bool,
+}
+
+/// Whether a file beside the timeline's, of its name with the extension
+/// `go` (`timeline.go` beside `timeline.json`), has appeared: a recording
+/// then begins at the next present, whatever the times say, and the file is
+/// taken away. So a timeline can be had when the scene is the one wanted,
+/// not at a time guessed before the start. Looked for twice a second at most.
+fn trigger(asked: &Asked) -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let go = asked.file.with_extension("go");
+    go.exists() && std::fs::remove_file(&go).is_ok()
 }
 
 static STAGE: Mutex<Stage> = Mutex::new(Stage {
@@ -526,6 +546,7 @@ static STAGE: Mutex<Stage> = Mutex::new(Stage {
     made: 0,
     writing: false,
     before: None,
+    by_file: false,
 });
 
 /// When the last present came back ([`ticks`]).
@@ -538,11 +559,21 @@ pub(crate) fn presented() {
     };
     LAST_PRESENT.store(ticks(), Ordering::Relaxed);
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
+    if stage.writing {
         return;
-    };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
-        return;
+    }
+    // The next recording's time, once it has come.
+    let after = asked
+        .after
+        .get(stage.made)
+        .copied()
+        .filter(|&after| asked.started.elapsed().as_secs_f64() >= after);
+    if after.is_none() && !stage.by_file {
+        if !trigger(asked) {
+            return;
+        }
+        stage.by_file = true;
+        tracing::info!(file = %asked.file.display(), "a timeline asked for by its file (VICTORY_TIMELINE)");
     }
     if !stage.ready {
         // The buffers, the card's lists and the threads' clocks take a
@@ -571,7 +602,9 @@ pub(crate) fn presented() {
     if stage.frames < asked.frames {
         return;
     }
-    write(asked, stage, after, "");
+    // (Those asked for by the file are numbered.)
+    let mark = if stage.by_file { format!("go{}.", stage.made + 1) } else { String::new() };
+    write(asked, stage, after.unwrap_or_default(), &mark);
 }
 
 /// While a recording goes on: if no present comes for `VICTORY_TIMELINE_STALL`
@@ -591,11 +624,10 @@ fn watch() {
         if waited < most {
             continue;
         }
-        let Some(&after) = asked.after.get(stage.made) else {
-            return;
-        };
+        let after = asked.after.get(stage.made).copied().unwrap_or_default();
+        let mark = if stage.by_file { format!("go{}.stall.", stage.made + 1) } else { "stall.".to_owned() };
         tracing::warn!(seconds = asked.stall, frames = stage.frames, "no present: the timeline is written as it stands");
-        write(asked, stage, after, "stall.");
+        write(asked, stage, after, &mark);
         return;
     }
 }
@@ -621,7 +653,7 @@ fn write(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>, after: f64,
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        (stage.began, stage.frames, stage.writing) = (false, 0, false);
+        (stage.began, stage.frames, stage.writing, stage.by_file) = (false, 0, false, false);
         stage.made += 1;
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {

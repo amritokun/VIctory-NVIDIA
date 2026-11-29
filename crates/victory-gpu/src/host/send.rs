@@ -155,6 +155,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When it was last given back ([`give_back`], [`now_ms`]); 0 if never.
+    back: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -176,15 +178,42 @@ fn kept() -> u64 {
     }
 }
 
-/// Under host memory pressure the spares go down to a hot floor, all gone
-/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
-/// in `host.rs`). The sweep calls this with the others.
+/// Under host memory pressure the spares no submission took since the sweep
+/// before go, down to a hot floor; all of them when commit is critical (as
+/// the copy sources' spares are, `spare_trim_to` in `host.rs`). The sweep
+/// calls this with the others, once a second.
+///
+/// The spares taken and given back all the time stay: they are what every
+/// frame sends from, and gone they were made, mapped and released again at
+/// once. With the title at 20 GB of a 32 GB PC the pressure never ends, and
+/// letting them all go at every sweep took the submitting thread 8-9 ms a
+/// frame (profile, RTX 5060 Ti: 9.9 % of its samples in `Map` of new ones, 7.2
+/// % releasing them).
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    let critical = crate::residency::critical_commit();
+    let floor = if critical { 0 } else { 16 << 20 };
+    let idle = now_ms().saturating_sub(1000);
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
-    }
+    let stay = staying(&spare.iter().map(|m| (m.size, m.back)).collect::<Vec<_>>(), floor, idle, critical);
+    let mut stay = stay.into_iter();
+    spare.retain(|_| stay.next().unwrap_or(true));
+}
+
+/// [`trim`]'s rule over the spares (size, given back at), biggest first as
+/// `give_back` keeps them: which stay. Above `floor`, those given back before
+/// `idle` go, the biggest first; with `critical`, all of them.
+fn staying(spares: &[(u64, u64)], floor: u64, idle: u64, critical: bool) -> Vec<bool> {
+    let mut total: u64 = spares.iter().map(|s| s.0).sum();
+    spares
+        .iter()
+        .map(|&(size, back)| {
+            if total <= floor || !critical && back >= idle {
+                return true;
+            }
+            total -= size;
+            false
+        })
+        .collect()
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -236,11 +265,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        back: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    memory.back = now_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -568,7 +599,7 @@ impl Own {
 mod tests {
     use super::{
         COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
-        pack_copy_tasks, parallel_copy_work,
+        pack_copy_tasks, parallel_copy_work, staying,
     };
 
     #[test]
@@ -594,6 +625,23 @@ mod tests {
         assert!(parallel_copy_work(false, 1, PARALLEL_COPY_MIN_BYTES, false));
         assert!(parallel_copy_work(false, 1, 0, true));
         assert!(!parallel_copy_work(true, PARALLEL_COPY_MIN_RUNS, u64::MAX, true));
+    }
+
+    /// Under pressure only the spares no submission gave back since the sweep
+    /// before go, down to the floor; with commit critical, all of them.
+    #[test]
+    fn spares_in_use_stay_through_a_trim() {
+        const MIB: u64 = 1 << 20;
+        // Biggest first; given back at 5,000 ms (in use) or 100 ms (idle).
+        let spares = [(64 * MIB, 5_000), (32 * MIB, 100), (16 * MIB, 5_000), (8 * MIB, 100)];
+        // Idle before 4,000 ms: the two idle ones go.
+        assert_eq!(staying(&spares, 16 * MIB, 4_000, false), [true, false, true, false]);
+        // Down to the floor and no further: what is left at it stays.
+        assert_eq!(staying(&spares, 100 * MIB, 4_000, false), [true, false, true, true]);
+        // Commit critical: everything goes, in use or not.
+        assert_eq!(staying(&spares, 0, 4_000, true), [false, false, false, false]);
+        // Nothing idle: nothing goes.
+        assert_eq!(staying(&spares, 0, 50, false), [true, true, true, true]);
     }
 
     #[test]

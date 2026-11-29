@@ -4721,7 +4721,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) {
+        let clear_miss = self.sky_miss_left_out(p);
+        if clear_miss && !crate::ambient::miss_clear_on() {
             return;
         }
         if !self.bind(list, p, true) {
@@ -4731,6 +4732,10 @@ impl State {
             if crate::pipeline::is_builder(self.pipeline as This) {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
+            return;
+        }
+        if clear_miss {
+            self.clear_sky_miss(list, p);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -4798,11 +4803,68 @@ impl State {
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// The texels of rays the screen-space passes resolve nothing for are the miss program's
+    /// alone, so left out they kept what the memory held; its image is cleared in its place
+    /// instead ([`Self::clear_sky_miss`], `VICTORY_RAYMISS_CLEAR=0`: not).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// In place of a dispatch of the miss program that is left out, once it is bound: its image
+    /// cleared (`crate::ambient::clear_miss`), no reflected light where the screen-space passes
+    /// find none. Whether it was.
+    fn clear_sky_miss(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let cleared = self.miss_image(p).is_some_and(|(desc, image)| crate::ambient::clear_miss(list, &desc, image));
+        if cleared {
+            once!("reflections' miss program left out: its image cleared instead (VICTORY_RAYMISS_CLEAR=0: left as it was)");
+            // Our root signature and pipeline are on the list now, not the title's.
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        } else {
+            once!("reflections' miss program left out, its image not found: left as it was");
+        }
+        self.finish_depth_writes(list);
+        cleared
+    }
+
+    /// The reflections' image a bound dispatch of the miss program writes, as the stand-in finds
+    /// it ([`Self::ambient`]): the view at `crate::ambient::MISS_LIGHT`, else the first 2D
+    /// R11G11B10 image among its tables' views. Its description, and its view in the heap the
+    /// list has set.
+    fn miss_image(&self, p: &HostPipeline) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let t = p.stages.first()?.translated();
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        let view_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+                return None;
+            };
+            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+                Some(m) => m.1,
+                None => self.user_value(true, slot, RootType::Table, 0),
+            };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        };
+        let images = || t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table);
+        let usual = crate::ambient::MISS_LIGHT;
+        images()
+            .find(|u| (u.slot, u.table_offset_dwords) == usual)
+            .and_then(|_| view_at(usual))
+            .or_else(|| {
+                images()
+                    .filter_map(|u| view_at((u.slot, u.table_offset_dwords)))
+                    .find(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+            })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6553,7 +6615,12 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
-            return false;
+            if !crate::ambient::miss_clear_on() {
+                return false;
+            }
+            // What is held back runs before the binding and the clear.
+            unsettle_indirect(list);
+            return self.bind(list, p, true) && self.clear_sky_miss(list, p);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex

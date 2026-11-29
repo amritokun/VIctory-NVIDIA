@@ -128,6 +128,17 @@ $settings = @{
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # The title's write faults open guarded blocks without the guards' lock: fewer waits for it on our threads
+    # (release, RTX 5060 Ti + Ryzen 7 7700X: 38.9 -> 37.5-37.8 ms a frame with the faster card compare; docs/findings.md)
+    VICTORY_FAULT_UNLOCKED = '1'
+    # The skinning passes' writes through the whole 174 MB heap declared as the pieces found written, not
+    # all of it (diagnostics A/B, RTX 5060 Ti: heavy city stretches 83.4 -> 76.0 ms a frame, the submitting
+    # thread 1.6 ms shorter at the save point; docs/findings.md)
+    VICTORY_WIDE_PIECES = '1'
+    # A submission prepared while a thread of ours sends the one before (the lists that send to copies in the
+    # card's memory, the compare, the sending; diagnostics A/B at the save point, RTX 5060 Ti + Ryzen 7 7700X:
+    # 44.6 -> 42.0 ms a frame, the submitting thread 41.6 -> 38.2; docs/findings.md)
+    VICTORY_SUBMIT_SPLIT = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
@@ -149,6 +160,19 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
+    # Wave64 programs folded onto 32-lane waves before any other form. With folding off (v2026.11.29.02, 5c262d7b)
+    # the card hung (DXGI_ERROR_DEVICE_HUNG) 43-92 s into the world in every release run on an RTX 5060 Ti (upstream
+    # #3050: the same on an RTX 5080); with it on, no device lost in ten runs (docs/findings.md). Main's default
+    # since v2026.11.29.03 (05d1c564) folds only what the plain retries and the local-wave idiom do not take, which
+    # was not measured here.
+    VICTORY_WAVE_FOLDED = '1'
+    # As `victory play` (apps/victory/src/play.rs): rays miss every node while the structure builder is off (no
+    # purple/magenta vegetation from unbuilt structures on NVIDIA), and NaN or infinity written as colour becomes 0
+    # (no black blobs spread by bloom, blur and the upscaler). The same frame replayed, RTX 5060 Ti: 37.4 ms on the
+    # card without them, 37.2 with them (docs/findings.md). play.rs's texture switches (POOL_SMALL=0,
+    # TEXTURE_CATCHUP=1, STAGE_MS=24, SAMPLED_MARKS=1) are left out: with them the save point took 2.7 GB more of the
+    # card's memory and 3.5 GB more of the PC's, and ran slower.
+    VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
@@ -195,6 +219,10 @@ if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
         elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        # Reflex (which frame generation needs) sleeps 3-6 ms a frame in our present call when the app calls no
+        # slReflexSleep: on the thread every submission is prepared on. Called on a thread of its own instead
+        # (diagnostics A/B at the save point, RTX 5060 Ti: median frame 46.8 -> 42.2 ms; docs/findings.md).
+        $settings.VICTORY_REFLEX_ASIDE = '1'
         # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.
