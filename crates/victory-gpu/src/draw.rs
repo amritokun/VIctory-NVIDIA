@@ -4792,7 +4792,8 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
+    /// surfaces, which is left out while the structure builder is off (`VICTORY_RAYMISS_KEEP=1`:
+    /// run, as before). Without the
     /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
     /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
@@ -4801,6 +4802,9 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            // With the structure builder running the rays that reach it really
+            // found nothing, and the sky's light is what they should take.
+            && !crate::pipeline::builder_runs()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
