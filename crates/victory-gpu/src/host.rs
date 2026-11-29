@@ -6315,6 +6315,9 @@ pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
+/// The second F3 panel: translucent bars over the picture (`hud.rs`, blended by `overlay.rs`).
+mod hud;
+mod overlay;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
@@ -13640,6 +13643,8 @@ struct Presenter {
     single: Option<crate::compose::Composer>,
     /// The numbers panel (F3), in every build.
     panel: panel::Panel,
+    /// F3's second panel.
+    custom_panel: hud::Panel,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
     advisor: panel::Advisor,
@@ -14812,7 +14817,11 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
-            p.panel.draw(self, copy, &back, (width, height), format);
+            match panel::mode() {
+                panel::Mode::Hidden => {}
+                panel::Mode::Original => p.panel.draw(self, copy, &back, (width, height), format),
+                panel::Mode::Custom => p.custom_panel.draw(self, copy, &back, (width, height), format),
+            }
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
@@ -14915,7 +14924,10 @@ impl Host {
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
+            let panel_mode = panel::poll_mode();
+            let line_due = p.meter.line_due();
+            p.panel.frame(line_due, panel_mode == panel::Mode::Original);
+            p.custom_panel.frame(line_due, panel_mode == panel::Mode::Custom);
             p.advisor.frame();
             p.menu.frame();
             p.meter.frame(p.hwnd, shown.0, retry);
@@ -15073,6 +15085,7 @@ impl Host {
                 composer: None,
                 single: None,
                 panel: panel::Panel::new(),
+                custom_panel: hud::Panel::new(),
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),

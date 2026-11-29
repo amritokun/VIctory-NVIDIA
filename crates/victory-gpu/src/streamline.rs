@@ -2771,6 +2771,12 @@ pub(crate) fn set_framegen(times: u32) {
     tracing::info!(times, kind = framegen_kind().unwrap_or("none"), "frame generation: asked from the settings menu");
 }
 
+/// For the second F3 panel: frames shown per rendered one (0 without frame generation), and all shown so far.
+pub(crate) fn shown_frames() -> (u32, u64) {
+    let per = shown_per_frame();
+    (if per > 1 { per } else { 0 }, FG_SHOWN_ALL.load(Relaxed))
+}
+
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
     match framegen_reading() {
