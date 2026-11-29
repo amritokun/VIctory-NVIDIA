@@ -479,6 +479,7 @@ pub fn run(
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            std::env::set_var("VICTORY_NATIVE_OUTPUT", format!("{}x{}", native_1440p::width(), native_1440p::height()));
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
@@ -540,9 +541,23 @@ pub fn run(
     };
     // Room for a full-size scene on Series X (`heap_budget`): the title's
     // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
+    // its own beside the others. Ultrawide native scenes larger than 2560x1440
+    // auto-scale unless the user passed explicit overrides.
     let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
+    let auto_budget = if series_x && native_1440p {
+        let (scene_w, scene_h) = match upscaler {
+            Some(mode) => {
+                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                (rw, rh)
+            }
+            None if render_1080p => (1920, 1080),
+            None => (native_1440p::width(), native_1440p::height()),
+        };
+        heap_budget::ultrawide_defaults(scene_w, scene_h)
+    } else {
+        None
+    };
+    let images = match heap_budget::rt_heap_asked().or(auto_budget.map(|(rt, _)| rt)).filter(|_| series_x) {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
             Ok(()) => {
                 println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
@@ -555,7 +570,7 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match heap_budget::scene_pool_asked().or(auto_budget.map(|(_, pool)| pool)).filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);

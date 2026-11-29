@@ -40,25 +40,37 @@ fn allow_modded() -> bool {
     std::env::var(ALLOW_MODDED_ENV).as_deref() == Ok("1")
 }
 
-/// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
-/// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
-/// same height (the monitor's, if lower) with the width of that shape, so
-/// the title draws a picture of the monitor's shape and nothing is stretched
-/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
-/// 2560x1600 one (1920x1200 on a 1920x1200 one).
+/// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for an explicit size
+/// (1280..=7680 by 720..=4320, multiples of 8). Next, the F1 menu's
+/// `VICTORY_ULTRAWIDE` switch chooses `0` (force 16:9 2560x1440), `21:9`
+/// (3440x1440), `32:9` (5120x1440), or empty/`auto` (follow the main
+/// monitor's shape: 2560x1440 on any 16:9 monitor, 3440x1440 on 21:9,
+/// 5120x1440 on 32:9, 2304x1440 on 2560x1600, 1920x1200 on 1920x1200).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        match asked {
-            Some(size) if usable(size) => size,
-            _ => monitor_size().map_or(DEFAULT, for_monitor),
-        }
+        resolve_size(
+            std::env::var("VICTORY_NATIVE_SIZE").ok().as_deref(),
+            std::env::var("VICTORY_ULTRAWIDE").ok().as_deref(),
+            monitor_size(),
+        )
     })
+}
+
+fn resolve_size(asked_size: Option<&str>, ultrawide: Option<&str>, monitor: Option<(u32, u32)>) -> (u32, u32) {
+    let explicit = asked_size.and_then(|v| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+    });
+    if let Some(size) = explicit.filter(|&s| usable(s)) {
+        return size;
+    }
+    match ultrawide.map(str::trim).unwrap_or("") {
+        "0" | "off" | "OFF" | "16:9" => DEFAULT,
+        "21:9" => (3440, 1440),
+        "32:9" => (5120, 1440),
+        _ => monitor.map_or(DEFAULT, for_monitor),
+    }
 }
 
 /// The output size before this was settable, and still the one for 16:9.
@@ -104,6 +116,16 @@ pub(super) fn width() -> u32 {
 pub(super) fn height() -> u32 {
     size().1
 }
+/// The 2560x1440 entry in the title's fixed five-mode display list
+/// (`0x615C0C0..0x615C100`: 720p, 936p, 1080p, 1440p, 4K), loaded by
+/// `0x5A38910` (and referenced nowhere else). When the output is not
+/// 2560x1440 (for example 3440x1440 on 21:9), `0x1E0FB30`'s mode match
+/// (`0x5C46E90`) otherwise snaps it back to the closest stock entry
+/// (2560x1440), reverting the window and aspect ratio (`0xA943960`) to 16:9
+/// while the UI pool stays sized for the wider output (`int3` at
+/// `+0x247AF2D`).
+const OUTPUT_MODE: u32 = 0x0615_c0f0;
+const STOCK_OUTPUT_MODE: [u32; 4] = [2560, 1440, 60, 1];
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const LEGACY_UI_WIDTH: u32 = 3840;
@@ -129,9 +151,9 @@ const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
 
 /// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
-/// then the three settings as Series S has them, with a 2560x1440 output, and
-/// the jump back after the patched site.
-fn settings_cave_bytes() -> Result<Vec<u8>> {
+/// then the three settings as Series S has them, with `output` (2560x1440 on
+/// 16:9, 3440x1440 on 21:9, etc.), and the jump back after the patched site.
+fn settings_cave_bytes((output_width, output_height): (u32, u32)) -> Result<Vec<u8>> {
     let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
     let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
     cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
@@ -140,7 +162,7 @@ fn settings_cave_bytes() -> Result<Vec<u8>> {
     cave.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
-    cave.extend_from_slice(&pair(width(), height()));
+    cave.extend_from_slice(&pair(output_width, output_height));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
     cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
     let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
@@ -175,9 +197,24 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     Ok(texture.size.next_multiple_of(64 * 1024))
 }
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
+fn mode_bytes([w, h, hz, flags]: [u32; 4]) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&w.to_le_bytes());
+    bytes[4..8].copy_from_slice(&h.to_le_bytes());
+    bytes[8..12].copy_from_slice(&hz.to_le_bytes());
+    bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+    bytes
+}
+
+/// Patches `image` for the active output size ([`size`]); the scene is drawn
+/// at that size, or at 1920x1080 with `render_1080p`. Returns the scene's
+/// size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+    prepare_for(image, size(), render_1080p)
+}
+
+fn prepare_for(image: &mut PreparedImage, output: (u32, u32), render_1080p: bool) -> Result<(u32, u32)> {
+    let (output_width, output_height) = output;
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
@@ -188,38 +225,51 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // Series S. Only checked here.
     ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
 
+    // Verify the stock 2560x1440 mode table entry before writing anything,
+    // and replace its dimensions when targeting a non-16:9 or custom size so
+    // the title's display-mode matcher keeps that size and computes its
+    // aspect ratio from it.
+    let output_mode = field::<16>(image, OUTPUT_MODE)?;
+    ensure!(*output_mode == mode_bytes(STOCK_OUTPUT_MODE), "unexpected Series X 1440p display mode");
+
     // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
-    // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
-    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
+    // UI surfaces and two output-sized UI targets in one pool, and asserts
+    // that no more than 0x1FFFFF of it is left over (`0x247AF25`). Because
+    // `OUTPUT_MODE` is patched to `output` below, the title's UI targets
+    // match `output_width x output_height` (2560x1440 -> 0x5E00000 / 94 MiB;
+    // 3440x1440 -> 0x6A00000 / 106 MiB) and the aspect ratio stays true to
+    // the output (21:9 on 3440x1440) without hitting `int3` at `0x247AF2D` or
+    // `0x56A2AFD`.
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(output_width, output_height)? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
-    pool[1..].copy_from_slice(&pool_size.to_le_bytes());
 
-    // The output settings as Series S's preset has them (legacy UI flag 1,
-    // legacy UI size 3840x2160), with a 2560x1440 output, written into the
-    // title's settings each time they are stored. The rest of the preset
-    // stays Series X.
     let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
     ensure!(same(&site[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
     let cave = field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?;
     ensure!(cave.iter().all(|b| *b == 0xcc), "settings cave is not free padding");
-    let code = settings_cave_bytes()?;
-    cave[..code.len()].copy_from_slice(&code);
-    *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = settings_copy_bytes()?;
-
+    let code = settings_cave_bytes(output)?;
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
-    *scale = (render_width as f32 / width() as f32).to_le_bytes();
+
+    // All checks passed: write the patches.
+    if output != DEFAULT {
+        *field::<16>(image, OUTPUT_MODE)? = mode_bytes([output_width, output_height, STOCK_OUTPUT_MODE[2], STOCK_OUTPUT_MODE[3]]);
+    }
+    field::<5>(image, UI_POOL)?[1..].copy_from_slice(&pool_size.to_le_bytes());
+
+    // The output settings as Series S's preset has them (legacy UI flag 1,
+    // legacy UI size 3840x2160), with the chosen output size, written into
+    // the title's settings each time they are stored. The rest of the preset
+    // stays Series X.
+    field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..code.len()].copy_from_slice(&code);
+    *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = settings_copy_bytes()?;
+
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { output };
+    *field::<4>(image, TEMPORAL_SCALE)? = (render_width as f32 / output_width as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
@@ -340,8 +390,15 @@ mod tests {
     /// output needs, for both scene sizes; without it, nothing is checked.
     #[test]
     fn the_output_follows_the_monitor_shape() {
+        assert_eq!(for_monitor((1280, 720)), (2560, 1440));
+        assert_eq!(for_monitor((1366, 768)), (2560, 1440));
+        assert_eq!(for_monitor((1600, 900)), (2560, 1440));
         assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
+        assert_eq!(for_monitor((2560, 1440)), (2560, 1440));
         assert_eq!(for_monitor((3840, 2160)), (2560, 1440));
+        // Scaled 16:9 desktops (125% / 150% DPI) never trigger 21:9.
+        assert_eq!(for_monitor((2048, 1152)), (2560, 1440));
+        assert_eq!(for_monitor((1707, 960)), (2560, 1440));
         assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
         assert_eq!(for_monitor((2560, 1080)), (2560, 1080));
         assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
@@ -351,29 +408,58 @@ mod tests {
     }
 
     #[test]
+    fn ultrawide_switch_respects_16_9_and_menu_modes() {
+        // AUTO on 16:9 monitors stays strictly 2560x1440 (21:9 never activates).
+        for m in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            assert_eq!(resolve_size(None, None, Some(m)), (2560, 1440));
+            assert_eq!(resolve_size(None, Some(""), Some(m)), (2560, 1440));
+        }
+        // AUTO on ultrawide monitors matches the monitor's wide aspect.
+        assert_eq!(resolve_size(None, Some(""), Some((3440, 1440))), (3440, 1440));
+        assert_eq!(resolve_size(None, Some(""), Some((5120, 1440))), (5120, 1440));
+        // OFF (0) forces 16:9 even on an ultrawide monitor.
+        assert_eq!(resolve_size(None, Some("0"), Some((3440, 1440))), (2560, 1440));
+        assert_eq!(resolve_size(None, Some("0"), Some((5120, 1440))), (2560, 1440));
+        // Explicit F1 presets work regardless of monitor shape.
+        assert_eq!(resolve_size(None, Some("21:9"), Some((2560, 1440))), (3440, 1440));
+        assert_eq!(resolve_size(None, Some("32:9"), Some((2560, 1440))), (5120, 1440));
+        // Explicit VICTORY_NATIVE_SIZE takes highest precedence.
+        assert_eq!(resolve_size(Some("2560x1080"), Some("0"), Some((1920, 1080))), (2560, 1080));
+    }
+
+    #[test]
     fn patches_the_retail_image_for_1440p() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+        let cases = [
+            ((2560, 1440), false, (2560, 1440), [0xb9, 0x00, 0x00, 0xe0, 0x05]),
+            ((2560, 1440), true, (1920, 1080), [0xb9, 0x00, 0x00, 0xe0, 0x05]),
+            ((3440, 1440), false, (3440, 1440), [0xb9, 0x00, 0x00, 0xa0, 0x06]),
+        ];
+        for (output, render_1080p, scene, expected_pool) in cases {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
+            assert_eq!(prepare_for(&mut image, output, render_1080p).unwrap(), scene);
             assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+            assert_eq!(
+                *field::<16>(&mut image, OUTPUT_MODE).unwrap(),
+                mode_bytes([output.0, output.1, STOCK_OUTPUT_MODE[2], STOCK_OUTPUT_MODE[3]])
+            );
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((width() as f32 * scale) as u32, scene.0);
-            // The UI pool holds two legacy surfaces and two 1440p targets.
-            assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
+            assert_eq!((output.0 as f32 * scale).round() as u32, scene.0);
+            // The UI pool holds two legacy surfaces and two output-sized targets.
+            assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), expected_pool);
             // The settings copy jumps to the cave, whose jump comes back
             // right after the patched site.
             assert_eq!(*field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap(), settings_copy_bytes().unwrap());
-            let code = settings_cave_bytes().unwrap();
+            let code = settings_cave_bytes(output).unwrap();
             let cave = *field::<SETTINGS_CAVE_LEN>(&mut image, SETTINGS_CAVE).unwrap();
             assert_eq!(cave[..code.len()], code[..]);
             let back = i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
             assert_eq!((SETTINGS_CAVE + code.len() as u32).wrapping_add_signed(back), SETTINGS_COPY + SETTINGS_COPY_LEN as u32);
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+            assert!(prepare_for(&mut image, output, render_1080p).is_err());
         }
     }
 

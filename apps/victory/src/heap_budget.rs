@@ -44,11 +44,49 @@ const RT_HEAP: u32 = SERIES_X_TABLE + 8 + 2 * 8;
 const STOCK_TOTAL: u64 = 13_312 << 20;
 const STOCK_RT_HEAP: u64 = 2_199 << 20;
 
+/// Exact multiples of 4 GiB (`low32 == 0`, e.g. `4096 MiB`) trip a 32-bit
+/// wrap in the title's Heap 2 allocator on its very first 6 KiB allocation
+/// (`+0x2219650`, 2026-11-29). Nudging down by 16 MiB keeps the budget
+/// safely off the boundary while preserving nearly the entire asked size.
+pub(super) fn avoid_4gib_wrap(bytes: u64) -> u64 {
+    if bytes > STOCK_RT_HEAP && (bytes & 0xffff_ffff) == 0 {
+        bytes - (16 << 20)
+    } else {
+        bytes
+    }
+}
+
+/// Automatic Series X Heap 2 and Scene Pool sizes for a full-size native
+/// scene larger than stock `2560x1440` (e.g. `3440x1440` ultrawide = 1.344x
+/// pixels → `3,200 MiB` Heap 2, `1,024 MiB` Scene Pool), avoiding both the
+/// stock 2,199 MiB OOM at `+0x2219650` and multi-gigabyte over-allocation.
+pub(super) fn ultrawide_defaults(width: u32, height: u32) -> Option<(u64, u32)> {
+    const STOCK_PX: u64 = 2560 * 1440;
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if pixels <= STOCK_PX {
+        return None;
+    }
+    // Scale proportionally by pixel count with an 8 % margin, rounded up to
+    // 64 MiB steps, and guard against exact 4 GiB multiples.
+    let scale_mb = |stock_mb: u64| -> u64 {
+        let raw = stock_mb
+            .saturating_mul(pixels)
+            .saturating_mul(108)
+            .div_ceil(STOCK_PX * 100);
+        raw.next_multiple_of(64)
+    };
+    let rt_mb = scale_mb(STOCK_RT_HEAP >> 20).min(24 * 1024);
+    let rt_bytes = avoid_4gib_wrap(rt_mb << 20);
+    let pool_mb = scale_mb(u64::from(STOCK_UNITS) / 16).min(4095) as u32;
+    let pool_units = pool_mb.saturating_mul(16).min(0xffff);
+    (rt_bytes > STOCK_RT_HEAP && pool_units > STOCK_UNITS).then_some((rt_bytes, pool_units))
+}
+
 /// The size asked for (`VICTORY_RT_HEAP_MB`), if it is more than the stock
-/// one and no more than 24 GB.
+/// one and no more than 24 GB (guarded against the 4 GiB allocator wrap).
 pub(super) fn rt_heap_asked() -> Option<u64> {
     let mb: u64 = std::env::var("VICTORY_RT_HEAP_MB").ok()?.trim().parse().ok()?;
-    let bytes = mb.checked_mul(1 << 20)?;
+    let bytes = avoid_4gib_wrap(mb.checked_mul(1 << 20)?);
     (bytes > STOCK_RT_HEAP && mb <= 24 * 1024).then_some(bytes)
 }
 
@@ -244,5 +282,15 @@ mod tests {
         assert_eq!(image.info.size_of_image, before + 0x3000);
         // The next one goes after it.
         assert_eq!(add_section(&mut image, b".victwo\0", 1).unwrap(), before + 0x3000);
+    }
+
+    #[test]
+    fn ultrawide_defaults_scale_above_1440p_and_avoid_4gib_wrap() {
+        assert_eq!(ultrawide_defaults(2560, 1440), None);
+        assert_eq!(ultrawide_defaults(1920, 1080), None);
+        assert_eq!(ultrawide_defaults(3440, 1440), Some((3_200 << 20, 1_088 * 16)));
+        assert_eq!(avoid_4gib_wrap(4_096 << 20), 4_080 << 20);
+        assert_eq!(avoid_4gib_wrap(8_192 << 20), 8_176 << 20);
+        assert_eq!(avoid_4gib_wrap(3_200 << 20), 3_200 << 20);
     }
 }

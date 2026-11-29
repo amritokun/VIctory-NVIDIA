@@ -146,6 +146,10 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
+/// Series X 1440p aspect/ultrawide mode (`apps/victory/src/native_1440p.rs`):
+/// empty = auto-match monitor (16:9 monitors always stay 2560x1440), `0` = force 16:9,
+/// `21:9` = 3440x1440, `32:9` = 5120x1440.
+const ULTRAWIDE: &str = "VICTORY_ULTRAWIDE";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
@@ -258,6 +262,7 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: ULTRAWIDE, label: "ULTRAWIDE (1440P)", values: &[("", "AUTO (MONITOR)"), ("0", "OFF (16:9)"), ("21:9", "21:9 (3440X1440)"), ("32:9", "32:9 (5120X1440)")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -390,6 +395,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         S_RES => ABOUT_S_RES,
+        ULTRAWIDE => [
+            "SERIES X 1440P SHAPE. AUTO MATCHES YOUR MONITOR (16:9",
+            "STAYS 2560X1440). OFF FORCES 16:9 EVEN ON AN ULTRAWIDE.",
+            "21:9 OR 32:9 SETS THAT WIDE OUTPUT. APPLIES AT RESTART.",
+        ],
         "VICTORY_DLSS_PRESET" => [
             "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
             "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
@@ -960,10 +970,10 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
+    /// Row `row` is left out: the picture/ultrawide rows of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES || i.var == ULTRAWIDE } else { i.var == S_RES })
     }
 
     /// The rows shown, settings then actions.
@@ -2274,6 +2284,28 @@ mod tests {
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == PICK_NONE));
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    #[test]
+    fn ultrawide_row_is_series_x_only_and_cycles() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        menu.started = menu.values.clone();
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        let (console, uw) = (at(CONSOLE), at(ULTRAWIDE));
+        "series-x".clone_into(&mut menu.values[console]);
+        assert!(menu.rows().contains(&uw));
+        assert_eq!(shown_value(&ITEMS[uw], ""), "AUTO (MONITOR)");
+        menu.change(uw, 1);
+        assert_eq!(menu.values[uw], "0");
+        assert_eq!(shown_value(&ITEMS[uw], &menu.values[uw]), "OFF (16:9)");
+        menu.change(uw, 1);
+        assert_eq!(menu.values[uw], "21:9");
+        menu.change(uw, 1);
+        assert_eq!(menu.values[uw], "32:9");
+        menu.change(uw, 1);
+        assert_eq!(menu.values[uw], "");
+        "series-s".clone_into(&mut menu.values[console]);
+        assert!(!menu.rows().contains(&uw));
     }
 
     #[test]
