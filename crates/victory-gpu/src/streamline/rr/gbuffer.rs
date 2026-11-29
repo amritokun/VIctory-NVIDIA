@@ -75,7 +75,7 @@ fn watching() -> (bool, bool) {
             tracing::info!(
                 frames = probe_frames(),
                 folder = %probe_dir().display(),
-                "VICTORY_RR_PROBE: render target bindings are counted from the first G-buffer-like pass (3+ colour targets) for that many frames, then written out"
+                "VICTORY_RR_PROBE: render target bindings are counted from the first G-buffer-like pass (3+ colour targets) after DLSS's first upscaling, for that many frames, then written out"
             );
         }
         (rr, probe)
@@ -123,8 +123,9 @@ pub(crate) fn bound(handles: &[u64], depth: u64) {
     }
     if probe && !PROBE_DONE.load(Relaxed) {
         let depth = crate::descriptor::dsv_record(depth).map(|r| describe(r.resource, r.depth_desc().map_or(0, |d| d.Format.0 as u32)));
+        let upscaled = super::super::LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let mut probe = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(text) = probe.bound(frame, &slots, depth, probe_frames().unwrap_or(0)) {
+        if let Some(text) = probe.bound(frame, &slots, depth, probe_frames().unwrap_or(0), upscaled) {
             PROBE_DONE.store(true, Relaxed);
             drop(probe);
             write_out(&text);
@@ -204,13 +205,17 @@ impl Probe {
     }
 
     /// Counts a binding of frame `frame`; the report, once, when `frames` frames are counted.
-    fn bound(&mut self, frame: u64, slots: &[Slot], depth: Option<Slot>, frames: u64) -> Option<String> {
+    /// `upscaled`: DLSS has upscaled a frame. The probe starts only then, because the first
+    /// G-buffer-like pass can come long before the world: in the run of 2026-11-29 it was a
+    /// 2048x2048 texture-compositing pass at the loading screen, the 300 frames ran out three
+    /// seconds before DLSS's first upscaling, and the world's passes were never counted.
+    fn bound(&mut self, frame: u64, slots: &[Slot], depth: Option<Slot>, frames: u64, upscaled: bool) -> Option<String> {
         if self.done {
             return None;
         }
         if self.start.is_none() {
             let wide = slots.iter().filter(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2).count();
-            if wide < G_BUFFER_LIKE.0 {
+            if !upscaled || wide < G_BUFFER_LIKE.0 {
                 return None;
             }
             self.start = Some(frame);
@@ -376,14 +381,17 @@ mod tests {
         let gbuffer = [slot(0x20, 28, 1280, 720), slot(0x21, 10, 1280, 720), slot(0x22, 28, 1280, 720)];
         let depth = Some(slot(0x30, 40, 1280, 720));
         // Menus: one target, nothing counted.
-        assert_eq!(probe.bound(5, &ui, None, 3), None);
+        assert_eq!(probe.bound(5, &ui, None, 3, true), None);
+        assert!(probe.start.is_none());
+        // A G-buffer-like pass before DLSS's first upscaling (a loading screen): nothing counted.
+        assert_eq!(probe.bound(7, &gbuffer, depth, 3, false), None);
         assert!(probe.start.is_none());
         for frame in 10..13 {
-            assert_eq!(probe.bound(frame, &gbuffer, depth, 3), None);
-            assert_eq!(probe.bound(frame, &ui, None, 3), None);
-            assert_eq!(probe.bound(frame, &ui, None, 3), None);
+            assert_eq!(probe.bound(frame, &gbuffer, depth, 3, true), None);
+            assert_eq!(probe.bound(frame, &ui, None, 3, true), None);
+            assert_eq!(probe.bound(frame, &ui, None, 3, true), None);
         }
-        let report = probe.bound(13, &gbuffer, depth, 3).expect("the report after three frames");
+        let report = probe.bound(13, &gbuffer, depth, 3, true).expect("the report after three frames");
         assert!(report.contains("frames 10 to 12 (3 frames)"), "{report}");
         // The G-buffer first (three targets), bound once a frame at place 0; the interface after.
         let first = report.lines().find(|l| l.starts_with("#0")).unwrap();
@@ -393,8 +401,8 @@ mod tests {
         let second = report.lines().find(|l| l.starts_with("#1")).unwrap();
         assert!(second.contains("pass:28") && second.contains("bound 6 times in 3 of 3 frames") && second.contains("~1.0"), "{second}");
         // Once: a binding that waited for the probe's lock on another thread gets no second report.
-        assert_eq!(probe.bound(13, &ui, None, 3), None);
-        assert_eq!(probe.bound(14, &gbuffer, depth, 3), None);
+        assert_eq!(probe.bound(13, &ui, None, 3, true), None);
+        assert_eq!(probe.bound(14, &gbuffer, depth, 3, true), None);
         assert!(probe.seen.is_empty());
     }
 
@@ -403,9 +411,9 @@ mod tests {
         let mut probe = Probe::new();
         let a = [slot(1, 28, 1280, 720), slot(2, 10, 1280, 720), slot(3, 28, 1280, 720)];
         let b = [slot(4, 28, 1280, 720), slot(5, 10, 1280, 720), slot(6, 28, 1280, 720)];
-        probe.bound(1, &a, None, 2);
-        probe.bound(2, &b, None, 2);
-        let report = probe.bound(3, &a, None, 2).unwrap();
+        probe.bound(1, &a, None, 2, true);
+        probe.bound(2, &b, None, 2, true);
+        let report = probe.bound(3, &a, None, 2, true).unwrap();
         assert!(report.contains("also on: 0x4 0x5 0x6"), "{report}");
     }
 }
