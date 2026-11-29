@@ -204,11 +204,15 @@ fn ui_pool_size(output: (u32, u32)) -> Result<u32> {
 }
 
 /// The display mode an output of `output` needs in place of the stock
-/// 3840x2160 one: its own size where it is wider or higher than that mode
-/// (5120x1440), `None` where the stock mode holds it (2560x1440, 3440x1440).
+/// 3840x2160 one: its own size where it is as wide as that mode or wider, or
+/// higher (5120x1440, 3840x1080), `None` where the stock mode holds it
+/// (2560x1440, 3440x1440, 2560x1080). A 3840-wide output in the stock mode
+/// made the title's UI targets larger than the pool and its allocator asserted
+/// (`int3` at `0x56A2AFD`, 3840x1080 on a 32:9 1080p monitor, #2260; RTX 4070,
+/// 2026-11-29); with its own mode it starts.
 /// The runner reports the same mode to the title (`VICTORY_DISPLAY_MODE`).
 pub(super) fn mode_for(output: (u32, u32)) -> Option<(u32, u32)> {
-    (output.0 > LEGACY_UI_WIDTH || output.1 > LEGACY_UI_HEIGHT).then_some(output)
+    (output.0 >= LEGACY_UI_WIDTH || output.1 > LEGACY_UI_HEIGHT).then_some(output)
 }
 
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
@@ -405,6 +409,12 @@ mod tests {
         // targets are the output's size.
         let wide = (5120, 1440);
         assert_eq!((mode_for((3440, 1440)), mode_for(DEFAULT), mode_for(wide)), (None, None, Some(wide)));
+        // 32:9 at 1080 lines is as wide as the stock mode: it takes its own too.
+        let wide_1080 = (3840, 1080);
+        assert_eq!((mode_for((2560, 1080)), mode_for(wide_1080)), (None, Some(wide_1080)));
+        let wide_1080_used = legacy + ui_surface_bytes(wide_1080.0, wide_1080.1).unwrap() * 2;
+        let pool = u64::from(ui_pool_size(wide_1080).unwrap());
+        assert!(pool >= wide_1080_used && pool - wide_1080_used <= 0x1f_ffff);
         let wide_used = legacy + ui_surface_bytes(wide.0, wide.1).unwrap() * 2;
         let pool = u64::from(ui_pool_size(wide).unwrap());
         assert!(pool >= wide_used && pool - wide_used <= 0x1f_ffff);
