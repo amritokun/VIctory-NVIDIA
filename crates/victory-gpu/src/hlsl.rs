@@ -82,17 +82,6 @@ pub(crate) fn compile_for(name: &str, source: &str, entry: &str, target: &str) -
     }
 }
 
-/// A blob holding `bytes`, for code that hands compiled shaders around as
-/// blobs.
-pub(crate) fn blob(bytes: &[u8]) -> windows::core::Result<ID3DBlob> {
-    // SAFETY: a blob of `bytes.len()` bytes, filled before it is handed out.
-    unsafe {
-        let blob = windows::Win32::Graphics::Direct3D::Fxc::D3DCreateBlob(bytes.len())?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), blob.GetBufferPointer().cast::<u8>(), bytes.len());
-        Ok(blob)
-    }
-}
-
 /// Compiles `source` with the system's `D3DCompile` as `cs_5_1`; on failure
 /// the error and the compiler's messages.
 pub(crate) fn system_compile(
