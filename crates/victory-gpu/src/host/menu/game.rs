@@ -27,8 +27,6 @@ pub(super) const KEYS: &str = "UP/DOWN PICK  LEFT/RIGHT SLIDER  ENTER TYPES OR D
 /// The note while nothing else is said.
 pub(super) const NOTE: &str = "* = CHANGED, NOT SAVED. SAVE: APPLIES AT THE NEXT START";
 const LEAVE: &str = "NOT SAVED: BACK AGAIN DROPS THE CHANGES";
-/// A value above its normal range (`game_settings::normal_top`).
-pub(super) const OUTSIDE: &str = "OUTSIDE THE NORMAL RANGE - MORE LOAD, NOT TESTED";
 /// The slider's cells.
 const BAR: usize = 10;
 /// The label's column.
@@ -300,21 +298,37 @@ impl Page {
             None if spec.kind == Kind::Bool => format!("{cursor} {:<LABEL$} < {} >{mark}", tr(lang, spec.label), tr(lang, shown(spec.kind, value))),
             filled => {
                 let filled = filled.map_or(0, |f| (f * BAR as f64).round() as usize);
-                let mut bar: String = "=".repeat(filled) + &"-".repeat(BAR - filled);
-                // The top of the normal range, as a `:` in the slider (the font has no `|`); past it, `!` after the value.
-                if let Some(at) = gs::normal_top(spec.key).and_then(|top| gs::fraction(spec.kind, &top.to_string())) {
-                    bar.insert((at * BAR as f64).round() as usize, ':');
-                }
-                let over = if gs::above_normal(spec.key, value) { " !" } else { "" };
-                format!("{cursor} {:<LABEL$} [{bar}] {value}{mark}{over}", tr(lang, spec.label))
+                format!("{cursor} {:<LABEL$} [{}{}] {value}{mark}", tr(lang, spec.label), "=".repeat(filled), "-".repeat(BAR - filled))
             }
         }
     }
 
-    /// Said of the line picked while its value is above its normal range (`game_settings::normal_top`).
-    fn outside(&self) -> Option<&'static str> {
-        let spec = self.specs.get(self.at)?;
-        gs::above_normal(spec.key, &self.values[self.at]).then_some(OUTSIDE)
+    /// What is known of the range of the option picked (`game_settings::Bound`), in English: where it
+    /// comes from, then what is not certain of it. None for a switch.
+    pub(super) fn range_notes(&self) -> Vec<String> {
+        let Some(spec) = self.specs.get(self.at) else { return Vec::new() };
+        let Some((min, max)) = spec.kind.range().filter(|_| spec.kind != Kind::Bool) else { return Vec::new() };
+        let b = spec.bound;
+        let mut out = vec![if b.known {
+            format!("RANGE AS THE GAME'S PROGRAM DEFINES IT: {} TO {}", number(min), number(max))
+        } else {
+            "RANGE ASSUMED: THE GAME'S PROGRAM GIVES NONE".to_owned()
+        }];
+        let mut notes: Vec<String> = Vec::new();
+        if b.min_likely_zero {
+            notes.push("MINIMUM LIKELY 0, NOT CERTAIN".to_owned());
+        }
+        if b.step_ours && b.known {
+            notes.push("SLIDER STEP OURS".to_owned());
+        }
+        if let Some(title_min) = b.title_min {
+            notes.push(format!("THE GAME'S DEFAULT IS BELOW ITS MINIMUM {}", number(title_min)));
+        }
+        if b.two_records {
+            notes.push("TWO RECORDS IN THE PROGRAM, MAXIMUM 1 OR 4".to_owned());
+        }
+        out.extend(notes);
+        out
     }
 
     /// The bilingual note of the line picked.
@@ -358,27 +372,24 @@ impl Page {
     }
 
     /// The box's lines in `lang`: the title, keys, a blank, the rows (`rows` of them), a blank,
-    /// the about lines (with `help`: the description area, `help::area`, with the value the file
-    /// held when the page opened and the value now), and the note.
+    /// the about lines (with `help`: the description area, `help::area`, with the title's default,
+    /// the value now and what is known of the range), and the note.
     pub(super) fn lines(&self, lang: Lang, help: bool, note: &str, rows: usize) -> Vec<String> {
         let text: Vec<String> = (0..self.rows()).map(|r| self.row(lang, r)).collect();
         let mut out = vec![tr(lang, TITLE), tr(lang, KEYS), String::new()];
         out.extend(super::window(&text, self.at, rows));
         out.push(String::new());
         if help {
+            // The title's own default and the value now, then what is known of the range.
             let value = self.specs.get(self.at).map(|spec| {
                 let shown = |v: &str| tr(lang, shown(spec.kind, v));
-                tr(lang, &format!("IN THE FILE: {}  NOW: {}", shown(&self.read[self.at]), shown(&self.values[self.at]))).chars().take(super::COLUMNS as usize).collect()
+                tr(lang, &format!("DEFAULT: {}  NOW: {}", shown(spec.default), shown(&self.values[self.at]))).chars().take(super::COLUMNS as usize).collect()
             });
-            out.extend(super::help::area(lang, value, self.outside().map(|l| vec![tr(lang, l)]), self.help()));
+            let notes: Vec<String> = self.range_notes().iter().map(|l| tr(lang, l).chars().take(super::COLUMNS as usize).collect()).collect();
+            out.extend(super::help::area(lang, value, Some(notes), self.help()));
         } else {
             let about = self.about();
-            let mut lines = i18n::about(lang, &about.each_ref().map(String::as_str));
-            if let Some(warning) = self.outside() {
-                lines.insert(0, tr(lang, warning));
-                lines.truncate(3);
-            }
-            out.extend(lines);
+            out.extend(i18n::about(lang, &about.each_ref().map(String::as_str)));
         }
         out.push(tr(lang, if note.is_empty() { NOTE } else { note }).chars().take(super::COLUMNS as usize).collect());
         out
@@ -417,31 +428,27 @@ pub(super) mod tests {
         last
     }
 
-    /// GRASS DETAIL keeps its range to 1.5, but above 1.0 (100 %, the normal range's top) its line
-    /// says so with `!`, the slider marks where 100 % is, and the lines under the list (with HELP
-    /// too) say it is outside the normal range, in the language picked.
+    /// With HELP on, the line picked says the title's default and the value now, where the range
+    /// comes from, and what of it is not certain, in the language picked.
     #[test]
-    fn a_value_above_the_normal_range_is_marked() {
+    fn help_says_the_default_and_where_the_range_comes_from() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = page(dir.path());
-        let grass = at(&p, "advancedGraphics/grassLod");
-        assert_eq!(p.specs[grass].kind.range(), Some((0.5, 1.5)));
-        p.at = grass;
-        assert!(p.row(Lang::En, grass).contains("[=====:-----] 1.000000") && !p.row(Lang::En, grass).ends_with('!'), "{}", p.row(Lang::En, grass));
-        assert!(!p.lines(Lang::En, false, "", 20).iter().any(|l| l == OUTSIDE));
-        p.key(VK_RIGHT);
-        assert_eq!(p.values[grass], "1.100000");
-        assert!(p.row(Lang::En, grass).ends_with("1.100000 * !"), "{}", p.row(Lang::En, grass));
-        for (lang, said) in [(Lang::En, OUTSIDE), (Lang::De, "AUSSERHALB DES NORMALEN BEREICHS - MEHR LAST, NICHT GETESTET")] {
-            for help in [false, true] {
-                let lines = p.lines(lang, help, "", 20);
-                assert!(lines.iter().any(|l| l == said), "{lang:?} {help}: {lines:?}");
-                assert!(lines.iter().all(|l| l != if lang == Lang::En { "AUSSERHALB DES NORMALEN BEREICHS - MEHR LAST, NICHT GETESTET" } else { OUTSIDE }));
-            }
-        }
-        // Options without a normal range of their own have no mark.
-        let gamma = at(&p, "graphics/gamma");
-        assert!(!p.row(Lang::En, gamma).contains(':'));
+        p.at = at(&p, "advancedGraphics/grassLod");
+        assert_eq!(p.specs[p.at].kind.range(), Some((0.5, 1.4)));
+        let lines = p.lines(Lang::En, true, "", 20);
+        assert!(lines.iter().any(|l| l == "DEFAULT: 1.000000  NOW: 1.000000"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "RANGE AS THE GAME'S PROGRAM DEFINES IT: 0.5 TO 1.4"), "{lines:?}");
+        let lines = p.lines(Lang::De, true, "", 20);
+        assert!(lines.iter().any(|l| l == "STANDARD: 1.000000  JETZT: 1.000000"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "BEREICH LAUT SPIELPROGRAMM: 0.5 BIS 1.4"), "{lines:?}");
+        // Gamma: the title's minimum was a zeroed value.
+        p.at = at(&p, "graphics/gamma");
+        assert!(p.lines(Lang::En, true, "", 20).iter().any(|l| l == "MINIMUM LIKELY 0, NOT CERTAIN"));
+        // A switch: its default as ON or OFF, no range.
+        p.at = at(&p, "advancedGraphics/motionBlur");
+        let lines = p.lines(Lang::De, true, "", 20);
+        assert!(lines.iter().any(|l| l == "STANDARD: AN  JETZT: AN") && !lines.iter().any(|l| l.starts_with("BEREICH")), "{lines:?}");
     }
 
     #[test]
@@ -460,7 +467,7 @@ pub(super) mod tests {
         p.at = grass;
         p.key(VK_LEFT);
         assert_eq!(p.values[grass], "0.900000");
-        assert!(p.row(Lang::En, grass).contains("[====-:-----] 0.900000 *"), "{}", p.row(Lang::En, grass));
+        assert!(p.row(Lang::En, grass).contains("[====------] 0.900000 *"), "{}", p.row(Lang::En, grass));
         p.at = blur;
         p.key(VK_RETURN);
         assert_eq!(p.values[blur], "false");

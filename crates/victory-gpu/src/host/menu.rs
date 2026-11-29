@@ -2756,7 +2756,7 @@ mod tests {
         for lang in [Lang::En, Lang::De] {
             for at in 0..crate::game_settings::SPECS.len() + 3 {
                 page.at = at;
-                fits(lang, at < crate::game_settings::SPECS.len(), 0, page.help());
+                fits(lang, at < crate::game_settings::SPECS.len(), page.range_notes().len(), page.help());
                 for note in ["", "AT MOST 6 DECIMALS"] {
                     let lines = page.lines(lang, true, note, ROWS);
                     assert_eq!(lines.len() + 1, TALL as usize);
