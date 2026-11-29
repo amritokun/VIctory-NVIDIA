@@ -5513,6 +5513,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        // VICTORY_DIRECT_GPU_ALLOC: a direct-backed buffer (Resource gave the
+        // title a GPU_UPLOAD mapping) — build the Shadow on the SAME resource,
+        // mapped, so update/gpu_writes/copy_back are no-ops (as for wc_mapped).
+        #[cfg(feature = "diagnostics")]
+        if let Some(backing) = crate::directgpu::lookup(key.0) {
+            let mut shadow = Shadow::new(backing.resource().clone(), backing.cpu(), backing.gpu(key.0), key.0, len);
+            shadow.mapped = true;
+            crate::directgpu::count(1, 1);
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
         #[cfg(feature = "diagnostics")]
         if crate::directgpu::census_on() { crate::directgpu::census(size); }
         let (buffer, data) = host()?.shared_buffer(size)?;

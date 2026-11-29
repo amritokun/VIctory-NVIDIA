@@ -156,3 +156,13 @@ pub(crate) fn resource_census(dimension: u32, flags: u32, size: u64, heap_kind: 
 }
 pub(crate) static CENSUS_R: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn take_resource_census() -> [u64; 7] { std::array::from_fn(|i| CENSUS_R[i].swap(0, Relaxed)) }
+
+/// Register a guest address (the mapped ptr handed to the title) -> the GPU_UPLOAD
+/// resource + its native VA, so Shadow::loose binds the SAME resource instead of a
+/// shared_buffer. Keyed by guest address; size for the Shadow range.
+pub(crate) fn register_guest(guest: u64, resource: ID3D12Resource, size: u64) {
+    if !on() { return; }
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    let b = std::sync::Arc::new(DirectGpuBacking { resource, cpu: guest as *mut u8, gpu, size, offset: 0, guest });
+    registry().lock().unwrap_or_else(|e| e.into_inner()).insert(guest, b);
+}

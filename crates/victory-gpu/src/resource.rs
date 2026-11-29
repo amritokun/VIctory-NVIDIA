@@ -1106,6 +1106,9 @@ impl Memory {
                 crate::directgpu::count(0, 1);
                 crate::directgpu::count(4, info.size);
                 let layout = Layout::from_size_align(info.size as usize, info.alignment as usize).map_err(|_| E_INVALIDARG)?;
+                // Register the guest address (the mapped ptr the title will be given)
+                // -> backing, so Shadow::loose finds it and binds the SAME resource.
+                crate::directgpu::register_guest(ptr.as_ptr() as u64, resource.clone(), info.size);
                 return Ok(Memory {
                     ptr,
                     layout,
