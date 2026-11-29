@@ -50,6 +50,8 @@ VICTORY_MFG_UNLOCKER=1
 
 MFG Unlocker keeps its own multiplier in `RTXMFG-UI.ini` beside `victory.exe`. It started at `Multiplier=2` here, and only `Multiplier=3` gave x3. It is someone else's mod (README, "MFG Unlocker"), not NVIDIA's and not this fork's. With `Multiplier=2` it showed fewer frames than FSR 3's x2 on this PC (about 23 shown against 27), because DLSS frame generation also costs rendering time.
 
+Playing on a keyboard? For keyboard keys in the prompts in place of Xbox buttons, set F1 **CONTROLS** to KEYBOARD (`VICTORY_CONTROLS=keyboard`). That option is already in main (since v2026.11.29.02); the runs here used it.
+
 ## 3. Ray tracing without the startup freeze
 
 With `VICTORY_BVH_BUILDER=1`, ray tracing froze at frame 2 in 3 runs of 3 on this PC. Each time, the process could not be ended and Windows could not restart without a power-off. The cause was the early low-memory reservation the builder turns on (`upload.rs` `reserve_early`, 3,200 MB). Without it, 0 freezes in 3 runs:
