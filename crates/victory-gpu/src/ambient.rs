@@ -1623,10 +1623,12 @@ mod tests {
     }
 
     /// The passes compile with the system's compiler and the host takes them.
-    /// Each pass's signature is laid out as its `RS` declares it: the screen
-    /// passes constants, an SRV table, a UAV table, two root UAVs; the
-    /// neutral pass its constants and a UAV table. (A table of the wrong kind
-    /// is a silent no-op, not an error — #2160's review caught one here.)
+    /// Each pass's signature is laid out as its `RS` declares it, before
+    /// serialization: the screen passes constants, an SRV table, a UAV table,
+    /// two root UAVs; the neutral pass its constants and a UAV table. (A
+    /// table of the wrong kind is a silent no-op, not an error — #2160's
+    /// review caught one here. The colour/bounds readback of the neutral pass
+    /// itself still needs WARP.)
     #[test]
     fn the_signatures_lay_out_as_the_passes_declare() {
         use windows::Win32::Graphics::Direct3D12::{
@@ -1635,10 +1637,18 @@ mod tests {
         };
         assert_eq!(root_constants(SOURCE), 14);
         assert_eq!(root_constants(NEUTRAL_SOURCE), 3);
+        // A parameter's type and, for a table, the type of its one range
+        // (its pointer and count are asserted, so a missing range cannot
+        // pass as anything).
         let kind = |p: &D3D12_ROOT_PARAMETER| {
             let range = if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                // SAFETY: a descriptor-table parameter's table is initialized.
+                let table = unsafe { p.Anonymous.DescriptorTable };
+                assert_eq!(table.NumDescriptorRanges, 1, "one range a table");
                 // SAFETY: a descriptor-table parameter points at its ranges.
-                unsafe { p.Anonymous.DescriptorTable.pDescriptorRanges.as_ref() }.map_or(0, |r| r.RangeType.0)
+                let range = unsafe { table.pDescriptorRanges.as_ref() }.expect("the range");
+                assert_eq!(range.NumDescriptors, 1, "one descriptor a range");
+                range.RangeType.0
             } else {
                 0
             };
