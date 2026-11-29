@@ -566,9 +566,16 @@ title starts. Three things a session takes at once:
 The picture rows are offered under their conditions, as the F1 menu
 offers them: Series X Picture only when the Console row is Series X;
 Series S Render Resolution only on Series S, and not with the Title
-upscaler. A row built cannot be hidden after the fact, so one that is not
-offered shows its value and ignores its steps, logged once
-(`settings rows: Series X Picture is not offered now, ...`).
+upscaler; DLSS Quality only while DLSS is the upscaler in use. A row
+built cannot be hidden after the fact, so one that is not offered is
+greyed — the widget's state and its ENABLED and VISIBLE properties are
+written, as the title's own get publishes them — and ignores its steps,
+logged once (`settings rows: Series X Picture is not offered now, ...`).
+A choice made pending in a row whose conditions stop holding before the
+menu is left — the Console, upscaler or DLSS mode moved under it — is
+refused at the save and the row shows the launcher setting's value
+again; DLSS Frame Generation's level is clamped to what the run's frame
+generation and driver offer, as the F1 menu's `offered` counts them.
 
 ## Stock Graphics rows
 

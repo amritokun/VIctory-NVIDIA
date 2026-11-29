@@ -64,8 +64,9 @@
 //! None of them panics or unwinds into the title: every index is bounded,
 //! every lookup checked, a file that cannot be written logged.
 
+use std::collections::BTreeMap;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, Once};
 
 use crate::display_settings::{self, WINDOW_MODE_NAMES};
@@ -150,7 +151,7 @@ static RESOLUTION_FIELD: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 /// where it follows the Resolution row live: 2560x1440 and 3840x2160. The
 /// third, 1080p to 1440p, changes what the title draws, at the next start.
 const X_PICTURE_LIVE: [(&str, (u32, u32)); 2] = [("1440", (2560, 1440)), ("4k", (3840, 2160))];
-/// The rows that are offered under a condition ([`offered`]), in the order
+/// The rows that are offered under a condition ([`requirements_hold`]), in the order
 /// [`IGNORED`] and [`NOT_OFFERED`] speak of them.
 const PICTURE_ROWS: [Row; 2] = [Row::SeriesXPicture, Row::SeriesSPicture];
 /// Why each of [`PICTURE_ROWS`] is not offered, for its line in the log.
@@ -158,6 +159,45 @@ const NOT_OFFERED: [&str; 2] =
     ["the Console row is Series S", "the Console row is not Series S, or the Upscaler row is Title"];
 /// Whether the step each of [`PICTURE_ROWS`] ignored was logged: once a run.
 static IGNORED: [AtomicBool; PICTURE_ROWS.len()] = [const { AtomicBool::new(false) }; PICTURE_ROWS.len()];
+
+/// Whether the DLSS Quality row's ignored step was logged: once a run, as
+/// [`IGNORED`] is for the picture rows.
+static DLSS_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// The image's preferred base, set at the start
+/// ([`set_image_base`]): what the widget-state publish is called through.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Remembers the image's base for the availability publish
+/// ([`publish_availability`]); `apps/victory`'s `pc_settings` calls it when
+/// the image's patches go in.
+pub fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, Ordering::Relaxed);
+}
+
+/// The widgets the rows' stubs have bound, by address: the row each is and
+/// the binding context its get was passed, so a choice in one row can
+/// repaint the availability of the others ([`repaint_availability`]). Only
+/// the title's UI thread touches it.
+static WIDGETS: Mutex<BTreeMap<usize, (Row, usize)>> = Mutex::new(BTreeMap::new());
+
+/// The u32 widget's state byte: 0 shown and enabled, 1 shown and disabled
+/// (the greyed look), 2 hidden (`sub_1423A36D0` writes it; our rows are
+/// never hidden).
+const WIDGET_STATE_DISABLED: u8 = 1;
+/// The widget's "visible" presentation byte (`+0x39`), published under
+/// [`PUBLISH_VISIBLE`].
+const WIDGET_VISIBLE: usize = 0x39;
+/// The widget's "editable" presentation byte (`+0x3A`), published under
+/// [`PUBLISH_ENABLED`].
+const WIDGET_EDITABLE: usize = 0x3a;
+/// The title's property publish (`sub_14239EEE0`): the field's address,
+/// the value, the binding context and the property's key.
+const PUBLISH: u32 = 0x0239_eee0;
+/// The key the editable byte is published under (`key::ENABLED` of #1382).
+const PUBLISH_ENABLED: u32 = 0x654f_7df1;
+/// The key the visible byte is published under (`key::VISIBLE` of #1382).
+const PUBLISH_VISIBLE: u32 = 0x769b_5cd3;
 
 impl Pending {
     const fn new() -> Pending {
@@ -443,6 +483,21 @@ impl Row {
             }
         }
     }
+
+    /// Whether the row is offered now: always for the game's own rows and
+    /// the launcher's unconditional ones; for the conditioned ones, its
+    /// [`GraphicsChoice::DEPENDS_ON`] over the launcher settings as this
+    /// menu holds them ([`requirements_hold`]). A row not offered still
+    /// shows its value; it is drawn greyed ([`victory_row_get`]) and its
+    /// steps are ignored.
+    fn offered(self) -> bool {
+        match self {
+            Row::SeriesXPicture => requirements_hold::<SeriesXResolution>(),
+            Row::SeriesSPicture => requirements_hold::<SeriesSResolution>(),
+            Row::DlssQuality => requirements_hold::<DlssQuality>(),
+            _ => true,
+        }
+    }
 }
 
 /// The count slot (main slot 7): how many values the row named
@@ -464,12 +519,17 @@ pub extern "win64" fn victory_row_count(name_hash: u32) -> u32 {
 /// The get (main slots 7 and 9): the index of the value the row named
 /// `name_hash` shows ([`Row::shown`]). 0 for a row that is not ours.
 ///
+/// `ctx` is the binding context the stub was called with (its `rdx`); the
+/// widget is registered so its availability is repainted when another
+/// row's choice changes it ([`publish_availability`]).
+///
 /// # Safety
 ///
 /// `field` is null or the row's member as the stubs pass it: 8 readable
 /// bytes for Resolution and Refresh Rate, 4 for Window Mode. VSync, Triple
-/// Buffering and the launcher's rows read nothing of it.
-pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8, field: *const u8) -> u32 {
+/// Buffering and the launcher's rows read nothing of it. `widget` is the
+/// live widget's address, or null.
+pub unsafe extern "win64" fn victory_row_get(name_hash: u32, widget: *const u8, field: *const u8, ctx: usize) -> u32 {
     let row = Row::of(name_hash).filter(|_| !field.is_null());
     if row == Some(Row::Resolution) {
         // A cast only: the member is kept for the Series X picture row's
@@ -478,6 +538,18 @@ pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8,
     }
     // SAFETY: the caller's promise. The index is below the row's count.
     let index = row.map_or(0, |row| unsafe { row.shown(field) as u32 });
+    if let Some(row) = row {
+        // SAFETY: the caller's promise: `widget` is null or a live u32
+        // widget of the title's, as the get's caller passed it; its
+        // availability bytes are its own.
+        if let Some(widget) = unsafe { widget.as_ref() } {
+            WIDGETS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(widget as *const u8 as usize, (row, ctx));
+            publish_availability(widget as *const u8 as usize, row, ctx);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     trace("get", name_hash, index);
     index
@@ -496,8 +568,8 @@ pub unsafe extern "win64" fn victory_row_get(name_hash: u32, _widget: *const u8,
 /// keep theirs ([`choose_resolution`], [`choose`],
 /// [`step_series_x_picture`]) and leave the settings alone; on Series S the
 /// render resolution and the DLSS mode follow each other
-/// ([`pair_series_s`]), and a picture row not offered ignores the step
-/// ([`offered`]). Nothing for a row that is not ours. `widget` is only
+/// ([`pair_series_s`]), and a row not offered ignores the step
+/// ([`requirements_hold`]). Nothing for a row that is not ours. `widget` is only
 /// logged.
 ///
 /// # Safety
@@ -548,10 +620,14 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
         // The launcher's rows keep their choice host-side: the members they
         // came with are the game's own (an output index, a frame-rate
         // limit, a UI flag, a quality preset, two enums, two bools) and are
-        // never written. A picture row the console or the upscaler does not
-        // offer shows its value and ignores the step.
-        Row::SeriesXPicture if !offered::<SeriesXResolution>() => ignored(Row::SeriesXPicture),
-        Row::SeriesSPicture if !offered::<SeriesSResolution>() => ignored(Row::SeriesSPicture),
+        // never written. A row its conditions do not offer shows its value
+        // greyed and ignores the step.
+        Row::SeriesXPicture | Row::SeriesSPicture if !row.offered() => ignored(row),
+        Row::DlssQuality if !row.offered() => {
+            if !DLSS_IGNORED.swap(true, Ordering::Relaxed) {
+                tracing::info!("settings rows: DLSS Quality is not offered now, DLSS is not the upscaler in use: the step is ignored");
+            }
+        }
         Row::FrameGen | Row::FgType | Row::DlssModel | Row::Console | Row::Upscaler | Row::DlssQuality | Row::SeriesXPicture | Row::SeriesSPicture => {
             if let Some(value) = row.launcher().and_then(|(_, values)| values.get(index).map(|(v, _)| v)) {
                 if row == Row::SeriesXPicture {
@@ -563,6 +639,9 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
             }
         }
     }
+    // A choice in one row can change what the others' conditions offer
+    // (Console, the upscaler, the DLSS mode): repaint their greyed state.
+    repaint_availability();
     tracing::info!(
         ?widget,
         "settings rows: {row:?} set to {}",
@@ -820,11 +899,18 @@ fn save_triple_buffering() {
 
 /// Takes the launcher rows' choices, when there are any: what both menus
 /// show from now on ([`launcher_settings::set`]), and what
-/// [`save_launcher_rows`] writes and applies.
+/// [`save_launcher_rows`] writes and applies. A choice whose row's
+/// conditions no longer offer it — the run's console, upscaler or DLSS mode
+/// moved under a pending pick — is refused or clamped ([`validated`]): the
+/// launcher setting keeps its held value, nothing is saved for it, and the
+/// row shows that value again.
 fn take_launcher_choices() -> Vec<(&'static str, String)> {
     let mut saved = Vec::new();
     for (at, &row) in LAUNCHER_ROWS.iter().enumerate() {
         let Some(value) = PENDING[at].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(value) = validated(row, value) else {
             continue;
         };
         let (var, _) = row.launcher().expect("a launcher row");
@@ -840,6 +926,35 @@ fn take_launcher_choices() -> Vec<(&'static str, String)> {
         saved.push((var, value));
     }
     saved
+}
+
+/// A pending choice checked against what the run offers now: `Some` the
+/// value to save — the choice's own, or for DLSS Frame Generation clamped
+/// to the most frames this run's frame generation and driver allow
+/// ([`frame_generation_options`], as the F1 menu's `offered` counts them) —
+/// `None` when the row is no longer offered and the choice is refused. A
+/// refusal or a clamp leaves the launcher setting's held value in place,
+/// so the row shows it again.
+fn validated(row: Row, value: String) -> Option<String> {
+    if !row.offered() {
+        tracing::warn!("settings rows: {:?} is not offered now: the pending choice {value:?} is refused", row);
+        return None;
+    }
+    if row != Row::FrameGen {
+        return Some(value);
+    }
+    let Ok(times) = value.parse::<u32>() else {
+        tracing::warn!("settings rows: Frame Generation's choice {value:?} is no level: refused");
+        return None;
+    };
+    let offered = u32::try_from(frame_generation_options()).unwrap_or(u32::MAX);
+    if times <= offered {
+        return Some(value);
+    }
+    tracing::warn!(
+        "settings rows: Frame Generation's choice {times} is past the {offered} this run offers: clamped"
+    );
+    Some(offered.to_string())
 }
 
 /// When a launcher row's saved choice runs, for its line in the log: what [`apply_launcher`] has
@@ -884,7 +999,14 @@ fn save_launcher_rows() {
 /// run cannot take holds for its next start, which the file says.
 fn apply_launcher(saved: &[(&'static str, String)]) {
     if saved.iter().any(|(var, _)| *var == launcher_settings::FRAMEGEN || *var == launcher_settings::FG_TYPE) {
-        let times = launcher_settings::value(launcher_settings::FRAMEGEN).parse().unwrap_or(0);
+        // The level the run takes is what this run offers, as the F1 menu's
+        // `offered` and the row's save both count them: past them, the most
+        // offered — a file another run wrote can hold more.
+        let offered = u32::try_from(frame_generation_options()).unwrap_or(u32::MAX);
+        let times = launcher_settings::value(launcher_settings::FRAMEGEN)
+            .parse()
+            .unwrap_or(0)
+            .min(offered);
         let kind = crate::streamline::fg_kind_for(&launcher_settings::value(launcher_settings::FG_TYPE));
         crate::streamline::request_framegen(times, kind);
     }
@@ -917,13 +1039,13 @@ fn held_now(key: &str) -> String {
         .unwrap_or_else(|| launcher_settings::value(key))
 }
 
-/// Whether the row of `C` is offered now, as the F1 menu offers the choice:
-/// its conditions ([`graphics_choices::requirements_met`]) hold of the
-/// launcher settings as this menu holds them ([`held_now`]), a choice
-/// pending in a row counting at once — Console picked Series S, and the
-/// Series X picture is not offered from then on, the Series S render
+/// Whether `C`'s conditions hold now, as the F1 menu offers the choice:
+/// its [`GraphicsChoice::DEPENDS_ON`] ([`graphics_choices::requirements_met`])
+/// over the launcher settings as this menu holds them ([`held_now`]), a
+/// choice pending in a row counting at once — Console picked Series S, and
+/// the Series X picture is not offered from then on, the Series S render
 /// resolution is.
-fn offered<C: GraphicsChoice>() -> bool {
+fn requirements_hold<C: GraphicsChoice>() -> bool {
     let held: Vec<(&'static str, String)> = LAUNCHER_ROWS
         .iter()
         .filter_map(|row| row.launcher().map(|(var, _)| (var, pending(*row).unwrap_or_else(|| launcher_settings::value(var)))))
@@ -931,12 +1053,56 @@ fn offered<C: GraphicsChoice>() -> bool {
     graphics_choices::requirements_met::<C>(&|key| held.iter().find(|(var, _)| *var == key).map_or("", |(_, value)| value.as_str()))
 }
 
-/// The row is one [`offered`] does not offer now: its step is ignored, said
+/// The row is one [`requirements_hold`] does not offer now: its step is ignored, said
 /// once a run.
 fn ignored(row: Row) {
     let at = PICTURE_ROWS.iter().position(|r| *r == row).expect("a picture row");
     if !IGNORED[at].swap(true, Ordering::Relaxed) {
         tracing::info!("settings rows: {} is not offered now, {}: the step is ignored", row.title(), NOT_OFFERED[at]);
+    }
+}
+
+/// Writes `row`'s availability into the widget at `widget` and publishes
+/// it: the state byte greyed or not, the visible and editable bytes, and
+/// the two properties the title's own get publishes
+/// (`sub_1423A3870`): ENABLED on the editable byte, VISIBLE on the visible
+/// one. `ctx` is the binding context the get was passed; the publish is
+/// skipped without one or before the image's base is known.
+fn publish_availability(widget: usize, row: Row, ctx: usize) {
+    let offered = row.offered();
+    // SAFETY: `widget` is a live u32 widget of the title's, as its get
+    // passed it; the three bytes are the widget's own state and
+    // presentation fields.
+    unsafe {
+        let at = widget as *mut u8;
+        *at.add(0x38) = if offered { 0 } else { WIDGET_STATE_DISABLED };
+        *at.add(WIDGET_VISIBLE) = offered as u8;
+        *at.add(WIDGET_EDITABLE) = offered as u8;
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        if base != 0 && ctx != 0 {
+            // SAFETY: the title's property publish (`sub_14239EEE0`), on
+            // the title's UI thread as the get it follows ran; the field
+            // addresses are the widget's own bytes just written.
+            let publish: unsafe extern "win64" fn(*mut u8, u8, usize, u32) =
+                std::mem::transmute(base + PUBLISH as usize);
+            publish(at.add(WIDGET_EDITABLE), offered as u8, ctx, PUBLISH_ENABLED);
+            publish(at.add(WIDGET_VISIBLE), offered as u8, ctx, PUBLISH_VISIBLE);
+        }
+    }
+}
+
+/// Repaints the availability of every widget the rows have bound: a
+/// choice in one row can change what the others' conditions offer —
+/// Console, the upscaler, the DLSS mode.
+fn repaint_availability() {
+    let widgets: Vec<(usize, Row, usize)> = WIDGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&widget, &(row, ctx))| (widget, row, ctx))
+        .collect();
+    for (widget, row, ctx) in widgets {
+        publish_availability(widget, row, ctx);
     }
 }
 
@@ -1028,7 +1194,7 @@ pub enum ScenePick {
 /// upscaler was patched in: DLSS upscaling or the title's own FidelityFX
 /// at a scale) and `render_1080p` whether the session's temporal scene is
 /// the 1080-line one. The launcher settings as the menu holds them — a
-/// choice pending in a row counting at once, as [`offered`] reads them.
+/// choice pending in a row counting at once, as [`requirements_hold`] reads them.
 ///
 /// The live apply needs the same-size device reset the settings' change
 /// detector triggers, which is risky at a 3840x2160 output (2 of 3 observed
@@ -1308,7 +1474,7 @@ mod tests {
         let field = member.as_mut_ptr().cast::<u8>();
         // SAFETY: `member` is 8 bytes, readable and writable.
         unsafe {
-            assert_eq!(victory_row_get(0x1388_07b2, null(), field), 0);
+            assert_eq!(victory_row_get(0x1388_07b2, null(), field, 0), 0);
             victory_row_set(0x1388_07b2, null_mut(), 1, field);
         }
         assert_eq!(member, [7, 9], "not ours: left alone");
@@ -1352,7 +1518,7 @@ mod tests {
         let field = (&raw mut member).cast::<u8>();
         let shown = || {
             // SAFETY: `member` is 4 bytes, readable and writable.
-            unsafe { victory_row_get(WINDOW_MODE, null(), field) }
+            unsafe { victory_row_get(WINDOW_MODE, null(), field, 0) }
         };
         let set = |index: u32| {
             // SAFETY: as above.
@@ -1395,7 +1561,7 @@ mod tests {
         let field = (&raw mut member).cast::<u8>();
         let shown = || {
             // SAFETY: `member` is 4 bytes, readable and writable.
-            unsafe { victory_row_get(VSYNC, null(), field) }
+            unsafe { victory_row_get(VSYNC, null(), field, 0) }
         };
         let set = |index: u32| {
             // SAFETY: as above.
@@ -1438,7 +1604,7 @@ mod tests {
         let field = (&raw mut member).cast::<u8>();
         let shown = || {
             // SAFETY: `member` is 4 bytes, readable and writable; nothing of it is read.
-            unsafe { victory_row_get(TRIPLE_BUFFERED, null(), field) }
+            unsafe { victory_row_get(TRIPLE_BUFFERED, null(), field, 0) }
         };
         let set = |index: u32| {
             // SAFETY: as above.
@@ -1476,12 +1642,14 @@ mod tests {
         let held = |var: &str| launcher_settings::value(var);
         let was = [held(launcher_settings::FRAMEGEN), held(launcher_settings::FG_TYPE), held(launcher_settings::DLSS_PRESET)];
         launcher_settings::set(launcher_settings::FG_TYPE, "dlss");
+        // No held level: another test's saved level would be shown instead.
+        launcher_settings::set(launcher_settings::FRAMEGEN, "");
         let member = [0x1234_5678u32, 0x9abc_def0];
         let field = member.as_ptr().cast::<u8>();
         let shown = |row: u32| {
             // SAFETY: `member` is 8 bytes, readable; the launcher's rows
             // read nothing of it.
-            unsafe { victory_row_get(row, null(), field) }
+            unsafe { victory_row_get(row, null(), field, 0) }
         };
         let set = |row: u32, index: u32| {
             // SAFETY: as above, and writable; nothing is written.
@@ -1570,7 +1738,7 @@ mod tests {
         let shown = || {
             // SAFETY: `member` is 8 bytes, readable; the row reads nothing
             // of it.
-            unsafe { victory_row_get(FRAMEGEN, null(), field) }
+            unsafe { victory_row_get(FRAMEGEN, null(), field, 0) }
         };
         let set = |row: u32, index: u32| {
             // SAFETY: as above, and writable; nothing is written.
@@ -1624,7 +1792,7 @@ mod tests {
         let shown = |row: u32| {
             // SAFETY: `member` is 8 bytes, readable; these rows read nothing
             // of it.
-            unsafe { victory_row_get(row, null(), field) }
+            unsafe { victory_row_get(row, null(), field, 0) }
         };
         let set = |row: u32, index: u32| {
             // SAFETY: as above, and writable; nothing is written.
@@ -1697,7 +1865,7 @@ mod tests {
         let mut resolution = [2560u32, 1440];
         let resolution_field = resolution.as_mut_ptr().cast::<u8>();
         // SAFETY: `resolution` is 8 bytes, readable and writable.
-        unsafe { victory_row_get(RESOLUTION, null(), resolution_field) };
+        unsafe { victory_row_get(RESOLUTION, null(), resolution_field, 0) };
         LIVE.store(true, Ordering::Relaxed);
         set(X_PICTURE, 2);
         assert_eq!((resolution, pending(Row::SeriesXPicture).as_deref()), ([3840, 2160], Some("4k")));
@@ -1718,6 +1886,56 @@ mod tests {
         assert_eq!((resolution, pending(Row::SeriesXPicture).as_deref()), ([2560, 1440], Some("1440")));
         victory_settings_reverted();
         assert_eq!(member, [0x1234_5678, 0x9abc_def0], "the members are never written");
+        for (key, value) in keys.into_iter().zip(was) {
+            launcher_settings::set(key, &value);
+        }
+    }
+
+    /// A choice pending in a row whose conditions stop holding before the
+    /// menu is left is refused at the save ([`validated`]): the launcher
+    /// setting keeps its held value and nothing is saved for it. DLSS
+    /// Frame Generation's level is clamped to what the run offers — FSR 3
+    /// offers Off and 2X, so a 4X pending goes as 2X.
+    #[test]
+    fn a_pending_choice_its_row_no_longer_offers_is_refused_or_clamped() {
+        let _shared = launcher_settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            graphics_choices::CONSOLE,
+            graphics_choices::UPSCALER,
+            graphics_choices::DLSS,
+            launcher_settings::FRAMEGEN,
+            launcher_settings::FG_TYPE,
+        ];
+        let was: Vec<String> = keys.iter().map(|key| launcher_settings::value(key)).collect();
+        let member = [0x1234_5678u32, 0x9abc_def0];
+        let field = member.as_ptr().cast::<u8>();
+        let set = |row: u32, index: u32| {
+            // SAFETY: `member` is 8 bytes, writable; these rows write nothing of it.
+            unsafe { victory_row_set(row, null_mut(), index, field.cast_mut()) }
+        };
+        for &key in &keys {
+            launcher_settings::set(key, "");
+        }
+        // DLSS Quality pending, then the Title upscaler: DLSS is not the
+        // upscaler in use, so the quality's step is refused.
+        launcher_settings::set(graphics_choices::DLSS, "quality");
+        set(DLSS_QUALITY, 0);
+        set(UPSCALER, 1); // Title, pending: DLSS is no longer the upscaler in use
+        assert_eq!(take_launcher_choices(), [(graphics_choices::UPSCALER, "title".to_owned())]);
+        assert_eq!(
+            (launcher_settings::value(graphics_choices::DLSS), launcher_settings::value(graphics_choices::UPSCALER)),
+            ("quality".to_owned(), "title".to_owned()),
+            "the refused choice kept the held value; the upscaler's was saved"
+        );
+        // Frame Generation 4X pending with FSR 3 as the held type: offered
+        // Off and 2X only, so it goes as 2X. (The row's stepper cannot reach
+        // a value past the offered, so the pending choice is set as a stale
+        // one would be.) The type is held, not pending: only the level is
+        // saved.
+        launcher_settings::set(launcher_settings::FG_TYPE, "fsr");
+        *PENDING[0].lock().unwrap_or_else(|e| e.into_inner()) = Some("4".to_owned());
+        assert_eq!(take_launcher_choices(), [(launcher_settings::FRAMEGEN, "2".to_owned())]);
+        assert_eq!(launcher_settings::value(launcher_settings::FRAMEGEN), "2", "clamped to the most FSR 3 offers");
         for (key, value) in keys.into_iter().zip(was) {
             launcher_settings::set(key, &value);
         }
@@ -1749,7 +1967,7 @@ mod tests {
         let field = member.as_mut_ptr().cast::<u8>();
         let shown = || {
             // SAFETY: `member` is 8 bytes, readable and writable.
-            unsafe { victory_row_get(REFRESH_RATE, null(), field) }
+            unsafe { victory_row_get(REFRESH_RATE, null(), field, 0) }
         };
         let set = |index: u32| {
             // SAFETY: as above.
@@ -1798,7 +2016,7 @@ mod tests {
         let field = member.as_mut_ptr().cast::<u8>();
         let shown = || {
             // SAFETY: `member` is 8 bytes, readable and writable.
-            unsafe { victory_row_get(RESOLUTION, null(), field) }
+            unsafe { victory_row_get(RESOLUTION, null(), field, 0) }
         };
         let set = |index: u32| {
             // SAFETY: as above.

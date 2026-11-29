@@ -347,6 +347,7 @@ const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live
 const _: () = assert!(LABEL_TABLE_END <= HELP_TABLE, "the label table runs into the help table");
 const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS_CAVE, "the rows' vtables run into the labels cave");
 const _: () = assert!(POOL + 0x40 <= LABEL_TABLE && HELP_TABLE + 0x30 <= PAGE_USED, "the text caves run past the page");
+const _: () = assert!(HELP_TABLE + (pc_text::EXTRA_HELP.len() + 1) * HELP_ENTRY <= PAGE_USED, "the help table runs past the page");
 const PAGE_LEN: usize = 0x1000;
 
 /// A cond instance `[b0, b1, b2, b3]` (the visibility eval `0x23A36D0`)
@@ -1137,8 +1138,13 @@ const STUB_LEAVE: [u8; 8] = [0x48, 0x83, 0xc4, 0x20, 0x5f, 0x5e, 0x5b, 0xc3];
 /// one), `mov rax, [rax+8]` (its data record), `mov edi, [rax+0x18]`.
 const NAME_HASH: [u8; 11] = [0x48, 0x8b, 0x43, 0x40, 0x48, 0x8b, 0x40, 0x08, 0x8b, 0x78, 0x18];
 /// `call victory_row_get` for the widget in `rbx`, its name hash in `edi`:
-/// `mov r8, [rbx+0x50]` (the member), `mov ecx, edi`, `mov rdx, rbx`.
+/// `mov r8, [rbx+0x50]` (the member), `mov ecx, edi`, `mov rdx, rbx`. The
+/// caller sets `r9`, the binding context `victory_row_get` takes.
 const GET_ARGS: [u8; 9] = [0x4c, 0x8b, 0x43, 0x50, 0x89, 0xf9, 0x48, 0x89, 0xda];
+/// `mov r9, rsi` (the binding context the get was called with) for the
+/// `victory_row_get` call; `xor r9d, r9d` where there is none.
+const CTX_RSI: [u8; 3] = [0x49, 0x89, 0xf1];
+const CTX_NONE: [u8; 3] = [0x45, 0x31, 0xc9];
 
 /// The count slot (main slot 7, `rcx` the widget; the row builder calls it
 /// right after the factory), filling the widget's fields as the stock
@@ -1157,12 +1163,13 @@ fn stub_count(host: &Host) -> Vec<u8> {
     call_abs(&mut c, host.row_count);
     c.extend([0x8d, 0x70, 0xff]); // lea esi, [rax-1]  ; n - 1
     c.extend([0x89, 0x73, RANGE_FIELD]); // mov [rbx+range], esi
-    c.extend([0xc7, 0x43, STEP_FIELD, 0x01, 0x00, 0x00, 0x00]); // mov dword [rbx+step], 1
+    c.extend([0x6a, 0x01, 0x58, 0x89, 0x43, STEP_FIELD]); // push 1; pop rax; mov [rbx+step], eax — the dword imm form is a byte longer than the cave has room for
     c.extend([0x89, 0xf9, 0x31, 0xd2]); // mov ecx, edi; xor edx, edx
     call_abs(&mut c, host.row_text);
     c.extend([0x89, 0x43, MIN_FIELD]); // mov [rbx+min], eax  ; the first key
     c.extend([0x01, 0xf0, 0x89, 0x43, MAX_FIELD]); // add eax, esi; mov [rbx+max], eax  ; the last
     c.extend(GET_ARGS);
+    c.extend(CTX_NONE); // the count has no binding context
     call_abs(&mut c, host.row_get);
     c.extend([0x89, 0x43, INDEX_FIELD]); // mov [rbx+index], eax
     c.extend([0x03, 0x43, MIN_FIELD, 0x89, 0x43, VALUE_FIELD]); // add eax, [rbx+min]; mov [rbx+value], eax
@@ -1191,6 +1198,7 @@ fn stub_get(image_base: usize, host: &Host) -> Vec<u8> {
     call_abs(&mut c, image_base + WIDGET_STATE as usize); // rcx, rdx as they came
     c.extend(NAME_HASH);
     c.extend(GET_ARGS);
+    c.extend(CTX_RSI); // the binding context the get was called with
     call_abs(&mut c, host.row_get);
     c.extend([0x89, 0xc7]); // mov edi, eax  ; the index (the name hash is done with)
     c.extend([0x89, 0xc2, 0x03, 0x53, MIN_FIELD]); // mov edx, eax; add edx, [rbx+min]
@@ -1734,6 +1742,9 @@ fn stock_vtables<'a>(
 /// Accept only.
 #[cfg(windows)]
 pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Result<bool> {
+    // The rows' availability publish goes through the image's own
+    // property function; the rows remember the base for it.
+    pc_rows::set_image_base(image_base);
     let bytes_at = |rva: u32, len: usize| -> Option<&'static [u8]> {
         let start = image_base.checked_add(rva as usize)?;
         (start.checked_add(len)? <= image_base + size)
@@ -2221,25 +2232,25 @@ mod tests {
         check(
             &stub_count(&TEST_HOST),
             "53 56 57 48 83 ec 20 48 89 cb 48 8b 43 40 48 8b 40 08 8b 78 18 89 f9 48 b8 00 00 00 00 00 00 00 00 \
-             ff d0 8d 70 ff 89 73 7c c7 43 74 01 00 00 00 89 f9 31 d2 48 b8 00 00 00 00 00 00 00 00 ff d0 89 43 \
-             6c 01 f0 89 43 70 4c 8b 43 50 89 f9 48 89 da 48 b8 00 00 00 00 00 00 00 00 ff d0 89 43 78 03 43 6c \
-             89 43 68 48 83 c4 20 5f 5e 5b c3",
-            &[(0x19, TEST_HOST.row_count), (0x36, TEST_HOST.row_text), (0x53, TEST_HOST.row_get)],
+             ff d0 8d 70 ff 89 73 7c 6a 01 58 89 43 74 89 f9 31 d2 48 b8 00 00 00 00 00 00 00 00 ff d0 89 43 \
+             6c 01 f0 89 43 70 4c 8b 43 50 89 f9 48 89 da 45 31 c9 48 b8 00 00 00 00 00 00 00 00 ff d0 89 43 78 \
+             03 43 6c 89 43 68 48 83 c4 20 5f 5e 5b c3",
+            &[(0x19, TEST_HOST.row_count), (0x35, TEST_HOST.row_text), (0x55, TEST_HOST.row_get)],
             STUB_GET - STUB_COUNT,
         );
         check(
             &stub_get(TEST_BASE, &TEST_HOST),
             "53 56 57 48 83 ec 20 48 89 cb 48 89 d6 48 b8 00 00 00 00 00 00 00 00 ff d0 48 8b 43 40 48 8b 40 08 \
-             8b 78 18 4c 8b 43 50 89 f9 48 89 da 48 b8 00 00 00 00 00 00 00 00 ff d0 89 c7 89 c2 03 53 6c 48 8d \
-             4b 68 49 89 f0 41 b9 11 30 e5 f4 48 b8 00 00 00 00 00 00 00 00 ff d0 89 fa 48 8d 4b 78 49 89 f0 41 \
-             b9 f4 f2 bc 3d 48 b8 00 00 00 00 00 00 00 00 ff d0 8b 53 70 2b 53 6c 39 d7 0f 47 d7 48 8d 4b 7c 49 \
+             8b 78 18 4c 8b 43 50 89 f9 48 89 da 49 89 f1 48 b8 00 00 00 00 00 00 00 00 ff d0 89 c7 89 c2 03 53 6c \
+             48 8d 4b 68 49 89 f0 41 b9 11 30 e5 f4 48 b8 00 00 00 00 00 00 00 00 ff d0 89 fa 48 8d 4b 78 49 89 f0 \
+             41 b9 f4 f2 bc 3d 48 b8 00 00 00 00 00 00 00 00 ff d0 8b 53 70 2b 53 6c 39 d7 0f 47 d7 48 8d 4b 7c 49 \
              89 f0 41 b9 f2 f4 90 37 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 5f 5e 5b c3",
             &[
                 (0x0f, game(WIDGET_STATE)),
-                (0x2f, TEST_HOST.row_get),
-                (0x4f, game(BIND)),
-                (0x6a, game(BIND)),
-                (0x8e, game(BIND)),
+                (0x32, TEST_HOST.row_get),
+                (0x52, game(BIND)),
+                (0x6d, game(BIND)),
+                (0x91, game(BIND)),
             ],
             STUB_SET - STUB_GET,
         );
@@ -2712,6 +2723,73 @@ mod tests {
         );
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
+    }
+
+    /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`:
+    /// the stock get our stub replaces (`STOCK_SLOTS[GET_SLOT]`, `0x023A4590`)
+    /// is the shape the stub takes — it publishes the widget's state first
+    /// (`WIDGET_STATE`, as `stub_get` calls it with the widget and the
+    /// binding context), then binds Value, Index and RangeSize through
+    /// `BIND` with the same property keys, in the same order, the key in
+    /// `r9d` as `bind_to` sets it. Read from the image's bytes, not a
+    /// transcription; without it, nothing is checked.
+    #[test]
+    fn the_stock_get_binds_as_the_stub_does() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let image = victory_loader::prepare(&bytes).unwrap();
+        let rva = STOCK_SLOTS[GET_SLOT];
+        let offset = image.info.rva_to_file_offset(rva).expect("the stock get is in the image") as usize;
+        // The stock get runs 0x1423A4590..0x1423A4681.
+        let stock = image.bytes.get(offset..offset + 0xf1).expect("the stock get is in the image");
+        // The events the stub mirrors, in order: a direct call to the state
+        // publish or the binder (an `e8` whose rel32 lands on it — a byte
+        // that only looks like one names itself in the failure), and a
+        // `mov r9d, imm32` of one of the three property keys.
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            State,
+            Key(u32),
+            Bind,
+        }
+        let mut events = Vec::new();
+        for i in 0..stock.len() {
+            if stock[i] == 0xe8 && i + 5 <= stock.len() {
+                let rel = i32::from_le_bytes(stock[i + 1..i + 5].try_into().unwrap());
+                let target = (rva + i as u32 + 5).wrapping_add_signed(rel);
+                if target == WIDGET_STATE {
+                    events.push(Event::State);
+                } else if target == BIND {
+                    events.push(Event::Bind);
+                }
+            }
+            if i + 6 <= stock.len() && stock[i] == 0x41 && stock[i + 1] == 0xb9 {
+                let key = u32::from_le_bytes(stock[i + 2..i + 6].try_into().unwrap());
+                if key == VALUE || key == INDEX || key == RANGE_SIZE {
+                    events.push(Event::Key(key));
+                }
+            }
+        }
+        let want = [
+            Event::State,
+            Event::Key(VALUE),
+            Event::Bind,
+            Event::Key(INDEX),
+            Event::Bind,
+            Event::Key(RANGE_SIZE),
+            Event::Bind,
+        ];
+        // The stock get does these in this order (other calls and keys it
+        // makes are not the stub's); the stub's binds are the same three.
+        let mut at = 0;
+        for event in &events {
+            if at < want.len() && event == &want[at] {
+                at += 1;
+            }
+        }
+        assert_eq!(at, want.len(), "the stock get's events: {events:?}");
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`:
