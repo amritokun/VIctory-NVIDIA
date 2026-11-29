@@ -33,6 +33,10 @@
 //! `VICTORY_COMPILE_MEMORY=0` leaves the admission out (compiles are still
 //! measured and logged).
 //!
+//! Wine can return only the basic process counters (#2408). Skip learning
+//! if either endpoint lacks private bytes: Wine's pagefile counter can
+//! follow pages touched rather than bytes committed.
+//!
 //! shortcut: the private bytes of the process are the process's, not the
 //! compile's: what a thread allocates for the title while a compile runs is
 //! counted in it. That errs towards a dearer compile, the safe side.
@@ -42,6 +46,8 @@ use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::memguard::{Figures, Floors, Verdict};
+
+mod counter;
 
 const MB: u64 = 1 << 20;
 
@@ -119,7 +125,7 @@ pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, ex
 struct Running {
     id: u64,
     name: String,
-    private_at_start: u64,
+    private_at_start: Option<u64>,
     peak_private: u64,
     /// The most compiles that ran with this one (itself included).
     overlap: u64,
@@ -151,7 +157,7 @@ impl State {
         name: &str,
         figures: Option<Figures>,
         floors: Floors,
-        private: u64,
+        private: Option<u64>,
         gated: bool,
         just_failed: bool,
     ) -> (Verdict, u64) {
@@ -170,7 +176,7 @@ impl State {
             self.next_id += 1;
             self.started += 1;
             self.started_since_line += 1;
-            self.running.push(Running { id, name: name.to_owned(), private_at_start: private, peak_private: private, overlap: 1 });
+            self.running.push(Running { id, name: name.to_owned(), private_at_start: private, peak_private: 0, overlap: 1 });
             let n = self.running.len() as u64;
             self.most_at_once = self.most_at_once.max(n);
             for r in &mut self.running {
@@ -180,13 +186,13 @@ impl State {
         (verdict, id)
     }
 
-    /// A compile ended: what it took is measured and learned. Returns it.
-    fn finish(&mut self, id: u64, private_now: u64) -> Option<u64> {
+    /// Retire the compile even if its cost could not be measured.
+    fn finish(&mut self, id: u64, private_now: Option<u64>) -> Option<u64> {
         let at = self.running.iter().position(|r| r.id == id)?;
         let r = self.running.swap_remove(at);
         self.finished += 1;
-        let peak = r.peak_private.max(private_now);
-        let took = peak.saturating_sub(r.private_at_start) / r.overlap.max(1);
+        let peak = r.peak_private.max(private_now?);
+        let took = peak.saturating_sub(r.private_at_start?) / r.overlap.max(1);
         self.estimator.record(took);
         self.biggest.push((took, r.name));
         self.biggest.sort_by_key(|b| std::cmp::Reverse(b.0));
@@ -194,7 +200,8 @@ impl State {
         Some(took)
     }
 
-    fn sample(&mut self, private: u64) {
+    fn sample(&mut self, private: Option<u64>) {
+        let Some(private) = private else { return };
         for r in &mut self.running {
             r.peak_private = r.peak_private.max(private);
         }
@@ -286,20 +293,23 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
 
 /// The process's memory: private bytes (committed, ours alone) and the
 /// working set.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Process {
-    pub(crate) private: u64,
-    pub(crate) working: u64,
+struct Process {
+    private: Option<u64>,
+    working: u64,
 }
 
-pub(crate) fn process_memory() -> Process {
+fn process_memory() -> Process {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size, PrivateUsage: counter::UNWRITTEN, ..Default::default() };
     // SAFETY: our own process and a sized structure (the extended one starts
     // with the plain one, which the call takes by pointer and size).
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if ok { Process { private: c.PrivateUsage as u64, working: c.WorkingSetSize as u64 } } else { Process::default() }
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), size) } != 0;
+    Process {
+        private: counter::private_bytes(ok, c.cb, size, c.PrivateUsage),
+        working: if ok { c.WorkingSetSize as u64 } else { 0 },
+    }
 }
 
 /// Looks at the process's memory while compiles run, and says in the log what
@@ -354,8 +364,8 @@ fn line(g: &Gate) {
     tracing::info!(
         n,
         pressured = crate::residency::pressured(),
-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
-        mb(p.private),
+        "compile memory: process {} private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
+        p.private.map_or_else(|| "unavailable".to_owned(), |b| format!("{} MB", mb(b))),
         mb(p.working),
         sys.map_or(0, |f| mb(f.free_physical)),
         sys.map_or(0, |f| mb(f.free_commit)),
@@ -379,7 +389,7 @@ mod tests {
     }
 
     fn start(s: &mut State, name: &str, f: Option<Figures>, private: u64) -> Verdict {
-        s.try_start(name, f, floors(), private, true, false).0
+        s.try_start(name, f, floors(), Some(private), true, false).0
     }
 
     #[test]
@@ -455,10 +465,10 @@ mod tests {
         assert_eq!(admit(f, floors(), 1, GB, false), Verdict::Allow);
         // The state does the same: the first starts, the second is not let.
         let mut s = State::default();
-        assert_eq!(s.try_start("a", f, floors(), 0, true, true).0, Verdict::Allow);
-        assert_eq!(s.try_start("b", f, floors(), 0, true, true).0, Verdict::Throttle);
+        assert_eq!(s.try_start("a", f, floors(), Some(0), true, true).0, Verdict::Allow);
+        assert_eq!(s.try_start("b", f, floors(), Some(0), true, true).0, Verdict::Throttle);
         // Off: it makes no difference.
-        assert_eq!(s.try_start("c", f, floors(), 0, false, true).0, Verdict::Allow);
+        assert_eq!(s.try_start("c", f, floors(), Some(0), false, true).0, Verdict::Allow);
     }
 
     #[test]
@@ -490,7 +500,7 @@ mod tests {
         // Off: everything goes ahead.
         let mut off = State::default();
         for _ in 0..20 {
-            assert_eq!(off.try_start("p", figures(GB, GB), floors(), 0, false, false).0, Verdict::Allow);
+            assert_eq!(off.try_start("p", figures(GB, GB), floors(), Some(0), false, false).0, Verdict::Allow);
         }
     }
 
@@ -500,19 +510,40 @@ mod tests {
         let f = figures(40 * GB, 40 * GB);
         start(&mut s, "a", f, 10 * GB);
         start(&mut s, "b", f, 10 * GB);
-        s.sample(14 * GB);
-        s.sample(12 * GB);
+        s.sample(Some(14 * GB));
+        s.sample(None);
+        s.sample(Some(12 * GB));
         // `a` ended with the peak seen: 4 GB over the two that ran together.
         let id = s.running[0].id;
-        assert_eq!(s.finish(id, 11 * GB), Some(2 * GB));
-        assert_eq!(s.finish(id, 11 * GB), None, "once");
+        assert_eq!(s.finish(id, Some(11 * GB)), Some(2 * GB));
+        assert_eq!(s.finish(id, Some(11 * GB)), None, "once");
         assert_eq!(s.finished, 1);
         assert_eq!(s.biggest, vec![(2 * GB, "a".to_owned())]);
         // Alone, it is its own.
         let mut alone = State::default();
         start(&mut alone, "c", f, GB);
         let id = alone.running[0].id;
-        assert_eq!(alone.finish(id, 2 * GB), Some(GB));
+        assert_eq!(alone.finish(id, Some(2 * GB)), Some(GB));
+    }
+
+    #[test]
+    fn a_missing_endpoint_retires_the_compile_without_teaching_the_estimator() {
+        let mut s = State::default();
+        for (before, after) in [(None, Some(GB)), (Some(GB), None), (None, None), (None, None)] {
+            let (verdict, id) = s.try_start("p", None, floors(), before, true, false);
+            assert_eq!(verdict, Verdict::Allow);
+            s.sample(Some(2 * GB));
+            assert_eq!(s.finish(id, after), None);
+        }
+        assert_eq!(s.finished, 4);
+        assert!(s.running.is_empty());
+        assert!(s.biggest.is_empty());
+        assert_eq!(s.estimator.samples, 0);
+        assert_eq!(s.estimator.expected(), FIRST_GUESS);
+
+        let (_, id) = s.try_start("zero", None, floors(), Some(GB), true, false);
+        assert_eq!(s.finish(id, Some(GB)), Some(0));
+        assert_eq!(s.estimator.samples, 1);
     }
 
     #[test]
@@ -522,7 +553,7 @@ mod tests {
         for (i, size) in [1u64, 5, 3, 4, 2].into_iter().enumerate() {
             start(&mut s, &format!("p{i}"), f, 0);
             let id = s.running[0].id;
-            s.finish(id, size * GB);
+            s.finish(id, Some(size * GB));
         }
         let sizes: Vec<u64> = s.biggest.iter().map(|b| b.0 / GB).collect();
         assert_eq!(sizes, vec![5, 4, 3]);
