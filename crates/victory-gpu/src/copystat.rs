@@ -1305,6 +1305,18 @@ pub(crate) fn log(frames: f64) {
             );
         }
     }
+    {
+        let ss = crate::submit_split::take();
+        if ss[3] > 0 {
+            tracing::info!(
+                "submit split per frame: {:.0} subs; ExecuteCommandLists {:.2} ms, Signal+SetEvent {:.2} ms, \
+                 WaitForSingleObject {:.1} ms; longest wait {:.2} ms on sub {} (fence done {} => {} in flight) \
+                 [VICTORY_SUBMIT_SPLIT=1]",
+                ss[3] as f64 / frames, ss[0] as f64 / 1e6 / frames, ss[1] as f64 / 1e6 / frames,
+                ss[2] as f64 / 1e6 / frames, ss[4] as f64 / 1e6, ss[5], ss[6], ss[7],
+            );
+        }
+    }
     tracing::info!(
         "GUARD_FASTPATH dry-run per frame: {:.0} guard() calls, {:.0} whole-clean by bits ({:.1}%), \
          {:.1} MB; [VICTORY_GUARD_FASTPATH=1 to actually return early]",

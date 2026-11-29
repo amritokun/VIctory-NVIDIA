@@ -6292,12 +6292,20 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                #[cfg(feature = "diagnostics")]
+                let t_ecl = std::time::Instant::now();
                 self.queue.ExecuteCommandLists(group);
+                #[cfg(feature = "diagnostics")]
+                crate::submit_split::add_ns(crate::submit_split::K::Ecl, t_ecl.elapsed().as_nanos() as u64);
                 self.card_sent();
+                #[cfg(feature = "diagnostics")]
+                let t_sig = std::time::Instant::now();
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                #[cfg(feature = "diagnostics")]
+                crate::submit_split::add_ns(crate::submit_split::K::Signal, t_sig.elapsed().as_nanos() as u64);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -6305,7 +6313,14 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
+                        #[cfg(feature = "diagnostics")]
+                        let (t_wait, completed_before) = {
+                            let c = self.fence.GetCompletedValue();
+                            (std::time::Instant::now(), c)
+                        };
                         WaitForSingleObject(self.event, INFINITE);
+                        #[cfg(feature = "diagnostics")]
+                        crate::submit_split::note_wait(t_wait.elapsed().as_nanos() as u64, *submitted, completed_before);
                         stood(started);
                         working(true);
                     }
