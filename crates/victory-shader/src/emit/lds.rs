@@ -9,7 +9,10 @@
 //!   zero RMW self-overlap, zero RAW/WAR byte overlap, and zero distinct-write WAW overlap;
 //! - **Refinement B (Lane-Private Addresses)**: every writing/RMW cluster resolves to exclusive
 //!   per-thread slots across all active group dimensions (`base + linear(tid) + off`) with
-//!   proper alignment and non-overlapping footprints across clusters.
+//!   proper alignment and non-overlapping footprints across clusters;
+//! - **Refinement C (Commutative Non-Returning Integer Atomics)**: every access in the region is
+//!   a non-returning commutative/associative 32-bit integer LDS atomic, and pairs from distinct
+//!   algebraic families target provably disjoint byte ranges on a shared group-uniform base.
 //!   Pure write-only regions also require Refinement A or B by default; the legacy write-only
 //!   shortcut stays behind the opt-in 32-lane `VICTORY_LDS_WRITE_ONLY_OK=1` switch.
 
@@ -34,12 +37,29 @@ enum Kind {
     Rmw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicAlgebra {
+    AddSub32,
+    And32,
+    Or32,
+    Xor32,
+    MinI32,
+    MaxI32,
+    MinU32,
+    MaxU32,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum DsClass {
     /// Register-only cross-lane shuffle (`ds_swizzle`, `ds_permute`, `ds_bpermute`), no LDS access.
     Skip,
     /// One LDS access at `(addr + off, width)` in bytes.
-    One { kind: Kind, off: u64, width: u64 },
+    One {
+        kind: Kind,
+        off: u64,
+        width: u64,
+        atomic_alg: Option<AtomicAlgebra>,
+    },
     /// Two LDS accesses from `ds_read2*` / `ds_write2*` / `ds_wrxchg2*`.
     Two {
         kind: Kind,
@@ -87,6 +107,8 @@ struct Access {
     /// For `Kind::Write`, whether every stored data dword is provably group-uniform
     /// so concurrent writes from both host halves to the same uniform address are idempotent.
     uniform_data: bool,
+    /// For non-returning commutative/associative 32-bit integer LDS atomics, the algebraic family.
+    atomic_alg: Option<AtomicAlgebra>,
 }
 
 #[derive(Debug, Clone)]
@@ -315,7 +337,12 @@ pub(super) fn analyze(
                     writes[r] = true;
                     reads[r] = true;
                 }
-                DsClass::One { kind, off, width } => {
+                DsClass::One {
+                    kind,
+                    off,
+                    width,
+                    atomic_alg,
+                } => {
                     record_kind(
                         &mut reads[r],
                         &mut writes[r],
@@ -330,6 +357,7 @@ pub(super) fn analyze(
                         width,
                         expr,
                         uniform_data,
+                        atomic_alg,
                     });
                 }
                 DsClass::Two {
@@ -354,12 +382,14 @@ pub(super) fn analyze(
                         width,
                         expr: e0,
                         uniform_data: u0,
+                        atomic_alg: None,
                     });
                     region_accesses[r].push(Access {
                         kind,
                         width,
                         expr: e1,
                         uniform_data: u1,
+                        atomic_alg: None,
                     });
                 }
             }
@@ -380,9 +410,12 @@ pub(super) fn analyze(
         }
         if reads[r] && writes[r] {
             // Cyclic `!all` regions lack an in-loop barrier, so Refinement A cannot prevent
-            // cross-iteration RAW/WAR/WAW between host halves; only lane-private slots are safe.
+            // cross-iteration RAW/WAR/WAW between host halves; only lane-private slots or
+            // purely commutative/associative non-returning 32-bit integer atomics are safe.
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
-            let safe = disjoint_ok || region_lane_private(&region_accesses[r], cs.threads);
+            let safe = disjoint_ok
+                || region_lane_private(&region_accesses[r], cs.threads)
+                || region_commutative_atomics(&region_accesses[r]);
             if !safe {
                 if !has_plain_read[r]
                     && (write_only_ok || known_retry && !has_provable_shared_waw(&region_accesses[r]))
@@ -523,6 +556,7 @@ fn classify_ds(inst: &Inst) -> DsClass {
             kind: Kind::Read,
             off,
             width,
+            atomic_alg: None,
         };
     }
 
@@ -539,10 +573,22 @@ fn classify_ds(inst: &Inst) -> DsClass {
             kind: Kind::Write,
             off,
             width,
+            atomic_alg: None,
         };
     }
 
     if let Some(rest) = name.strip_prefix("ds_") {
+        let atomic_alg = match rest {
+            "add_u32" | "sub_u32" => Some(AtomicAlgebra::AddSub32),
+            "and_b32" => Some(AtomicAlgebra::And32),
+            "or_b32" => Some(AtomicAlgebra::Or32),
+            "xor_b32" => Some(AtomicAlgebra::Xor32),
+            "min_i32" => Some(AtomicAlgebra::MinI32),
+            "max_i32" => Some(AtomicAlgebra::MaxI32),
+            "min_u32" => Some(AtomicAlgebra::MinU32),
+            "max_u32" => Some(AtomicAlgebra::MaxU32),
+            _ => None,
+        };
         let stem = rest.replace("_rtn", "");
         let width = match stem.as_str() {
             "add_u32" | "sub_u32" | "rsub_u32" | "inc_u32" | "dec_u32" | "min_i32"
@@ -560,11 +606,54 @@ fn classify_ds(inst: &Inst) -> DsClass {
                 kind: Kind::Rmw,
                 off,
                 width,
+                atomic_alg,
             };
         }
     }
 
     DsClass::Unknown
+}
+
+/// Refinement C: accepts when every access in the `!all` region is a non-returning
+/// commutative/associative 32-bit integer LDS atomic (zero plain reads, zero plain writes,
+/// zero returning `_rtn` or order-sensitive atomics), and any pair from different
+/// algebraic families targets provably disjoint constant byte ranges on one shared
+/// group-uniform base. Because the surrounding entry/exit barriers serialize the
+/// region against the rest of the shader and 32-bit LDS atomics operate on single
+/// aligned dwords (`addr >> 2`), any Wave32 interleaving produces the exact same final
+/// LDS bits as Wave64 — even inside cyclic `!all` regions or with dynamic addresses.
+fn region_commutative_atomics(accesses: &[Access]) -> bool {
+    if accesses.is_empty() {
+        return false;
+    }
+    for a in accesses {
+        if a.kind != Kind::Rmw || a.atomic_alg.is_none() {
+            return false;
+        }
+    }
+    for (i, a) in accesses.iter().enumerate() {
+        for b in accesses.iter().skip(i + 1) {
+            if a.atomic_alg == b.atomic_alg {
+                continue;
+            }
+            let (Some(ea), Some(eb)) = (&a.expr, &b.expr) else {
+                return false;
+            };
+            if ea.tid != [0, 0, 0]
+                || ea.console_lane != 0
+                || eb.tid != [0, 0, 0]
+                || eb.console_lane != 0
+                || ea.uniforms != eb.uniforms
+            {
+                return false;
+            }
+            let align4 = ea.uniform_tz >= 2;
+            if ranges_may_overlap(ea.off, a.width, eb.off, b.width, align4) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Refinement A: accepts when every access resolves to a constant offset on one shared
@@ -2293,6 +2382,21 @@ mod tests {
     fn ds_add_u32(addr: u8, data: u8, off: u16) -> [u32; 2] {
         ds_enc(0x00, off as u8, (off >> 8) as u8, addr, data, 0, 0)
     }
+    fn ds_inc_u32(addr: u8, data: u8, off: u16) -> [u32; 2] {
+        ds_enc(0x03, off as u8, (off >> 8) as u8, addr, data, 0, 0)
+    }
+    fn ds_max_u32(addr: u8, data: u8, off: u16) -> [u32; 2] {
+        ds_enc(0x08, off as u8, (off >> 8) as u8, addr, data, 0, 0)
+    }
+    fn ds_or_b32(addr: u8, data: u8, off: u16) -> [u32; 2] {
+        ds_enc(0x0a, off as u8, (off >> 8) as u8, addr, data, 0, 0)
+    }
+    fn ds_cmpst_b32(addr: u8, cmp: u8, data: u8, off: u16) -> [u32; 2] {
+        ds_enc(0x10, off as u8, (off >> 8) as u8, addr, cmp, data, 0)
+    }
+    fn ds_add_f32(addr: u8, data: u8, off: u16) -> [u32; 2] {
+        ds_enc(0x15, off as u8, (off >> 8) as u8, addr, data, 0, 0)
+    }
 
     // VOP1 v_mov_b32 (op 1 -> bit 9 = 0x0200):
     fn v_mov_k(vdst: u8, k: u8) -> u32 {
@@ -2491,11 +2595,12 @@ mod tests {
         shared_rtn.extend(store_uav(4));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&shared_rtn), [64, 1, 1], 1), 64);
 
-        // Non-returning atomic ds_add_u32 + ds_write_b32 at shared address -> RMW -> MUST refuse.
-        let mut shared_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
-        shared_add.extend(ds_add_u32(2, 3, 0));
-        shared_add.extend(store_uav(3));
-        assert_eq!(lowered_wave(&if_v0_lt_s0(&shared_add), [64, 1, 1], 1), 64);
+        // Non-returning atomic ds_add_u32 + plain ds_write_b32 at shared address -> RMW+write -> MUST refuse.
+        let mut shared_add_write = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        shared_add_write.extend(ds_add_u32(2, 3, 0));
+        shared_add_write.extend(ds_write_b32(2, 3, 0));
+        shared_add_write.extend(store_uav(3));
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&shared_add_write), [64, 1, 1], 1), 64);
 
         // ds_cmpst_rtn_b32 at shared address 0 -> MUST refuse.
         let mut shared_cmp = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
@@ -3000,20 +3105,20 @@ mod tests {
 
     #[test]
     fn write_only_ok_flag_handles_atomics_without_plain_read_and_four_kernels() {
-        // 1. Shared-address LDS atomic with NO plain ds_read* in the `!all` region:
-        //    default refuses (64); opt-in VICTORY_LDS_WRITE_ONLY_OK=1 on 32-lane host accepts (32);
-        //    non-32-lane host keeps refusing even with the opt-in flag set.
-        let mut shared_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
-        shared_add.extend(ds_add_u32(2, 3, 0));
-        shared_add.extend(store_uav(3));
-        let shared_add = if_v0_lt_s0(&shared_add);
+        // 1. Shared-address non-commutative / returning LDS atomic with NO plain ds_read*
+        //    in the `!all` region: default refuses (64); opt-in VICTORY_LDS_WRITE_ONLY_OK=1
+        //    on 32-lane host accepts (32); non-32-lane host keeps refusing even with opt-in.
+        let mut shared_cmpst = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
+        shared_cmpst.extend(ds_cmpst_b32(2, 3, 4, 0));
+        shared_cmpst.extend(store_uav(3));
+        let shared_cmpst = if_v0_lt_s0(&shared_cmpst);
 
         let mut shared_rtn = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
         shared_rtn.extend(ds_add_rtn_u32(4, 2, 3, 0));
         shared_rtn.extend(store_uav(4));
         let shared_rtn = if_v0_lt_s0(&shared_rtn);
 
-        for kernel in [&shared_add, &shared_rtn] {
+        for kernel in [&shared_cmpst, &shared_rtn] {
             with_write_only_ok(32, false, || {
                 assert_eq!(
                     run_analyze(kernel, [64, 1, 1], 1),
@@ -3170,10 +3275,10 @@ mod tests {
         assert!(waw_why.contains(&"overlapping LDS writes in one lane-branch region"));
         assert!(!waw_why.contains(&"an LDS read and write in one lane-branch region"));
 
-        // (b) Shared atomic with no plain ds_read* -> atomic-without-plain-read, NOT read+write.
+        // (b) Shared returning atomic with no plain ds_read* -> atomic-without-plain-read, NOT read+write.
         let mut shared_atomic = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
-        shared_atomic.extend(ds_add_u32(2, 3, 0));
-        shared_atomic.extend(store_uav(3));
+        shared_atomic.extend(ds_add_rtn_u32(4, 2, 3, 0));
+        shared_atomic.extend(store_uav(4));
         let atomic_why = wave_why_reasons(&if_v0_lt_s0(&shared_atomic), [64, 1, 1], 1);
         assert!(atomic_why.contains(&"an LDS atomic with no plain LDS read in one lane-branch region"));
         assert!(!atomic_why.contains(&"an LDS read and write in one lane-branch region"));
@@ -3209,6 +3314,7 @@ mod tests {
                 off,
             }),
             uniform_data: false,
+            atomic_alg: None,
         };
 
         // Partial workgroups (`n = 33`, `n = 63`) and full multiples (`32`, `64`):
@@ -3285,6 +3391,7 @@ mod tests {
                                 off: initial,
                             }),
                             uniform_data: false,
+                            atomic_alg: None,
                         };
                         let read = super::Access {
                             kind: super::Kind::Read,
@@ -3297,6 +3404,7 @@ mod tests {
                                 off: r,
                             }),
                             uniform_data: false,
+                            atomic_alg: None,
                         };
                         let shares = (0..n).any(|tid| initial + stride * tid == r);
                         if shares {
@@ -3529,5 +3637,124 @@ mod tests {
             "32-step shared add3 DAG should evaluate in O(N) time, took {:?}",
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn commutative_atomics_accept_and_refuse_cases() {
+        // Pure non-returning commutative integer atomics recover Wave32 with entry/exit barriers.
+        let mut add_only = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        add_only.extend(ds_add_u32(2, 3, 0));
+        add_only.extend(store_uav(3));
+        let add_body = if_v0_lt_s0(&add_only);
+        assert!(run_analyze(&add_body, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&add_body, [64, 1, 1], 1), 32);
+
+        // Two distinct commutative families at provably disjoint offsets recover Wave32.
+        let mut disjoint_mix = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        disjoint_mix.extend(ds_add_u32(2, 3, 0));
+        disjoint_mix.extend(ds_or_b32(2, 3, 4));
+        disjoint_mix.extend(ds_max_u32(2, 3, 8));
+        disjoint_mix.extend(store_uav(3));
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&disjoint_mix), [64, 1, 1], 1), 32);
+
+        // Two distinct commutative families at the SAME offset do not commute -> MUST refuse.
+        let mut overlap_mix = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        overlap_mix.extend(ds_add_u32(2, 3, 0));
+        overlap_mix.extend(ds_or_b32(2, 3, 0));
+        overlap_mix.extend(store_uav(3));
+        assert_eq!(
+            run_analyze(&if_v0_lt_s0(&overlap_mix), [64, 1, 1], 1),
+            Err(super::Refusal::AtomicWithoutPlainRead)
+        );
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&overlap_mix), [64, 1, 1], 1), 64);
+
+        // Non-associative float atomic ds_add_f32 and wrapping ds_inc_u32 -> MUST refuse in analyze().
+        let mut float_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        float_add.extend(ds_add_f32(2, 3, 0));
+        float_add.extend(store_uav(3));
+        assert_eq!(
+            run_analyze(&if_v0_lt_s0(&float_add), [64, 1, 1], 1),
+            Err(super::Refusal::AtomicWithoutPlainRead)
+        );
+
+        let mut wrap_inc = vec![v_mov_k(2, 0), v_mov_k(3, 7)];
+        wrap_inc.extend(ds_inc_u32(2, 3, 0));
+        wrap_inc.extend(store_uav(3));
+        assert_eq!(
+            run_analyze(&if_v0_lt_s0(&wrap_inc), [64, 1, 1], 1),
+            Err(super::Refusal::AtomicWithoutPlainRead)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commutative_atomic_reduction_runs_on_wave32_gpu() {
+        use super::super::host::{Dispatch, Host, Root, View};
+
+        let _one = super::super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            return;
+        };
+
+        // Zero LDS[0], barrier, then lanes with tid.x < s0 atomically add (tid.x + 1)
+        // into LDS[0] inside a divergent `!all` branch, barrier, and write LDS[0] to UAV[0].
+        let mut body = vec![
+            v_mov_k(2, 0), // v2 = 0
+            v_mov_k(3, 0), // v3 = 0
+        ];
+        body.extend(ds_write_b32(2, 3, 0)); // all lanes write 0 to LDS[0]
+        body.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        body.push(0xBF8A_0000); // s_barrier
+        // Divergent `!all` region: if (tid.x < s0) { ds_add_u32(LDS[0], tid.x + 1); }
+        let mut inner = vec![
+            v_mov_k(2, 0),
+            v_add_nc_sv(3, 0x81, 0), // v3 = tid.x + 1
+        ];
+        inner.extend(ds_add_u32(2, 3, 0));
+        body.extend(if_v0_lt_s0(&inner));
+        body.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        body.push(0xBF8A_0000); // s_barrier
+        body.push(v_mov_k(2, 0));
+        body.extend(ds_read_b32(7, 2, 0));
+        body.push(0xBF8C_C07F);
+        // buffer_store_dword v7, v2(=0), s[8:11], 0 offen
+        body.extend([
+            0x38u32 << 26 | 0x1Cu32 << 18 | (1 << 12),
+            0x80u32 << 24 | 2u32 << 16 | (7u32 << 8) | 2u32,
+        ]);
+
+        let native = make_cs(&body, [64, 1, 1], 1, 4);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::Container {
+            version: (1, 0),
+            parts: Vec::new(),
+            digest: [0; 16],
+        };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit wave32");
+        lower::TEST_HOST_WAVE.set(was);
+        assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 32);
+
+        let (root, pipeline) = host.compute_pipeline(&shader).expect("compute pipeline");
+        let mut consts = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        consts[0] = 50; // s0 = 50 -> sum_{k=1..=50} k = 1275
+        let out = host
+            .dispatch(
+                &root,
+                &pipeline,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(consts))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        assert_eq!(out[0][0], 50 * 51 / 2);
     }
 }
