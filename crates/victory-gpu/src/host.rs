@@ -15476,7 +15476,8 @@ pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
     legal_for(unsafe { texture.GetDesc() }.Flags.0 as u32, state)
 }
 
-/// [`legal_state`] for a texture with resource flags `flags`.
+/// [`legal_state`] for a texture with resource flags `flags`, and without
+/// what no texture can be in ([`sane_state`]).
 pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
     // (flag, set or clear forbids, state bits): render target, unordered
     // access, depth, denied shader resource.
@@ -15486,10 +15487,163 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         (0x2, false, 0x10 | 0x20),
         (0x8, true, 0x40 | 0x80),
     ];
-    FORBIDDEN
+    let state = FORBIDDEN
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
-        .fold(state, |s, &(_, _, bits)| s & !bits)
+        .fold(state, |s, &(_, _, bits)| s & !bits);
+    if state & !SANE_STATES == 0 && (state & WRITE_STATES == 0 || state.is_power_of_two()) {
+        return state;
+    }
+    sane_state(state)
+}
+
+/// The texture states D3D12 knows: render target, unordered access, depth
+/// write and read, the two shader resource states, copy and resolve
+/// destination and source, shading rate source.
+const SANE_STATES: u32 = 0x0100_3CFC;
+/// Of those, the ones D3D12 allows no other state beside.
+const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+
+/// A texture state D3D12 takes, for one the console took: without bits that
+/// are no texture state on the PC, and with a write state alone.
+///
+/// The console lets the title name states the PC refuses, and a transition
+/// to one makes `Close` fail for the whole list (`0x80070057`, "a host
+/// command list did not close"). Measured on 2026-11-29 (one transition into
+/// a fresh list, an RTX 5070 Ti and WARP alike): refused are a write state with any other state
+/// (`COPY_DEST|PIXEL_SHADER_RESOURCE`, `UNORDERED_ACCESS|PIXEL_SHADER_RESOURCE`,
+/// `RENDER_TARGET|PIXEL_SHADER_RESOURCE`, `DEPTH_WRITE|DEPTH_READ`,
+/// `RESOLVE_DEST|COPY_DEST`) and the bits 0x4000, 0x8000, 0x10000 to
+/// 0x400000 and 0x2000000 up; bit 0x800000 is taken only alone and names
+/// nothing a texture of ours is in, so it goes too. [`texture_state`] took
+/// the buffer-only bits and the console's bits from 25 up before; nothing
+/// took the rest.
+///
+/// A mix keeps its lowest write state (render target, then unordered
+/// access, depth write, copy destination, resolve destination): what the
+/// title writes must be writable, and reading a texture in a write state is
+/// what the console did with the mix. `VICTORY_STATE_SANITISE=0` passes
+/// states on as before.
+#[cold]
+fn sane_state(state: u32) -> u32 {
+    use std::sync::atomic::AtomicU64;
+    if !crate::toggled!("VICTORY_STATE_SANITISE") {
+        return state;
+    }
+    let (sane, counted) = sane_parts(state);
+    // Unknown bits taken, mixes brought to one write state.
+    static SANITISED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    for (i, n) in SANITISED.iter().enumerate().filter(|&(i, _)| counted[i]) {
+        let count = n.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 || count.is_multiple_of(4096) {
+            tracing::warn!(
+                asked = format_args!("{state:#x}"),
+                made = format_args!("{sane:#x}"),
+                what = ["bits that are no texture state", "a write state mixed with another"][i],
+                count,
+                "state sanitiser: a texture state D3D12 refuses was made legal (Close would fail with 0x80070057)"
+            );
+        }
+    }
+    sane
+}
+
+/// [`sane_state`]'s state, and whether unknown bits went and whether a mix
+/// was brought to one write state.
+fn sane_parts(state: u32) -> (u32, [bool; 2]) {
+    let known = state & SANE_STATES;
+    let writes = known & WRITE_STATES;
+    let mixed = writes != 0 && !known.is_power_of_two();
+    let sane = if mixed { writes & writes.wrapping_neg() } else { known };
+    (sane, [known != state, mixed])
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::{legal_for, sane_parts, texture_state};
+
+    const ALL: u32 = 0x1 | 0x2 | 0x4;
+
+    /// The measured cases: what failed `Close`
+    /// comes out as a state that passes it.
+    #[test]
+    fn a_write_state_stands_alone() {
+        for (asked, made) in [
+            (0x480, 0x400),   // COPY_DEST | PIXEL_SHADER_RESOURCE
+            (0x88, 0x8),      // UNORDERED_ACCESS | PIXEL_SHADER_RESOURCE
+            (0x84, 0x4),      // RENDER_TARGET | PIXEL_SHADER_RESOURCE
+            (0xC, 0x4),       // RENDER_TARGET | UNORDERED_ACCESS
+            (0x30, 0x10),     // DEPTH_WRITE | DEPTH_READ
+            (0x90, 0x10),     // DEPTH_WRITE | PIXEL_SHADER_RESOURCE
+            (0x1400, 0x400),  // RESOLVE_DEST | COPY_DEST
+            (0xC00, 0x400),   // COPY_DEST | COPY_SOURCE
+            (0x1080, 0x1000), // RESOLVE_DEST | PIXEL_SHADER_RESOURCE
+        ] {
+            assert_eq!(legal_for(ALL, asked), made, "{asked:#x}");
+        }
+    }
+
+    #[test]
+    fn states_d3d12_takes_stay_as_they_are() {
+        for state in [0, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0xC0, 0x400, 0x800, 0x8C0, 0x1000, 0x2000, 0x2080, 0xE0, 0x820, 0x0100_28C0] {
+            assert_eq!(legal_for(ALL, state), state, "{state:#x}");
+            assert_eq!(sane_parts(state), (state, [false, false]), "{state:#x}");
+        }
+    }
+
+    #[test]
+    fn bits_that_are_no_texture_state_go() {
+        for bit in [0x4000, 0x8000, 0x1_0000, 0x2_0000, 0x4_0000, 0x8_0000, 0x10_0000, 0x20_0000, 0x40_0000, 0x80_0000] {
+            assert_eq!(legal_for(ALL, bit | 0x80), 0x80, "{bit:#x}");
+            assert_eq!(legal_for(ALL, bit), 0, "{bit:#x}");
+        }
+        // The console's "generic read" on a texture: the buffer bits go in
+        // `texture_state`, the rest is a read state D3D12 takes.
+        assert_eq!(legal_for(ALL, texture_state(0xAC3)), 0x8C0);
+        assert_eq!(sane_parts(0x4080), (0x80, [true, false]));
+        assert_eq!(sane_parts(0x4480), (0x400, [true, true]));
+    }
+
+    /// What `Close` takes as a texture state of a transition, as measured
+    /// (one transition into a fresh list, hardware and WARP alike): only
+    /// the eleven texture states, none the texture's flags forbid, and a
+    /// write state alone.
+    fn close_takes(flags: u32, state: u32) -> bool {
+        let needs = |bits: u32, flag: u32| state & bits != 0 && flags & flag == 0;
+        state & !0x0100_3CFC == 0
+            && !needs(0x4, 0x1)
+            && !needs(0x10 | 0x20, 0x2)
+            && !needs(0x8, 0x4)
+            && !(state & (0x40 | 0x80) != 0 && flags & 0x8 != 0)
+            && (state & (0x4 | 0x8 | 0x10 | 0x400 | 0x1000) == 0 || state.is_power_of_two())
+    }
+
+    /// Whatever the title asks, on whatever texture: the state that comes
+    /// out is one `Close` takes.
+    #[test]
+    fn every_state_comes_out_as_one_close_takes() {
+        for flags in [0u32, 0x1, 0x2, 0x4, 0x5, 0x2 | 0x8, 0x1 | 0x8] {
+            for high in [0u32, 0x0100_0000, 0x0080_0000, 0x0041_0000, 0xFE00_0000] {
+                for low in 0..0x1_0000u32 {
+                    let asked = high | low;
+                    let after = legal_for(flags, texture_state(asked));
+                    assert!(close_takes(flags, after), "flags {flags:#x}: {asked:#x} became {after:#x}");
+                }
+            }
+        }
+    }
+
+    /// The flags decide first: a state the texture cannot have is no part
+    /// of a mix.
+    #[test]
+    fn a_forbidden_write_state_leaves_the_read_states() {
+        // Unordered access asked of a depth texture without that flag.
+        assert_eq!(legal_for(0x2, 0x8 | 0x20 | 0x80), 0x20 | 0x80);
+        // Render target asked of a plain texture.
+        assert_eq!(legal_for(0, 0x4 | 0x80), 0x80);
+        // And with the flag, the write state wins.
+        assert_eq!(legal_for(0x4, 0x8 | 0x80), 0x8);
+    }
 }
 
 impl Host {
