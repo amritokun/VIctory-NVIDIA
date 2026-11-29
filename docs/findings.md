@@ -176,6 +176,77 @@ preparing 105 -> 69 ms while the frame stayed put). Two frames in flight end to 
 `settle`, the relay that lands flights, `copied_read`, the queue behind — is the next thing
 worth measuring, and the only one of these that can plausibly reach 15 fps at Series X.
 
+# What was learned on a 12 GB RTX 5070 Ti Laptop (2026-11-29 to 2026-11-30)
+
+One PC: i9-14900HX (24 threads), 32 GB, RTX 5070 Ti Laptop **12 GB**, Windows 11. Series X profile
+at 2560x1440 with DLSS Quality, and the switch set `scripts\play-foxhound.ps1` applies, because that
+is the configuration the frame rates in the README are stated in. Figures are the title's own
+counter, read from its window title every 5 s, discarding the first 120 s; medians of what is left.
+
+## The wall here is memory, not arithmetic
+
+| configuration | median | p10 | median draws | peak video memory |
+|---|---:|---:|---:|---:|
+| Series X, 1440 + DLSS Q, `CARD_BUFFERS_MIN_KB=64` | **0 fps** | 0 | 1,402 | 11,106 MB |
+| Series X, 1440 + DLSS Q, `=512` | **0 fps** | 0 | 2,902 | 11,107 MB |
+| Series X, `VICTORY_RENDER_1080P=1` | 3 fps | 1 | 6,565 | 11,825 MB |
+| Series X + `VICTORY_LEVELS_ON_DEMAND=1` | 6 fps | 5 | 4,863 | 11,917 MB |
+| **Series S + DLSS Q** | **10 fps** | **9** | 4,523 | 11,694 MB |
+| Series S + frame generation 2x | 5-9 fps | 4 | 4,577 | 11,795 MB |
+
+The 0 fps rows are not "slow": they are a refusal. 157 distinct pipelines come back with
+
+```
+WARN victory_gpu::pipeline::refused: host pipeline failed key="19e215b47ff9112a"
+  stage="compute" hr=0x8007000e reason="compute 0x8007000e"
+```
+
+and each frame drops 636 of 2,004, then 1,361 of 2,143, then 645 of 2,151 draws. The card's own
+budget is **not** what runs out - 9,816 MB of 10,857 MB - while **7,626 MB is already shared with
+the card** out of system memory and the process has committed 26,798 MB. Every configuration that
+matters sits at 11.7-11.9 GB against a budget of 10.5-10.9 GB, so the layer allocates past the
+budget and lets the shared pool absorb it; the failure then shows up later, as a pipeline that
+cannot be made.
+
+Three things this cost us, recorded so nobody repeats them:
+
+- **`VICTORY_LEVELS_ON_DEMAND=1` is the one switch that helped** at Series X (0.3 -> 6 fps) and it
+  is **off** in `scripts\play-foxhound.ps1`, so the script's own Series X path is the one that runs
+  into `0x8007000e` on a 12 GB card.
+- **Frame generation costs about 2.5 GB here and takes the bottom of the distribution with it**:
+  p10 9 -> 4 fps, median 10 -> 5-9. On a budget this tight it is the difference between a steady
+  10 fps and 20 shown with dips.
+- **`VICTORY_MAPPING_STRIPES=4` made Series S worse** (median 9 -> 5, p10 4). It is not a fix here.
+
+## Where Series S's 100 ms goes
+
+`preparing per frame, the submitting thread` on Series S, frame generation off:
+
+```
+36.0 ms in its submissions:
+   3.6 asking the write watch (0.4 of them finding what to ask)
+   2.1 putting the title's bytes under flights' writes
+  18.0 in the lists' steps: refreshes 8.0 in 34 flushes of 9,324
+       (7,929 of them known to copy nothing, 4,461 on several threads)
+   3.5 for copies in the card's memory
+   2.3 sending the lists
+   4.5 planning steps done on the card
+   1.2 the wait for the heaps' records
+  43.0 after the sending (the flight noted, landed lists reset and given back)
+```
+
+**The largest single item is the 43.0 ms after the sending**, which is a `settle` - the submitting
+thread waiting for the card to land - and it is larger than the whole of the rest of preparing. That
+is the same lever the section above names, seen from the Series S side: overlapping it is the only
+thing that moves this frame, and `VICTORY_ASYNC_SUBMIT=1` with `VICTORY_THIN=0` did not (median 8,
+p10 6, against 10 and 9 without it).
+
+One measurement note that cost a day: **a window with `draws` around 5,000 and a 38 ms frame is not
+proof the world is running.** These runs first showed 38.7 ms medians while the title's own counter
+read 1-3 fps, because the fast windows were moments the layer had got out from under streaming.
+Sampling the title's counter over minutes, and reporting p10 as well as the median, is what tells
+the two apart.
+
 # What was learned on an RTX 5080 (2026-11-27)
 
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
