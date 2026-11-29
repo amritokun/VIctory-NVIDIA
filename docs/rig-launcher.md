@@ -48,13 +48,21 @@ Both runs used `victory.exe` on its own (Series X, native 1440p, DLSS Quality, n
 | Recommends a page file that puts the commit limit at RAM + 32 GB (here: 32,768 MB or "System managed") | a change only you make: sysdm.cpl, then a restart |
 | Preloads shaders (`play --preload`) once for each victory.exe and graphics driver, asked first | the 2-3 fps stretch above; both change what the pipelines are |
 | DLSS frame generation 2x | an RTX 40 with GPU scheduling on; the layer renders near 30 fps, so this is where smoothness comes from |
-| `VICTORY_TEXTURE_ROOM_PERCENT=84` | the launcher's 80 keeps a fifth of the card's budget for frame generation, sized for a 12 GB card; it needs about 2 GB, so a 16 GB card keeps 2.4 GB and gives the rest to textures |
+| `VICTORY_TEXTURE_ROOM_PERCENT=84`, only while frame generation will run (also after the F1 menu's choices) | the launcher's 80 keeps a fifth of the card's budget for frame generation, sized for a 12 GB card; it needs about 2 GB, so a 16 GB card keeps 2.4 GB and gives the rest to textures. With frame generation off the layer, without the switch, gives textures all but about a twentieth of the budget (about 95 % here), so 84 would only leave memory unused |
 | Series X at native 1440p, DLSS Quality, no frame cap | the monitor is 2560x1440 at 240 Hz |
 | Makes the window borderless full screen 15 s after the game's log shows frames being presented, and again after an F1 restart (done 3 s after the window appeared, a start froze in its DirectStorage set-up; `-NoFullscreen` leaves the window alone) | the layer fits its window inside the screen (2488x1400 here), which scales a 2560x1440 picture down; full screen shows it pixel for pixel. Frame generation also needs the window in focus |
 | Writes a summary after each run and a line in `%LOCALAPPDATA%\victory\rig-runs.csv` | so a change of settings can be measured, not guessed |
 
 The settings go to `victory.exe play` as options and `--set` switches, so the F1 menu's SAVE AND
-RESTART keeps them. What the F1 menu saved still wins over the options, as at every start.
+RESTART keeps them. What the F1 menu saved still wins over the options, as at every start: its
+console, resolution, DLSS mode, frame generation (and its type) and frame cap
+(`VICTORY_MENU_*` in `victory-settings.txt`). The launcher reads that file with victory.exe's own
+rules (`settings()` in `apps\victory\src\play.rs`) and says which of its options will not apply,
+for example `saved in the F1 menu, used instead of this start's options: frame generation off
+(this start: 2x)`. The release of 2026-11-28 does not say it, so a start could quietly differ from
+what the launcher listed. Change them in F1 (SAVE AND RESTART). A switch of its own saved in that
+file (not `VICTORY_MENU_`) is the other way round: the launcher's `--set` of the same name wins, and
+it says so.
 
 It also notes what only you can change: XMP/EXPO off in the BIOS (memory speed matters to this
 CPU-bound layer), a power-saving plan, the game on a hard disk or SATA drive.
@@ -81,7 +89,7 @@ Or let the launcher alternate for you and keep the score:
 
 ```powershell
 .\scripts\play-rig.ps1 -Try cores      # each start takes the variant with fewer runs so far
-.\scripts\play-rig.ps1 -Try room       # texture room: the launcher's 80 % against the 16 GB card's 84 %
+.\scripts\play-rig.ps1 -Try room       # texture room: the launcher's 80 % against the 16 GB card's 84 % (needs frame generation on, in F1 too)
 .\scripts\play-rig.ps1 -Compare        # medians by settings, a verdict once each side has three runs
 ```
 
@@ -120,7 +128,9 @@ Invoke-Pester .\scripts\tests      # Pester 3.4 (Windows 10's own) or later 3.x 
 They run the launcher and the watcher as separate processes against a stand-in `victory.exe` compiled
 for the purpose, in a temporary `VICTORY_HOME`: no game files, and nothing of a real setup is read or
 changed. Covered: the log summary (crash, close, menus left out), `-Compare` (verdict, noise, too few
-runs), `-Set` with commas, `-Check` starting nothing, processes left behind vs work in progress, the
+runs), `-Set` with commas, `-Check` starting nothing, the F1 menu's choices over the options (frame
+generation off and the texture room, counts, frame cap, values that are not valid choices, DLSS off),
+processes left behind vs work in progress, the preload count by fingerprint, the
 preload's exit code (stopped early, done), the skip choice, the runs file's new columns with older rows
 kept, and the watcher's end-of-run line. Not covered: the real game, the window changes and the
 fast-core preference (see above for those).
@@ -134,7 +144,7 @@ fast-core preference (see above for those).
 | `-Summary [-Log <file>]` | a run's summary only |
 | `-Cores layer` / `pcores` | see above |
 | `-Dlss`, `-Res`, `-FrameGen 0..6`, `-NoFrameGen`, `-SeriesS`, `-Fps` | override what it picked |
-| `-Preload auto` / `yes` / `no` | the shader preload. Auto asks yes / no this time / skip for this version (remembered). It counts as done only when victory.exe's preload process exits with 0; stopped early, the next start says how many pipelines are built and offers to go on |
+| `-Preload auto` / `yes` / `no` | the shader preload. Auto asks yes / no this time / skip for this version (remembered). It counts as done only when victory.exe's preload process exits with 0; stopped early, the next start says how many pipelines are built and offers to go on. The count is the newest preload's: `warm-done.txt` keeps the lines of earlier builds and drivers under other fingerprints. A preload run without the launcher is not known to it: [s]kip stops the question for this version |
 | `-Try cores` / `room`, `-Compare` | A/B tests and their comparison (above) |
 | `-NoFullscreen` | leave the window as the layer makes it |
 | `-Watch` | a second window with `scripts\watch-rig.ps1` (below) |

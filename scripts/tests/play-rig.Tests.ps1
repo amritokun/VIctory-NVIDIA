@@ -147,6 +147,69 @@ try {
         }
     }
 
+    Describe 'the F1 menu''s saved choices' {
+        $menuFile = Join-Path $home_ 'victory-settings.txt'
+        It 'names frame generation turned off there, and keeps no texture room for it' {
+            try {
+                Set-Content $menuFile @('# Saved by the F1 menu', 'VICTORY_MENU_FRAMEGEN=0', 'VICTORY_MENU_DLSS=quality', 'VICTORY_MENU_FG_TYPE=dlss', 'VICTORY_PANEL=1') -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'quality')
+                $out | Should Match "saved in the F1 menu, used instead of this start's options: frame generation off \(this start: 2x\)"
+                # The same as the option (DLSS), or of no effect with frame generation off (its type): not named.
+                $out | Should Not Match 'DLSS quality \(this start'
+                $out | Should Not Match 'frame generation type'
+                $out | Should Match 'no VICTORY_TEXTURE_ROOM_PERCENT: frame generation will not run'
+                $out | Should Not Match 'VICTORY_TEXTURE_ROOM_PERCENT='
+                # -Try room has nothing to compare without frame generation.
+                (Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'quality', '-Try', 'room')) | Should Match '-Try room: needs frame generation on'
+            } finally { Remove-Item $menuFile -ErrorAction SilentlyContinue }
+        }
+        It 'names a count, a frame cap and a DLSS mode saved there, and leaves out what is not a valid choice' {
+            try {
+                Set-Content $menuFile @('VICTORY_MENU_FRAMEGEN=3', 'VICTORY_MENU_FPS=60', 'VICTORY_MENU_DLSS=balanced', 'VICTORY_MENU_RES=nonsense', 'VICTORY_MENU_FG_TYPE=fsr', 'VICTORY_PIPELINE_WORKERS=6') -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'quality', '-Set', 'VICTORY_PIPELINE_WORKERS=3')
+                $out | Should Match 'frame generation 3x \(this start: 2x\)'
+                $out | Should Match 'frame cap 60 \(this start: 1000\)'
+                $out | Should Match 'DLSS balanced \(this start: quality\)'
+                $out | Should Match 'frame generation type fsr \(this start: auto\)'
+                $out | Should Not Match 'resolution nonsense'
+                # A switch of its own in the menu's file, set again by this start: this start's wins, and it says so.
+                $out | Should Match 'VICTORY_PIPELINE_WORKERS \(saved 6, this start 3\)'
+            } finally { Remove-Item $menuFile -ErrorAction SilentlyContinue }
+        }
+        It 'turns frame generation off for a saved value outside 1 to 6, and keeps the count for an older file''s 1' {
+            try {
+                Set-Content $menuFile 'VICTORY_MENU_FRAMEGEN=7' -Encoding ASCII
+                (Invoke-Launcher @('-Check', '-FrameGen', '4', '-Dlss', 'quality')) | Should Match 'frame generation off \(this start: 4x\)'
+                Set-Content $menuFile 'VICTORY_MENU_FRAMEGEN=1' -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-FrameGen', '4', '-Dlss', 'quality')
+                $out | Should Not Match 'saved in the F1 menu'
+                Set-Content $menuFile 'VICTORY_MENU_DLSS=off' -Encoding ASCII
+                (Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'quality')) | Should Match 'DLSS off \(this start: quality\); frame generation off \(this start: 2x\)'
+            } finally { Remove-Item $menuFile -ErrorAction SilentlyContinue }
+        }
+        It 'takes the Series S picture''s DLSS mode, and ultra performance only from a victory.exe that has it' {
+            try {
+                Set-Content $menuFile @('VICTORY_MENU_CONSOLE=series-s', 'VICTORY_MENU_S_RES=540') -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-Dlss', 'quality', '-NoFrameGen')
+                $out | Should Match 'console series-s \(this start: series-x\); DLSS performance \(this start: quality\)'
+                # The stand-in is like the 2026-11-28 release: no ultra performance, no 360-line picture.
+                Set-Content $menuFile @('VICTORY_MENU_DLSS=ultraperformance', 'VICTORY_MENU_CONSOLE=series-s', 'VICTORY_MENU_S_RES=360') -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-Dlss', 'quality', '-NoFrameGen')
+                $out | Should Not Match 'ultraperformance \(this start'
+                $out | Should Not Match 'DLSS \w+ \(this start'
+            } finally { Remove-Item $menuFile -ErrorAction SilentlyContinue }
+        }
+        It 'gives the right cause for no texture room, and says nothing of it when -Set gives one' {
+            (Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'off')) | Should Match 'frame generation will not run \(DLSS is off on this start\)'
+            try {
+                Set-Content $menuFile 'VICTORY_MENU_FRAMEGEN=0' -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-FrameGen', '2', '-Dlss', 'quality', '-Set', 'VICTORY_TEXTURE_ROOM_PERCENT=85')
+                $out | Should Not Match 'no VICTORY_TEXTURE_ROOM_PERCENT'
+                $out | Should Match '--set VICTORY_TEXTURE_ROOM_PERCENT=85'
+            } finally { Remove-Item $menuFile -ErrorAction SilentlyContinue }
+        }
+    }
+
     Describe 'leftover victory.exe processes' {
         It 'calls a warm worker whose parent is gone left behind, and one whose parent runs work in progress' {
             $env:VICTORY_HOME = $home_; $env:FAKE_PLAY_SECONDS = '40'
@@ -172,13 +235,50 @@ try {
         }
     }
 
+    # (Before the preload's own tests: those mark it done, then skipped, for the stand-in.)
+    Describe 'the preload count' {
+        It 'counts only the newest fingerprint, each pipeline once' {
+            $done = Join-Path $home_ 'cache\pipelines\warm-done.txt'
+            try {
+                # An older build's 4 lines, then the newest one's 2 pipelines, one of them written down twice.
+                Set-Content $done @('old1 a', 'old1 b', 'old1 c', 'old1 d', 'new2 a', 'new2 e', 'new2 e') -Encoding ASCII
+                $out = Invoke-Launcher @('-Check', '-Preload', 'auto')
+                $out | Should Match 'the newest one wrote down 2 pipelines as built'
+            } finally { Remove-Item $done -ErrorAction SilentlyContinue }
+        }
+        It 'takes a fingerprint seen under another victory.exe or driver for none of this one' {
+            $done = Join-Path $home_ 'cache\pipelines\warm-done.txt'
+            $state = Join-Path $home_ 'rig-launcher.json'
+            $kept = Get-Content $state -Raw
+            try {
+                Set-Content $done @('new2 a', 'new2 b') -Encoding ASCII
+                $s = $kept | ConvertFrom-Json
+                $s | Add-Member -NotePropertyName preloadPrint -NotePropertyValue 'OLDHASH|1.0|new2' -Force
+                $s | ConvertTo-Json | Set-Content $state
+                $out = Invoke-Launcher @('-Check', '-Preload', 'auto')
+                $out | Should Match 'shader preload: not done yet for this victory.exe'
+                $out | Should Not Match 'wrote down'
+            } finally { Remove-Item $done -ErrorAction SilentlyContinue; Set-Content $state $kept -NoNewline }
+        }
+        It 'counts this start''s pipelines against the same fingerprint''s from before' {
+            $done = Join-Path $home_ 'cache\pipelines\warm-done.txt'
+            $env:FAKE_PLAY_SECONDS = '4'; $env:FAKE_PRELOAD_EXIT = '1'
+            try {
+                # The stand-in's preload writes 3 lines under 'fp'; the file's newest line before is another's.
+                Set-Content $done @('fp a', 'fp b', 'zz c') -Encoding ASCII
+                $out = Invoke-Launcher @('-Preload', 'yes')
+                $out | Should Match 'stopped early \(ended with code 1\): 5 pipelines built so far, 3 of them this time'
+            } finally { Remove-Item $done -ErrorAction SilentlyContinue; $env:FAKE_PLAY_SECONDS = $null; $env:FAKE_PRELOAD_EXIT = $null }
+        }
+    }
+
     Describe 'the shader preload' {
         It 'counts a preload that exits with 1 as stopped early, and one that exits with 0 as done' {
             $env:FAKE_PLAY_SECONDS = '8'
             $env:FAKE_PRELOAD_EXIT = '1'
             $out = Invoke-Launcher @('-Preload', 'yes')
             $out | Should Match 'shader preload stopped early \(ended with code 1\): 3 pipelines built so far'
-            (Invoke-Launcher @('-Check')) | Should Match 'partly done \(3 pipelines built so far\)'
+            (Invoke-Launcher @('-Check')) | Should Match 'the newest one wrote down 3 pipelines as built'
             $env:FAKE_PRELOAD_EXIT = '0'
             $out = Invoke-Launcher @('-Preload', 'auto')
             $out | Should Match 'shader preload complete \(6 pipelines built in all\)'

@@ -284,6 +284,9 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
         Build = $build
         Windows10 = $build -lt 22000
         Agility = $agility
+        # DLSS ultra performance (and the Series S picture of 360 lines) came after the 2026-11-28 release; a
+        # build that has it carries the word among its strings. Only it takes the F1 menu's saved choice of it.
+        UltraPerformance = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($victoryExe)).Contains('ultraperformance')
         Plan = $plan
         Disk = $disk
     }
@@ -451,6 +454,15 @@ function Get-RigSettings($rig) {
     elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags) { $o.FrameGen = 2 }
     if ($o.FrameGen -ge 2) {
         $why.Add(("DLSS frame generation {0}x: RTX {1} with GPU scheduling on; the layer renders near 30 fps, shown {2}" -f $o.FrameGen, $rig.RtxGeneration, $(if ($o.FrameGen -eq 2) { 'near 60' } else { 'more' })))
+    }
+
+    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
+    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
+
+    # What the F1 menu saved goes over these options at the start (victory.exe's play.rs, settings()): what
+    # follows is sized for what will run, not for what was asked.
+    $menu = Get-MenuOver $o (Read-MenuFile (Join-Path $vhome 'victory-settings.txt')) ([bool]$rig.UltraPerformance)
+    if ($menu.Effective.FrameGen -ge 2) {
         # The launcher keeps a fifth of the card's budget out of the texture pool for frame generation, sized for a
         # 12 GB card. Frame generation itself takes about 2 GB; on a bigger card the rest can hold textures.
         if ($rig.Gpu.VramMB -gt 0) {
@@ -462,10 +474,12 @@ function Get-RigSettings($rig) {
                 $why.Add(("VICTORY_TEXTURE_ROOM_PERCENT=$percent : {0:N0} GB card, about {1:N1} GB kept for frame generation instead of the 12 GB card's fifth" -f ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
             }
         }
+    } elseif ($o.FrameGen -ge 2 -and -not ($Set -match 'VICTORY_TEXTURE_ROOM_PERCENT\s*=')) {
+        # Asked for, but it will not run: no room is kept for it. Without the switch the layer gives textures all
+        # but about a twentieth of the budget; a share kept for frame generation would go unused.
+        $cause = if ($o.Dlss -eq 'off') { 'DLSS is off on this start' } else { 'see the F1 menu''s choices below' }
+        $why.Add("no VICTORY_TEXTURE_ROOM_PERCENT: frame generation will not run ($cause), so the layer gives textures its own, larger share")
     }
-
-    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
-    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
 
     # Commit room: fewer pipelines made at a time while it is short (docs/windows-memory.md: the 32 GB reports that
     # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
@@ -489,7 +503,78 @@ function Get-RigSettings($rig) {
             elseif ($item.Trim()) { Write-Line 'WARN' "-Set '$item' is not VICTORY_NAME=value; left out" }
         }
     }
-    [pscustomobject]@{ Options = $o; Set = $switchSet; Why = $why }
+    [pscustomobject]@{ Options = $o; Set = $switchSet; Why = $why; Menu = $menu }
+}
+
+# A whole number as Rust's u32 parse takes it (ASCII digits, one leading + allowed), or $null.
+function ConvertTo-U32($text) {
+    if ($null -eq $text -or "$text" -notmatch '^\+?[0-9]+$') { return $null }
+    $n = [uint32]0
+    if ([uint32]::TryParse("$text".TrimStart('+'), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }
+    return $null
+}
+
+# The lines NAME=value of the F1 menu's file (victory-settings.txt), as play.rs's parse_menu reads them: names
+# VICTORY_ followed by capitals, digits and underscores; the value trimmed; a later line wins.
+function Read-MenuFile([string]$path) {
+    $menu = [ordered]@{}
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $menu }
+    foreach ($line in [IO.File]::ReadAllLines($path)) {
+        $i = $line.IndexOf('=')
+        if ($i -lt 0) { continue }
+        $k = $line.Substring(0, $i).Trim()
+        if ($k -cmatch '^VICTORY_[A-Z0-9_]*$') { $menu[$k] = $line.Substring($i + 1).Trim() }
+    }
+    return $menu
+}
+
+# What the start will use where the F1 menu saved a choice over the options ($o): the rules of play.rs's
+# settings(): the same in the 2026-11-28 release and in main, except that only main ($ultra) has DLSS ultra
+# performance and the Series S picture of 360 lines. Effective: the values that will run; Over: one line for each
+# choice that differs from the option; Raw: the menu's switches of their own (not VICTORY_MENU_).
+function Get-MenuOver($o, $menu, [bool]$ultra) {
+    $saved = { param($k) if ($menu.Contains($k)) { [string]$menu[$k] } else { $null } }
+    $e = [ordered]@{ Console = $o.Console; Res = $o.Res; Dlss = $o.Dlss; FrameGen = [int]$o.FrameGen; FgType = 'auto'; Fps = [int]$o.Fps }
+    $c = & $saved 'VICTORY_MENU_CONSOLE'
+    if ($null -ne $c) { $e.Console = if ($c -ceq 'series-s') { 'series-s' } else { 'series-x' } }
+    $r = & $saved 'VICTORY_MENU_RES'
+    if ($r -cin '1440', '1080to1440', '4k') { $e.Res = $r }
+    $modes = @('off', 'dlaa', 'quality', 'balanced', 'performance') + @(if ($ultra) { 'ultraperformance' })
+    $d = & $saved 'VICTORY_MENU_DLSS'
+    if ($d -cin $modes) { $e.Dlss = $d }
+    # The Series S picture: with DLSS on, the scene height saved for it sets the DLSS mode (S_SIZES). Not saved,
+    # it is the DLSS mode's own height, which leaves the mode as it is.
+    $sizes = @{ '1080' = 'dlaa'; '720' = 'quality'; '626' = 'balanced'; '540' = 'performance' }
+    if ($ultra) { $sizes['360'] = 'ultraperformance' }
+    $h = & $saved 'VICTORY_MENU_S_RES'
+    if ($e.Console -eq 'series-s' -and $e.Dlss -ne 'off' -and $null -ne $h -and $sizes.ContainsKey($h)) { $e.Dlss = $sizes[$h] }
+    # 0 or anything but 1 to 6: off; 2 to 6: that many; 1 (an older file): on, with the option's count or 2.
+    $f = & $saved 'VICTORY_MENU_FRAMEGEN'
+    if ($null -ne $f) {
+        $n = ConvertTo-U32 $f
+        if ($null -eq $n -or $n -lt 1 -or $n -gt 6) { $n = 0 }
+        $e.FrameGen = if ($n -ge 2) { [int]$n } elseif ($n -eq 1) { [math]::Max(2, [int]$o.FrameGen) } else { 0 }
+    }
+    # Frame generation runs only with DLSS on.
+    if ($e.Dlss -eq 'off') { $e.FrameGen = 0 }
+    $t = & $saved 'VICTORY_MENU_FG_TYPE'
+    if ($t -cin 'auto', 'dlss', 'fsr') { $e.FgType = $t }
+    $p = ConvertTo-U32 (& $saved 'VICTORY_MENU_FPS')
+    if ($null -ne $p -and $p -ge 1 -and $p -le 1000) { $e.Fps = [int]$p }
+
+    $fg = { param($x) if ($x -ge 2) { "${x}x" } else { 'off' } }
+    $optionFg = if ($o.Dlss -eq 'off') { 0 } else { [int]$o.FrameGen }
+    $over = New-Object System.Collections.Generic.List[string]
+    if ($e.Console -ne $o.Console) { $over.Add("console $($e.Console) (this start: $($o.Console))") }
+    if ($e.Res -ne $o.Res) { $over.Add("resolution $($e.Res) (this start: $($o.Res))") }
+    if ($e.Dlss -ne $o.Dlss) { $over.Add("DLSS $($e.Dlss) (this start: $($o.Dlss))") }
+    if ($e.FrameGen -ne $optionFg) { $over.Add("frame generation $(& $fg $e.FrameGen) (this start: $(& $fg $optionFg))") }
+    # (The type matters only while frame generation runs.)
+    if ($e.FgType -ne 'auto' -and $e.FrameGen -ge 2) { $over.Add("frame generation type $($e.FgType) (this start: auto)") }
+    if ($e.Fps -ne [int]$o.Fps) { $over.Add("frame cap $($e.Fps) (this start: $($o.Fps))") }
+    $raw = [ordered]@{}
+    foreach ($k in $menu.Keys) { if (-not $k.StartsWith('VICTORY_MENU_')) { $raw[$k] = $menu[$k] } }
+    [pscustomobject]@{ Effective = $e; Over = $over; Raw = $raw }
 }
 
 function Get-PlayArgs([string]$gameExe, $settings, [bool]$preload) {
@@ -679,13 +764,28 @@ function Show-Compare {
 }
 
 # What the preload has finished so far, by victory.exe's own list (one line per pipeline made).
-function Get-PreloadDoneCount {
+# The pipelines the newest preload has written down as built. warm-done.txt has a line `<fingerprint> <key>` for
+# each, and the fingerprint (warm.rs: the translations, the driver, victory.exe's path, the card) changes with any
+# of those, so lines of earlier builds and drivers stay in the file: only the newest line's fingerprint is counted
+# (each key once). Fingerprint: '' when nothing is written down yet.
+function Get-PreloadDone {
     $cache = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $vhome 'cache' }
     $file = Join-Path $cache 'pipelines\warm-done.txt'
-    if (-not (Test-Path -LiteralPath $file)) { return 0 }
-    $n = 0
-    foreach ($l in [IO.File]::ReadLines($file)) { if ($l.Trim()) { $n++ } }
-    return $n
+    $none = [pscustomobject]@{ Fingerprint = ''; Count = 0; Counts = @{}; Written = $null }
+    if (-not (Test-Path -LiteralPath $file)) { return $none }
+    $sets = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal); $last = ''
+    foreach ($l in [IO.File]::ReadLines($file)) {
+        $parts = $l.Trim().Split(' ')
+        if ($parts.Count -lt 2 -or -not $parts[0]) { continue }
+        if (-not $sets.ContainsKey($parts[0])) { $sets[$parts[0]] = New-Object 'System.Collections.Generic.HashSet[string]' }
+        [void]$sets[$parts[0]].Add($parts[1])
+        $last = $parts[0]
+    }
+    if (-not $last) { return $none }
+    # (Counts: every fingerprint's; Written: when the file last changed.)
+    $counts = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    foreach ($k in $sets.Keys) { $counts[$k] = $sets[$k].Count }
+    [pscustomobject]@{ Fingerprint = $last; Count = $sets[$last].Count; Counts = $counts; Written = (Get-Item -LiteralPath $file).LastWriteTime }
 }
 
 function Read-PreloadChoice([string]$question) {
@@ -754,10 +854,10 @@ if ($Try -eq 'cores') {
 $settings = Get-RigSettings $rig
 if ($Try -eq 'room') {
     $ours = $settings.Set['VICTORY_TEXTURE_ROOM_PERCENT']
-    if ($settings.Options.FrameGen -ge 2 -and $ours) {
+    if ($settings.Menu.Effective.FrameGen -ge 2 -and $ours) {
         $t = Get-TryVariant 'room' @('80', [string]$ours)
         $settings.Set['VICTORY_TEXTURE_ROOM_PERCENT'] = $t.Pick; $variant = "room=$($t.Pick)"
-    } else { Write-Line 'WARN' '-Try room: needs frame generation on and a card with more than 12 GB; nothing to compare' }
+    } else { Write-Line 'WARN' '-Try room: needs frame generation on (here and in the F1 menu) and a card with more than 12 GB; nothing to compare' }
 }
 if ($variant) {
     $settings.Why.Add(("A/B test {0} this start (long runs so far: {1}); play the same part of the game as in the other runs" -f $variant, (($t.Counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')))
@@ -769,15 +869,39 @@ $preloadKey = "$hash|$($rig.Gpu.Driver)"
 $done = $state.PSObject.Properties['preloaded'] -and $state.preloaded -eq $preloadKey
 $skipped = $state.PSObject.Properties['preloadSkip'] -and $state.preloadSkip -eq $preloadKey
 $doPreload = switch ($Preload) { 'yes' { $true } 'no' { $false } default { -not $done -and -not $skipped } }
-$builtBefore = Get-PreloadDoneCount
+$before = Get-PreloadDone
+# The newest fingerprint may be an earlier victory.exe's or driver's: after an update nothing of the new one is
+# written down until its preload builds something. It is taken as another version's when this launcher saw it
+# under another victory.exe or driver (preloadPrint: the version and the fingerprint its preload wrote), or when
+# the file is older than victory.exe. (A new driver alone, after a preload run without the launcher, is not seen.)
+$printKey = if ($state.PSObject.Properties['preloadPrint']) { [string]$state.preloadPrint } else { '' }
+$staleBefore = [bool]$before.Fingerprint -and (
+    ($printKey.EndsWith("|$($before.Fingerprint)") -and $printKey -ne "$preloadKey|$($before.Fingerprint)") -or
+    ($before.Written -lt (Get-Item -LiteralPath $runner).LastWriteTime))
+$builtBefore = if ($staleBefore) { 0 } else { $before.Count }
 
 Write-Host ''
 Write-Host 'Settings for this PC' -ForegroundColor Cyan
 foreach ($w in $settings.Why) { Write-Host "  - $w" }
+# The F1 menu's saved choices win over the options at the start; say which, so that a start does not quietly
+# differ from what is listed here (the 2026-11-28 release says nothing of it).
+if ($settings.Menu.Over.Count) {
+    Write-Line 'WARN' ("saved in the F1 menu, used instead of this start's options: {0}" -f ($settings.Menu.Over -join '; '))
+    Write-Host '         The F1 menu changes them (SAVE AND RESTART); this start''s options apply where it saved nothing.'
+}
+# Lines of the menu's file that are switches of their own: a --set of the same name goes over them (listed once
+# the switches are final, -Try included).
+$overMenu = @(foreach ($k in $settings.Set.Keys) { if ($settings.Menu.Raw.Contains($k)) { "$k (saved $($settings.Menu.Raw[$k]), this start $($settings.Set[$k]))" } })
+if ($overMenu.Count) {
+    Write-Line 'INFO' ("set by this start over the same switch saved in the F1 menu's file: {0}" -f ($overMenu -join '; '))
+}
 if ($Preload -eq 'auto') {
     if ($done) { Write-Host '  - shaders already preloaded for this victory.exe and driver' }
     elseif ($skipped) { Write-Host '  - shader preload skipped for this victory.exe and driver, as you chose (-Preload yes runs it)' }
-    elseif ($builtBefore) { Write-Host ("  - shader preload: partly done ({0:N0} pipelines built so far); it goes on from there" -f $builtBefore) }
+    elseif ($builtBefore) {
+        Write-Host ("  - shader preload: the newest one wrote down {0:N0} pipelines as built; another builds only the rest" -f $builtBefore)
+        Write-Host '    (if it ran to the end without this launcher, [s]kip at the question stops it being offered for this version)'
+    }
     else { Write-Host "  - shader preload: not done yet for this victory.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
 }
 if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once frames are being shown (15 s after the first; the layer fits a window inside the screen, scaling the picture)' }
@@ -786,7 +910,7 @@ $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
 Write-Host 'Command' -ForegroundColor Cyan
 Write-Host ("  & '{0}' {1}" -f $runner, (($playArgs | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '))
-Write-Host '  (What the F1 menu saved in victory-settings.txt still goes over these options, as at every start.)'
+Write-Host '  (What the F1 menu saved in victory-settings.txt goes over these options, as at every start; listed above.)'
 
 if ($Check) { Save-State $state; return }
 
@@ -909,17 +1033,26 @@ foreach ($n in $sync.Notes) { Write-Host "  $n" }
 
 # The preload counts as done when its process ended with 0 (every step ran to the end); its closing line
 # ("Shaders preloaded in ...") is only a fallback, for a start whose preload process the watcher did not see.
-$builtAfter = Get-PreloadDoneCount
+$after = Get-PreloadDone
+# This start's own: what the newest fingerprint has now less what it had before (none, for one begun afresh).
+$builtNow = $after.Count - $(if ($after.Fingerprint -and $before.Counts.ContainsKey($after.Fingerprint)) { $before.Counts[$after.Fingerprint] } else { 0 })
+# Still another version's lines, with nothing of this one's written down yet: none built for this one.
+$staleAfter = $staleBefore -and $after.Fingerprint -eq $before.Fingerprint -and $builtNow -le 0
+$builtAfter = if ($staleAfter) { 0 } else { $after.Count }
 if ($doPreload) {
     $complete = if ($null -ne $sync.PreloadExit) { $sync.PreloadExit -eq 0 } else { $preloadOk }
+    # Which fingerprint this version's preload writes, for the next start's count (above).
+    $print = $null
+    if ($after.Fingerprint -and -not $staleAfter -and ($complete -or $builtNow -gt 0 -or $after.Fingerprint -ne $before.Fingerprint)) { $print = "$preloadKey|$($after.Fingerprint)" }
+    $state = Read-State
+    if ($print) { Set-StateValue $state 'preloadPrint' $print }
+    if ($complete) { Set-StateValue $state 'preloaded' $preloadKey }
+    Save-State $state
     if ($complete) {
-        $state = Read-State
-        Set-StateValue $state 'preloaded' $preloadKey
-        Save-State $state
         Write-Line 'OK' ("shader preload complete ({0:N0} pipelines built in all); not asked again for this victory.exe and driver" -f $builtAfter)
     } else {
         $why = if ($null -ne $sync.PreloadExit) { "ended with code $($sync.PreloadExit)" } else { 'did not report its end' }
-        Write-Line 'WARN' ("shader preload stopped early ({0}): {1:N0} pipelines built so far, {2:N0} of them this time. The next start offers to go on." -f $why, $builtAfter, ($builtAfter - $builtBefore))
+        Write-Line 'WARN' ("shader preload stopped early ({0}): {1:N0} pipelines built so far, {2:N0} of them this time. The next start offers to go on." -f $why, $builtAfter, $builtNow)
     }
 }
 
