@@ -4039,27 +4039,24 @@ impl State {
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
+        let frame_cap = if frame_pass { texspk_pass_ms() } else { None };
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
-        // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
-        // queue prep and due snapshot when this frame's pass time ceiling is
-        // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
-        if crate::descriptor::host::due_index()
-            && frame_pass
-            && let Some(cap) = texspk_pass_ms()
-            && PASS_FRAME.load(Ordering::Relaxed) == frame
-        {
+        // Before counting the due slots, use the largest cap this pass could
+        // get, including catch-up when there is room and RAM is not pressured.
+        let cap_spent = frame_cap.is_some_and(|cap| {
             let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
-            if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
-                before(1, || {
-                    host.texture_views_remade();
-                    host.texture_slots_flip();
-                });
-                return false;
-            }
+            PASS_FRAME.load(Ordering::Relaxed) == frame
+                && PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000)
+        });
+        if cap_spent && crate::descriptor::host::due_index() {
+            before(1, || {
+                host.texture_views_remade();
+                host.texture_slots_flip();
+            });
+            return false;
         }
         before(0, || {
             // Room again: the slots held back while the card was full are
@@ -4087,6 +4084,11 @@ impl State {
         // without the card's memory are uploaded again.
         if room {
             before(0, || host.texture_slots_waiting(frame));
+        }
+        // The flat queue still processes remaps and publishes completed views,
+        // but an exhausted frame cannot use the due snapshot or its ordering.
+        if cap_spent {
+            return false;
         }
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
@@ -4175,8 +4177,8 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
+        let span = match frame_cap {
+            Some(cap) => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
@@ -4698,7 +4700,7 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
+        if frame_cap.is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
