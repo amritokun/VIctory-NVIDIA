@@ -2138,7 +2138,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| {
+            note_damaged_archive(request, &source, hr);
+            fail(hr, "zlib")
+        })?;
         packed.truncate(n);
         Held::Scratch(packed)
     } else {
@@ -2148,7 +2151,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out).map_err(|hr| {
+            note_damaged_archive(request, &source, hr);
+            fail(hr, "zlib")
+        }),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2157,6 +2163,46 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Whether `source` begins with a zlib header (RFC 1950): the compression
+/// method field is deflate and the two header bytes make a multiple of 31.
+fn starts_a_zlib_stream(source: &[u8]) -> bool {
+    match source {
+        [cmf, flg, ..] => {
+            cmf & 0x0f == 0x08 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0
+        }
+        _ => false,
+    }
+}
+
+/// Names the archive once per offset when zlib refuses a source that does not
+/// begin as a zlib stream. The title names a block's offset from the archive's
+/// own table, so this says the package's table and its bytes disagree: a copy
+/// extracted short, resumed, or out of order.
+fn note_damaged_archive(request: &Request, source: &[u8], hr: HRESULT) {
+    if hr != INVALID_DATA || starts_a_zlib_stream(source) {
+        return;
+    }
+    static NOTED: OnceLock<Mutex<BTreeSet<(String, u64)>>> = OnceLock::new();
+    let (path, offset) = (source_path(request), request.offset);
+    let mut noted = NOTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !noted.insert((path.to_owned(), offset)) {
+        return;
+    }
+    tracing::error!(
+        path,
+        offset,
+        first = format_args!(
+            "{:02x} {:02x}",
+            source.first().copied().unwrap_or(0),
+            source.get(1).copied().unwrap_or(0)
+        ),
+        "dstorage: an archive is damaged: the block named at this offset does not start a zlib stream, so the package was not extracted completely; re-extract it"
+    );
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2714,6 +2760,17 @@ mod tests {
             S_OK
         );
         array
+    }
+
+    #[test]
+    fn a_zlib_header_is_recognised_and_damaged_bytes_are_not() {
+        assert!(starts_a_zlib_stream(&[0x78, 0xda, 0x9d]));
+        assert!(starts_a_zlib_stream(&[0x78, 0x01]));
+        assert!(starts_a_zlib_stream(&[0x78, 0x9c]));
+        assert!(!starts_a_zlib_stream(&[0x25, 0x42, 0x31]));
+        assert!(!starts_a_zlib_stream(b"9FPR"));
+        assert!(!starts_a_zlib_stream(&[0x78]));
+        assert!(!starts_a_zlib_stream(&[]));
     }
 
     fn new_queue(source_type: u64) -> *mut c_void {
