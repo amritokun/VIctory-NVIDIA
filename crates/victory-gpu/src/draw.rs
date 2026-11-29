@@ -1042,7 +1042,32 @@ fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -
 
 #[cfg(test)]
 mod first_upload_window_tests {
-    use super::first_upload_spend;
+    use super::{first_upload_spend, held_and_nothing_goes_up};
+
+    /// A slot held for the card's fullness, with nothing of it going up, does
+    /// not walk the pages its view places: with room it is not held; one a
+    /// host texture is made from (and re-uploads allowed) goes up; over the
+    /// line a first upload goes up only if both the room and the window
+    /// admit it.
+    #[test]
+    fn held_for_fullness_with_nothing_going_up_is_said_before_the_walk() {
+        for &(room, made, reupload, first_room, first_window, held) in &[
+            (false, false, false, false, false, true),
+            (false, false, false, true, false, true),
+            (false, false, false, true, true, false),
+            (false, true, true, false, false, false),
+            (false, true, false, false, false, true),
+            (false, true, true, true, true, false),
+            (true, false, false, false, false, false),
+            (true, true, true, true, true, false),
+        ] {
+            assert_eq!(
+                held_and_nothing_goes_up(room, made, reupload, first_room, first_window),
+                held,
+                "room {room}, made {made}, reupload {reupload}, first room {first_room}, window {first_window}"
+            );
+        }
+    }
 
     #[test]
     fn small_first_uploads_share_the_window_by_their_own_bytes() {
@@ -1081,6 +1106,23 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// Slots held for the card's fullness, with nothing of them going up, that
+/// did not walk the pages their views place: the walk is the pass's work
+/// only for slots that go up, and held ones are looked at again when the
+/// card has room.
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a slot is held for the card's fullness and nothing of it goes up
+/// (`made`: a host texture is made from its view already; `reupload`:
+/// re-uploads run over the line; `first_room`, `first_window`: a first
+/// upload is admitted by the room and the window). Such a slot is told
+/// `Held` before the walk of the pages its view places: the walk answers
+/// only for slots that go up, and VirtualQuery of the heap's biggest
+/// textures took 87-281 ms of the pass's 5 s lines under `!room`.
+fn held_and_nothing_goes_up(room: bool, made: bool, reupload: bool, first_room: bool, first_window: bool) -> bool {
+    !room && !(reupload && made) && !(first_room && first_window)
+}
 
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
@@ -3705,39 +3747,9 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            let mut placed_len = 1u64;
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
-            if let Some(View::Placed(false, resource, desc)) = &held {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(desc);
-                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
-                placed_len = len;
-                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    outcome(slot_outcome::AWAY);
-                    // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
-                }
-                rest(0, || host.texture_slot_here(index));
-                there = Some(mapped);
-                if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        outcome(slot_outcome::NO_MORE);
-                        tells.tell(index, write, Told::Later(frame, most));
-                        continue;
-                    }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    partly = Some(mapped);
-                }
-            }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
@@ -3764,6 +3776,14 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            //
+            // The held decision is made here, before the walk of the pages
+            // the view places, below: the walk answers only for slots that
+            // go up, and a held one is looked at again when the card has
+            // room. (It was walked first, and its answer — nothing mapped,
+            // or in part — was thrown away for a held slot: VirtualQuery of
+            // the heap's biggest textures took 87-281 ms of the pass's 5 s
+            // lines under `!room`.)
             if !room {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
@@ -3772,16 +3792,26 @@ impl State {
                     // `reupload_when_full` cannot help it. Admit a bounded
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
-                    let reserve = placed_len;
-                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                    let reserve = match &held {
+                        Some(View::Placed(false, resource, desc)) => {
+                            crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(1)
+                        }
+                        _ => 1,
+                    };
+                    let reupload = reupload_when_full();
+                    let first_room = rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                    // The window is asked only where the room says yes (its
+                    // spend is the upload's bytes, and a refused upload
+                    // spends none). Both checks use the bytes this upload
+                    // actually takes. The old 64 MiB floor let only two
+                    // small faces through per window and could refuse a face
+                    // while hundreds of MiB were still under the hard
+                    // ceiling. The window bounds the total per 5 s.
+                    let first_window = first_room && first_upload_reserve(reserve, memory, reserve);
+                    first_upload = first_room && first_window;
+                    if held_and_nothing_goes_up(room, made, reupload, first_room, first_window) {
                         refused += 1;
+                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -3814,6 +3844,36 @@ impl State {
                             "a texture already on the card is brought up to date although the card has no room for new ones"
                         );
                     }
+                }
+            }
+            // The walk of the pages the view places, held slots behind us:
+            // its answer is the pass's work only for slots that go up.
+            if let Some(View::Placed(false, resource, desc)) = &held {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                if mapped == 0 {
+                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    outcome(slot_outcome::AWAY);
+                    // Streamed out: what the slot showed is let go.
+                    rest(0, || host.texture_slot_gone(index));
+                    tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
+                rest(0, || host.texture_slot_here(index));
+                there = Some(mapped);
+                if mapped < len {
+                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::NO_MORE);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
+                    }
+                    if !crate::texture::committed(address as *const u8, 1) {
+                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    partly = Some(mapped);
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
