@@ -962,6 +962,20 @@ fn pads_only_for(controls: Controls, mnk: bool) -> bool {
     }
 }
 
+/// Whether the keyboard is the input in use, so that the title's controller prompts are the
+/// keys to press: MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), or `VICTORY_CONTROLS=keyboard`.
+/// With a pad they are the title's own button pictures, and the keyboard key caps drawn over
+/// them (`victory_game`'s prompt hook) would be the wrong device on screen.
+#[cfg(windows)]
+pub fn keyboard_prompts() -> bool {
+    !pads_only()
+}
+
+#[cfg(not(windows))]
+pub fn keyboard_prompts() -> bool {
+    false
+}
+
 /// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
 #[cfg(windows)]
 fn mnk_on() -> bool {

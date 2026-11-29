@@ -832,6 +832,15 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
+    // The title's own button pictures are right when the pad is the input: only a keyboard
+    // (F1 MOUSE AND KEYBOARD, or VICTORY_CONTROLS=keyboard) wants the key caps.
+    if !victory_hle::modules::gameinput::keyboard_prompts() {
+        println!(
+            "prompts        gamepad pictures: the pad is the input (F1 MOUSE AND KEYBOARD, or \
+             VICTORY_CONTROLS=keyboard, draws the keys instead)"
+        );
+        return;
+    }
     if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
         println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
         return;
