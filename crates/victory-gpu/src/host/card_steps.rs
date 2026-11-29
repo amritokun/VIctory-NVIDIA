@@ -2437,6 +2437,7 @@ mod tests {
             order: Vec::new(),
             card: None,
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
+            dirty: None,
             own: None,
             texture_back_ranges: vec![(start + 256, start + 512)],
         })];

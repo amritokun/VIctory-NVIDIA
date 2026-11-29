@@ -4333,6 +4333,9 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// With `VICTORY_GPU_DIRTY`: the passes that find what its shaders
+    /// changed in copies in the PC's memory ([`gpu_dirty`]).
+    dirty: Option<gpu_dirty::Plan>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
@@ -4588,6 +4591,8 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// [`Sent::dirty`], dropped when the flight has landed.
+    dirty: Option<gpu_dirty::Plan>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -5986,9 +5991,12 @@ fn relay_worker() {
 struct RelayBack {
     work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     found: Option<Vec<Vec<(usize, usize)>>>,
+    /// With `VICTORY_GPU_DIRTY`: what the flights' passes on the card found
+    /// ([`gpu_dirty::cover`]); the CPU compares only what it keeps.
+    cover: Option<gpu_dirty::Cover>,
 }
 
-fn relay_hand_back(back: &[Declared]) -> RelayBack {
+fn relay_hand_back(back: &[Declared], cover: Option<gpu_dirty::Cover>) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -6001,7 +6009,7 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         }
         work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
-    RelayBack { work, found: None }
+    RelayBack { work, found: None, cover }
 }
 
 impl RelayBack {
@@ -6015,7 +6023,10 @@ impl RelayBack {
         // later flight writing, the title's bytes going in) is found now or
         // by that flight's landing, and the merge looks again under the
         // lock.
-        self.found = Some(crate::shadow::find_all(&self.work));
+        self.found = Some(match &self.cover {
+            Some(cover) => gpu_dirty::find(&self.work, cover),
+            None => crate::shadow::find_all(&self.work),
+        });
         crate::land::spent(stat, scanning);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
@@ -6251,6 +6262,7 @@ mod fill_wait;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+pub(crate) mod gpu_dirty;
 mod lazy;
 pub(crate) mod gaps;
 mod menu;
@@ -6496,9 +6508,11 @@ fn read_backs(list: &HostList) {
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
-/// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
-    if crate::shadow::wide_back() {
+/// into title memory, and the ranges are done with. `cover`: what the passes
+/// on the card found ([`gpu_dirty`]); with it the CPU compares only what it
+/// keeps, the ranges found first as with [`crate::shadow::wide_back`].
+fn hand_back(back: &[Declared], cover: Option<&gpu_dirty::Cover>) {
+    if crate::shadow::wide_back() || cover.is_some() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
@@ -6519,7 +6533,10 @@ fn hand_back(back: &[Declared]) {
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
-        let found = crate::shadow::find_all(&work);
+        let found = match cover {
+            Some(cover) => gpu_dirty::find(&work, cover),
+            None => crate::shadow::find_all(&work),
+        };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
@@ -7874,7 +7891,8 @@ impl Host {
                         }
                     }
                 }
-                let mut hand_back = relay_hand_back(&back);
+                let cover = gpu_dirty::cover(flights.iter().map(|f| (f.back.as_slice(), f.dirty.as_ref())));
+                let mut hand_back = relay_hand_back(&back, cover);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(
                     &plans,
@@ -8276,6 +8294,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                dirty: sent.dirty,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -8334,6 +8353,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                dirty: sent.dirty,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -8556,7 +8576,11 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back);
+                let cover = gpu_dirty::cover(items.iter().filter_map(|item| match item {
+                    Late::Run(flight) => Some((flight.back.as_slice(), flight.dirty.as_ref())),
+                    _ => None,
+                }));
+                hand_back(&back, cover.as_ref());
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -8998,6 +9022,20 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // With `VICTORY_GPU_DIRTY`: what shaders change in copies in the PC's
+        // memory is found on the card, by a pass in front of the lists (in a
+        // queue call of its own, `gpu_dirty::send_pre`, sent right before them)
+        // and one behind them (a call of its own too, `gpu_dirty::send_post`,
+        // before the flight's signal; [`gpu_dirty`]). Published submissions
+        // keep the CPU's compare.
+        let dirty = if !gpu_dirty::on() || declared.is_empty() && picked.written.is_empty() {
+            None
+        } else if publish {
+            gpu_dirty::published();
+            None
+        } else {
+            gpu_dirty::plan(self, &crate::picked::with(declared.clone(), &picked.written))
+        };
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -9028,6 +9066,7 @@ impl Host {
                 number: this_submission,
                 card: None,
                 back,
+                dirty: None,
                 own,
                 texture_back_ranges,
                 writes,
@@ -9080,6 +9119,9 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            if let Some(dirty) = &dirty {
+                gpu_dirty::send_pre(&self.queue, dirty);
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -9087,6 +9129,11 @@ impl Host {
                     before_send(&self.queue);
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                // The second pass, in a queue call of its own behind the
+                // lists, before the flight's signal ([`gpu_dirty::send_post`]).
+                if let Some(dirty) = &dirty {
+                    gpu_dirty::send_post(&self.queue, dirty);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -9113,6 +9160,7 @@ impl Host {
                 number: this_submission,
                 card,
                 back,
+                dirty,
                 own,
                 texture_back_ranges,
                 writes,
@@ -9136,6 +9184,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        if let Some(dirty) = &dirty {
+            gpu_dirty::send_pre(&self.queue, dirty);
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -9143,6 +9194,12 @@ impl Host {
             unsafe {
                 before_send(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                // Behind the last group, before its signal and the wait.
+                if i + 1 == groups.len()
+                    && let Some(dirty) = &dirty
+                {
+                    gpu_dirty::send_post(&self.queue, dirty);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -9233,7 +9290,9 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back);
+        let cover = dirty.as_ref().and_then(|d| gpu_dirty::cover([(back.as_slice(), Some(d))]));
+        hand_back(&back, cover.as_ref());
+        drop(dirty);
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -13899,6 +13958,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        gpu_dirty::line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
