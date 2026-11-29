@@ -690,6 +690,7 @@ fn default_window_card_percent(budget: u64) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
         mb if mb > 12 * 1024 => 89,
+        mb if mb >= 10 * 1024 => 88,
         _ => 80,
     }
 }
@@ -807,7 +808,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * 88
     {
         return None;
     }
@@ -846,14 +847,13 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     // size, less the room kept) and never pass the texture line either.
     let memory = host.video_memory();
     if let Some([budget, used, ..]) = memory
-        && (used + size
+        && used + size
             > window_line(
                 budget,
                 window_card_percent(budget),
                 card_room_kept() + crate::resource::targets_room_kept(memory),
                 crate::resource::room_line(budget),
             )
-            || !crate::resource::card_copy_fits(budget, used, size))
     {
         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
@@ -3891,7 +3891,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * 88
     {
         return None;
     }
@@ -9384,8 +9384,8 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         assert_eq!(default_window_card_percent(7400 * MIB), 80);
-        assert_eq!(default_window_card_percent(11229 * MIB), 80);
-        assert_eq!(default_window_card_percent(12 * GIB), 80);
+        assert_eq!(default_window_card_percent(11229 * MIB), 88);
+        assert_eq!(default_window_card_percent(12 * GIB), 88);
         assert_eq!(default_window_card_percent(15450 * MIB), 89);
         assert_eq!(default_window_card_percent(24 * GIB), 91);
         const ANY: u64 = u64::MAX;
