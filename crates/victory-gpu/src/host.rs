@@ -5442,6 +5442,15 @@ pub(crate) fn tiles_mapped_on(queue: &ID3D12CommandQueue) {
     }
 }
 
+/// Whether [`settle_now`] may wait without taking the submission lock.
+/// `WHY_SYNC` callers (presents, swap-chain resize/teardown, FSR context
+/// retirement, internal synchronous drains) require every mid-`submit()`
+/// submission and `victory-send` tail to finish, so they always take the
+/// locked path.
+fn can_settle_unlocked(relay: bool, unlocked: bool, why: usize) -> bool {
+    relay && unlocked && why != WHY_SYNC
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -5451,25 +5460,34 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    if relay() && settle_unlocked() {
+    if can_settle_unlocked(relay(), settle_unlocked(), why) {
         let mark = {
             let line = line();
             line.landed_items + line.taking + line.line.len() as u64
         };
-        relay_wait(why, |line| line.landed_items >= mark);
+        relay_wait_unlocked(why, |line| line.landed_items >= mark);
         return;
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+    if why == WHY_SYNC {
+        // Every flight in `LINE` has landed, so `victory-send` already passed
+        // `Signal` for each published handoff and cannot block in `sender_wait`
+        // (nor take `host.submitted`); drain its post-`Signal` tail before
+        // teardown or resize paths run.
+        wait_sent();
+    }
 }
 
 /// `VICTORY_SETTLE_UNLOCKED=1` (off by default), with [`relay`]: a
-/// [`settle_now`] waits until what was in the line when it was called has
-/// landed, without the submission lock, so the submitting thread goes on
-/// meanwhile. Under the lock it waited for the line to empty, and for the
-/// submissions of other threads that held the lock first; the title cannot
-/// count on those being done anyway, as nothing orders them before the
-/// present or fence wait that settles.
+/// non-`WHY_SYNC` [`settle_now`] (`WHY_FENCE`, `WHY_VALUE`) waits until what
+/// was in the line when it was called has landed, without the submission lock,
+/// so the submitting thread goes on meanwhile. Under the lock it waited for
+/// the line to empty, and for the submissions of other threads that held the
+/// lock first; the title cannot count on those being done anyway, as nothing
+/// orders them before the fence or value wait that settles. `WHY_SYNC` always
+/// takes the submission lock so teardown and resize paths never race a
+/// submission still mid-`submit()` or `victory-send`.
 fn settle_unlocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SETTLE_UNLOCKED").is_some_and(|v| v == "1"))
@@ -5514,7 +5532,7 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
         // in the air).
-        relay_wait(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
+        relay_wait_unlocked(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
     } else {
         settle_now(WHY_SYNC);
     }
@@ -5526,6 +5544,23 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Locked [`settle_now`] for `WHY_FENCE`: always takes the submission lock and
+/// drains `victory-send` ([`wait_sent`]), even with
+/// `VICTORY_SETTLE_UNLOCKED=1`. Used by internal drains and teardown paths
+/// that do not go through `behind::drain()` or must not miss a submission
+/// currently mid-`submit()`, while preserving `WHY_FENCE` accounting.
+pub(crate) fn settle_for_sync_fence() {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    host.settle(&mut submitted, WHY_FENCE);
+    wait_sent();
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -5691,16 +5726,30 @@ fn late_threads() {
 
 /// With [`relay`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
-/// as waiting for the card. The caller may hold the submission lock: the
+/// as waiting for the card. The caller holds the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    relay_wait_inner(why, true, done);
+}
+
+/// As [`relay_wait`], for callers that do NOT hold the submission lock
+/// ([`settle_now`]'s unlocked path and [`land_before_remap`]). Still counts
+/// the settle and wait time in [`LATE_STATS`]/[`LATE_WAITED`], but leaves the
+/// submission-lock holder's state untouched ([`WORKING`], [`CARD_CLOCK_US`],
+/// [`SUBMISSION_US`], [`READ_KIND`], and `blamed`), since that thread may be
+/// running concurrently.
+fn relay_wait_unlocked(why: usize, done: impl Fn(&Line) -> bool) {
+    relay_wait_inner(why, false, done);
+}
+
+fn relay_wait_inner(why: usize, holds_lock: bool, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
-    let was_working = working(false);
+    let was_working = holds_lock.then(|| working(false));
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
@@ -5726,22 +5775,26 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
-    stood(waiting);
-    working(was_working);
+    if let Some(was_working) = was_working {
+        stood(waiting);
+        working(was_working);
+    }
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
-    if why == WHY_READ {
-        let kind = READ_KIND.with(std::cell::Cell::take);
-        if kind < READ_KINDS.len() {
-            READ_WAITED[kind].fetch_add(us, Ordering::Relaxed);
+    if holds_lock {
+        if why == WHY_READ {
+            let kind = READ_KIND.with(std::cell::Cell::take);
+            if kind < READ_KINDS.len() {
+                READ_WAITED[kind].fetch_add(us, Ordering::Relaxed);
+            }
+        } else {
+            READ_KIND.with(|k| k.set(usize::MAX));
         }
-    } else {
-        READ_KIND.with(|k| k.set(usize::MAX));
+        SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        blamed(why, us);
     }
-    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
-    blamed(why, us);
 }
 
 /// Fills of upload memory that wait only for flights, made beside the
@@ -17473,6 +17526,125 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    #[test]
+    fn settle_unlocked_skips_sync_but_allows_fence_and_value() {
+        use super::{WHY_FENCE, WHY_SYNC, WHY_VALUE, can_settle_unlocked};
+        assert!(!can_settle_unlocked(true, true, WHY_SYNC));
+        assert!(can_settle_unlocked(true, true, WHY_FENCE));
+        assert!(can_settle_unlocked(true, true, WHY_VALUE));
+        assert!(!can_settle_unlocked(false, true, WHY_FENCE));
+        assert!(!can_settle_unlocked(true, false, WHY_FENCE));
+        assert!(!can_settle_unlocked(false, false, WHY_SYNC));
+    }
+
+    #[test]
+    fn relay_wait_unlocked_leaves_submission_lock_telemetry_untouched() {
+        use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
+
+        // Serialize against any concurrent `Host::submit` test in parallel runs.
+        let _submitted = super::host().map(|h| h.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+
+        let prev_working = super::working(true);
+        let working_acc_before = super::WORKING[0].load(Ordering::Relaxed);
+        let working_since_before = super::WORKING[1].load(Ordering::Relaxed);
+        assert_ne!(working_since_before, 0, "working(true) must record a non-zero start timestamp");
+
+        let stood_before = super::CARD_CLOCK_US[2].load(Ordering::Relaxed);
+        let submission_wait_before = super::SUBMISSION_US[1].load(Ordering::Relaxed);
+        let settles_before = super::LATE_STATS[1].load(Ordering::Relaxed);
+        let fence_settles_before = super::LATE_STATS[super::WHY_FENCE].load(Ordering::Relaxed);
+        super::READ_KIND.with(|k| k.set(super::READ_FILL));
+        #[cfg(feature = "diagnostics")]
+        let prev_blamed = std::mem::replace(
+            &mut *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner()),
+            (None, "unlocked-test-sentinel"),
+        );
+
+        struct Restore {
+            prev_working: bool,
+            #[cfg(feature = "diagnostics")]
+            prev_blamed: (Option<(super::Blamed, usize)>, &'static str),
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::line().settling = false;
+                super::LINE_LANDED.notify_all();
+                super::working(self.prev_working);
+                super::READ_KIND.with(|k| k.set(usize::MAX));
+                #[cfg(feature = "diagnostics")]
+                {
+                    *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = self.prev_blamed;
+                }
+            }
+        }
+        let _restore = Restore {
+            prev_working,
+            #[cfg(feature = "diagnostics")]
+            prev_blamed,
+        };
+
+        super::line().settling = true;
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = Arc::clone(&entered);
+        let waker = std::thread::spawn(move || {
+            let mut started = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*started {
+                started = wake.1.wait(started).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(started);
+            super::line().settling = false;
+            super::LINE_LANDED.notify_all();
+        });
+
+        super::relay_wait_unlocked(super::WHY_FENCE, |line| {
+            if line.settling {
+                let mut started = entered.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !*started {
+                    *started = true;
+                    entered.1.notify_one();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        waker.join().unwrap();
+
+        assert_eq!(
+            super::WORKING[1].load(Ordering::Relaxed),
+            working_since_before,
+            "relay_wait_unlocked must not mutate WORKING[1]"
+        );
+        assert_eq!(
+            super::WORKING[0].load(Ordering::Relaxed),
+            working_acc_before,
+            "relay_wait_unlocked must not mutate WORKING[0]"
+        );
+        assert_eq!(
+            super::CARD_CLOCK_US[2].load(Ordering::Relaxed),
+            stood_before,
+            "relay_wait_unlocked must not mutate CARD_CLOCK_US[2]"
+        );
+        assert_eq!(
+            super::SUBMISSION_US[1].load(Ordering::Relaxed),
+            submission_wait_before,
+            "relay_wait_unlocked must not mutate SUBMISSION_US[1]"
+        );
+        assert_eq!(
+            super::READ_KIND.with(std::cell::Cell::get),
+            super::READ_FILL,
+            "relay_wait_unlocked must not clobber READ_KIND"
+        );
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            super::BLAMED.lock().unwrap_or_else(|e| e.into_inner()).1,
+            "unlocked-test-sentinel",
+            "relay_wait_unlocked must not consume BLAMED"
+        );
+        assert_eq!(super::LATE_STATS[1].load(Ordering::Relaxed), settles_before + 1);
+        assert_eq!(super::LATE_STATS[super::WHY_FENCE].load(Ordering::Relaxed), fence_settles_before + 1);
     }
 }
 

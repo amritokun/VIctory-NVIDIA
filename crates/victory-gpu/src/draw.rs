@@ -3076,6 +3076,10 @@ impl State {
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
+            }).or_else(|| {
+                // Unlocked settle can miss a flight still mid-`submit()`.
+                crate::host::settle_for_sync_fence();
+                host.dynamic(1)
             }) else {
                 return false;
             };
@@ -3151,6 +3155,10 @@ impl State {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
+                host.dynamic(1)
+            }).or_else(|| {
+                // Unlocked settle can miss a flight still mid-`submit()`.
+                crate::host::settle_for_sync_fence();
                 host.dynamic(1)
             }) else {
                 return false;
@@ -3362,7 +3370,7 @@ impl State {
             let need_settle = host.needs_gpu_settle_for_bake();
             if need_settle {
                 settled = true;
-                crate::host::settle_for_fence();
+                crate::host::settle_for_sync_fence();
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
@@ -3780,7 +3788,7 @@ impl State {
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_sync_fence();
                 }
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
@@ -5790,6 +5798,10 @@ impl State {
             }
             let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
                 crate::host::settle_for_fence();
+                host.dynamic(n)
+            }).or_else(|| {
+                // Unlocked settle can miss a flight still mid-`submit()`.
+                crate::host::settle_for_sync_fence();
                 host.dynamic(n)
             }) else {
                 // No room, but another list made a table of the same
