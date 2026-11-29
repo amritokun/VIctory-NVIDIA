@@ -792,6 +792,14 @@ impl RootBindings {
         self.constants.clear();
         self.resources.clear();
     }
+
+    /// Forgets the constants remembered for `param`: the list was given some
+    /// of them by other means, so the next bind sets them whole again.
+    fn forget_constants(&mut self, param: u32) {
+        if let Some(slot) = self.constants.get_mut(param as usize) {
+            *slot = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -849,6 +857,29 @@ mod root_binding_tests {
             assert_eq!(emitted.len(), expected + 1);
             state.reset(std::ptr::null());
         }
+    }
+
+    /// A dispatch counted in threads writes its thread count into the bound
+    /// constants by itself (`dispatch`); the next dispatch, counted in groups
+    /// and otherwise the same, must bind them again to put the word back to 0.
+    #[test]
+    fn constants_written_behind_the_cache_are_bound_whole_again() {
+        let mut state = State::default();
+        let mut emitted: Vec<Vec<u32>> = Vec::new();
+        let mut bind = |state: &mut State| {
+            bind_constants_slice(&mut state.root_bindings[1].constants, 2, &[7, 0], true, |v| {
+                emitted.push(v.to_vec());
+            });
+        };
+        assert!(state.change_root(true, 11));
+        bind(&mut state);
+        // What `dispatch` does after its own SetComputeRoot32BitConstant.
+        state.root_bindings[1].forget_constants(2);
+        bind(&mut state);
+        bind(&mut state);
+        // Forgetting a parameter never bound is harmless.
+        state.root_bindings[1].forget_constants(9);
+        assert_eq!(emitted, vec![vec![7, 0], vec![7, 0]]);
     }
 }
 
@@ -4877,6 +4908,9 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // Not what the root bind cache holds for the parameter (its
+                // word is 0 there): the next dispatch binds it whole again.
+                self.root_bindings[1].forget_constants(param);
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
