@@ -11,7 +11,7 @@
 //! cannot be caught, so it must not *start* unless the memory is there: it
 //! starts only when the commit the PC can still promise, less what the
 //! compiles already running are expected to take, stays above the commit
-//! floor (`crate::memguard`, 4096 MB, the hard limit).
+//! floor (`crate::memguard`, 4096 MB on a PC of 24 GiB of RAM or more, an eighth of the RAM below that; the hard limit).
 //!
 //! The expected cost of a compile is learned. Each compile is measured by the
 //! process's private bytes (sampled four times a second while any compile

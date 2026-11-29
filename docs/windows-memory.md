@@ -27,6 +27,26 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
+## The commit floor on a PC with 16 GB of RAM
+
+A driver shader compile starts only while the commit left stays above a floor
+(`VICTORY_COMMIT_FLOOR_MB`, `crates/victory-gpu/src/memguard.rs`). The floor was
+a flat 4,096 MB. On a 16 GB PC the title alone commits some 17 GB, so that much
+was never left: every compile was put off ("the commit left would fall under its
+floor"), no pipeline was made, and the picture stayed black with 0 draws a frame.
+
+Without a switch the floor is now 4,096 MB from 24 GiB of RAM up (as before) and
+an eighth of the RAM below that, at least 1,536 MB: about 2 GB on 16 GB. On such a
+PC the commit left also counts what a system-managed pagefile may still grow by
+(`VICTORY_COMMIT_GROWTH=0` leaves that out). While a compile is being put off for
+commit, the texture staging does not grow for three seconds after each refusal
+(the blocks it has go on being reused), so that the textures do not take the
+commit the pipelines wait for. A value in `VICTORY_COMMIT_FLOOR_MB` still decides
+(`0` turns the check off). Compiles are still refused when the commit really is
+short: with 1.1 GB left and a pagefile that cannot grow, the answer is a larger
+pagefile (above), not a lower floor. The change is covered by unit tests of the
+floor and not yet measured in a run of the title.
+
 ## A starting profile for 8 GB GPUs
 
 Start with the Series S profile and frame generation disabled to keep the

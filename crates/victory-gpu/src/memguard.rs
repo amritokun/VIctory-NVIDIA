@@ -14,8 +14,13 @@
 //! still promise is looked at (`crate::compilemem`).
 //!
 //! Commit is the hard limit: when it is exhausted allocations fail for the
-//! whole process (`VICTORY_COMMIT_FLOOR_MB`, default 4096: commit that must
-//! remain; `0` turns that check off). Free physical memory is not: Windows
+//! whole process (`VICTORY_COMMIT_FLOOR_MB`: commit that must remain; `0`
+//! turns that check off). Its default is 4096 MB, an eighth of a 32 GB PC,
+//! and follows the PC's RAM below 24 GiB ([`default_commit_floor`]): a flat
+//! 4096 MB is a quarter of a 16 GB PC's RAM, which the title (some 17 GB
+//! committed) leaves unreachable, so every compile was put off for ever (no
+//! pipeline, 0 draws, a black picture, with 1,118 MB of commit left). Free
+//! physical memory is not: Windows
 //! trims working sets and pages to the pagefile, and the title itself commits
 //! some 17 GB, so on a 31 GB PC what is free sits near 3 GB in every run. It
 //! is a soft throttle (`VICTORY_MEMORY_FLOOR_MB`, default 1024; `0` off):
@@ -30,6 +35,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHYSICAL_FLOOR_MB: u64 = 1024;
 const COMMIT_FLOOR_MB: u64 = 4096;
+/// The least the commit floor falls to on a small PC: the line under which
+/// the layer already counts commit as critical
+/// (`crate::residency::critical_commit`, 1,536 MiB).
+const COMMIT_FLOOR_LEAST_MB: u64 = 1536;
+/// PCs with less RAM than this (the layer's own `small_host_ram` line) get a
+/// commit floor that follows their RAM.
+const SMALL_PC_BYTES: u64 = 24 << 30;
 
 /// What the system says is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +95,33 @@ pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> F
     Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
 }
 
+/// The commit floor a PC with `total_physical` bytes of RAM gets when no
+/// switch names one. From 24 GiB of RAM (or RAM that cannot be read) it is the
+/// 4096 MB it always was. Below that it is an eighth of the RAM, the share
+/// 4096 MB is of a 32 GB PC, kept between [`COMMIT_FLOOR_LEAST_MB`] and
+/// 4096 MB: about 2 GB on a 16 GB PC. A compile's expected cost is learned
+/// from what compiles took (`crate::compilemem`, 1 GB at first), and the floor
+/// is what must remain for the title beside it.
+pub(crate) fn default_commit_floor(total_physical: u64) -> u64 {
+    let mb = if total_physical == 0 || total_physical >= SMALL_PC_BYTES {
+        COMMIT_FLOOR_MB
+    } else {
+        (total_physical >> 20) / 8
+    };
+    mb.clamp(COMMIT_FLOOR_LEAST_MB, COMMIT_FLOOR_MB) << 20
+}
+
+/// [`floors_of`] for a PC with `total_physical` bytes of RAM: a commit floor a
+/// switch names (a number) is kept as given, else the default follows the
+/// RAM ([`default_commit_floor`]).
+pub(crate) fn floors_for(physical_mb: Option<&str>, commit_mb: Option<&str>, total_physical: u64) -> Floors {
+    let floors = floors_of(physical_mb, commit_mb);
+    if commit_mb.is_some_and(|v| v.trim().parse::<u64>().is_ok()) {
+        return floors;
+    }
+    Floors { commit: default_commit_floor(total_physical), ..floors }
+}
+
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
 /// let it through: nothing is known to be wrong.
 pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Verdict {
@@ -99,22 +138,32 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 }
 
 /// The system's figures now (`crate::residency`'s own query).
+///
+/// On a PC with under 24 GiB of RAM the commit counts what a pagefile may
+/// still grow by, as the layer's pressure state does
+/// (`crate::residency::available_commit`, `VICTORY_COMMIT_GROWTH=0` leaves it
+/// out): Windows grows a system-managed pagefile when commit reaches the
+/// limit, and a 16 GB PC's limit of the moment is far under what it will
+/// give. Larger PCs are read as before.
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    let free_commit = if crate::residency::small_host_ram() { crate::residency::available_commit(&m) } else { m.ullAvailPageFile };
+    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit })
 }
 
 /// The floors of this run.
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let floors = floors_of(
+        let floors = floors_for(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
+            crate::residency::total_physical(),
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,
             commit_mb = floors.commit >> 20,
+            ram_mb = crate::residency::total_physical() >> 20,
             "memory guard: a driver compile starts one at a time while free physical memory is under the first floor, and is put off while it would leave commit under the second (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
         );
         floors
@@ -123,6 +172,30 @@ pub(crate) fn floors() -> Floors {
 
 /// Compiles refused (put off), since the start.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How long after a compile put off for commit the texture staging is held
+/// from growing ([`compile_starved`]). Each put-off compile is tried again a
+/// second later (`pipeline::make`, `RETRY_AFTER_MS`) and renews it while commit
+/// stays short, so it lapses a few seconds after the last one.
+const STARVED_HOLD_MS: u64 = 3_000;
+
+/// `crate::host::coarse_ms` until which a compile put off for commit holds
+/// back the texture staging.
+static STARVED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a compile was put off for commit a moment ago. The texture queue
+/// only asked for 512 MiB to 1 GiB of commit to go on and grow its staging
+/// ([`crate::residency::allow_staging_growth`]) while a compile asks for the
+/// floor, so on a PC short of commit the textures took what the pipelines
+/// needed and none was ever made. While this holds, staging does not grow
+/// (the blocks it has are still reused, uploads go on).
+pub(crate) fn compile_starved() -> bool {
+    starved_at(STARVED_UNTIL.load(Ordering::Relaxed), crate::host::coarse_ms())
+}
+
+fn starved_at(until: u64, now: u64) -> bool {
+    now < until
+}
 
 thread_local! {
     /// Set when a compile on this thread was refused for the PC's memory
@@ -142,8 +215,12 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
             free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
             free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
             reason = verdict.text(),
-            "memory guard: a compile is put off (it is made again later; the process goes on)"
+            commit_floor_mb = floors().commit >> 20,
+            "memory guard: a compile is put off (it is made again later; the process goes on; a pagefile that Windows manages itself, or a larger one, raises the commit limit: docs/windows-memory.md)"
         );
+    }
+    if verdict == Verdict::Commit {
+        STARVED_UNTIL.store(crate::host::coarse_ms().saturating_add(STARVED_HOLD_MS), Ordering::Relaxed);
     }
     DEFERRED.set(true);
 }
@@ -169,7 +246,7 @@ pub(crate) fn refusal() -> windows::core::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, Floors, Verdict, decide, floors_of};
+    use super::{Figures, Floors, Verdict, decide, default_commit_floor, floors_for, floors_of, starved_at};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -235,5 +312,52 @@ mod tests {
         assert!(super::deferred(), "looking does not take it");
         assert!(super::take_deferred(), "refused: told");
         assert!(!super::take_deferred(), "and taken");
+    }
+
+    #[test]
+    fn a_16_gb_pc_gets_a_commit_floor_it_can_reach_and_a_large_pc_the_old_one() {
+        // 16 GB: an eighth of the RAM (Windows reports a little under 16 GiB: 2,037 MB at 16,300 MiB).
+        assert_eq!(default_commit_floor(16 * GB) >> 20, 2048);
+        assert_eq!(default_commit_floor(16_300 * MB) >> 20, 2037);
+        // Under 24 GiB it keeps between 1,536 MB and 4,096 MB.
+        assert_eq!(default_commit_floor(8 * GB) >> 20, 1536);
+        assert_eq!(default_commit_floor(23 * GB) >> 20, 2944);
+        // From 24 GiB, RAM that cannot be read, and the 32 GB PC: as always.
+        for total in [24 * GB, 31 * GB, 32 * GB, 64 * GB, 0] {
+            assert_eq!(default_commit_floor(total), 4 * GB, "{total}");
+        }
+    }
+
+    #[test]
+    fn a_commit_floor_the_switch_names_is_kept_on_any_pc() {
+        assert_eq!(floors_for(None, Some("4096"), 16 * GB).commit, 4 * GB);
+        assert_eq!(floors_for(None, Some(" 0 "), 16 * GB).commit, 0, "off stays off");
+        assert_eq!(floors_for(None, Some("1024"), 64 * GB).commit, GB);
+        // Not a number: the default of the PC, not a fixed one.
+        assert_eq!(floors_for(None, Some("many"), 16 * GB).commit, 2 * GB);
+        // The soft physical floor does not follow the RAM.
+        assert_eq!(floors_for(None, None, 16 * GB).physical, GB);
+        // On a large PC the answer is `floors_of`'s.
+        assert_eq!(floors_for(Some("512"), None, 32 * GB), floors_of(Some("512"), None));
+    }
+
+    #[test]
+    fn the_failing_16_gb_pc_is_let_compile_where_it_has_the_room() {
+        let f = floors_for(None, None, 16 * GB);
+        // 1,118 MB of commit: still refused (a compile may take more than that).
+        assert_eq!(decide(0, figures(687 * MB, 1118 * MB), f), Verdict::Commit);
+        // With what the pagefile may still grow by counted, there is room; the soft floor only throttles.
+        assert_eq!(decide(0, figures(687 * MB, 9 * GB), f), Verdict::Throttle);
+        assert_eq!(decide(0, figures(3 * GB, 9 * GB), f), Verdict::Allow);
+        // At the old flat floor the same 3 GB of commit was refused outright.
+        assert_eq!(decide(0, figures(3 * GB, 3 * GB), floors_of(None, None)), Verdict::Commit);
+        assert_eq!(decide(0, figures(3 * GB, 3 * GB), f), Verdict::Allow);
+    }
+
+    #[test]
+    fn staging_is_held_only_until_the_hold_lapses() {
+        assert!(starved_at(5_000, 4_999));
+        assert!(!starved_at(5_000, 5_000));
+        assert!(!starved_at(0, 0), "never refused: never held");
     }
 }
