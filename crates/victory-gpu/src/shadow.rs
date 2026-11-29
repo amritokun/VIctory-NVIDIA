@@ -8186,8 +8186,20 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
-    for shadow in gone {
-        crate::host::retire(shadow);
+    if !gone.is_empty() {
+        use windows::core::Interface;
+        let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
+        for shadow in gone {
+            // Keep remapped in-place buffers in `TAKEN_OVER` so cached descriptor
+            // slots pointing to them are rebuilt on the next pass, and the old
+            // buffer is retired once no slot or list references it.
+            if !shadow.taken_over.swap(true, Ordering::Relaxed) {
+                taken.insert(shadow.buffer.as_raw() as usize, shadow);
+            } else {
+                crate::host::retire(shadow);
+            }
+        }
+        TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
     }
     n
 }
@@ -8648,11 +8660,11 @@ static TAKEN_OVER_N: AtomicU64 = AtomicU64::new(0);
 /// the longer window, and the slots of draws' tables the draws moved.
 pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Whether `buffer` is a window's that a longer window took the place of.
+/// Whether `buffer` is a window's that a longer window took the place of,
+/// or an in-place buffer whose underlying title memory was remapped.
 pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {
     use windows::core::Interface;
-    grow()
-        && TAKEN_OVER_N.load(Ordering::Relaxed) > 0
+    TAKEN_OVER_N.load(Ordering::Relaxed) > 0
         && TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(buffer.as_raw() as usize))
 }
 
@@ -8953,9 +8965,24 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
+    // Only when a window would otherwise fall back to a duplicate L0 copy
+    // (`shared_buffer`) do we place it directly in a `SEC_COMMIT` xmem section
+    // via `OpenExistingHeapFromFileMapping` — keeping VRAM windows in VRAM.
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu) = if let Some(gpu) = card_side(len) {
+        let Some((staging, data)) = CardCpu::allocate(len) else {
+            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            return None;
+        };
+        (gpu, data, Some(staging))
+    } else {
+        if let Some(placed) = crate::inplace::place_section_for(start, len, true) {
+            return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+        }
+        let (buffer, data) = host()?.shared_buffer(len)?;
+        (buffer, data, None)
+    };
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
