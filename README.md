@@ -92,6 +92,15 @@ The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
   `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
   `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
   SDKs manage their own internal caches separately.
+- Where the cache is, for a clean-up or to move it alone:
+  `%LOCALAPPDATA%\victory\cache` unless a setting above moves it. It holds the
+  translated shaders (`shaders`), the pipelines made from them (`pipelines`)
+  and the game's converted program (`images`): a few GB once shaders are
+  preloaded. `setx VICTORY_CACHE_DIR D:\victory-cache` moves the cache alone;
+  copy the old folder's contents over, or let a preload make them again. The
+  saves folder must not be the cache folder or inside it (the cache may be
+  deleted at any time): the program refuses that and says so. A variable set
+  to nothing counts as not set.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
