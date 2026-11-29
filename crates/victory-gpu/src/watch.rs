@@ -58,6 +58,10 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // Before the journal's lock is let go, and before anything that
+        // notes is published (`publish` comes after): who sees the one sees
+        // the other ([`written_after`]).
+        LAST_WRITTEN.raise(page, now);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -87,6 +91,99 @@ impl Journal {
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+}
+
+/// What [`Journal::note`] noted, read with no lock: per 64 KiB page the
+/// last asking that found it written (0: none), and per 2 MiB the highest
+/// of its pages' ([`Marks`]). For the refreshes' quick look
+/// (`Shadow::clean`): whether anything of a range was found written after
+/// an asking, without the journal's lock or a walk of its tree. Only ever
+/// raised: [`Journal::note`] is the journal's only writer, and gives each
+/// asking a number above all before it, with the journal held alone.
+static LAST_WRITTEN: Marks = Marks::new();
+
+/// Numbers (askings) per 64 KiB page of the address space, and the highest
+/// per 2 MiB, in pieces of 4 GiB made when first needed and never let go:
+/// 528 KiB a piece, for the few pieces title memory lies in.
+struct Marks([std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU64>; Marks::PIECES]);
+
+impl Marks {
+    /// Pages of a piece.
+    const PAGES: usize = (4 << 30) / PAGE;
+    /// Pages of a 2 MiB stretch, and those of a piece.
+    const STRETCH: usize = (2 << 20) / PAGE;
+    const STRETCHES: usize = Marks::PAGES / Marks::STRETCH;
+    /// 128 TiB, what a process has.
+    const PIECES: usize = (128 << 40) / (4 << 30);
+    /// The numbers of a piece: its pages', then its stretches'.
+    const LEN: usize = Marks::PAGES + Marks::STRETCHES;
+
+    const fn new() -> Marks {
+        Marks([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Marks::PIECES])
+    }
+
+    fn piece(&self, piece: usize) -> Option<&[std::sync::atomic::AtomicU64]> {
+        let at = self.0.get(piece)?.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: null, or a piece of `LEN` numbers made by `raise`, which is
+        // never freed.
+        (!at.is_null()).then(|| unsafe { std::slice::from_raw_parts(at.cast_const(), Marks::LEN) })
+    }
+
+    /// `page`'s number is `now` if that is higher, and so its stretch's.
+    /// (A page beyond the address space has no number: [`Marks::after`]
+    /// says such a page is written.)
+    fn raise(&self, page: usize, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let Some(place) = self.0.get(page / Marks::PAGES) else {
+            return;
+        };
+        if place.load(Acquire).is_null() {
+            let made: Box<[std::sync::atomic::AtomicU64]> =
+                (0..Marks::LEN).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let made = Box::into_raw(made).cast::<std::sync::atomic::AtomicU64>();
+            if place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire).is_err() {
+                // SAFETY: made just now, `LEN` long, and another thread's is
+                // there.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(made, Marks::LEN)) });
+            }
+        }
+        if let Some(piece) = self.piece(page / Marks::PAGES) {
+            let at = page % Marks::PAGES;
+            piece[at].fetch_max(now, Release);
+            piece[Marks::PAGES + at / Marks::STRETCH].fetch_max(now, Release);
+        }
+    }
+
+    /// Whether a page of `[first, last)` has a number above `at`.
+    fn after(&self, first: usize, last: usize, at: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut page = first;
+        while page < last {
+            if page / Marks::PAGES >= Marks::PIECES {
+                return true;
+            }
+            let Some(piece) = self.piece(page / Marks::PAGES) else {
+                // Nothing of the piece was ever noted.
+                page = (page / Marks::PAGES + 1) * Marks::PAGES;
+                continue;
+            };
+            let until = ((page / Marks::STRETCH + 1) * Marks::STRETCH).min(last);
+            let k = page % Marks::PAGES;
+            if piece[Marks::PAGES + k / Marks::STRETCH].load(Acquire) > at
+                && piece[k..k + (until - page)].iter().any(|n| n.load(Acquire) > at)
+            {
+                return true;
+            }
+            page = until;
+        }
+        false
+    }
+}
+
+/// Whether a page of `[start, end)` was found written by an asking after
+/// `at` ([`LAST_WRITTEN`]), as the journal would answer; with no lock.
+pub(crate) fn written_after(start: usize, end: usize, at: u64) -> bool {
+    LAST_WRITTEN.after(start / PAGE, end.div_ceil(PAGE), at)
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -216,6 +313,67 @@ struct Journal {
 /// one lock for all of it those threads ran one at a time: 22 of 96 looks at
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
+/// Counted up, with the journal held alone, whenever [`Journal::ahead`]
+/// changes: a copy of it ([`Ahead`]) stands for it while the number is the
+/// same.
+static AHEAD_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `j.ahead` is now `ranges` (the journal held alone); what it was.
+fn set_ahead(j: &mut Journal, ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    AHEAD_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    std::mem::replace(&mut j.ahead, ranges)
+}
+
+/// A copy of the ranges the standing asking holds ([`Journal::ahead`]),
+/// for the refreshes' quick look (`Shadow::clean`): it answers for them
+/// with no lock while they are the same, and for nothing once they change
+/// (another asking, or [`ask_once_end`]). Kept in the order they begin,
+/// with the farthest end reached by each and those before it: whether one
+/// of them holds a range is a binary search and a compare, not a walk over
+/// all of them (a frame's thousands of refreshes ask it).
+#[derive(Default)]
+pub(crate) struct Ahead {
+    /// [`AHEAD_CHANGED`] when copied (0: never).
+    changed: u64,
+    ranges: Vec<(usize, usize)>,
+    reach: Vec<usize>,
+}
+
+impl Ahead {
+    /// Copied again if the ranges changed since.
+    pub(crate) fn update(&mut self) {
+        if self.changed == AHEAD_CHANGED.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        {
+            let j = journal();
+            // (Read with the journal held: it changes with the journal held
+            // alone.)
+            self.changed = AHEAD_CHANGED.load(std::sync::atomic::Ordering::Acquire);
+            self.ranges.clone_from(&j.ahead);
+        }
+        self.ranges.sort_unstable();
+        self.reach.clear();
+        let mut far = 0;
+        for &(_, end) in &self.ranges {
+            far = far.max(end);
+            self.reach.push(far);
+        }
+    }
+
+    /// Whether the standing asking holds all of `[start, end)`, as
+    /// `nothing_new` would say of `j.ahead` now.
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        if self.changed != AHEAD_CHANGED.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // Those that begin at or before `first`: one of them reaches `last`.
+        let n = self.ranges.partition_point(|&(a, _)| a <= first);
+        n > 0 && self.reach[n - 1] >= last
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -526,7 +684,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    set_ahead(&mut j, asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -673,7 +831,7 @@ fn ask_early(every: std::time::Duration) {
 pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
-        j.ahead.clear();
+        set_ahead(&mut j, Vec::new());
     }
 }
 
@@ -866,7 +1024,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
-    j.ahead = ahead;
+    set_ahead(&mut j, ahead);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -875,7 +1033,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
-        j.ahead.clear();
+        set_ahead(&mut j, Vec::new());
     }
 }
 
@@ -1041,8 +1199,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// by their bits. Else why it would have to ask.
+///
+/// If so, also the asking the range is as it was as of: every write noted
+/// so far is no later than its copy, and any noted from here on has a
+/// higher number (read with the journal held, which every note holds
+/// alone).
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> Result<u64, NotNew> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1053,13 +1216,37 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let known = known || owned(first, last);
     let j = journal();
     if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
+        return Err(NotNew::Uncovered);
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
+        return Err(NotNew::NeverTaken);
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.contains(&0) {
+        return Err(NotNew::NeverTaken);
+    }
+    if j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged)) {
+        Ok(ASKED.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        Err(NotNew::Written)
+    }
+}
+
+/// Why a copy's range is not known to be as it was ([`nothing_new`], and
+/// `Shadow::nothing_new` before it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotNew {
+    /// Shaders of a submission not copied back yet may be writing it.
+    Writing,
+    /// Not known to be write-watched or guarded (not asked about yet, or
+    /// found to be neither).
+    Unwatched,
+    /// Neither the submission's asking holds the range nor are its blocks
+    /// known by their bits.
+    Uncovered,
+    /// A page of it was never taken whole, and no range holding it was.
+    NeverTaken,
+    /// A page of it was found written after the copy took it.
+    Written,
 }
 
 impl Tracked {
@@ -1736,6 +1923,11 @@ pub(crate) fn look_at_holes() {
 /// the kernel keeps no written pages of it and would refuse an asking.
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// [`published`], for the refreshes' quick look (`Shadow::clean`).
+pub(crate) fn known_by_bits(start: usize, end: usize) -> bool {
+    published(start, end)
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -4747,7 +4939,7 @@ mod tests {
         assert!(pages.is_empty());
         assert!(asked(start + PAGE, start + 2 * PAGE).is_some());
         // A copy that took its pages at `first` holds all of it.
-        assert!(nothing_new(start, start + len, start / PAGE, &[first; 4], 0));
+        assert!(nothing_new(start, start + len, start / PAGE, &[first; 4], 0).is_ok());
 
         // Bytes 0x1100..0x2100 of the second page: its parts 1 and 2.
         owner_wrote(start + PAGE + 0x1100, 0x1000);
@@ -4757,8 +4949,8 @@ mod tests {
         assert_eq!(page, start / PAGE + 1);
         assert!(first < write && write < second);
         assert_eq!(parts_written(&[(page, first)]), [0b110]);
-        assert!(!nothing_new(start, start + len, start / PAGE, &[first; 4], 0));
-        assert!(nothing_new(start, start + len, start / PAGE, &[second; 4], 0));
+        assert_eq!(nothing_new(start, start + len, start / PAGE, &[first; 4], 0), Err(NotNew::Written));
+        assert!(nothing_new(start, start + len, start / PAGE, &[second; 4], 0).is_ok());
 
         // A write across two pages is told of both; a range that is only
         // partly owned is not owned.
