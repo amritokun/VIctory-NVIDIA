@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/elripalda/RecompLauncher-SDK/main/schema/recomplauncher.json",
+  "format": 1,
+  "name": "VIctory on NVIDIA",
+  "repo": "trustno1-coder/VIctory-NVIDIA",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own dump of the Xbox Series build v1.0.2.1: the folder with game_scarlett_master.exe in it. Nothing is copied or moved.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "game_scarlett_master.exe" }
+    }
+  ],
+  "start": {
+    "program": ["victory.exe"],
+    "args": ["play", "{input:game}/game_scarlett_master.exe"]
+  },
+  "saves": ["{local}/victory/data/7952987A/saves"],
+  "folders": {
+    "logs": [{ "path": "{local}/victory/logs" }]
+  }
+}
