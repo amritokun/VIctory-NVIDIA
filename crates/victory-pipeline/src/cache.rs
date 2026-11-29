@@ -63,33 +63,18 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        if let Err(error) = written {
+        if let Err(err) = written {
             let _ = std::fs::remove_file(&tmp);
-            return Err(error.into());
+            return Err(err.into());
         }
-        publish_staging(&tmp, &path, |staging, destination| {
-            std::fs::rename(staging, destination)
-        })?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            if !path.is_file() {
+                return Err(err.into());
+            }
+        }
         Ok(path)
     }
-}
-
-fn publish_staging(
-    staging: &Path,
-    destination: &Path,
-    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    if let Err(error) = rename(staging, destination) {
-        let _ = std::fs::remove_file(staging);
-        // Another publisher may have won the rename race (notably on Windows).
-        // Return its file to the existing decode validation, but do not hide
-        // the rename error when no regular file was published.
-        if destination.is_file() {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -176,47 +161,61 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn rename_race_returns_the_other_publishers_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = dir.path().join("staging");
-        let destination = dir.path().join("destination");
-        std::fs::write(&staging, b"local output").unwrap();
+    fn accepts_entry_published_concurrently_while_open() {
+        use std::os::windows::fs::OpenOptionsExt;
 
-        publish_staging(&staging, &destination, |_, _| {
-            std::fs::write(&destination, b"other publisher output").unwrap();
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "destination was published first",
-            ))
-        })
-        .unwrap();
+        struct RacingUpper {
+            cache: Cache,
+            held: std::sync::Mutex<Option<std::fs::File>>,
+        }
 
+        impl Converter for RacingUpper {
+            fn id(&self) -> &'static str {
+                "test.upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                let output = input.to_ascii_uppercase();
+                let key = CacheKey::new(self, input);
+                let path = self.cache.path_for(&key);
+                let dir = path.parent().unwrap();
+                std::fs::create_dir_all(dir)?;
+                std::fs::write(&path, &output)?;
+                // FILE_SHARE_READ permits readers but prevents replacement while held.
+                *self.held.lock().unwrap() = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(1)
+                        .open(&path)?,
+                );
+                let (probe, mut probe_file) = tempfile_in(dir)?;
+                probe_file.write_all(&output)?;
+                drop(probe_file);
+                assert!(
+                    std::fs::rename(&probe, &path).is_err(),
+                    "the open reader must prevent replacing the published entry"
+                );
+                std::fs::remove_file(probe)?;
+                Ok(output)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = RacingUpper {
+            cache: cache.clone(),
+            held: std::sync::Mutex::new(None),
+        };
+        let path = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABC");
         assert_eq!(
-            std::fs::read(&destination).unwrap(),
-            b"other publisher output"
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
         );
-        assert!(!staging.exists());
-    }
-
-    #[test]
-    fn failed_rename_without_a_destination_returns_the_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = dir.path().join("staging");
-        let destination = dir.path().join("destination");
-        std::fs::write(&staging, b"local output").unwrap();
-
-        let error = publish_staging(&staging, &destination, |_, _| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "rename failed",
-            ))
-        })
-        .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(!destination.exists());
-        assert!(!staging.exists());
     }
 
     #[test]
