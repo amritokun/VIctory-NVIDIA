@@ -13893,11 +13893,17 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        match super::loop_limit() {
+        let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        };
+        // A program named with a limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has it in
+        // place of its stage's.
+        match super::loop_limit() {
+            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
+            _ => limit,
         }
     }
 
