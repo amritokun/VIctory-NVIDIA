@@ -1463,8 +1463,34 @@ mod tests {
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
-        assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        // Whether the layer's gate will actually set depth bounds on this
+        // adapter: the capability the adapter reports (OPTIONS2) AND the
+        // command-list interface `draw::depth_bounds` casts for. CI's runner
+        // refused one of the two and this machine refused neither, which is
+        // why the rejection failed there eight of eight times and passed
+        // here every time (2026-11-28).
+        let bounds_live = host.depth_bounds()
+            && {
+                let probe = host.new_list().unwrap();
+                let ok = probe.list.cast::<ID3D12GraphicsCommandList1>().is_ok();
+                probe.close();
+                ok
+            };
+        if bounds_live {
+            assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
+            assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        } else {
+            // The gate refused: the bounds are not set, so the draw renders
+            // as if they were absent -- whatever the reason (the adapter
+            // reported no depth-bounds support, or the command list cannot
+            // carry OMSetDepthBounds here). Pinned so a refusal can never
+            // silently become a rejection the hardware did not do.
+            assert_eq!(
+                run_draw(0.6, 1.0),
+                255,
+                "depth bounds refused on this adapter: the draw renders, and the layer's gate said so"
+            );
+        }
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
