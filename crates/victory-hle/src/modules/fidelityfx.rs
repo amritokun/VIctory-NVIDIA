@@ -155,7 +155,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active() || fsr_reset()) {
             return found;
         }
         match (&found, symbol) {
@@ -372,6 +372,24 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
+    // `VICTORY_FSR_RESET=1`: the title's own upscaling runs with its history
+    // reset on every dispatch (no temporal accumulation), so stale history
+    // cannot stay on screen as trails; frame generation still reads the
+    // dispatch as the title made it.
+    // Ported from `readmet3xt-lab/foxhound@6c67166` (PR #32, Ingenioeren).
+    let own = || {
+        if !fsr_reset() {
+            return own();
+        }
+        // SAFETY: the title's description, read above as an upscaling; the
+        // flag is put back after the title's own dispatch has read it.
+        let at = unsafe { &raw mut (*asked.cast::<DispatchUpscale>()).reset };
+        let was = unsafe { at.read() };
+        unsafe { at.write(1) };
+        let r = own();
+        unsafe { at.write(was) };
+        r
+    };
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
         Taken::Noted => own(),
@@ -395,6 +413,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             own()
         }
     }
+}
+
+/// `VICTORY_FSR_RESET=1` (read once, off by default).
+fn fsr_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_RESET").as_deref() == Ok("1");
+        if on {
+            tracing::info!("FidelityFX: the title's own upscaling runs with its history reset every frame (VICTORY_FSR_RESET=1)");
+        }
+        on
+    })
 }
 
 /// Each reason the title's own upscaling ran instead, once.
