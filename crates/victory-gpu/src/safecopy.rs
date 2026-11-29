@@ -215,6 +215,40 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_word_diff",
+    ".globl victory_safe_word_diff_at",
+    ".globl victory_safe_word_diff_after",
+    ".globl victory_safe_word_diff_failed",
+    // rcx title memory, rdx held copy, r8 32-byte blocks, r9 out mask bytes
+    // (1 byte = 8 dword diff bits per 32-byte block). Reads title memory once
+    // directly into ymm0, updates held only where dwords differ, and returns
+    // completed block count in rax (less than r8 if title memory faults).
+    // Uses only Windows x64 volatile registers (rax, rcx, rdx, r8-r10, ymm0-ymm1).
+    "victory_safe_word_diff:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 4f",
+    "2:",
+    "victory_safe_word_diff_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_word_diff_after:",
+    "vpcmpeqd ymm1, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "mov byte ptr [r9 + r10], al",
+    "jz 3f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "3:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "4:",
+    "victory_safe_word_diff_failed:",
+    "vzeroupper",
+    "mov rax, r10",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -234,6 +268,27 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_word_diff(title: *const u8, held: *mut u8, blocks: usize, masks: *mut u8) -> usize;
+    fn victory_safe_word_diff_at();
+    fn victory_safe_word_diff_after();
+    fn victory_safe_word_diff_failed();
+}
+
+/// Single-pass AVX2 diff-and-copy from title memory into `held`, 32 bytes per
+/// block (`masks.len()` blocks): updates `held` only where dwords differ and
+/// records an 8-bit dword difference mask per 32-byte block in `masks`.
+/// Returns the number of completed 32-byte blocks (`< masks.len()` on fault).
+///
+/// # Safety
+/// `held` must cover `masks.len() * 32` writable bytes owned exclusively by the
+/// caller; `title` may fault cleanly via [`failing_exit`]. [`on`] must be true.
+pub(crate) unsafe fn word_diff_copy(title: *const u8, held: *mut u8, masks: &mut [u8]) -> usize {
+    if masks.is_empty() {
+        return 0;
+    }
+    // SAFETY: a fault reading `title` exits via `victory_safe_word_diff_failed`
+    // returning completed block count `r10`; `held` and `masks` are caller-owned.
+    unsafe { victory_safe_word_diff(title, held, masks.len(), masks.as_mut_ptr()) }
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -472,7 +527,11 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_word_diff_at as *const () as usize, victory_safe_word_diff_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_word_diff_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -879,5 +938,46 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn word_diff_copy_matches_and_recovers_on_fault() {
+        assert!(on());
+        let src = Pages::new(2 << 12);
+        src.fill();
+        let mut held = vec![0u8; 2 << 12];
+        // SAFETY: `src` is a 2-page writable allocation.
+        unsafe { std::ptr::copy_nonoverlapping(src.0, held.as_mut_ptr(), held.len()) };
+        // Mutate specific dwords in page 0: block 0 dword 1, block 1 dword 0 & 7, block 127 dword 3.
+        for &(blk, dw, val) in &[(0usize, 1usize, 0xDEAD_BEEFu32), (1, 0, 0x1122_3344), (1, 7, 0x5566_7788), (127, 3, 0xCAFE_BABE)] {
+            // SAFETY: inside page 0 of `src`.
+            unsafe { src.0.add(blk * 32 + dw * 4).cast::<u32>().write(val) };
+        }
+        let mut masks = vec![0u8; (2 << 12) / 32];
+        // SAFETY: `held` and `src` cover `masks.len() * 32` bytes.
+        let done = unsafe { word_diff_copy(src.0, held.as_mut_ptr(), &mut masks) };
+        assert_eq!(done, masks.len());
+        assert_eq!(masks[0], 1 << 1);
+        assert_eq!(masks[1], (1 << 0) | (1 << 7));
+        assert_eq!(masks[127], 1 << 3);
+        assert!(masks[2..127].iter().all(|&m| m == 0));
+        assert!(masks[128..].iter().all(|&m| m == 0));
+        // SAFETY: `src` is readable for `held.len()` bytes.
+        assert_eq!(held.as_slice(), unsafe { std::slice::from_raw_parts(src.0, held.len()) });
+
+        // Make page 1 inaccessible and confirm exact partial progress (128 blocks = 4096 bytes).
+        let mut old = 0;
+        // SAFETY: page 1 of `src`.
+        unsafe {
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            src.0.add(64).cast::<u32>().write(0x9988_7766);
+        }
+        masks.fill(0);
+        // SAFETY: page 1 faults cleanly and returns completed block count 128.
+        let partial = unsafe { word_diff_copy(src.0, held.as_mut_ptr(), &mut masks) };
+        assert_eq!(partial, 128);
+        assert_eq!(masks[2], 1 << 0);
+        // SAFETY: restore protection before Drop.
+        unsafe { VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old) };
     }
 }

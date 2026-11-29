@@ -6957,7 +6957,7 @@ impl Host {
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let take = self.card_take(declared, picked, order.as_deref_mut(), false)?;
         self.card_record(take, order, flown)
     }
 
@@ -6965,7 +6965,7 @@ impl Host {
     /// sides is taken, numbered with `order` (the order of the queue, which
     /// the caller holds), with its bytes as they are now ([`send`]); copies
     /// declared for the first time get the buffers of their hashes.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
+    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>, join_now: bool) -> Option<CardTake> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -7011,7 +7011,7 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, join_now) } else { None };
         taking.end();
         Some(CardTake {
             declared,
@@ -9080,7 +9080,7 @@ impl Host {
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())), true))
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
