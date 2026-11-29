@@ -30,10 +30,15 @@ pub(super) enum Language {
 
 impl Language {
     fn from_tag(tag: &str) -> Option<Self> {
-        let primary = tag.trim().split(['-', '_']).next()?;
+        let mut subtags = tag.trim().split(['-', '_']);
+        let primary = subtags.next()?;
         Some(match primary.to_ascii_lowercase().as_str() {
             "en" => Self::English,
-            "zh" => Self::Chinese,
+            // Windows also uses scriptless tags such as zh-HK and zh-TW for Traditional Chinese.
+            "zh" => match subtags.next().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("hans" | "cn" | "sg" | "chs") => Self::Chinese,
+                _ => return None,
+            },
             "es" => Self::Spanish,
             "de" => Self::German,
             "ru" => Self::Russian,
@@ -163,6 +168,7 @@ mod tests {
             "auto"
         );
         assert_eq!(choice_in("VICTORY_UI_LANGUAGE=invalid\n"), "auto");
+        assert_eq!(choice_in("VICTORY_UI_LANGUAGE=zh-CN\n"), "zh-CN");
         assert_eq!(Language::from_choice("fr-CA"), Language::French);
     }
 
@@ -172,9 +178,29 @@ mod tests {
         assert_eq!(preferred_language(&names), Language::Spanish);
         let names: Vec<u16> = "ja-JP\0\0".encode_utf16().collect();
         assert_eq!(preferred_language(&names), Language::English);
-        assert_eq!(Language::from_tag("zh-Hant-HK"), Some(Language::Chinese));
         assert_eq!(Language::from_tag("hi-IN"), Some(Language::Hindi));
         assert_eq!(Language::from_tag("de-AT"), Some(Language::German));
+    }
+
+    #[test]
+    fn auto_uses_simplified_chinese_and_skips_traditional_chinese() {
+        for tag in [
+            "zh-Hant-HK",
+            "zh-Hant-CN",
+            "zh-TW",
+            "zh-HK",
+            "zh-MO",
+            "ZH_hAnT",
+        ] {
+            let names: Vec<u16> = format!("{tag}\0fr-CA\0\0").encode_utf16().collect();
+            assert_eq!(preferred_language(&names), Language::French, "{tag}");
+        }
+        for tag in ["zh", "zh-Hans-CN", "zh-Hans-HK", "zh-CN", "zh-SG"] {
+            let names: Vec<u16> = format!("{tag}\0fr-CA\0\0").encode_utf16().collect();
+            assert_eq!(preferred_language(&names), Language::Chinese, "{tag}");
+        }
+        let names: Vec<u16> = "zh-Hant\0\0".encode_utf16().collect();
+        assert_eq!(preferred_language(&names), Language::English);
     }
 
     #[test]
