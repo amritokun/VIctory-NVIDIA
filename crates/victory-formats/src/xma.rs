@@ -197,16 +197,26 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    fast: bool,
 }
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        if self.fast
+            && let Some(word) = self
+                .data
+                .get(byte..)
+                .and_then(|tail| tail.first_chunk::<8>())
+        {
+            return (u64::from_be_bytes(*word) << shift >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        (v << (24 + shift) >> 32) as u32
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -235,11 +245,22 @@ impl Bits<'_> {
     }
 }
 
+const VLC_PREFIX_BITS: usize = 8;
+const VLC_PREFIX_SHIFT: usize = 32 - VLC_PREFIX_BITS;
+
+#[derive(Clone, Copy)]
+struct VlcSymbol {
+    len: u8,
+    value: i32,
+}
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
-    codes: Vec<(u32, u8, i32)>,
+    /// Left-aligned code and its symbol, sorted by code.
+    codes: Vec<(u32, VlcSymbol)>,
+    /// A symbol whose code covers the whole prefix, or length zero.
+    prefixes: Box<[VlcSymbol; 1 << VLC_PREFIX_BITS]>,
 }
 
 impl Vlc {
@@ -247,18 +268,36 @@ impl Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
         for (symbol, len) in entries {
-            codes.push((code as u32, len, symbol));
+            codes.push((code as u32, VlcSymbol { len, value: symbol }));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let mut prefixes = Box::new([VlcSymbol { len: 0, value: 0 }; 1 << VLC_PREFIX_BITS]);
+        for (i, entry) in prefixes.iter_mut().enumerate() {
+            // Use the search's result only if it covers every possible
+            // suffix, including when peeking past the end yields zeros.
+            let first = (i as u32) << VLC_PREFIX_SHIFT;
+            let last = first | ((1 << VLC_PREFIX_SHIFT) - 1);
+            let index = codes.partition_point(|c| c.0 <= first) - 1;
+            if codes.get(index + 1).is_none_or(|c| c.0 > last) {
+                *entry = codes[index].1;
+            }
+        }
+        Vlc { codes, prefixes }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        if bits.fast {
+            let symbol = self.prefixes[(v >> VLC_PREFIX_SHIFT) as usize];
+            if symbol.len != 0 {
+                bits.pos += symbol.len as usize;
+                return symbol.value;
+            }
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let (_, symbol) = self.codes[i];
+        bits.pos += symbol.len as usize;
+        symbol.value
     }
 }
 
@@ -550,6 +589,7 @@ impl Channel {
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
+    fast_bits: bool,
     num_sfb: [usize; BLOCK_SIZES],
     sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
     sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
@@ -571,6 +611,10 @@ pub struct Decoder {
 /// the sample rate, which sets the scale factor band layout.
 impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        // VICTORY_XMA_FAST_BITS=0 uses the byte-by-byte peek and full VLC search.
+        static FAST_BITS: OnceLock<bool> = OnceLock::new();
+        let fast_bits = *FAST_BITS
+            .get_or_init(|| std::env::var_os("VICTORY_XMA_FAST_BITS").is_none_or(|v| v != "0"));
         let channels = channels.clamp(1, 2);
         let rate = match sample_rate {
             r if r > 44_100 => 48_000,
@@ -615,6 +659,7 @@ impl Decoder {
         }
         Decoder {
             channels,
+            fast_bits,
             num_sfb,
             sfb_offsets,
             sf_offsets,
@@ -651,6 +696,7 @@ impl Decoder {
             // would never let a stereo tile header overread, and its loop
             // takes no subframe on zero bits, so it would spin for good.
             end: bits.min(data.len().saturating_mul(8)),
+            fast: self.fast_bits,
         };
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
@@ -1186,6 +1232,191 @@ mod tests {
             if value >> (n as usize - 1 - i) & 1 == 1 {
                 data[(pos + i) / 8] |= 1 << (7 - (pos + i) % 8);
             }
+        }
+    }
+
+    #[test]
+    fn fast_vlc_matches_search_at_code_boundaries() {
+        let Codes {
+            scale,
+            scale_rl,
+            coef,
+            vec4,
+            vec2,
+            vec1,
+        } = codes();
+        for vlc in [scale, scale_rl, &coef[0], &coef[1], vec4, vec2, vec1] {
+            for &(code, _) in &vlc.codes {
+                for word in [code.wrapping_sub(1), code, code.wrapping_add(1)] {
+                    for pos in 0..8 {
+                        let mut data = [0; 8];
+                        put_bits(&mut data, pos, 32, word);
+                        for len in 0..=data.len() {
+                            let mut old = Bits {
+                                data: &data[..len],
+                                pos,
+                                end: len * 8,
+                                fast: false,
+                            };
+                            let mut fast = Bits { fast: true, ..old };
+                            assert_eq!(fast.peek32(), old.peek32());
+                            assert_eq!(vlc.read(&mut fast), vlc.read(&mut old));
+                            assert_eq!(fast.pos, old.pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Valid XMA2 with one subframe per channel and both short and long
+    // coefficient codes. An unpadded final frame need not end on a byte.
+    const SIGNAL_FRAMES: usize = 4;
+    fn signal_packet(channels: usize) -> [u8; PACKET_BYTES] {
+        let decoder = Decoder::new(channels, 48_000);
+        let mut data = [0; PACKET_BYTES];
+        put_bits(&mut data, 0, 6, SIGNAL_FRAMES as u32);
+        let mut pos = HEADER_BITS;
+        let mut noise = Noise(0x847c_debf_d3a4_41c3);
+        let codes = codes();
+        for frame in 0..SIGNAL_FRAMES {
+            let start = pos;
+            pos += LENGTH_BITS as usize;
+            let mut write = |len: u32, value| {
+                put_bits(&mut data, pos, len, value);
+                pos += len as usize;
+            };
+            let write_symbol = |vlc: &Vlc, value, write: &mut dyn FnMut(u32, u32)| {
+                let &(code, symbol) = vlc
+                    .codes
+                    .iter()
+                    .find(|(_, sym)| sym.value == value)
+                    .unwrap();
+                write(symbol.len.into(), code >> (32 - symbol.len));
+            };
+            write(2, 0b10); // Fixed tiling, one 512-sample subframe.
+            if channels == 2 {
+                write(1, 0); // No post-processing transform.
+            }
+            write(9, 0); // DRC gain and trim.
+            write(2, 0); // No fill or reserved bit.
+            if channels == 2 {
+                write(3, 0b010); // Independent stereo.
+            }
+            write(channels as u32, (1 << channels) - 1); // Transmit coefficients.
+            write(1, 0); // All coefficients are vectors.
+            write(6, 8); // Quantisation step.
+            if channels == 2 {
+                write(5, 0);
+            }
+            for channel in 0..channels {
+                write(2, 0); // Scale factor step.
+                for band in 0..decoder.num_sfb[0] {
+                    let delta = match (band + frame + channel) % 7 {
+                        0 => 1,
+                        4 => -1,
+                        _ => 0,
+                    };
+                    write_symbol(&codes.scale, delta, &mut write);
+                }
+            }
+            for _ in 0..channels {
+                write(1, 0); // Run/level table, unused.
+                for i in 0..FRAME_SAMPLES / 4 {
+                    let (values, nonzero) = if i % 13 == 0 {
+                        (0x3001, 2)
+                    } else {
+                        (0x1112, 4)
+                    };
+                    write_symbol(&codes.vec4, values, &mut write);
+                    write(nonzero, noise.next() as u32 & ((1 << nonzero) - 1));
+                }
+            }
+            write(1, u32::from(frame + 1 < SIGNAL_FRAMES));
+            put_bits(&mut data, start, LENGTH_BITS, (pos - start) as u32);
+        }
+        data
+    }
+
+    #[test]
+    fn fast_bits_keep_pcm_and_errors() {
+        for channels in [1, 2] {
+            let data = signal_packet(channels);
+            let mut decoders = [false, true].map(|fast_bits| {
+                let mut decoder = Decoder::new(channels, 48_000);
+                decoder.fast_bits = fast_bits;
+                decoder
+            });
+            let mut at = Some(HEADER_BITS);
+            for index in 0..SIGNAL_FRAMES {
+                let frame = read_frame(&data, at.unwrap()).unwrap();
+                let input = if index == 1 {
+                    &frame.data[..frame.data.len() / 2]
+                } else {
+                    &frame.data
+                };
+                let [(old_result, old), (fast_result, fast)] = decoders.each_mut().map(|decoder| {
+                    let mut pcm = Vec::new();
+                    (decoder.decode(input, frame.bits, &mut pcm), pcm)
+                });
+                assert_eq!(old_result, fast_result);
+                assert_eq!(old, fast);
+                assert_eq!(old_result.is_err(), index == 1);
+                if old_result.is_ok() {
+                    assert!(old.iter().any(|&sample| sample != 0));
+                }
+                at = frame.next;
+            }
+            assert!(at.is_none());
+            let [old_tail, fast_tail] = decoders.each_mut().map(|decoder| {
+                let mut pcm = Vec::new();
+                decoder.flush(&mut pcm);
+                pcm
+            });
+            assert_eq!(old_tail, fast_tail);
+            assert!(old_tail.iter().any(|&sample| sample != 0));
+        }
+    }
+
+    /// `cargo test --release -p victory-formats xma_packet_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn xma_packet_throughput() {
+        const PACKETS: usize = 2048;
+        for channels in [1, 2] {
+            let data = signal_packet(channels);
+            let time = |fast_bits| {
+                let mut decoder = Decoder::new(channels, 48_000);
+                decoder.fast_bits = fast_bits;
+                let mut pcm = Vec::with_capacity(FRAME_SAMPLES * channels);
+                let started = std::time::Instant::now();
+                for _ in 0..PACKETS {
+                    let mut at = Some(HEADER_BITS);
+                    while let Some(frame) =
+                        at.and_then(|at| read_frame(std::hint::black_box(&data), at))
+                    {
+                        pcm.clear();
+                        decoder.decode(&frame.data, frame.bits, &mut pcm).unwrap();
+                        std::hint::black_box(&pcm);
+                        at = frame.next;
+                    }
+                }
+                started.elapsed().as_secs_f64() * 1e6 / PACKETS as f64
+            };
+            let mut times = [[0.0; 5]; 2];
+            for trial in 0..5 {
+                for i in [trial % 2, 1 - trial % 2] {
+                    times[i][trial] = time(i == 1);
+                }
+            }
+            let [old, fast] = times.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                times[2]
+            });
+            println!(
+                "{channels} ch, {SIGNAL_FRAMES} frames/packet: {old:.2} -> {fast:.2} us/packet, {:.2}x",
+                old / fast
+            );
         }
     }
 
