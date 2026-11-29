@@ -385,3 +385,12 @@ focus.
 
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
+
+## F1 keyboard page navigation
+
+In the F1 settings, key bindings and save-import lists, **PageUp/PageDown**
+move by one page and **Home/End** select the first/last visible entry. The
+page counter appears below the controls. Page keys stop at the ends; the
+existing Up/Down arrows still wrap. Hidden settings are skipped. While
+recording a key binding, these keys remain available as bindings rather
+than moving the selection.
