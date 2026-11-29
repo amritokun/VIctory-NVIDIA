@@ -416,6 +416,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(16, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -1963,8 +1964,11 @@ mod tests {
             let Some(mut harness) = WarpHarness::on(software) else {
                 continue;
             };
-            let pass = make(&harness.device, |bytes| Some(harness.default_uav(bytes)))
-                .expect("ambient passes build");
+            let pass = make(&harness.device, |bytes| {
+                let extra = if bytes == POINT_BYTES { 256 } else { 0 };
+                Some(harness.default_uav(bytes + extra))
+            })
+            .expect("ambient passes build");
 
             // SAFETY: plain D3D12 upload/readback buffers and compute dispatches.
             unsafe {
@@ -2027,8 +2031,9 @@ mod tests {
                 let dummy = make_tex(1, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 let up_depth = make_buf(D3D12_HEAP_TYPE_UPLOAD, u64::from(dh) * 256, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let up_cells = make_buf(D3D12_HEAP_TYPE_UPLOAD, CELL_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_sentinel = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let rb_cells = make_buf(D3D12_HEAP_TYPE_READBACK, CELL_BYTES, D3D12_RESOURCE_STATE_COPY_DEST);
-                let rb_points = make_buf(D3D12_HEAP_TYPE_READBACK, POINT_BYTES, D3D12_RESOURCE_STATE_COPY_DEST);
+                let rb_points = make_buf(D3D12_HEAP_TYPE_READBACK, POINT_BYTES + 256, D3D12_RESOURCE_STATE_COPY_DEST);
 
                 let mut depth_vals = vec![0.0f32; (dw * dh) as usize];
                 let mut ptr = std::ptr::null_mut();
@@ -2059,6 +2064,12 @@ mod tests {
                     std::ptr::copy_nonoverlapping([r, g, b, 1.0].as_ptr(), cptr.add(i * 4), 4);
                 }
                 up_cells.Unmap(0, None);
+                up_sentinel.Map(0, None, Some(&mut ptr)).unwrap();
+                const SENTINEL: u32 = 0xDEAD_BEEF;
+                for i in 0..64usize {
+                    *ptr.cast::<u32>().add(i) = SENTINEL;
+                }
+                up_sentinel.Unmap(0, None);
 
                 let heap: ID3D12DescriptorHeap = harness
                     .device
@@ -2111,6 +2122,7 @@ mod tests {
                 let l = &harness.list;
                 l.CopyTextureRegion(&dst_depth, 0, 0, 0, &src_depth, None);
                 l.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                l.CopyBufferRegion(&pass.points, POINT_BYTES, &up_sentinel, 0, 256);
                 crate::barstat::rb(
                     l,
                     &[
@@ -2138,6 +2150,10 @@ mod tests {
                 l.SetPipelineState(&pass.gather);
                 l.Dispatch(10, 45, 1);
                 uav_barrier_for(l, &pass.points);
+                // Oversized dispatch (e.g. legacy 20x45 from 8x2 threads) must
+                // early-return past PX/PY without touching the trailing sentinel.
+                l.Dispatch(20, 45, 1);
+                uav_barrier_for(l, &pass.points);
 
                 crate::barstat::rb(
                     l,
@@ -2147,7 +2163,7 @@ mod tests {
                     ],
                 );
                 l.CopyBufferRegion(&rb_cells, 0, &pass.cells, 0, CELL_BYTES);
-                l.CopyBufferRegion(&rb_points, 0, &pass.points, 0, POINT_BYTES);
+                l.CopyBufferRegion(&rb_points, 0, &pass.points, 0, POINT_BYTES + 256);
                 harness.submit_and_wait();
 
                 // Verify parallel `mean` matches exact CPU average of all 2304 cells.
@@ -2181,6 +2197,11 @@ mod tests {
                 };
                 rb_points.Map(0, None, Some(&mut ptr)).unwrap();
                 let got_pts = std::slice::from_raw_parts(ptr.cast::<f32>(), (POINT_BYTES / 4) as usize);
+                let tail = std::slice::from_raw_parts(ptr.cast::<u8>().add(POINT_BYTES as usize).cast::<u32>(), 64);
+                assert!(
+                    tail.iter().all(|&w| w == SENTINEL),
+                    "{label}: oversized gather dispatch wrote past POINT_BYTES"
+                );
                 for (gx, gy) in [(0u32, 0u32), (15, 0), (16, 1), (79, 45), (159, 89)] {
                     let px = ((gx as f32 + 0.5) * dw as f32 / 160.0) as i32;
                     let py = ((gy as f32 + 0.5) * dh as f32 / 90.0) as i32;
