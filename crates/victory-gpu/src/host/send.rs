@@ -160,8 +160,24 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+struct SparePool {
+    kept: Vec<Memory>,
+    bytes: u64,
+    low: u64,
+}
+
+impl SparePool {
+    const fn new() -> Self {
+        Self {
+            kept: Vec::new(),
+            bytes: 0,
+            low: 0,
+        }
+    }
+}
+
 /// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static SPARE: Mutex<SparePool> = Mutex::new(SparePool::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]); a
 /// fraction of it on a small host: these sit in L0, and with under 24 GiB of
@@ -176,15 +192,37 @@ fn kept() -> u64 {
     }
 }
 
-/// Under host memory pressure the spares go down to a hot floor, all gone
-/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
-/// in `host.rs`). The sweep calls this with the others.
+/// Under host memory pressure the unborrowed low-water surplus goes down to a
+/// hot floor, all gone when commit is critical (as the copy sources' spares
+/// are, `spare_trim_to` in `host.rs`). The sweep calls this with the others.
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
+    let critical = crate::residency::critical_commit();
+    let floor = if critical {
+        0
+    } else if super::keeps_under_pressure() {
+        128 << 20
+    } else {
+        16 << 20
+    };
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if critical {
+            spare.bytes = 0;
+            spare.low = 0;
+            freed = std::mem::take(&mut spare.kept);
+        } else {
+            let mut left = spare.low.saturating_sub(floor);
+            while let Some(at) = spare.kept.iter().position(|m| m.size <= left) {
+                let m = spare.kept.remove(at);
+                left -= m.size;
+                spare.bytes -= m.size;
+                freed.push(m);
+            }
+            spare.low = spare.bytes;
+        }
     }
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -215,9 +253,12 @@ fn writeback() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.kept.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let m = spare.kept.swap_remove(i);
+            spare.bytes -= m.size;
+            spare.low = spare.low.min(spare.bytes);
+            return Some(m);
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -241,12 +282,20 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let max_kept = kept();
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes += memory.size;
+        spare.kept.push(memory);
+        while spare.bytes > max_kept && !spare.kept.is_empty() {
+            let m = spare.kept.remove(0);
+            spare.bytes -= m.size;
+            spare.low = spare.low.min(spare.bytes);
+            freed.push(m);
+        }
     }
+    drop(freed);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
