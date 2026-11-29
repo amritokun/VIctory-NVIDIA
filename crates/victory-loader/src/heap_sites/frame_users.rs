@@ -842,6 +842,7 @@ pub(super) const TESTED: &[usize] = &[
     0x104eea2,
     0x104eec0,
     0x106598f,
+    // RVA band >= 0x11a3290
     0x11a3290,
     0x11a32ea,
     0x11a333f,
@@ -892,6 +893,7 @@ pub(super) const TESTED: &[usize] = &[
     0x2258693,
     0x2258705,
     0x225875d,
+    // RVA band >= 0x22587b5
     0x22587b5,
     0x225880e,
     0x2258861,
@@ -942,6 +944,7 @@ pub(super) const TESTED: &[usize] = &[
     0x25f15a9,
     0x25f1d53,
     0x25f4d38,
+    // RVA band >= 0x2618370
     0x2618370,
     0x2618e31,
     0x2618e8a,
@@ -992,6 +995,7 @@ pub(super) const TESTED: &[usize] = &[
     0x2a6b210,
     0x2a6b260,
     0x2a6b2b3,
+    // RVA band >= 0x2a6b303
     0x2a6b303,
     0x2a6e01c,
     0x2a6e079,
@@ -1042,6 +1046,7 @@ pub(super) const TESTED: &[usize] = &[
     0x35baf31,
     0x35baf8a,
     0x35bafd9,
+    // RVA band >= 0x35bedba
     0x35bedba,
     0x35bee1f,
     0x35bee88,
