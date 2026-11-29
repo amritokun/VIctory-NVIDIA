@@ -1979,13 +1979,17 @@ pub(crate) fn make_waiting() {
 /// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
 /// other slots are all a draw's to make again: their slots picked by index
 /// come with the others, flagged (the third field), and are queued again
-/// once a shader reads them (`crate::sampled::evicted`).
+/// once a shader reads them (`crate::sampled::evicted`). With `cold_since`
+/// (`VICTORY_COLD_EVICT_S`, `crate::resource::cold_evict_ms`) the marks are
+/// trusted so too, but a texture is cold only if no shader marked it since
+/// frame `cold` (further back than `cutoff`).
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    cold_since: Option<u64>,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
@@ -2006,7 +2010,7 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                if crate::sampled::sampled_since(index, cold_since.unwrap_or(cutoff)).unwrap_or(true) {
                     sampled.insert(raw);
                 }
                 if ok || indexed {
@@ -2027,7 +2031,7 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
+    let trusted = crate::sampled::evict_on() || cold_since.is_some();
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });

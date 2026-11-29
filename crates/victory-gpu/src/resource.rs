@@ -3503,6 +3503,32 @@ pub(crate) fn slot_evict_on() -> bool {
     slot_evict_settings().is_some()
 }
 
+/// `VICTORY_COLD_EVICT_S=<s>` (off by default; needs
+/// `VICTORY_SAMPLED_MARKS=1`): [`slot_evict`] also lets go of textures only
+/// shaders pick by index, as `VICTORY_SAMPLED_EVICT=1` does, but only those
+/// no shader marked for that long (10 to 110 s: the ring's two minutes)
+/// instead of its 4-15 s idle time. Run H (v2026.11.29.01, RTX 5060 8 GB,
+/// 2026-11-29): with `SAMPLED_EVICT=0` slot eviction let go of 0 textures in
+/// 12 minutes, every slotted one being picked by index, while ~930 MB of
+/// them were marked by no shader and the queue had no room from the first
+/// minute on; `SAMPLED_EVICT=1` was turned off for foliage that flickered,
+/// sampled now and then and let go between.
+#[cfg(windows)]
+pub(crate) fn cold_evict_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        cold_evict_ms_from(std::env::var("VICTORY_COLD_EVICT_S").ok().as_deref())
+            .filter(|_| victory_shader::emit::sampled_marks_on())
+    })
+}
+
+/// [`cold_evict_ms`]'s reading of its switch's value.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cold_evict_ms_from(v: Option<&str>) -> Option<u64> {
+    let s = v?.trim().parse::<u64>().ok().filter(|&s| s > 0)?;
+    Some(s.clamp(10, 110) * 1000)
+}
+
 /// How many bytes over `percent` of `budget` the card's `used` is.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn excess(budget: u64, used: u64, percent: u64) -> u64 {
@@ -3600,7 +3626,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
+        let cold = cold_evict_ms().and_then(|ms| frame_at(&ring, now_ms.saturating_sub(ms)));
+        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms)).map(|at| (at, cold))
     };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -3629,7 +3656,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
-    let Some(cutoff) = cutoff else {
+    let Some((cutoff, cold_cutoff)) = cutoff else {
         return (0, 0);
     };
     // Held to the end: a texture leaves the table before it is freed, under
@@ -3664,7 +3691,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff, cold_cutoff);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -5292,6 +5319,16 @@ mod tests {
         }
         // Only made again, nothing let go this time: still told.
         assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+    }
+
+    #[test]
+    fn cold_eviction_reads_seconds_within_the_ring() {
+        assert_eq!(super::cold_evict_ms_from(None), None);
+        assert_eq!(super::cold_evict_ms_from(Some("0")), None);
+        assert_eq!(super::cold_evict_ms_from(Some("x")), None);
+        assert_eq!(super::cold_evict_ms_from(Some("45")), Some(45_000));
+        assert_eq!(super::cold_evict_ms_from(Some("3")), Some(10_000));
+        assert_eq!(super::cold_evict_ms_from(Some("600")), Some(110_000));
     }
 
     /// Between the lines nothing starts; over the high one eviction starts
