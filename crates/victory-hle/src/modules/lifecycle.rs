@@ -985,6 +985,8 @@ pub fn wait_for_previous() {
 fn end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
+    // A refresh rate the game's Fullscreen took goes back to the monitor's own.
+    victory_gpu::window_mode::restore_refresh_rate();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

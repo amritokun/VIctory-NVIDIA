@@ -122,7 +122,7 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_refresh"), c"Refresh Rate"),
     (
         joaat("vid_refresh_desc"),
-        c"The refresh rate kept in the game's settings. The display keeps its own refresh rate.",
+        c"The refresh rate the display is switched to in Fullscreen, at its current resolution. 60 Hz, Windowed and Borderless keep the desktop's refresh rate.",
     ),
     (joaat("vid_vsync"), c"VSync"),
     (
@@ -130,7 +130,10 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
         c"Synchronizes the frame rate with the display's refresh rate to prevent screen tearing.",
     ),
     (joaat("triple_buffer"), c"Triple Buffering"),
-    (joaat("triple_buffer_desc"), c"Has no effect: VIctory keeps its own frame buffering."),
+    (
+        joaat("triple_buffer_desc"),
+        c"Lets more finished frames wait for the display: smoother motion with VSync on, at some cost in input latency. On keeps eight buffers, off two; until the row is first changed, VIctory keeps its eight. Frame generation keeps its own buffering.",
+    ),
     (joaat("vid_framerate_limit"), c"Frame Rate Limit"),
     (joaat("vid_framerate_limit_desc"), c"The highest frame rate the game runs at."),
     (joaat("vid_adapter"), c"Adapter"),

@@ -13588,8 +13588,13 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 ///
 /// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
 /// multi-frame generation (up to 6X) presents multiple synthesized frames per
-/// engine frame.
+/// engine frame. Our own swap chain has them too unless the game's Triple
+/// Buffering row was changed to off ([`buffer_count`]).
 pub const BUFFERS: u32 = 8;
+
+/// Our own swap chain's buffer count with the game's Triple Buffering row off: two, as every
+/// swap chain had before multi-frame generation needed [`BUFFERS`].
+const BUFFERS_ROW_OFF: u32 = 2;
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
@@ -13657,6 +13662,14 @@ struct Presenter {
     /// The game's VSync row, once it is followed ([`crate::display_settings::poll`]); None:
     /// the stock presents.
     vsync: Option<u32>,
+    /// The swap chain's buffer count, as it was made or last resized.
+    buffers: u32,
+    /// The count the game's Triple Buffering row asks for ([`buffer_count`]), which the resize in
+    /// [`Host::present_planes`] makes.
+    buffers_wanted: u32,
+    /// Why the swap chain keeps its buffer count whatever the row says: frame generation owns it,
+    /// or another count was refused. None: the row is followed.
+    buffers_kept: Option<&'static str>,
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -13703,6 +13716,31 @@ fn present_sync(p: &Presenter) -> (u32, DXGI_PRESENT) {
         Some(sync @ 1..) => (sync.min(2), DXGI_PRESENT(0)),
         _ if p.presents_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
         _ => (0, DXGI_PRESENT(0)),
+    }
+}
+
+/// Our own swap chain's buffer count for the game's Triple Buffering row once it is followed
+/// ([`crate::display_settings::poll`]: changed in this session or an earlier one; None: never
+/// changed, or not read yet): [`BUFFERS`], as every swap chain has, unless the row is off: then
+/// [`BUFFERS_ROW_OFF`] — fewer finished frames waiting for the display, as before multi-frame
+/// generation. The game's default is off: followed from the start, it would have taken everyone's
+/// swap chain down to two. (No maximum frame latency goes with it: the swap chain has no
+/// frame-latency waitable object, and is not given one.)
+fn buffer_count(triple_buffered: Option<u32>) -> u32 {
+    if triple_buffered == Some(0) { BUFFERS_ROW_OFF } else { BUFFERS }
+}
+
+#[cfg(test)]
+mod buffer_count_tests {
+    use super::{BUFFERS, BUFFERS_ROW_OFF, buffer_count};
+
+    #[test]
+    fn the_triple_buffering_row_off_is_two_buffers() {
+        assert_eq!(BUFFERS_ROW_OFF, 2, "two with the row off, as before multi-frame generation");
+        assert_eq!(buffer_count(None), BUFFERS, "never changed (or not read yet): as every swap chain");
+        assert_eq!(buffer_count(Some(0)), 2, "changed to off");
+        assert_eq!(buffer_count(Some(1)), BUFFERS);
+        assert_eq!(buffer_count(Some(7)), BUFFERS, "any value but 0 is on");
     }
 }
 
@@ -14556,16 +14594,28 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         // The game's own Settings > DISPLAY rows (the PC settings feature), read a few times a
-        // second: a window-mode change is posted to the window's thread, the VSync row kept for
-        // the presents.
+        // second: a change of window mode, or of Fullscreen's refresh rate, is posted to the
+        // window's thread, the VSync row kept for the presents, and the Triple Buffering row's
+        // buffer count made by the resize below.
         let now = coarse_ms();
         if now >= p.settings_due {
             p.settings_due = now + SETTINGS_POLL_MS;
             if let Some(applied) = crate::display_settings::poll() {
-                if let Some(mode) = applied.window_mode {
-                    crate::window_mode::set(mode);
+                if let Some(window) = applied.window {
+                    crate::window_mode::set(window);
                 }
                 p.vsync = applied.vsync;
+                let buffers = buffer_count(applied.triple_buffered);
+                match p.buffers_kept {
+                    None => p.buffers_wanted = buffers,
+                    Some(why) if buffers != p.buffers => {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::info!(buffers = p.buffers, "display settings: the Triple Buffering row is not followed: {why}");
+                        }
+                    }
+                    Some(_) => {}
+                }
             }
         }
         crate::window_mode::set_presented_size(width, height);
@@ -14589,7 +14639,9 @@ impl Host {
                 }
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if (p.width, p.height, p.format, p.buffers) != (width, height, format, p.buffers_wanted) {
+            let buffers = p.buffers_wanted;
+            let resizing = (p.width, p.height, p.format) != (width, height, format);
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
@@ -14598,7 +14650,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain
-                        .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                        .ResizeBuffers(buffers, width, height, format, chain_flags(p.tearing))
                 }
             })?;
             match resized {
@@ -14606,15 +14658,31 @@ impl Host {
                     if p.format != format {
                         p.composer = None;
                     }
-                    (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "the swap chain's buffers were made again for another size or format"
-                    );
+                    if resizing {
+                        tracing::info!(
+                            width,
+                            height,
+                            format = format.0,
+                            frame,
+                            "the swap chain's buffers were made again for another size or format"
+                        );
+                    }
+                    if buffers != p.buffers {
+                        let row = if buffers == BUFFERS_ROW_OFF { "off" } else { "on" };
+                        tracing::info!(frame, "display settings: the swap chain has {buffers} buffers (Triple Buffering {row})");
+                    }
+                    (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                }
+                // Another count refused: the swap chain keeps the one it has for the run (another
+                // size or format is tried again with it at the next present).
+                Err(e) if buffers != p.buffers => {
+                    tracing::warn!(error = %e, "display settings: the swap chain refused {buffers} buffers and keeps {}", p.buffers);
+                    p.buffers_wanted = p.buffers;
+                    p.buffers_kept = Some("the swap chain refused another buffer count");
+                    if resizing {
+                        return None;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
@@ -15082,6 +15150,19 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            // Frame generation's swap chain keeps the count it was made with; our own has the game's
+            // Triple Buffering row's once the row is followed ([`buffer_count`]).
+            let buffers_kept = if fsr.is_some() {
+                Some("FSR 3 frame generation's swap chain keeps its own buffers")
+            } else if matches!(proxied, Some(Ok(_))) {
+                Some("DLSS Frame Generation's swap chain keeps the buffers its options name")
+            } else {
+                None
+            };
+            let own = DXGI_SWAP_CHAIN_DESC1 {
+                BufferCount: buffer_count(crate::display_settings::triple_buffered()),
+                ..desc
+            };
             let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
@@ -15089,18 +15170,19 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?
                 }
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
                 None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
             no_alt_enter(&swap_chain, hwnd);
+            let buffers = if buffers_kept.is_some() { desc.BufferCount } else { own.BufferCount };
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -15122,6 +15204,9 @@ impl Host {
                 present_refused: false,
                 settings_due: 0,
                 vsync: None,
+                buffers,
+                buffers_wanted: buffers,
+                buffers_kept,
             })
         }
     }

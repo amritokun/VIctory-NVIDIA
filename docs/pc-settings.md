@@ -8,11 +8,13 @@ own Settings: the **Graphics** tab, added after the console's tabs, and a
   and up, even dimensions, up to 3840x2160), always including 2560x1440
   and 3840x2160. Takes effect at the next start, with the Series X
   profile.
-- **Refresh Rate** — 60 Hz plus the host monitor's higher rates.
+- **Refresh Rate** — 60 Hz plus the host monitor's higher rates;
+  Fullscreen switches the monitor to the chosen rate (see below).
 - **VSync** — Off / Every Refresh / Every Second Refresh, applied to how
   frames are presented once the row has been changed (see below).
-- **Triple Buffering** — shown for completeness; VIctory's present path
-  keeps its own buffering.
+- **Triple Buffering** — on, the eight swap chain buffers every swap
+  chain has; off, two, as before multi-frame generation; followed, as
+  VSync is, once the row has been changed (see below).
 - **Window Mode** — Windowed / Borderless / Fullscreen, applied live to
   the title's window.
 
@@ -20,16 +22,16 @@ The Monitor row the console build has in that section is hidden. The
 console build has no text for any of it: VIctory supplies the labels,
 descriptions and value names, in English (see [Text](#text)).
 
-Window Mode and VSync are read back from the game's own committed
-settings (what Accept saved), a few times a second. The feature only
-runs on the retail build it was verified against; on any other build, or
-with `VICTORY_PC_SETTINGS=0`, nothing changes. Nothing of it is in
-VIctory's F1 menu.
+Window Mode, Refresh Rate, VSync and Triple Buffering are read back from
+the game's own committed settings (what Accept saved), a few times a
+second. The feature only runs on the retail build it was verified
+against; on any other build, or with `VICTORY_PC_SETTINGS=0`, nothing
+changes. Nothing of it is in VIctory's F1 menu.
 
-VIctory keeps the two choices the game cannot keep for it in
+VIctory keeps the choices the game cannot keep for it in
 `pc-settings.txt` in its home folder (`VICTORY_HOME`, else
-`%LOCALAPPDATA%\victory`): `resolution=WxH` and `vsync=<n>`, one
-`key=value` line each.
+`%LOCALAPPDATA%\victory`): `resolution=WxH`, `vsync=<n>` and
+`triple=<0|1>`, one `key=value` line each.
 
 ## Text
 
@@ -89,15 +91,18 @@ console build), so VIctory applies the row's value to the title's window:
   down, proportions kept, where the monitor is smaller), centred on the
   monitor it is on.
 - **Fullscreen** — a borderless popup covering the whole monitor; the
-  picture is scaled to it. There is deliberately no exclusive-fullscreen
-  mode: on a flip-model swap chain it buys nothing over borderless, and
-  it would fight frame generation and tearing.
+  picture is scaled to it, and the monitor runs at the Refresh Rate
+  row's rate (see [Refresh Rate](#refresh-rate)). There is deliberately
+  no exclusive-fullscreen mode: on a flip-model swap chain it buys
+  nothing over borderless, and it would fight frame generation and
+  tearing.
 
 A change applies within a quarter of a second of Accept. The present
 thread only notices it and posts it to the window's own thread, which
-does the restyle. The swap chain's buffers keep the game's output size
-whatever the window's size: Windows scales the picture to the window, so
-no buffers are made again and frame generation runs on across a change.
+does the restyle and any refresh-rate change. The swap chain's buffers
+keep the game's output size whatever the window's size: Windows scales
+the picture to the window, so no buffers are made again and frame
+generation runs on across a change.
 At the start, a borderless or fullscreen row saved earlier is taken when
 the title makes its window if the game's settings are there by then,
 else with the first frames. A value past the row's three leaves the
@@ -153,9 +158,65 @@ The row offers 60 Hz plus the host monitor's higher rates
 (`refresh_rates()`), plus `VICTORY_DISPLAY_REFRESH=<hz>` (61–240) when
 set, each named `N Hz`. It shows the offered rate nearest the game's
 refresh-rate setting. A pick is written into that setting as `{N, 1}`,
-and Accept commits it with the other rows. VIctory does not apply it: the
-mode list the title is told of stays 60 Hz (plus
-`VICTORY_DISPLAY_REFRESH`), and the display keeps its own refresh rate.
+and Accept commits it with the other rows.
+
+In Fullscreen, VIctory switches the window's monitor to the rate the row
+shows, at the monitor's current resolution
+(`crates/victory-gpu/src/window_mode.rs`). The mode is one the monitor
+lists (`EnumDisplaySettingsW`): the first at its current size, bit depth
+and scan whose frequency is exactly that rate. The row's rates are those
+lists' own frequencies, so a 119.88 Hz mode is offered as `119 Hz`, and
+`120 Hz` is a mode of its own. It is set with
+`ChangeDisplaySettingsExW(..., CDS_FULLSCREEN)`, a temporary change, on
+the window's own thread like the restyle, never on the present thread: a
+mode change holds its caller for about a second. The log says
+`display settings: Fullscreen refresh rate N Hz`. A rate the monitor
+lists no mode for at its current size, or one it refuses, is logged once
+with the rate and the size, and Fullscreen goes on at the monitor's
+rate.
+
+Nothing changes for 60 Hz, the game's default (so that Fullscreen
+changes nothing for whoever never picks a rate), for a rate the monitor
+runs at already, or in Windowed and Borderless: the desktop's rate is
+kept. The monitor's own mode, saved before the first change, is put back
+(`display settings: the monitor's own refresh rate N Hz is back`) when
+the window leaves Fullscreen or the row goes back to 60 Hz, when the
+window is destroyed, and when the title ends. A process that ends
+without putting it back (a crash) leaves that to Windows, which is
+reported to undo `CDS_FULLSCREEN` changes when their process ends. The
+resolution is never changed. The rates the title is told of stay 60 Hz
+(plus `VICTORY_DISPLAY_REFRESH`), and the VSync row keeps its meaning:
+every refresh is every refresh at the new rate.
+
+## Triple Buffering
+
+Every swap chain has eight buffers (`BUFFERS` in
+`crates/victory-gpu/src/host.rs`), which multi-frame generation needs
+(#1233). The game's saved default for its Triple Buffering row is off, so,
+as with VSync, VIctory's own swap chain keeps those eight until the row is
+changed — in this session, or in an earlier one (`triple=` in
+`pc-settings.txt`). From then on the row is followed, and each value it
+takes is saved: eight with it on, and two with it off, as every swap
+chain had before. With two, no more than one finished frame waits for
+the display: with VSync on, a frame that misses a refresh holds up the
+one after it, so motion is less smooth, for less input latency. With
+the stock presents (shown at once) it changes little.
+
+A change is made within a quarter of a second of Accept, by the path a
+change of the output's size takes: the presents sent ahead are waited
+for, then `ResizeBuffers` runs with the new count and the same size,
+format and flags. The log says
+`display settings: the swap chain has N buffers (Triple Buffering on)`
+(or `off`). A swap chain made once the row is followed, and off, is made
+with two (`presenting to a window ... buffers=2`); otherwise it has
+eight. Removing the `triple=` line from `pc-settings.txt` (with the game
+closed) goes back to eight until the row is changed again. The swap chain
+has no frame-latency waitable object, so no maximum frame latency is set.
+
+Frame generation's swap chain keeps its buffers: DLSS Frame Generation's,
+whose options name the eight, and FSR 3's frame interpolation swap chain,
+which keeps its own. The row is then not followed, which is logged once
+(`display settings: the Triple Buffering row is not followed: ...`).
 
 ## Switches
 

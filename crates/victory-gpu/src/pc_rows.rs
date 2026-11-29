@@ -296,8 +296,9 @@ fn resolution_index(modes: &[(u32, u32)], (w, h): (u32, u32)) -> usize {
 }
 
 /// The index of the rate in `rates` nearest `num / den` Hz (`den` 0 taken
-/// as 1).
-fn refresh_index(rates: &[u32], num: u32, den: u32) -> usize {
+/// as 1): the rate the row shows, and the one Fullscreen takes
+/// (`crate::window_mode`).
+pub(crate) fn refresh_index(rates: &[u32], num: u32, den: u32) -> usize {
     let den = u64::from(den.max(1));
     nearest(rates, |hz| (u64::from(hz) * den).abs_diff(u64::from(num)))
 }
