@@ -3,8 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
-    reads_mask_as_data,
+    MASK_ELSEWHERE, NEEDS, Why, has_memory_or_export_side_effect, reads_mask_as_data,
 };
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -411,6 +410,8 @@ pub(super) fn need(block: usize) {
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
 /// With [`uniform_loads_on`] a buffer load's result counts too.
+// (`loads` gates the fixed-point walk below; each pass ends at its `break`.)
+#[allow(clippy::while_immutable_condition)]
 pub(super) fn lane_uniform(
     p: &Program,
     st: &Structured,
