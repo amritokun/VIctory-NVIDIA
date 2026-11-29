@@ -55,6 +55,8 @@ pub use victory_gpu::dxr;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+#[cfg(windows)]
+pub use victory_gpu::mods;
 pub use victory_gpu::save_share;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]

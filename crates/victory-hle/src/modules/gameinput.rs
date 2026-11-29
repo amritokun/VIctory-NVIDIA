@@ -2567,6 +2567,8 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            // Buttons a mod takes for itself (an open mod menu) never reach the title.
+            state.Gamepad.wButtons &= !victory_gpu::mods::captured().pad_buttons;
             Some(convert(&state.Gamepad))
         }
     }
@@ -2578,7 +2580,10 @@ mod host {
             let buttons = if menu_open {
                 0
             } else {
+                let taken = victory_gpu::mods::captured();
                 [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
+                    // A mouse button a mod takes is not the title's.
+                    .filter(|&(_, vk)| !taken.key(vk as u8))
                     // SAFETY: virtual-key state query.
                     .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
             };
@@ -2747,9 +2752,11 @@ mod host {
             let mut down = scripted();
             let scripted_keys = down.len();
             if focused() {
+                let taken = victory_gpu::mods::captured();
                 // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
+                // mouse buttons (below 0x08). A key a mod takes is not the title's.
                 let held: Vec<u8> = (0x08..=0xFE_u8)
+                    .filter(|&vk| !taken.key(vk))
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)

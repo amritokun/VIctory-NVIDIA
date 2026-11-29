@@ -6255,6 +6255,7 @@ mod lazy;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
+mod modhooks;
 mod panel;
 pub(crate) mod place;
 mod pacing;
@@ -14696,6 +14697,8 @@ impl Host {
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
             p.panel.draw(self, copy, &back, (width, height), format);
+            // The mods folder's pictures, under our notices and the F1 menu.
+            modhooks::draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
