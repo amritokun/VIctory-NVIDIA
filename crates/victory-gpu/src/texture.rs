@@ -147,9 +147,9 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
 
 /// Pressure for device-local detiling spares, from the existing local DXGI sample.
 /// Live staging buffers, including ones held by lists, are outside this pool.
-pub(crate) fn linear_spare_room(video: Option<[u64; 4]>) {
+pub(crate) fn linear_spare_room(video: Option<[u64; 4]>, now: u64) {
     if let Some([budget, used, ..]) = video {
-        let retired = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).room(budget, used);
+        let retired = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner()).room(budget, used, now);
         drop(retired);
     }
 }
@@ -711,10 +711,8 @@ impl Drop for Staging {
         if let Some(gpu) = &self.gpu
             && gpu.pooled != 0
         {
-            SPARE_LINEAR
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give(gpu.pooled, || SpareLinear(gpu.linear.clone()));
+            let mut spare = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+            spare.give(gpu.pooled, crate::host::now_ms(), || SpareLinear(gpu.linear.clone()));
         }
     }
 }

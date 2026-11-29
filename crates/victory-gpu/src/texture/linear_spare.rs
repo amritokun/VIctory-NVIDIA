@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const LINEAR_POOL_MOST: u64 = 256 << 20;
+/// Minimum idle time for a returned buffer before eviction under pressure.
+pub(super) const LINEAR_IDLE_MS: u64 = 2_000;
 
 pub(super) struct LinearSpares<T> {
-    buffers: BTreeMap<u64, Vec<T>>,
+    buffers: BTreeMap<u64, VecDeque<(u64, T)>>,
     bytes: u64,
     over_budget: bool,
 }
@@ -18,29 +20,42 @@ impl<T> LinearSpares<T> {
     }
 
     pub(super) fn take(&mut self, size: u64) -> Option<T> {
-        let item = self.buffers.get_mut(&size)?.pop()?;
+        let (_, item) = self.buffers.get_mut(&size)?.pop_back()?;
         self.bytes -= size;
         Some(item)
     }
 
-    pub(super) fn give(&mut self, size: u64, clone: impl FnOnce() -> T) {
-        if !self.over_budget && size <= LINEAR_POOL_MOST - self.bytes {
-            self.buffers.entry(size).or_default().push(clone());
+    /// `now` is sampled under the pool lock, so entries are ordered by return.
+    pub(super) fn give(&mut self, size: u64, now: u64, clone: impl FnOnce() -> T) {
+        if size <= LINEAR_POOL_MOST - self.bytes {
+            self.buffers
+                .entry(size)
+                .or_default()
+                .push_back((now, clone()));
             self.bytes += size;
         }
     }
 
-    /// Returns only spare buffers. The caller drops them after unlocking.
-    pub(super) fn room(&mut self, budget: u64, used: u64) -> BTreeMap<u64, Vec<T>> {
+    /// Returns expired spares; the caller drops them after unlocking.
+    pub(super) fn room(&mut self, budget: u64, used: u64, now: u64) -> Vec<T> {
         if budget != 0 {
             self.over_budget = used >= budget;
         }
-        if self.over_budget && self.bytes != 0 {
-            self.bytes = 0;
-            std::mem::take(&mut self.buffers)
-        } else {
-            BTreeMap::new()
+        let mut retired = Vec::new();
+        if self.over_budget {
+            self.buffers.retain(|size, bucket| {
+                while bucket
+                    .front()
+                    .is_some_and(|(returned, _)| now.saturating_sub(*returned) >= LINEAR_IDLE_MS)
+                {
+                    let (_, item) = bucket.pop_front().unwrap();
+                    self.bytes -= size;
+                    retired.push(item);
+                }
+                !bucket.is_empty()
+            });
         }
+        retired
     }
 }
 
@@ -49,31 +64,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linear_spares_trim_only_returned_buffers_at_the_local_budget() {
+    fn linear_spares_expire_only_cold_returned_buffers_at_the_local_budget() {
         let mut pool = LinearSpares::new();
-        pool.give(16, || 1);
-        pool.give(16, || 2);
+        pool.give(16, 0, || 1);
+        pool.give(16, 1, || 2);
         let checked_out = pool.take(16).unwrap();
-        assert!(pool.room(64, 63).is_empty());
-        assert_eq!(pool.room(64, 64).remove(&16), Some(vec![1]));
+        pool.give(16, LINEAR_IDLE_MS - 1, || 3);
+        assert!(pool.room(64, 64, LINEAR_IDLE_MS - 1).is_empty());
+        assert!(pool.room(64, 63, LINEAR_IDLE_MS).is_empty());
+        assert_eq!(pool.room(64, 64, LINEAR_IDLE_MS), vec![1]);
+        assert_eq!(pool.take(16), Some(3));
         assert_eq!(checked_out, 2);
-        assert!(pool.take(16).is_none());
         assert_eq!(pool.bytes, 0);
     }
 
     #[test]
-    fn linear_spares_stay_empty_until_local_budget_recovers() {
-        let mut pool = LinearSpares::<u8>::new();
-        assert!(pool.room(0, 0).is_empty());
-        pool.give(LINEAR_POOL_MOST, || 1);
-        pool.give(16, || panic!("cache limit must still apply"));
-        assert_eq!(pool.room(64, 65).remove(&LINEAR_POOL_MOST), Some(vec![1]));
-        pool.room(0, 0);
-        pool.give(16, || panic!("cache must not refill under pressure"));
-        assert!(pool.take(16).is_none());
-        pool.room(64, 63);
-        pool.give(16, || 2);
-        assert_eq!(pool.take(16), Some(2));
+    fn linear_spares_reuse_hot_buffers_under_persistent_pressure() {
+        let mut pool = LinearSpares::new();
+        pool.give(LINEAR_POOL_MOST, 0, || 1);
+        pool.give(16, 0, || panic!("cache limit must still apply"));
+        assert!(pool.room(64, 65, 0).is_empty());
+        for now in (1_000..=4_000).step_by(1_000) {
+            assert!(pool.room(0, 0, now).is_empty());
+            let item = pool.take(LINEAR_POOL_MOST).expect("recently used spare");
+            pool.give(LINEAR_POOL_MOST, now, || item);
+        }
+        assert_eq!(pool.room(0, 0, 4_000 + LINEAR_IDLE_MS), vec![1]);
         assert_eq!(pool.bytes, 0);
     }
 }
