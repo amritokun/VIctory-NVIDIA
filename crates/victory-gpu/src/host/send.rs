@@ -155,10 +155,25 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    on_card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+
+/// Live send buffers, including in-flight buffers and spares.
+static LIVE_BYTES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(super) fn live_bytes() -> [u64; 2] {
+    LIVE_BYTES.each_ref().map(|bytes| bytes.load(Ordering::Relaxed))
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        LIVE_BYTES[usize::from(self.on_card)].fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
@@ -224,6 +239,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let on_card = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => {
@@ -232,10 +248,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     };
     name(&buffer, || "bytes a submission sends up".into());
+    LIVE_BYTES[usize::from(on_card)].fetch_add(size, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        on_card,
     })
 }
 

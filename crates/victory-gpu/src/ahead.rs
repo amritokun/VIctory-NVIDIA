@@ -45,6 +45,14 @@ static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+// The refill worker already reads these lengths. Publish its samples so
+// the memory line need not acquire either pool's lock.
+static STOCK: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+pub(crate) fn stock_bytes() -> [u64; 2] {
+    STOCK.each_ref().map(|count| count.load(Ordering::Relaxed) as u64 * SIZE)
+}
+
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -235,6 +243,8 @@ fn fill() {
         }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+        STOCK[0].store(shared, Ordering::Relaxed);
+        STOCK[1].store(card, Ordering::Relaxed);
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).

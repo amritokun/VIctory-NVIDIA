@@ -758,6 +758,9 @@ impl Section {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        if flags == SEC_COMMIT {
+            victory_gpu::procmem::physical_commit(size as u64, true);
+        }
         Ok(Self {
             handle,
             pages,
@@ -777,8 +780,17 @@ impl Section {
         self.backing.is_none()
     }
 
-    fn commit_view(&self, base: usize, len: usize) -> bool {
-        !self.reserved || commit(base, len)
+    fn note_committed(&self, index: usize, len: usize) {
+        let mut added = 0;
+        for page in index..(index + len / PAGE).min(self.pages) {
+            let bit = 1 << (page % 64);
+            if self.committed[page / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                added += PAGE as u64;
+            }
+        }
+        if self.reserved && added != 0 {
+            victory_gpu::procmem::physical_commit(added, true);
+        }
     }
 
     /// Where bytes of `n` pages from page `index` on can be written,
@@ -817,12 +829,10 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !self.commit_view(base + page * PAGE, run * PAGE) {
+            if self.reserved && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            self.note_committed(page, run * PAGE);
             page += run;
         }
         Some(base + index * PAGE)
@@ -846,10 +856,7 @@ impl Section {
         if self.reserved && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        self.note_committed(index, len);
         true
     }
 }
@@ -872,6 +879,14 @@ impl Drop for Section {
                 })
             };
         }
+        let charged_pages = if self.reserved {
+            self.committed.iter().map(|word| word.load(Ordering::Relaxed).count_ones() as usize).sum()
+        } else if self.backing.is_none() {
+            self.pages
+        } else {
+            0
+        };
+        victory_gpu::procmem::physical_commit((charged_pages * PAGE) as u64, false);
         victory_gpu::title_memory_section_gone(self.handle as usize);
         if trace_sections() {
             tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
@@ -1294,9 +1309,12 @@ impl View {
             len,
             owner: slice.section.clone(),
         };
-        if !slice.section.commit_view(at.Value as usize, len) {
+        if slice.section.reserved && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
+        }
+        if slice.section.reserved {
+            slice.section.note_committed(slice.index, len);
         }
         Some(view)
     }

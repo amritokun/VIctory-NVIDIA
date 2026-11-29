@@ -4780,8 +4780,14 @@ mod stale_tests {
     }
 }
 
-/// Copies of windows outside buffers let go since the start, and their
-/// bytes.
+/// Window retention and requested spans sampled by the idle sweep.
+static WINDOW_LEDGER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn window_ledger() -> [u64; 2] {
+    WINDOW_LEDGER.each_ref().map(|bytes| bytes.load(Ordering::Relaxed))
+}
+
+/// Copies of windows outside buffers let go since the start, and their bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Asks of draws on the 4 MiB grid that took a longer window of their cell
@@ -4904,6 +4910,19 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if crate::host::vram::line_on() {
+            let [retained, requested] = map.iter().fold([0u64; 2], |[retained, requested], (&(start, _), s)| {
+                // Several keys can name a single window.
+                if start != s.start {
+                    return [retained, requested];
+                }
+                let low = s.asked[0].load(Ordering::Relaxed);
+                let high = s.asked[1].load(Ordering::Relaxed);
+                [retained + s.len, requested + high.saturating_sub(low).min(s.len)]
+            });
+            WINDOW_LEDGER[0].store(retained, Ordering::Relaxed);
+            WINDOW_LEDGER[1].store(requested, Ordering::Relaxed);
+        }
         if map.is_empty() {
             return;
         }
@@ -4944,6 +4963,18 @@ pub(crate) fn let_go_idle() {
 /// the always-on process memory: line, crate::procmem).
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
+/// Private CPU copies and retained snapshots, followed by GPU copies,
+/// GPU windows and copy twins. The placement counters are logical bytes.
+pub(crate) fn ledger_bytes() -> [u64; 5] {
+    [
+        PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
+        KEPT_BYTES.load(Ordering::Relaxed),
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+    ]
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

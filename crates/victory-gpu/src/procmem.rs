@@ -51,6 +51,26 @@ pub fn heap_block(size: usize, made: bool) {
     }
 }
 
+static PHYSICAL_COMMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks the backing charge of XMem pagefile sections once per page,
+/// independently of how many views expose each page.
+pub fn physical_commit(bytes: u64, added: bool) {
+    if added {
+        PHYSICAL_COMMIT.fetch_add(bytes, Relaxed);
+    } else {
+        PHYSICAL_COMMIT.fetch_sub(bytes, Relaxed);
+    }
+}
+
+pub(crate) fn physical_commit_bytes() -> u64 {
+    PHYSICAL_COMMIT.load(Relaxed)
+}
+
+pub(crate) fn title_heap_bytes() -> u64 {
+    HEAP_BLOCKS[1].load(Relaxed)
+}
+
 /// A section of physical pages of `bytes` bytes was made.
 pub fn section_made(bytes: u64) {
     SECTIONS[0].fetch_add(1, Relaxed);
@@ -148,12 +168,18 @@ fn committed_regions() -> Vec<Region> {
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
 pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let [working, _, private] = process_totals();
+    (working, private)
+}
+
+/// Working set, commit charge and private usage, as reported by Windows.
+pub(crate) fn process_totals() -> [u64; 3] {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
+    [c.WorkingSetSize as u64, c.PagefileUsage as u64, c.PrivateUsage as u64]
 }
 
 /// The PC's memory in bytes: physical memory free, and what is left to
@@ -202,7 +228,8 @@ fn on() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    crate::host::vram::start_map();
+    if (!on() && !crate::host::vram::line_on()) || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -220,6 +247,12 @@ fn log() {
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
     let walked = started.elapsed();
+    if crate::host::vram::line_on() {
+        crate::host::vram::log(&census);
+    }
+    if !on() {
+        return;
+    }
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();

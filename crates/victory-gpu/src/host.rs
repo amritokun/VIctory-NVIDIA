@@ -6279,6 +6279,7 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+pub(crate) mod vram;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
