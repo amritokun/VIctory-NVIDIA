@@ -1635,6 +1635,77 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
 
+/// Ranges freed by [`Flights::done_ranges`], avoiding heap allocation and
+/// sorting for the common 0-, 1-, and small-range landings while keeping
+/// sorted `binary_search` lookup for larger sets.
+enum FreedRanges {
+    None,
+    One((usize, usize)),
+    Small { buf: [(usize, usize); 4], len: u8 },
+    Many(Vec<(usize, usize)>),
+}
+
+impl FreedRanges {
+    #[inline]
+    fn push(&mut self, range: (usize, usize)) {
+        match self {
+            Self::None => *self = Self::One(range),
+            Self::One(first) => {
+                *self = Self::Small {
+                    buf: [*first, range, (0, 0), (0, 0)],
+                    len: 2,
+                };
+            }
+            Self::Small { buf, len } => {
+                if (*len as usize) < buf.len() {
+                    buf[*len as usize] = range;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(buf.len() * 2);
+                    v.extend_from_slice(buf);
+                    v.push(range);
+                    *self = Self::Many(v);
+                }
+            }
+            Self::Many(list) => list.push(range),
+        }
+    }
+
+    #[inline]
+    fn finish(&mut self) {
+        if let Self::Many(list) = self {
+            list.sort_unstable();
+        }
+    }
+
+    #[inline]
+    fn retain_pending(&self, pending: &mut Vec<(usize, usize)>) {
+        match self {
+            Self::None => {}
+            Self::One(range) => pending.retain(|r| r != range),
+            Self::Small { buf, len } => {
+                let slice = &buf[..usize::from(*len)];
+                pending.retain(|r| !slice.contains(r));
+            }
+            Self::Many(list) => pending.retain(|r| list.binary_search(r).is_err()),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<(usize, usize)> {
+        match self {
+            Self::None => Vec::new(),
+            Self::One(range) => vec![range],
+            Self::Small { mut buf, len } => {
+                let slice = &mut buf[..usize::from(len)];
+                slice.sort_unstable();
+                slice.to_vec()
+            }
+            Self::Many(list) => list,
+        }
+    }
+}
+
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
     /// often it declares it.
@@ -1646,22 +1717,43 @@ impl Flights {
     }
 
     /// One submission that declared `ranges` (each once) is copied back:
-    /// the ranges no other submission still holds, in order.
-    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let mut free = Vec::new();
-        for range in ranges {
-            match self.0.get_mut(range) {
-                Some(f) if f.0 > 1 => f.0 -= 1,
-                Some(_) => {
-                    self.0.remove(range);
-                    free.push(*range);
+    /// the ranges no other submission still holds.
+    fn done_ranges(&mut self, ranges: &[(usize, usize)]) -> FreedRanges {
+        let mut free = FreedRanges::None;
+        if self.0.is_empty() {
+            for &range in ranges {
+                free.push(range);
+            }
+            free.finish();
+            return free;
+        }
+        for &range in ranges {
+            let is_free = match self.0.entry(range) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if e.get().0 > 1 {
+                        e.get_mut().0 -= 1;
+                        false
+                    } else {
+                        e.remove();
+                        true
+                    }
                 }
                 // Not counted (declared before anything counted): free.
-                None => free.push(*range),
+                std::collections::hash_map::Entry::Vacant(_) => true,
+            };
+            if is_free {
+                free.push(range);
             }
         }
-        free.sort_unstable();
+        free.finish();
         free
+    }
+
+    /// One submission that declared `ranges` (each once) is copied back:
+    /// the ranges no other submission still holds, in order.
+    #[cfg(test)]
+    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        self.done_ranges(ranges).into_vec()
     }
 }
 
@@ -1798,6 +1890,103 @@ mod relay_tests {
         assert_eq!(flights.done(&[a]), vec![a]);
         // A range never counted is free at once.
         assert_eq!(flights.done(&[b]), vec![b]);
+    }
+
+    #[test]
+    fn flights_done_ranges_matches_reference_across_zero_one_small_and_many() {
+        use super::FreedRanges;
+
+        fn reference_done(
+            map: &mut std::collections::HashMap<(usize, usize), (u32, u64)>,
+            ranges: &[(usize, usize)],
+            pending: &mut Vec<(usize, usize)>,
+        ) -> Vec<(usize, usize)> {
+            let mut free = Vec::new();
+            for range in ranges {
+                match map.get_mut(range) {
+                    Some(f) if f.0 > 1 => f.0 -= 1,
+                    Some(_) => {
+                        map.remove(range);
+                        free.push(*range);
+                    }
+                    None => free.push(*range),
+                }
+            }
+            free.sort_unstable();
+            pending.retain(|r| free.binary_search(r).is_err());
+            free
+        }
+
+        // Cover 0, 1, 2, 4 (Small boundary), 5 (Many transition), 16, duplicates,
+        // uncounted entries, and partially held ranges.
+        for count in [0usize, 1, 2, 3, 4, 5, 16] {
+            let mut flights = Flights::default();
+            let mut ref_map = std::collections::HashMap::new();
+            let mut ranges = Vec::new();
+            let mut pending_fast = Vec::new();
+
+            for i in (0..count).rev() {
+                let r = (i * 0x1000, i * 0x1000 + 0x800);
+                ranges.push(r);
+                pending_fast.push(r);
+                // Keep every third range held by an extra flight so some stay pending.
+                flights.declare(r, 1);
+                ref_map.insert(r, (1u32, 1u64));
+                if i % 3 == 0 {
+                    flights.declare(r, 2);
+                    ref_map.insert(r, (2u32, 2u64));
+                }
+            }
+            // Add an uncounted range + duplicate of an existing range.
+            let uncounted = (0x90_0000, 0x90_1000);
+            if count > 0 {
+                ranges.push(uncounted);
+                pending_fast.push(uncounted);
+                ranges.push(uncounted); // duplicate
+            }
+            // Extra unrelated pending range that must survive.
+            let survivor = (0xff_0000, 0xff_1000);
+            pending_fast.push(survivor);
+            let mut pending_ref = pending_fast.clone();
+
+            let freed = flights.done_ranges(&ranges);
+            match count {
+                0 => assert!(matches!(freed, FreedRanges::None)),
+                1 => assert!(matches!(freed, FreedRanges::Small { len: 2, .. } | FreedRanges::One(_))),
+                _ => {}
+            }
+            freed.retain_pending(&mut pending_fast);
+            let got_vec = freed.into_vec();
+            let ref_vec = reference_done(&mut ref_map, &ranges, &mut pending_ref);
+
+            assert_eq!(got_vec, ref_vec, "count={count}");
+            assert_eq!(pending_fast, pending_ref, "count={count}");
+            assert_eq!(flights.0, ref_map, "count={count}");
+            assert!(pending_fast.contains(&survivor), "count={count}");
+        }
+
+        // Explicitly verify exact `FreedRanges::One` fast path (single freed range).
+        let mut flights = Flights::default();
+        let a = (0x100, 0x200);
+        let b = (0x300, 0x400);
+        flights.declare(a, 1);
+        flights.declare(b, 1);
+        flights.declare(b, 2);
+        let freed = flights.done_ranges(&[a, b]);
+        assert!(matches!(freed, FreedRanges::One(r) if r == a));
+        let mut pending = vec![a, b];
+        freed.retain_pending(&mut pending);
+        assert_eq!(pending, vec![b]);
+
+        // Explicitly verify exact `FreedRanges::None` fast path (0 freed ranges).
+        let mut flights = Flights::default();
+        flights.declare(a, 1);
+        flights.declare(a, 2);
+        let freed = flights.done_ranges(&[a]);
+        assert!(matches!(freed, FreedRanges::None));
+        let mut pending = vec![a, b];
+        freed.retain_pending(&mut pending);
+        assert_eq!(pending, vec![a, b]);
     }
 
     /// The merge moves exactly the bytes the card changed, into title
@@ -5796,8 +5985,8 @@ impl Shadow {
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
-            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
+            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done_ranges(ranges);
+            free.retain_pending(&mut pending);
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
