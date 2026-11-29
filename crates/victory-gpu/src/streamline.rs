@@ -270,6 +270,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -306,10 +307,10 @@ struct Calls {
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
-    /// the frame whose simulation began.
+    /// the last frame whose simulation start was marked ([`starts_simulation`]).
     framegen_on: bool,
     framegen_times: u32,
-    simulating: Option<u32>,
+    simulated: Option<u32>,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
 }
@@ -319,7 +320,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
-    simulating: None,
+    simulated: None,
     reflex_on: false,
 });
 
@@ -1258,6 +1259,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        // (Not needed to run: without it the title's thread is not paced, as before.)
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -2510,10 +2513,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
+    if starts_simulation(calls.simulated, frame) {
         mark(abi::SIMULATION_START);
+        calls.simulated = Some(frame);
     }
-    calls.simulating = None;
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
@@ -2713,8 +2716,9 @@ static FG_STATE_READ: AtomicBool = AtomicBool::new(false);
 // before the present (of them in the latency markers), in the present call
 // (and the longest), after it (of them asking frame generation's state); on
 // the threads that record upscalings, recording one (of them waiting for our
-// lock); recording the copy of the colour without the interface.
-static TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+// lock); recording the copy of the colour without the interface; the title's
+// thread in Reflex's sleep ([`title_presented`]).
+static TIMES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const T_BEFORE: usize = 0;
 const T_MARKERS: usize = 1;
 const T_PRESENT: usize = 2;
@@ -2724,9 +2728,91 @@ const T_STATE: usize = 5;
 const T_UPSCALE: usize = 6;
 const T_UPSCALE_LOCK: usize = 7;
 const T_COPY: usize = 8;
+const T_SLEEP: usize = 9;
 
 fn spent(slot: usize, since: std::time::Instant) {
     TIMES[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// Whether frame `frame`'s simulation start is still to be marked, the last
+/// frame marked being `marked`. Two threads mark it: the presenting one, at
+/// the present before it or at its own present if none did, and the title's,
+/// after Reflex's sleep ([`title_presented`]), which runs a frame or more
+/// ahead of the presents. A start already marked for a later frame means this
+/// frame's was too, unless it lies far ahead: the line holds the title's
+/// thread to a present or two ahead, so that is numbering that began again
+/// (`victory upscaler-check`'s rounds of presents in one process) or wrapped.
+fn starts_simulation(marked: Option<u32>, frame: u32) -> bool {
+    marked.is_none_or(|m| m < frame || m.wrapping_sub(frame) > 16)
+}
+
+/// Whether the title's thread sleeps for Reflex before each frame while frame
+/// generation is on (`VICTORY_REFLEX_SLEEP=0`: not).
+///
+/// Why: NVIDIA's guides have `slReflexSleep` called every frame where the
+/// game should wait for the driver's best moment to start the next one
+/// (Reflex guide 5.0; DLSS-G guide 12.1 prefers it to the swap chain's
+/// waitable object, which Streamline owns here), and DLSS-G requires Reflex.
+/// Low latency was switched on for frame generation, but nothing slept, so
+/// the driver's pacing had nothing to act on and frames queued as they came.
+///
+/// Where: at the end of the title's Present call, on the title's thread,
+/// before it begins the next frame ([`title_presented`]): the token is the
+/// next present's, the one the present markers use. Not on the thread that
+/// sends the line of submissions: asleep there, it would hold back what the
+/// card is to run (as Reflex's pacing did in the present when frame generation
+/// was ready but off: 25.0 frames a second against 26.8, RTX 4080, boat
+/// mission, three runs each), so it does not sleep while frame generation is
+/// off either.
+/// shortcut: not measured here yet; the frame-rate line's "slept" figure and
+/// a run with the switch at 0 say what it costs and gives.
+fn reflex_sleep_on() -> bool {
+    crate::toggled!("VICTORY_REFLEX_SLEEP")
+}
+
+/// Whether the title's thread sleeps for Reflex and marks the simulation
+/// starts ([`title_presented`]); the presenting thread then leaves the next
+/// frame's start to it.
+static REFLEX_SLEEPS: AtomicBool = AtomicBool::new(false);
+
+/// The title's Present call handed title frame `frame` to the line of
+/// submissions (`crate::queue`, on the title's thread): with frame generation
+/// on, Reflex's sleep for the next frame and that frame's simulation start
+/// ([`reflex_sleep_on`]).
+pub(crate) fn title_presented(frame: u64) {
+    if !reflex_sleep_on() || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sleep), Some(marker)) = (functions.reflex_sleep, functions.pcl_set_marker) else {
+        once!(warn, "DLSS Frame Generation: no slReflexSleep; the title's thread is not paced by Reflex");
+        return;
+    };
+    if !calls().framegen_on {
+        REFLEX_SLEEPS.store(false, Relaxed);
+        return;
+    }
+    // (The present markers' index: `present_begins` takes the title's frame number so.)
+    let next = (frame as u32).wrapping_add(1);
+    let Some(token) = frame_token(sl, next) else { return };
+    REFLEX_SLEEPS.store(true, Relaxed);
+    let began = std::time::Instant::now();
+    let sleeping = crate::timeline::span("Reflex's sleep");
+    // SAFETY: a token of ours, on the title's thread, with no lock of ours held.
+    let code = unsafe { sleep(token) };
+    sleeping.end();
+    spent(T_SLEEP, began);
+    if code != 0 {
+        once!(warn, code, result = abi::result_name(code), "DLSS Frame Generation: slReflexSleep failed");
+    }
+    let mut calls = calls();
+    if starts_simulation(calls.simulated, next) {
+        // SAFETY: a marker for the token just slept for.
+        unsafe { marker(abi::SIMULATION_START, token) };
+        calls.simulated = Some(next);
+    }
+    drop(calls);
+    once!(info, frame, "DLSS Frame Generation: the title's thread sleeps for Reflex before each frame (VICTORY_REFLEX_SLEEP=0: not)");
 }
 
 /// When the present call of a frame [`present_begins`] began begins: `None`
@@ -2861,10 +2947,16 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+    // (While the title's thread sleeps for Reflex, it marks the next frame's start itself,
+    // after its sleep: [`title_presented`].)
+    let next_frame = frame.wrapping_add(1);
+    if !REFLEX_SLEEPS.load(Relaxed)
+        && starts_simulation(calls.simulated, next_frame)
+        && let Some(next) = frame_token(sl, next_frame)
+    {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
+        calls.simulated = Some(next_frame);
     }
     spent(T_MARKERS, began);
     if calls.framegen_on {
@@ -3419,7 +3511,7 @@ pub(crate) fn line(frames: f64) {
         if on + off > 0 {
             let ms = |slot: usize| t[slot] as f64 / 1000.0 / frames;
             tracing::info!(
-                "DLSS Frame Generation, time per frame: the presenting thread {:.2} ms before the present call, {:.2} ms in it (the longest {:.1} ms), {:.2} ms after it; of those {:.2} ms in the latency markers and {:.2} ms asking frame generation's state; an upscaling recorded in {:.2} ms ({:.2} ms of it waiting for the lock it shares with the present); the copy of the colour without the interface recorded in {:.3} ms",
+                "DLSS Frame Generation, time per frame: the presenting thread {:.2} ms before the present call, {:.2} ms in it (the longest {:.1} ms), {:.2} ms after it; of those {:.2} ms in the latency markers and {:.2} ms asking frame generation's state; an upscaling recorded in {:.2} ms ({:.2} ms of it waiting for the lock it shares with the present); the copy of the colour without the interface recorded in {:.3} ms; the title's thread slept {:.2} ms for Reflex (VICTORY_REFLEX_SLEEP)",
                 ms(T_BEFORE),
                 ms(T_PRESENT),
                 t[T_PRESENT_LONGEST] as f64 / 1000.0,
@@ -3428,7 +3520,8 @@ pub(crate) fn line(frames: f64) {
                 ms(T_STATE),
                 ms(T_UPSCALE),
                 ms(T_UPSCALE_LOCK),
-                ms(T_COPY)
+                ms(T_COPY),
+                ms(T_SLEEP)
             );
         }
         // Every tenth line (about ten seconds): the colour without the
@@ -3756,6 +3849,25 @@ mod framegen_tests {
             "DLSS-G options back buffer count must match host swap chain buffer count"
         );
         assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn a_simulation_start_is_marked_once_whichever_thread_comes_first() {
+        // Nothing marked yet: the first frame's is due.
+        assert!(starts_simulation(None, 1));
+        // The presenting thread marked frame 8's after present 7; present 8 does not again.
+        assert!(!starts_simulation(Some(8), 8));
+        // The title's thread is ahead (it slept for, and marked, frame 9) when present 8 comes.
+        assert!(!starts_simulation(Some(9), 8));
+        // The title's thread comes to frame 9 after the presenting thread marked it.
+        assert!(!starts_simulation(Some(9), 9));
+        // The next frame's is due.
+        assert!(starts_simulation(Some(9), 10));
+        // Numbering that began again (a check's second round) or wrapped is marked anew.
+        assert!(starts_simulation(Some(180), 1));
+        assert!(starts_simulation(Some(u32::MAX), 0));
+        assert!(!starts_simulation(Some(20), 4));
+        assert!(starts_simulation(Some(21), 4));
     }
 
     #[test]

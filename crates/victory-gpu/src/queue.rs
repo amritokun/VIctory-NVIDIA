@@ -1373,6 +1373,9 @@ extern "system" fn present(
             Shown { frame, resource, video, placement },
         );
         called.end();
+        // With frame generation on: Reflex's sleep before the title's next frame
+        // (a span of its own, not the Present's).
+        crate::streamline::title_presented(frame);
         #[cfg(feature = "diagnostics")]
         frame_ends();
         #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
