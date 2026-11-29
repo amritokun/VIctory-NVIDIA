@@ -966,18 +966,19 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
-/// What was going on when the host device went: whether a submission was
-/// on the card, the pipeline library's state and the calls running in it,
-/// and the trail.
+/// What was going on when the host device went: the submitting thread's
+/// phase, submission counters, pipeline library activity and the trail.
+/// The relay can still be waiting for GPU work while the submitting thread
+/// is idle (#3358).
 pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions (nothing of ours was running on the card)",
-        1 => "preparing a submission (nothing of ours was running on the card)",
+        0 => "between submissions",
+        1 => "preparing a submission",
         2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote (nothing of ours was running on the card)",
+        _ => "copying back what a submission wrote",
     };
     let mut text = format!(
         "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
@@ -4196,8 +4197,12 @@ static RELAY_IDLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<u64>], completed: u64) -> usize {
-    line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+/// A removed device reports no usable completion value.
+fn landable(line: &[Option<u64>], completed: u64) -> Option<usize> {
+    if completed == u64::MAX {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
@@ -4290,17 +4295,18 @@ mod relay_tests {
     fn flights_land_in_the_order_they_were_sent() {
         // Flight (fence 5), its write, a signal, flight (fence 6), its write.
         let line = [Some(5), None, None, Some(6), None];
-        assert_eq!(landable(&line, 4), 0);
-        assert_eq!(landable(&line, 5), 3);
-        assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(&line, 4), Some(0));
+        assert_eq!(landable(&line, 5), Some(3));
+        assert_eq!(landable(&line, 6), Some(5));
+        assert_eq!(landable(&line, u64::MAX), None);
         // Signals with no flight ahead land at once; behind one they wait.
-        assert_eq!(landable(&[None, None], 0), 2);
-        assert_eq!(landable(&[None, Some(9), None], 8), 1);
-        assert_eq!(landable(&[], 3), 0);
+        assert_eq!(landable(&[None, None], 0), Some(2));
+        assert_eq!(landable(&[None, None], u64::MAX), None);
+        assert_eq!(landable(&[None, Some(9), None], 8), Some(1));
+        assert_eq!(landable(&[], 3), Some(0));
         // After the first three landed, the rest when its turn comes.
-        assert_eq!(landable(&line[3..], 5), 0);
-        assert_eq!(landable(&line[3..], 6), 2);
+        assert_eq!(landable(&line[3..], 5), Some(0));
+        assert_eq!(landable(&line[3..], 6), Some(2));
     }
 
     /// A piece flagged under one range of a plan is fetched under every
@@ -5553,10 +5559,11 @@ fn host_fence_completion_rejects_removed_device() {
 #[cfg(test)]
 #[test]
 fn a_lost_device_is_named_not_its_fence_value() {
-    let lost = fence_short("relay", u64::MAX, 312_701);
-    assert!(lost.starts_with("relay: the device was lost before fence value 312701"), "{lost}");
+    let lost = fence_short("relay", u64::MAX, 312_701, Some(312_700));
+    assert!(lost.contains("fence target 312701"), "{lost}");
+    assert!(lost.contains("last completed value observed before waiting: 312700"), "{lost}");
     assert!(!lost.contains("18446744073709551615"), "{lost}");
-    assert_eq!(fence_short("relay", 6, 7), "relay: fence 6 did not reach 7");
+    assert_eq!(fence_short("relay", 6, 7, Some(5)), "relay: fence 6 did not reach 7");
 }
 
 /// Whether a fence's completed value shows `target` run. `u64::MAX` is not
@@ -5572,9 +5579,14 @@ fn fence_reached(completed: u64, target: u64) -> bool {
 /// an underflow of ours (#972). Why it was lost, hung or reset, is not asked
 /// here: [`fail`] adds the device's removal reason to the same line
 /// (`; device removed: ... (0x887A0006)`).
-fn fence_short(context: &str, completed: u64, target: u64) -> String {
+fn fence_short(context: &str, completed: u64, target: u64, before_wait: Option<u64>) -> String {
     if completed == u64::MAX {
-        format!("{context}: the device was lost before fence value {target} was reached (once it is, every fence reads u64::MAX)")
+        let mut text = format!("{context}: the device was lost while checking fence target {target}");
+        if let Some(before) = before_wait {
+            use std::fmt::Write;
+            let _ = write!(text, "; last completed value observed before waiting: {before}");
+        }
+        text
     } else {
         format!("{context}: fence {completed} did not reach {target}")
     }
@@ -5588,7 +5600,7 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 /// # Safety
 ///
 /// `event` is the calling thread's own, never closed while it waits.
-unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str, before_wait: Option<u64>) {
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!(
@@ -5601,7 +5613,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
-        fail(format_args!("{}", fence_short(context, completed, target)));
+        fail(format_args!("{}", fence_short(context, completed, target, before_wait)));
     }
 }
 
@@ -5647,7 +5659,7 @@ fn late_helper() {
         #[cfg(feature = "diagnostics")]
         let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        unsafe { wait_host_fence(&host.fence, target, event, "late helper", None) };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -5974,6 +5986,11 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
+    enum Work {
+        Land(Vec<Late>),
+        Wait { target: u64, completed: u64 },
+        DeviceLost { target: u64, pending: Vec<Late> },
+    }
     let mut fetch: Option<RelayFetch> = None;
     loop {
         let next = {
@@ -5993,11 +6010,17 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
-                }
+                let n = match landable(&fences, completed) {
+                    Some(0) => break Work::Wait { target: fences[0].unwrap_or(line.target), completed },
+                    Some(n) => n,
+                    None => {
+                        let target = fences.iter().flatten().copied().next().unwrap_or(line.target);
+                        // Hold the submitted lists through the report. Do not
+                        // land their writes or signals after a device loss.
+                        line.settling = true;
+                        break Work::DeviceLost { target, pending: std::mem::take(&mut line.line) };
+                    }
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.taking = n as u64;
@@ -6011,17 +6034,29 @@ fn relay_worker() {
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
-                break Ok(items);
+                break Work::Land(items);
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
-            Err(target) => {
+            Work::Land(items) => host.relay_land(items, &mut fetch),
+            Work::DeviceLost { target, pending } => {
+                let runs: Vec<&HostList> = pending.iter().filter_map(|item| match item {
+                    Late::Run(flight) => Some(flight),
+                    _ => None,
+                }).flat_map(|flight| flight.order.iter().map(|&i| flight.lists[i].host())).collect();
+                fail(format_args!(
+                    "{}{}{}",
+                    fence_short("relay", u64::MAX, target, None),
+                    host.removal_data(&runs),
+                    last_notes(&runs),
+                ));
+            }
+            Work::Wait { target, completed } => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { wait_host_fence(&host.fence, target, event, "relay", Some(completed)) };
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
@@ -16359,6 +16394,7 @@ mod trail {
         }
         let text = super::removal_context();
         assert!(text.contains("the submitting thread was"));
+        assert!(!text.contains("nothing of ours was running on the card"));
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
