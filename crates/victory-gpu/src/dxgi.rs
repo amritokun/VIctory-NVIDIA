@@ -235,6 +235,14 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
+///
+/// With the 1440p output (`apps/victory/src/native_1440p.rs`) the 4K mode is
+/// what the title is meant to see: it lays its UI out on the 3840x2160 size
+/// the UI is authored for and scales it onto the output, as Series S does,
+/// so the `interface=[3840, 2160] back_buffer=[2560, 1440]` Streamline
+/// reports is that plan, not a mistake (the RTX 5070 notes of 2026-11-29
+/// took it for one). Whether `VICTORY_DISPLAY_MODE=2560x1440` saves memory
+/// without moving the UI is for a run to show.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {

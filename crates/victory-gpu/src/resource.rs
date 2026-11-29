@@ -3300,6 +3300,21 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
 #[cfg(windows)]
 pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// What [`slot_evict_line`] took out of [`SLOT_EVICT`] so far: with what is
+/// in it now, the counts since the start ([`slot_evict_totals`]).
+#[cfg(windows)]
+static SLOT_EVICT_TOTAL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`SLOT_EVICT`]'s counts since the start. The five-second line said
+/// "since the start: 0 textures (0 MB)" for the whole of the run of
+/// 2026-11-29 while the lines of [`slot_evict_line`] counted 13 let go: it
+/// read the counts after that line had taken them.
+#[cfg(windows)]
+pub(crate) fn slot_evict_totals() -> [u64; 8] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| SLOT_EVICT_TOTAL[i].load(Relaxed) + SLOT_EVICT[i].load(Relaxed))
+}
+
 /// [`slot_evict`] as of its last pass that looked at textures: whether it
 /// is evicting (between its two lines, on the way down); of the
 /// idle-looking textures (the last, their count), those it kept because a
@@ -3327,6 +3342,9 @@ pub(crate) fn slot_evict_line() {
         return;
     }
     let counts = SLOT_EVICT.each_ref().map(|c| c.swap(0, Relaxed));
+    for (total, n) in SLOT_EVICT_TOTAL.iter().zip(counts) {
+        total.fetch_add(n, Relaxed);
+    }
     let state = SLOT_STATE.each_ref().map(|c| c.load(Relaxed));
     if let Some(text) = slot_evict_text(counts, state) {
         tracing::info!("{text}");

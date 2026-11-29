@@ -492,7 +492,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 }
 
 /// Whether memory of the card that shaders use every frame is made with the
-/// highest residency priority (`VICTORY_RESIDENCY_HIGH=1`; off by default):
+/// highest residency priority (on unless `VICTORY_RESIDENCY_HIGH=0`):
 /// card buffers (card sides of title buffers and windows, hash buffers) and
 /// render targets, depth, and unordered-access textures and their twins.
 /// Plain textures keep the normal priority. When the card's budget runs short
@@ -500,9 +500,15 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 /// textures first. Same-settings runs step once into frames 40% slower at
 /// 167-240 s and stay there, the card busy at low power, as if something it
 /// reads every frame went to the PC's memory.
+///
+/// On by default since the RTX 5070 runs of 2026-11-29 (12 GB, off then):
+/// every one that reached the world stood past the card's budget, the card
+/// at full clocks drew about 75 W with "GPU idle" set in 96% of samples and
+/// read 3 to 10 GB/s from the PC's memory, while the frame took 60 ms. With
+/// room on the card the priority changes nothing.
 fn residency_high() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_HIGH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_HIGH").is_none_or(|v| v != "0"))
 }
 
 /// Gives new card memory shaders use every frame the highest residency
@@ -764,6 +770,7 @@ fn sweep() {
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
+    crate::streamline::step_down_over_budget(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1183,6 +1190,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    // What memory was like: the hypothesis for the failure of 2026-11-29 is
+    // a creation that failed under pressure and was recorded anyway.
+    if !text.contains("DXGI usage/budget") {
+        text.push_str(&memory_at_failure());
+    }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
@@ -1203,22 +1215,33 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// Capture the budgets at the failing reset; an earlier periodic sample may
 /// describe a different frame. The original error survives unavailable counters.
 fn reset_error(part: &str, error: &windows::core::Error) -> String {
-    use std::fmt::Write;
-
     let mut text = format!("a host command {part} did not reset ({error})");
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        if let Some(m) = crate::residency::memory_status() {
-            let _ = write!(
-                text, "; available RAM {} MiB, available commit {} MiB",
-                m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20
-            );
-        }
-        if let Some([local, shared]) = made_host().and_then(Host::video_memory_groups) {
-            let _ = write!(
-                text, "; DXGI usage/budget: local {}/{} MiB, non-local {}/{} MiB",
-                local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20
-            );
-        }
+        text.push_str(&memory_at_failure());
+    }
+    text
+}
+
+/// The PC's and the card's memory at this moment, for a failure's report:
+/// `; available RAM .. MiB, available commit .. MiB; DXGI usage/budget: ..`
+/// (empty where a counter is not there). The crashed run of 2026-11-29
+/// (RTX 5070, 12 GB) failed with the card 1.2 GB past its budget and under
+/// 1.2 GB of the PC's memory free, which its crash record did not say.
+fn memory_at_failure() -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    if let Some(m) = crate::residency::memory_status() {
+        let _ = write!(
+            text, "; available RAM {} MiB, available commit {} MiB",
+            m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20
+        );
+    }
+    if let Some([local, shared]) = made_host().and_then(Host::video_memory_groups) {
+        let _ = write!(
+            text, "; DXGI usage/budget: local {}/{} MiB, non-local {}/{} MiB",
+            local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20
+        );
     }
     text
 }
@@ -9725,8 +9748,19 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Which pipelines the list drew with, and the trail: the failure
+            // of 2026-11-29 (RTX 5070, `E_INVALIDARG` with the card 1.2 GB
+            // past its budget) said neither, and the device was not removed,
+            // so the trail was not written either.
+            let (count, names) = {
+                let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                (pipelines.len(), pipelines.iter().take(12).cloned().collect::<Vec<_>>().join(", "))
+            };
+            tracing::error!("when a host command list did not close: {}", removal_context());
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid; it drew with {count} \
+                 pipelines ({names}{})",
+                if count > 12 { ", ..." } else { "" }
             ));
         }
     }
@@ -13996,6 +14030,39 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < effective { "room" } else { "no room, new textures wait" }
                     );
+                    // What the sweep let go to bring the card back to its line,
+                    // and what the card's memory shared with the PC holds: in
+                    // a release build neither was said, so the run of
+                    // 2026-11-29 (RTX 5070, 1.2 GB over its budget for eight
+                    // minutes, 7 to 9 GB shared) could not tell whether the
+                    // sweep found nothing to take or whether something else
+                    // filled the card, nor what the shared part was.
+                    let swept = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    let [gone, gone_bytes] =
+                        [2, 3].map(|i| crate::resource::KINDS[i].load(Ordering::Relaxed));
+                    let [copies, copy_bytes] = crate::shadow::live_copies();
+                    let shared = host().and_then(|h| h.video_memory()).map_or(0, |[.., shared]| shared);
+                    let staging = crate::texture::live_staging_bytes();
+                    let scratch = ALIVE[2].load(Ordering::Relaxed) + ALIVE[7].load(Ordering::Relaxed);
+                    tracing::info!(
+                        "the sweep of idle texture copies, since the start: {} looks with the card over its line were to let \
+                         go {} MB and let go {} MB ({} copies idle long enough looked at); {gone} copies let go in all ({} MB). \
+                         The PC's memory shared with the card: {} MB in use; the layer's host copies of title buffers and \
+                         windows {copies} ({} MB, {} MB of them with a side on the card), texture staging {} MB, the \
+                         lists' upload memory {} MB; the rest, {} MB, is the driver's, other upload memory, and card \
+                         memory the system moved into the PC's",
+                        swept[0],
+                        swept[1] >> 20,
+                        swept[2] >> 20,
+                        swept[3],
+                        gone_bytes >> 20,
+                        shared >> 20,
+                        copy_bytes >> 20,
+                        crate::shadow::live_span_bytes() >> 20,
+                        staging >> 20,
+                        scratch >> 20,
+                        shared.saturating_sub(copy_bytes.saturating_sub(crate::shadow::live_span_bytes()) + staging + scratch) >> 20
+                    );
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
                 let [allow, explicit, no_memory, allowance_off, filled, whole] =
@@ -14167,7 +14234,7 @@ impl Meter {
             // the memory stack's eviction frees anything on a small card was not
             // to be seen.
             if crate::resource::slot_evict_on() {
-                let e = crate::resource::SLOT_EVICT.each_ref().map(|a| a.load(Ordering::Relaxed));
+                let e = crate::resource::slot_evict_totals();
                 let s = crate::resource::SLOT_STATE.each_ref().map(|a| a.load(Ordering::Relaxed));
                 tracing::info!(
                     "textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: {} textures ({} MB), \

@@ -3160,6 +3160,64 @@ pub(crate) fn set_framegen(times: u32) {
     tracing::info!(times, kind = framegen_kind().unwrap_or("none"), "frame generation: asked from the settings menu");
 }
 
+/// How long the card's memory must stay past its budget before frame generation that
+/// generates more than one frame is stepped down to one ([`step_down_over_budget`]).
+const STEP_DOWN_AFTER_MS: u64 = 20_000;
+
+/// Once a second (the host's sweep), with the card's memory now (`[budget, used, ..]`):
+/// DLSS Frame Generation asked for more than two frames shown for each one rendered goes
+/// down to two once the card has been past its budget for [`STEP_DOWN_AFTER_MS`], once a
+/// run; the F1 menu can raise it again, and that is kept. `VICTORY_FRAMEGEN_STEP_DOWN=0`:
+/// never.
+///
+/// On a 12 GB RTX 5070 (2026-11-29) every session that reached the world stood past the
+/// card's budget with x4 asked, 7 to 9 GB of the title's memory in the PC's and read
+/// over PCIe, at a base of 13 to 17 frames a second: Streamline said "Frame rate over
+/// 100.00ms, reseting frame timer" 785 times in nine minutes and "Exceeded VRAM budget"
+/// 4,733 times, and the frames it generated came unevenly. Two frames from each of a
+/// low base rate is the smaller ask of a card that is out of room, and the step is
+/// said, not silent.
+pub(crate) fn step_down_over_budget(video: Option<[u64; 4]>) {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_STEP_DOWN").is_some_and(|v| v == "0")) {
+        return;
+    }
+    static STEPPED: AtomicBool = AtomicBool::new(false);
+    /// Since when the card has been past its budget (`crate::host::coarse_ms`, 0: it is not).
+    static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
+    if STEPPED.load(Relaxed) {
+        return;
+    }
+    let wanted = framegen_wanted();
+    let Some([budget, used, ..]) = video else { return };
+    let now = crate::host::coarse_ms().max(1);
+    let since = if wanted > 2 && framegen_kind() == Some("DLSS") { OVER_SINCE.load(Relaxed) } else { 0 };
+    let (since, step) = over_budget_step(since, budget, used, now, STEP_DOWN_AFTER_MS);
+    OVER_SINCE.store(if wanted > 2 { since } else { 0 }, Relaxed);
+    if step && wanted > 2 && !STEPPED.swap(true, Relaxed) {
+        FG_WANTED.store(2, Relaxed);
+        tracing::warn!(
+            asked = wanted,
+            given = 2,
+            used_mb = used >> 20,
+            budget_mb = budget >> 20,
+            seconds = STEP_DOWN_AFTER_MS / 1000,
+            "DLSS Frame Generation: the card's memory stayed past its budget, so frames shown for each one rendered \
+             go down to 2 for this run (the F1 menu can raise them again; VICTORY_FRAMEGEN_STEP_DOWN=0 keeps what was asked)"
+        );
+    }
+}
+
+/// [`step_down_over_budget`]'s clock: since when the card has been past its `budget` with
+/// `used` in use at `now` (`since` 0: it was not), and whether that has lasted `after` ms.
+fn over_budget_step(since: u64, budget: u64, used: u64, now: u64, after: u64) -> (u64, bool) {
+    if budget == 0 || used <= budget {
+        return (0, false);
+    }
+    let since = if since == 0 { now } else { since };
+    (since, now.saturating_sub(since) >= after)
+}
+
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
     match framegen_reading() {
@@ -3792,6 +3850,22 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_generation_steps_down_after_the_card_stays_past_its_budget() {
+        const GB: u64 = 1 << 30;
+        let after = STEP_DOWN_AFTER_MS;
+        // Under the budget: no clock.
+        assert_eq!(over_budget_step(0, 10 * GB, 9 * GB, 5_000, after), (0, false));
+        // Past it: the clock starts, and runs out after `after`.
+        assert_eq!(over_budget_step(0, 10 * GB, 11 * GB, 5_000, after), (5_000, false));
+        assert_eq!(over_budget_step(5_000, 10 * GB, 11 * GB, 5_000 + after - 1, after), (5_000, false));
+        assert_eq!(over_budget_step(5_000, 10 * GB, 11 * GB, 5_000 + after, after), (5_000, true));
+        // Back under it at any time: the clock starts again.
+        assert_eq!(over_budget_step(5_000, 10 * GB, 10 * GB, 5_000 + after, after), (0, false));
+        // No budget known: nothing.
+        assert_eq!(over_budget_step(0, 0, 11 * GB, 5_000, after), (0, false));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
