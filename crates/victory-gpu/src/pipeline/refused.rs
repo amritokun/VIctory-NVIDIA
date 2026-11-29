@@ -9,6 +9,7 @@
 //! without the pipeline library, and the result logged.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -16,6 +17,43 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::Shader;
+
+/// The adapter budget samples between frames can miss pressure during a
+/// pipeline load or compile (#2997). Sample the first driver OOM for each
+/// kind, before a library fallback can hide which call failed.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PipelineStage {
+    Compute,
+    Graphics,
+    Mesh,
+}
+
+impl PipelineStage {
+    fn first_oom(self, seen: &AtomicU8, hr: windows::core::HRESULT) -> bool {
+        if hr != windows::Win32::Foundation::E_OUTOFMEMORY {
+            return false;
+        }
+        let bit = 1 << self as u8;
+        seen.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    pub(super) fn oom(self, operation: &str, error: &windows::core::Error) {
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        if !self.first_oom(&SEEN, error.code()) {
+            return;
+        }
+        let groups = crate::host::made_host().and_then(|h| h.video_memory_groups());
+        let private = crate::compilemem::process_memory().private;
+        tracing::warn!(
+            stage = ?self, operation,
+            local_usage_bytes = groups.map(|g| g[0][1]), local_budget_bytes = groups.map(|g| g[0][0]),
+            nonlocal_usage_bytes = groups.map(|g| g[1][1]), nonlocal_budget_bytes = groups.map(|g| g[1][0]),
+            private_commit_bytes = (private != 0).then_some(private),
+            available_system_commit_bytes = crate::ahead::system_commit_free(),
+            "first host pipeline E_OUTOFMEMORY"
+        );
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Caps {
@@ -322,5 +360,21 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+    #[test]
+    fn first_oom_is_shared_by_load_and_create_and_independent_per_stage() {
+        let seen = AtomicU8::new(0);
+        for stage in [PipelineStage::Mesh, PipelineStage::Compute, PipelineStage::Graphics] {
+            assert!(!stage.first_oom(&seen, E_INVALIDARG));
+            assert!(stage.first_oom(&seen, E_OUTOFMEMORY));
+            assert!(!stage.first_oom(&seen, E_OUTOFMEMORY));
+        }
     }
 }

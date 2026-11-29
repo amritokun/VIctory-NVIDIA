@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::refused::PipelineStage;
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -677,20 +678,22 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            // SAFETY: the description points at live data.
+            let create = || unsafe { host.device.CreateComputePipelineState(&desc) }
+                .inspect_err(|e| PipelineStage::Compute.oom("create", e));
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
+                |library, name| unsafe { library.LoadComputePipeline(name, &desc) }
+                    .inspect_err(|e| PipelineStage::Compute.oom("load", e)),
+                create,
             );
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
-                    // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
+                    super::refused::retry(shaders, &dxils, create)?
                 }
             };
             tracing::info!(?shaders, "host pipeline");
@@ -854,6 +857,9 @@ impl HostPipeline {
                 &state,
             ),
         };
+        // SAFETY: the caller keeps the description and shader bytes live.
+        let create = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC| unsafe { host.device.CreateGraphicsPipelineState(desc) }
+            .inspect_err(|e| PipelineStage::Graphics.oom("create", e));
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -861,9 +867,9 @@ impl HostPipeline {
             super::library::pipeline(
                 name,
                 // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) }
+                    .inspect_err(|e| PipelineStage::Graphics.oom("load", e)),
+                || create(desc),
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
@@ -883,8 +889,7 @@ impl HostPipeline {
                 if depth_bounds {
                     return None;
                 }
-                // SAFETY: as above.
-                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
+                super::refused::retry(shaders, &dxils, || create(&desc))?
             }
         };
         tracing::info!(?shaders, "host pipeline");
@@ -946,6 +951,7 @@ impl HostPipeline {
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
+    stage: PipelineStage,
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
@@ -959,9 +965,9 @@ fn stream_pipeline<S>(
     super::library::pipeline(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
+        |library, name| unsafe { library.LoadPipeline(name, &desc) }.inspect_err(|e| stage.oom("load", e)),
         // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        || unsafe { device.CreatePipelineState(&desc) }.inspect_err(|e| stage.oom("create", e)),
     )
 }
 
@@ -1018,13 +1024,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(PipelineStage::Graphics, device, &mut stream, name)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(PipelineStage::Graphics, device, &mut stream, name)
     }
 }
 
@@ -1080,7 +1086,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(PipelineStage::Mesh, device, &mut stream, name)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1099,7 +1105,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(PipelineStage::Mesh, device, &mut stream, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
