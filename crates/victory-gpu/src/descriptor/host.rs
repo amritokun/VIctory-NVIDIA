@@ -4284,6 +4284,30 @@ impl HostHeap {
             .collect()
     }
 
+    /// For the census of what holds idle host copies
+    /// (`crate::resource::holders_census`): adds to `out`, for each of
+    /// `raws` that a slot of this heap keeps, its slots in the title's range
+    /// (`[0]`) and past it (`[1]`: dynamic slots, raw twins).
+    pub(crate) fn slot_counts(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        out: &mut std::collections::HashMap<usize, [u32; 2]>,
+    ) {
+        for (i, slot) in self.kept.iter().enumerate() {
+            let raw = {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match r.as_ref() {
+                    Some(r) => windows::core::Interface::as_raw(r) as usize,
+                    None => continue,
+                }
+            };
+            if raws.contains(&raw) {
+                let past = usize::from(i as u32 >= self.count);
+                out.entry(raw).or_default()[past] += 1;
+            }
+        }
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures
