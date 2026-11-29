@@ -128,8 +128,6 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // Off (2026-11-28): textures it let go flickered on foliage in play.
-    ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];
@@ -1595,6 +1593,19 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn sampled_eviction_uses_the_adapter_unless_overridden() {
+        let key = "VICTORY_SAMPLED_EVICT";
+        let mut o = options();
+        let (plain, _) = settings(&o, &[], None);
+        assert_eq!(plain.get("VICTORY_SAMPLED_MARKS").map(String::as_str), Some("1"));
+        assert!(!plain.contains_key(key));
+        let menu = [(key.to_owned(), "0".to_owned())];
+        assert_eq!(settings(&o, &menu, None).0[key], "0");
+        o.more.push(format!("{key}=1"));
+        assert_eq!(settings(&o, &menu, None).0[key], "1");
     }
 
     #[test]

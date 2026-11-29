@@ -1268,6 +1268,14 @@ pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
 }
 
+/// Dedicated bytes reported by the adapter behind the host device's LUID.
+pub(crate) fn dedicated_video_memory() -> Option<u64> {
+    let adapter = host()?.adapter.as_ref()?;
+    // SAFETY: the Host owns this adapter for the lifetime of the process.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some(desc.DedicatedVideoMemory as u64)
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
