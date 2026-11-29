@@ -2063,6 +2063,16 @@ pub(crate) fn object_texture_bytes(this: This) -> Option<u64> {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
+    // `VICTORY_SHARED_GUARD`: with the PC's memory the card may use near its
+    // budget, new textures wait, under the floor too: a texture late is
+    // better than the host command list that fails when that budget is
+    // passed (issue #1520), and the card's room goes to windows of title
+    // memory instead (`shadow::window_mapped_for`), which then keep out of
+    // that memory.
+    if crate::residency::shared_tight(memory) {
+        crate::residency::SHARED_GUARD[0].fetch_add(1, Relaxed);
+        return false;
+    }
     let limit = texture_budget_limit();
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
@@ -2171,6 +2181,11 @@ fn first_upload_allowance_mb() -> u64 {
 /// the old strict line.
 #[cfg(windows)]
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    // (`VICTORY_SHARED_GUARD`: no allowance past the line either, as [`room`].)
+    if crate::residency::shared_tight(memory) {
+        crate::residency::SHARED_GUARD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     // One look at the free part of the texture heaps: the same bytes are
@@ -3128,7 +3143,12 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                // With [`card_sweep_wins`] a sweep for the card also takes
+                // mapped copies idle [`card_sweep_idle_ms`]; the others it
+                // takes only with their title memory wholly unmapped, as
+                // under host pressure before.
+                let idle_long = crate::host::long_ago(r.host.used.load(Relaxed), card_sweep_idle_ms(), IDLE_FRAMES);
+                let pressure_gone = if needs_unmapped(host_idle.is_some(), unmapped_only, card_sweep_wins(), idle_long) {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3281,6 +3301,81 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// `VICTORY_CARD_SWEEP_WINS`: `1` on, another value off; unset, on with
+/// under 24 GiB of RAM ([`crate::residency::small_host_ram`], issue #1520)
+/// and off otherwise, as before. When [`idle_sweep_policy`]
+/// lets the card's eviction win over host memory pressure, [`let_go_idle`]
+/// takes mapped idle copies too. Without it the take still asked, under any
+/// host pressure, for title memory wholly unmapped (0efd23e3, from before
+/// the policy), so on a 16 GB PC, whose free RAM is under 8 GiB in all of
+/// play (`residency::host_texture_idle_ms` always `Some`), a full card got
+/// almost nothing back: a few MB in a 10-minute run on an RTX 3060 Laptop
+/// with 7.2 GB in use of a 5.2 GB budget.
+///
+/// Taking every copy idle the card's rule's 1.5 s there doubled the texture
+/// uploads in a run (48 GB in 11 minutes against 27 GB in 10) and cost ~3 fps
+/// of 14: the copies went and were made again. So a mapped one goes only
+/// once idle [`card_sweep_idle_ms`]. With that rule, on the same PC (8-minute
+/// play run, 2026-11-29 20:26, against the 1.5 s rule at 15:06): 11.8 fps
+/// against 11.0, the longest wait for new memory 270 ms against 1,005, the
+/// card's memory at most 5,558 MB (6,281 MB in a run without the switch),
+/// and in an A/B run 8 % fewer textures waiting for 13 % more uploads. The
+/// player saw textures come in sooner and less flicker. Hence on by default
+/// on small hosts, as the shared guard and the CPU mirrors.
+///
+/// Set, or named by `VICTORY_AB` in a diagnostics or `ab` build, the switch
+/// is read through `asked_for!` at each call, so an A/B run still flips it.
+#[cfg(windows)]
+fn card_sweep_wins() -> bool {
+    static BY_HOST: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let by_host = *BY_HOST.get_or_init(|| {
+        let set = std::env::var_os("VICTORY_CARD_SWEEP_WINS").is_some();
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let set = set || crate::ab::bit("VICTORY_CARD_SWEEP_WINS").is_some();
+        let on = sweep_wins_by_host(set, crate::residency::small_host_ram());
+        if on == Some(true) {
+            tracing::info!("the card's sweep takes idle copies of mapped title memory too, on a host of under 24 GiB of RAM (VICTORY_CARD_SWEEP_WINS=0: only wholly unmapped ones under host memory pressure, as on bigger hosts)");
+        }
+        on
+    });
+    by_host.unwrap_or_else(|| crate::asked_for!("VICTORY_CARD_SWEEP_WINS"))
+}
+
+/// [`card_sweep_wins`] decided by the host (`None`: by the switch, which is
+/// `set`): on with small RAM, off otherwise.
+#[cfg(any(windows, test))]
+fn sweep_wins_by_host(set: bool, small_ram: bool) -> Option<bool> {
+    (!set).then_some(small_ram)
+}
+
+/// How long a copy whose title memory is mapped must have been idle for
+/// [`card_sweep_wins`] to take it under host pressure, in milliseconds:
+/// `VICTORY_CARD_SWEEP_IDLE_MS` (1,500 to 600,000; 15,000 unset).
+#[cfg(windows)]
+fn card_sweep_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| sweep_idle_from(std::env::var("VICTORY_CARD_SWEEP_IDLE_MS").ok().as_deref()))
+}
+
+/// [`card_sweep_idle_ms`] from the switch's text.
+#[cfg(any(windows, test))]
+fn sweep_idle_from(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(15_000).clamp(1_500, 600_000)
+}
+
+/// Whether [`let_go_idle`] takes a copy only if its title memory is wholly
+/// unmapped: with host pressure (`host_pressed`), always, as before. With
+/// [`card_sweep_wins`]: always in the unmapped-only sweep, never without
+/// host pressure, and under it unless the copy is `idle_long`
+/// ([`card_sweep_idle_ms`]).
+#[cfg(any(windows, test))]
+fn needs_unmapped(host_pressed: bool, unmapped_only: bool, card_wins: bool, idle_long: bool) -> bool {
+    if !card_wins {
+        return host_pressed;
+    }
+    unmapped_only || host_pressed && !idle_long
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -7209,6 +7304,40 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
         resource_release(buf);
+    }
+
+    #[test]
+    fn a_sweep_for_the_card_takes_mapped_copies_only_with_the_switch() {
+        // As before: host pressure alone asks for unmapped memory, whatever the policy or idle time.
+        for idle_long in [false, true] {
+            assert!(needs_unmapped(true, false, false, idle_long));
+            assert!(needs_unmapped(true, true, false, idle_long));
+            assert!(!needs_unmapped(false, false, false, idle_long));
+        }
+        // VICTORY_CARD_SWEEP_WINS=1, host pressured: the card's sweep takes a mapped copy once it is idle long.
+        assert!(!needs_unmapped(true, false, true, true));
+        assert!(needs_unmapped(true, false, true, false));
+        // The unmapped-only sweep stays so; without host pressure nothing asks for unmapped memory.
+        assert!(needs_unmapped(true, true, true, true));
+        assert!(!needs_unmapped(false, false, true, false));
+    }
+
+    #[test]
+    fn the_card_sweeps_idle_time_is_15_s_unless_set() {
+        assert_eq!(sweep_idle_from(None), 15_000);
+        assert_eq!(sweep_idle_from(Some("x")), 15_000);
+        assert_eq!(sweep_idle_from(Some(" 30000 ")), 30_000);
+        assert_eq!(sweep_idle_from(Some("100")), 1_500);
+        assert_eq!(sweep_idle_from(Some("99999999")), 600_000);
+    }
+
+    #[test]
+    fn the_card_sweep_takes_mapped_copies_by_itself_on_a_small_host_only() {
+        assert_eq!(sweep_wins_by_host(false, true), Some(true));
+        assert_eq!(sweep_wins_by_host(false, false), Some(false));
+        // Set: the switch decides, on a host of any size.
+        assert_eq!(sweep_wins_by_host(true, true), None);
+        assert_eq!(sweep_wins_by_host(true, false), None);
     }
 
     #[test]

@@ -14121,6 +14121,20 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
+                if let Some(percent) = crate::residency::shared_guard_percent() {
+                    let [held, windows, bytes] =
+                        crate::residency::SHARED_GUARD.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    let memory = host().and_then(|h| h.video_memory());
+                    let [budget, used] = memory.map_or([0, 0], |[_, _, budget, used]| [budget >> 20, used >> 20]);
+                    tracing::info!(
+                        "PC memory the card may use (VICTORY_SHARED_GUARD at {percent} %): {used} of {budget} MB ({:.1} %), {}; \
+                         in the last 5 seconds: {held} texture room tests answered no room by the guard, {windows} windows of \
+                         title memory put in card memory past four fifths of its budget ({} MB)",
+                        used as f64 * 100.0 / budget.max(1) as f64,
+                        if crate::residency::shared_tight(memory) { "guarding" } else { "not guarding" },
+                        bytes >> 20
+                    );
+                }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
