@@ -297,7 +297,11 @@ impl Composer {
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 format,
                 output,
-                paper_white: if output == Output::Sdr { 0.0 } else { crate::hdr::paper_white() },
+                paper_white: if output == Output::Sdr {
+                    0.0
+                } else {
+                    crate::hdr::paper_white()
+                },
                 seen: [u32::MAX; 4],
             })
         }

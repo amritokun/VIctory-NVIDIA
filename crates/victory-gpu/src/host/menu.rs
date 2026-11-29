@@ -347,9 +347,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         "VICTORY_HDR" => [
-            "ON: THE GAME RENDERS HDR AND SHOWS IT AS HDR10. TURN ON",
-            "HDR IN WINDOWS FOR THE MAIN DISPLAY FIRST. OFF: SDR.",
-            "APPLIES AT THE NEXT START.",
+            "ON: HDR10 OUTPUT. TURN ON HDR IN WINDOWS FIRST.",
+            "A CHANGE APPLIES AT ONCE, THE GAME STOPS FOR A MOMENT.",
+            "ITS OWN HDR OR SDR PICTURE FOLLOWS AT THE NEXT START.",
         ],
         "VICTORY_CONTROLS" => [
             "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",

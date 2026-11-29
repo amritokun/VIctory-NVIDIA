@@ -53,7 +53,8 @@ pub(crate) fn output() -> Output {
 /// Whether HDR is asked for: `VICTORY_HDR=1` at the start, then the F1 menu.
 fn wanted() -> &'static AtomicBool {
     static WANTED: OnceLock<AtomicBool> = OnceLock::new();
-    WANTED.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")))
+    WANTED
+        .get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")))
 }
 
 pub fn on_ask_again(ask: fn()) {
@@ -76,30 +77,35 @@ pub(crate) fn set_wanted(on: bool) {
 /// HDR10. Turns it off otherwise.
 pub fn enable() -> Option<[f32; 3]> {
     static DISPLAY: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    let display = wanted().load(Ordering::Relaxed).then(|| *DISPLAY.get_or_init(|| {
-        // SAFETY: plain queries of the system's displays.
-        let desc = unsafe {
-            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            (0..)
-                .map_while(|a| factory.EnumAdapters1(a).ok())
-                .flat_map(|adapter| (0..).map_while(move |o| adapter.EnumOutputs(o).ok()))
-                .filter_map(|output| output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok())
-                .find(|d| d.Monitor == primary)?
-        };
-        tracing::info!(
-            colour_space = desc.ColorSpace.0,
-            min = desc.MinLuminance,
-            max = desc.MaxLuminance,
-            full_frame = desc.MaxFullFrameLuminance,
-            "HDR: the primary display (colour space 12: HDR10)"
-        );
-        (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).then_some([
-            desc.MinLuminance,
-            desc.MaxLuminance,
-            desc.MaxFullFrameLuminance,
-        ])
-    })).flatten();
+    let display = wanted()
+        .load(Ordering::Relaxed)
+        .then(|| {
+            *DISPLAY.get_or_init(|| {
+                // SAFETY: plain queries of the system's displays.
+                let desc = unsafe {
+                    let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+                    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                    (0..)
+                        .map_while(|a| factory.EnumAdapters1(a).ok())
+                        .flat_map(|adapter| (0..).map_while(move |o| adapter.EnumOutputs(o).ok()))
+                        .filter_map(|output| output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok())
+                        .find(|d| d.Monitor == primary)?
+                };
+                tracing::info!(
+                    colour_space = desc.ColorSpace.0,
+                    min = desc.MinLuminance,
+                    max = desc.MaxLuminance,
+                    full_frame = desc.MaxFullFrameLuminance,
+                    "HDR: the primary display (colour space 12: HDR10)"
+                );
+                (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).then_some([
+                    desc.MinLuminance,
+                    desc.MaxLuminance,
+                    desc.MaxFullFrameLuminance,
+                ])
+            })
+        })
+        .flatten();
     ON.store(display.is_some(), Ordering::Relaxed);
     EVER.fetch_or(display.is_some(), Ordering::Relaxed);
     display
