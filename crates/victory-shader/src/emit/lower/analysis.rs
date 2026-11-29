@@ -21,9 +21,17 @@ pub(in crate::emit) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// a console wave takes together ([`Structured::wide`]) count as per-lane branches too, as
 /// two console waves of one group may take them different ways.
 pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
+    all_lane_blocks_of_with_loop_exits(st, group, false)
+}
+
+pub(super) fn all_lane_blocks_with_loop_exits(st: &Structured, loop_exits: bool) -> Option<Vec<bool>> {
+    all_lane_blocks_of_with_loop_exits(st, false, loop_exits)
+}
+
+fn all_lane_blocks_of_with_loop_exits(st: &Structured, group: bool, loop_exits: bool) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, group)? {
+    for (_, region) in lane_regions_of(st, group, loop_exits)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -89,7 +97,11 @@ pub(in crate::emit) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<b
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, !group)
+    control_regions(st, !group, false)
+}
+
+pub(super) fn loop_exits_on() -> bool {
+    std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
 }
 
 /// Blocks every thread of the group reaches: not inside any branch, wave-wide ones included.
@@ -97,7 +109,7 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
 pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in control_regions(st, false)? {
+    for (_, region) in control_regions(st, false, false)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -108,7 +120,7 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+fn control_regions(st: &Structured, skip_wide: bool, loop_exits: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -164,6 +176,14 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
             }
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
+        }
+        if loop_exits {
+            let loops = super::super::loop_regions::natural_loops(&succ);
+            for body in loops.iter().filter(|body| body[d] && succ[d].iter().any(|&s| !body[s])) {
+                for (divergent, &member) in seen.iter_mut().zip(body) {
+                    *divergent |= member;
+                }
+            }
         }
         regions.push((d, seen));
     }
