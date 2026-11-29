@@ -978,10 +978,10 @@ fn log_heap_elsewhere() {
          below the lowest ask's 256 KiB step ({:.0} MB of them in windows asked for without a length: \
          VICTORY_WINDOW_TAILS=1) and {:.0} MB past the highest ask's 1 MiB line in windows only asked for \
          with a length (VICTORY_WINDOW_KB=1024)",
-        mb(not_made),
-        mb(below),
-        mb(below_unsized),
-        mb(above),
+        not_made as f64 / (1 << 20) as f64,
+        below as f64 / (1 << 20) as f64,
+        below_unsized as f64 / (1 << 20) as f64,
+        above as f64 / (1 << 20) as f64,
     );
 }
 
