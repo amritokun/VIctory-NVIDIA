@@ -450,7 +450,16 @@ repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
   rows have no names in the game:
 - **SHOW MENU NAMES** shows them as a numbered list at the right edge of the
   screen, in the F1 menu's language, while the game's menu stays usable; F1
-  brings the F1 menu back.
+  brings the F1 menu back. The order is the game menu's (checked in the game).
+  Under the list stand the steps into first person, which the game has no
+  switch for and where the camera rows act. It is a glitch players reported for
+  1.0.2.x, not a feature of ours, and not every attempt works:
+  1. In the game's settings, **Controller > View button = Camera**.
+  2. Sit in a car, in the driver's seat.
+  3. Take the phone out (D-pad up), put it away with **B** and at once press
+     **View** quickly several times.
+  4. Repeat a few times until the view stays in first person. Back to third
+     person only by loading a save.
 
 All of these change the running game in memory only; no game file is
 touched. Each checks the bytes it changes first and shows NOT ACTIVE instead
@@ -483,7 +492,8 @@ when they differ (another build of the title).
 16. **VIGNETTE** off, live.
 17. **DEPTH OF FIELD** off, at the next start.
 18. **UNLOCK HIDDEN SETTINGS**: the game menu's hidden first person rows.
-19. **SHOW MENU NAMES**: their names at the right edge of the screen.
+19. **SHOW MENU NAMES**: their names at the right edge of the screen, with the
+    four steps into first person below them.
 20. **X3D OPTION**: every Ryzen X3D model, AUTO or a manual CPU list; on two-CCD
     models the hot threads go to the CCD with 3D V-Cache (no effect on one-CCD
     models such as the 5800X3D, and the page says so).

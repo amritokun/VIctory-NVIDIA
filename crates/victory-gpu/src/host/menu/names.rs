@@ -55,7 +55,6 @@ const CAMERA_ROWS: [&str; 9] = [
     "FIRST PERSON UNDERWATER",
 ];
 const CONTROLLER: &str = "CONTROLLER > FIRST PERSON AIM";
-const CONTROLLER_NOTE: [&str; 2] = ["NAMED BY THE GAME, AS THE THIRD", "PERSON ROWS: EACH NAME TWICE"];
 /// The Controller rows: numbered, the game names them (see the module).
 const CONTROLLER_ROW: &str = "FIRST PERSON AIM/LOOK {}";
 const CONTROLLER_ROWS: usize = 12;
@@ -63,6 +62,17 @@ const CONTROLLER_ROWS: usize = 12;
 const SAME_VALUE: usize = 1;
 /// The order was checked in the game's menu on 2026-11-29: the rows stand there as listed.
 const FOOT: [&str; 2] = ["ORDER AS IN THE GAME'S MENU", "* CHANGES THE THIRD PERSON ONE TOO"];
+/// The way into first person the game has no switch for (a known glitch, reported for the
+/// Xbox and PS5 builds of 1.0.2.x): the camera rows above act there only. Steps as players
+/// describe them (LibertyCity, GTABoom, PC Gamer, 2026-11); back to third person only by
+/// loading a save. Numbered `1.` so that no step reads as one of the rows (` 1 `).
+const GLITCH: [&str; 5] = [
+    "FIRST PERSON (GLITCH, CONTROLLER):",
+    "1. CONTROLLER: VIEW BUTTON=CAMERA",
+    "2. SIT IN A CAR, DRIVER'S SEAT",
+    "3. PHONE OUT, B AWAY, SPAM VIEW",
+    "4. REPEAT; BACK: LOAD A SAVE",
+];
 
 /// The list's lines in `lang` (none wider than [`COLUMNS`]: the tests hold them to it).
 pub(super) fn lines(lang: Lang) -> Vec<String> {
@@ -70,7 +80,6 @@ pub(super) fn lines(lang: Lang) -> Vec<String> {
     out.extend(CAMERA_ROWS.iter().enumerate().map(|(i, name)| format!("{:>2} {}", i + 1, tr(lang, name))));
     out.push(String::new());
     out.push(tr(lang, CONTROLLER));
-    out.extend(CONTROLLER_NOTE.iter().map(|l| tr(lang, l)));
     for i in 0..CONTROLLER_ROWS {
         let mark = if i == SAME_VALUE { " *" } else { "" };
         let name = tr(lang, &CONTROLLER_ROW.replace("{}", &(i + 1).to_string()));
@@ -78,6 +87,8 @@ pub(super) fn lines(lang: Lang) -> Vec<String> {
     }
     out.push(String::new());
     out.extend(FOOT.iter().map(|l| tr(lang, l)));
+    out.push(String::new());
+    out.extend(GLITCH.iter().map(|l| tr(lang, l)));
     // Cut there all the same (the tests hold every line to it, so nothing is lost).
     out.into_iter().map(|l| l.chars().take(COLUMNS).collect()).collect()
 }
