@@ -4866,6 +4866,7 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || crate::ambient::raymiss_sky().is_some()
             || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
         {
             return false;
@@ -5015,6 +5016,14 @@ impl State {
                 _ => false,
             }
         };
+        // `VICTORY_RAYMISS_SKY`: the sky the miss program gave, scaled; no
+        // depth needed, and nothing else of the estimate.
+        if role == Role::Miss
+            && let Some((desc, handle)) = image.as_ref()
+            && crate::ambient::sky_after(list, layer, desc, *handle)
+        {
+            return true;
+        }
         if role == Role::Resolve && crate::ambient::neutral_level().is_some() && neutral_view()
             && let Some((desc, handle)) = image.as_ref()
             && crate::ambient::neutral_after(list, role, desc, *handle)

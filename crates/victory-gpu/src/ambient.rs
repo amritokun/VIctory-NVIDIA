@@ -157,7 +157,7 @@ fn set() -> Set {
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
     let set = set();
-    if set == Set::Off && specular().is_none() {
+    if set == Set::Off && specular().is_none() && raymiss_sky().is_none() {
         return false;
     }
     let builder = crate::pipeline::builder_runs();
@@ -870,7 +870,12 @@ struct NeutralPass {
 }
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
-    let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
+    make_pass(device, NEUTRAL_SOURCE, s!("neutral"))
+}
+
+/// A one-pipeline pass of `source`, whose root signature is in it.
+fn make_pass(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> windows::core::Result<NeutralPass> {
+    let code = crate::host::compile(source, entry, s!("cs_5_1"))?;
     // SAFETY: the shader contains its root signature; the code lives through creation.
     unsafe {
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -913,6 +918,87 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     }
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(level, "neutral probe replacement recorded (VICTORY_PROBE_NEUTRAL)"));
+    true
+}
+
+/// `VICTORY_RAYMISS_SKY=<share>` (0 to 1; unset: off): the reflections' miss
+/// program runs for opaque and transparent surfaces (as with
+/// `VICTORY_RAYMISS_KEEP=1`), and the sky's light it gives is scaled by
+/// `share` right after it; 0 leaves those rays black.
+///
+/// Why: left out (the default), the miss program's image is not written for
+/// those rays, and what the screen-space passes do not resolve keeps bytes
+/// that are not this frame's reflections (multicoloured patches on glass
+/// and car bodies with ray tracing off, RTX 5060 session 2026-11-29). Run,
+/// it writes the image of every variant at its own place, but its sky gives
+/// grazing floors a white grain (`draw::sky_miss_left_out`). Scaled, the image
+/// is this frame's and the grain is as dim as asked. Cheap: one pass over an
+/// image of half the picture's size, nothing read but that image.
+pub(crate) fn raymiss_sky() -> Option<f32> {
+    static SHARE: OnceLock<Option<f32>> = OnceLock::new();
+    *SHARE.get_or_init(|| parse_sky(&std::env::var("VICTORY_RAYMISS_SKY").unwrap_or_default()))
+}
+
+fn parse_sky(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// The miss program's image: a 2D R11G11B10 texture.
+fn sky_image(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT
+        && desc.SampleDesc.Count == 1
+        && desc.DepthOrArraySize == 1
+        && desc.Width > 0
+        && desc.Width <= u64::from(u32::MAX)
+        && desc.Height > 0
+}
+
+const SKY_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { float share; uint width; uint height; };
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scale_sky(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = reflected[at.xy];
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    reflected[at.xy] = c * share;
+}
+"#;
+
+/// After a dispatch of the miss program for opaque or transparent surfaces
+/// (`layer`), whose image is `desc` at `image` ([`raymiss_sky`]). Replaces the
+/// list's compute root signature and pipeline; false if it recorded nothing.
+pub(crate) fn sky_after(list: &HostList, layer: u32, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(share) = raymiss_sky() else { return false };
+    if !matches!(layer, MISS_OPAQUE | MISS_ALPHA) || !sky_image(desc) || crate::pipeline::builder_runs() {
+        return false;
+    }
+    static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_pass(&host()?.device, SKY_SOURCE, s!("scale_sky"))
+            .inspect_err(|error| tracing::warn!(%error, "no scaling of the reflections' sky (VICTORY_RAYMISS_SKY)"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let words = [share.to_bits(), desc.Width as u32, desc.Height];
+    let l = &list.list;
+    // SAFETY: the title's program just wrote this UAV; its heap is still set
+    // and the dispatch holds the texture. No other view is bound.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(share, "the reflections' sky scaled after the miss program (VICTORY_RAYMISS_SKY)"));
     true
 }
 
@@ -1268,6 +1354,40 @@ mod tests {
         ] {
             assert!(!neutral_image(Role::Resolve, &bad));
         }
+    }
+
+    /// `VICTORY_RAYMISS_SKY`: a share from 0 (black) to 1, anything else
+    /// off; only the miss program's 2D R11G11B10 image; the pass compiles.
+    #[test]
+    fn the_reflections_sky_share_and_image() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        for value in ["", "off", "nan", "inf"] {
+            assert_eq!(parse_sky(value), None, "{value}");
+        }
+        assert_eq!(parse_sky("0"), Some(0.0));
+        assert_eq!(parse_sky(" 0.25 "), Some(0.25));
+        assert_eq!(parse_sky("3"), Some(1.0));
+        assert_eq!(parse_sky("-1"), Some(0.0));
+        let image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Width: 960,
+            Height: 540,
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(sky_image(&image));
+        for bad in [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_UINT, ..image },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..image },
+            D3D12_RESOURCE_DESC { Height: 0, ..image },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..image },
+        ] {
+            assert!(!sky_image(&bad));
+        }
+        let gpu = crate::indirect::tests::WarpHarness::new().expect("a D3D12 WARP adapter");
+        make_pass(&gpu.device, SKY_SOURCE, s!("scale_sky")).unwrap();
     }
 
     #[test]
