@@ -136,6 +136,7 @@ translate-io = I/O          { $done } of { $total } vertex and pixel programs ra
 translate-dxil-graphics = DXIL         { $emitted } emitted of { $total } vertex and pixel programs; { $validated } validated, { $pipelines } pipelines
 translate-dxil-compute = Compute: { $emitted } emitted of { $total } compute programs; { $validated } validated, { $pipelines } pipelines
 translate-dxil-mesh = Mesh: { $emitted } emitted of { $total } mesh programs; { $validated } validated, { $pipelines } pipelines
+translate-validator = validator    { $path }
 translate-pair = pair { $vertex } + { $pixel }: { $result }
 translate-pipeline-created = pipeline created
 translate-not-emitted = not emitted

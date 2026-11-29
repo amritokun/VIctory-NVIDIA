@@ -26,13 +26,13 @@ function Get-SplashImage([string]$Exe, [string]$Splash) {
                 Move-Item -LiteralPath "$file.part" $file -Force
             } catch {
                 Remove-Item -LiteralPath "$file.part" -ErrorAction SilentlyContinue
-                Write-Host "Could not get $Splash ($($_.Exception.Message)): the title's own splash instead."
+                Write-Host (Get-VictoryMessage splash-image-download-error @{path = $Splash; error = $_.Exception.Message})
             }
         }
         if (Test-Path -LiteralPath $file) { return $file }
     } elseif ($Splash) {
         if (Test-Path -LiteralPath $Splash) { return (Resolve-Path -LiteralPath $Splash).Path }
-        Write-Host "No $Splash`: the title's own splash instead."
+        Write-Host (Get-VictoryMessage splash-image-missing @{path = $Splash})
     }
     $dir = [IO.Path]::GetDirectoryName($Exe)
     $name = 'xbs_splash.png'

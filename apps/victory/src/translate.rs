@@ -275,11 +275,8 @@ pub fn run(
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
-            "validator    {}",
-            dll.as_ref()
-                .map_or("dxil.dll".into(), |p| p.display().to_string())
-        );
+        let validator = dll.as_ref().map_or("dxil.dll".into(), |p| p.display().to_string());
+        println!("{}", tr!("translate-validator", "path" => validator));
     }
     if pipelines {
         Host::new(false).map_err(anyhow::Error::msg)?;

@@ -125,12 +125,17 @@ public static class RigNative {
 
     // The process's threads that choose no CPU sets of their own run on these (a preference the scheduler keeps
     // while any of them is free; the layer's own frame threads keep the sets they chose).
-    public static string PreferCpuSets(int pid, uint[] ids) {
+    public static string PreferCpuSets(int pid, uint[] ids, out int error) {
+        error = 0;
         IntPtr process = OpenProcess(0x2000 | 0x1000, false, pid);   // SET_LIMITED_INFORMATION | QUERY_LIMITED_INFORMATION
-        if (process == IntPtr.Zero) return "could not open it (error " + Marshal.GetLastWin32Error() + ")";
+        if (process == IntPtr.Zero) {
+            error = Marshal.GetLastWin32Error();
+            return "rig-pin-open-error";
+        }
         try {
-            if (SetProcessDefaultCpuSets(process, ids, (uint)ids.Length)) return "ok";
-            return "refused (error " + Marshal.GetLastWin32Error() + ")";
+            if (SetProcessDefaultCpuSets(process, ids, (uint)ids.Length)) return "rig-pin-ok";
+            error = Marshal.GetLastWin32Error();
+            return "rig-pin-refused";
         } finally { CloseHandle(process); }
     }
 
@@ -148,7 +153,7 @@ public static class RigNative {
         IntPtr monitor = MonitorFromWindow(window, 2);
         MONITORINFO info = new MONITORINFO();
         info.cbSize = Marshal.SizeOf(info);
-        if (!GetMonitorInfo(monitor, ref info)) return "no monitor";
+        if (!GetMonitorInfo(monitor, ref info)) return null;
         RECT r = info.rcMonitor;
         SetWindowLongPtr(window, -16, new IntPtr(0x90000000L));              // WS_POPUP | WS_VISIBLE
         SetWindowPos(window, IntPtr.Zero, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, 0x0060);   // FRAMECHANGED | SHOWWINDOW
@@ -161,7 +166,7 @@ public static class RigNative {
 
 function Write-Line([string]$tag, [string]$text) {
     $color = switch ($tag) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'FIX' { 'Red' } default { 'Gray' } }
-    Write-Host ('  [{0,-4}] ' -f $tag) -ForegroundColor $color -NoNewline
+    Write-Host ('  [{0,-4}] ' -f (Get-VictoryMessage "rig-tag-$($tag.ToLowerInvariant())")) -ForegroundColor $color -NoNewline
     Write-Host $text
 }
 
@@ -306,29 +311,29 @@ function Get-VictoryProcesses {
         $parentAlive = $false
         if ($parent -and $proc) { try { $parentAlive = $parent.StartTime -le $proc.StartTime } catch { $parentAlive = $true } }
         $leftBehind = switch ($kind) { 'game' { -not $window } { $_ -in 'preload', 'warm' } { -not $parentAlive } default { $false } }
-        $state = if ($kind -eq 'game') { if ($window) { 'with a window' } else { 'no window (left behind)' } }
-                 elseif ($kind -in 'preload', 'warm') { if ($parentAlive) { 'its parent is still running' } else { 'its parent is gone (left behind)' } }
-                 else { 'not started by the launcher' }
+        $state = if ($kind -eq 'game') { if ($window) { 'rig-process-window' } else { 'rig-process-no-window' } }
+                 elseif ($kind -in 'preload', 'warm') { if ($parentAlive) { 'rig-process-parent-running' } else { 'rig-process-parent-gone' } }
+                 else { 'rig-process-not-launched' }
         [pscustomobject]@{ Id = [int]$w.ProcessId; Kind = $kind; CommitGB = if ($proc) { $proc.PrivateMemorySize64 / 1GB } else { 0 }; State = $state; LeftBehind = [bool]$leftBehind }
     }
 }
 
 function Show-Rig($rig) {
     Write-Host ''
-    Write-Host 'This PC' -ForegroundColor Cyan
+    Write-Host (Get-VictoryMessage rig-this-pc) -ForegroundColor Cyan
     $cores = if ($rig.Hybrid) {
-        "{0} fast cores ({1} threads) + {2} slow cores ({3} threads)" -f $rig.FastCores, $rig.FastLogical, $rig.SlowCores, $rig.SlowLogical
-    } else { "{0} threads, all alike" -f $rig.Logical }
+        Get-VictoryMessage rig-cpu-hybrid @{fast = $rig.FastCores; fastThreads = $rig.FastLogical; slow = $rig.SlowCores; slowThreads = $rig.SlowLogical}
+    } else { Get-VictoryMessage rig-cpu-uniform @{threads = $rig.Logical} }
     Write-Host ("  CPU      {0}: {1}" -f $rig.CpuName, $cores)
     $vram = if ($rig.Gpu.VramMB) { '{0:N0} GB' -f ($rig.Gpu.VramMB / 1024) } else { (Get-VictoryMessage rig-gpu-ram-unknown) }
     Write-Host (Get-VictoryMessage rig-gpu @{name = $rig.Gpu.Name; vram = $vram; driver = $rig.Gpu.Driver})
-    $rated = if ($rig.RamRated -gt $rig.RamSpeed) { " (sticks rated {0})" -f $rig.RamRated } else { '' }
+    $rated = if ($rig.RamRated -gt $rig.RamSpeed) { ' ' + (Get-VictoryMessage rig-ram-rated @{rate = $rig.RamRated}) } else { '' }
     Write-Host (Get-VictoryMessage rig-ram @{ram = ([math]::Round($rig.RamGB)); rate = $rig.RamSpeed; rated = $rated})
-    $pf = if ($rig.PageAuto) { (Get-VictoryMessage rig-page-auto) } elseif ($rig.PageFiles.Count) { 'page file ' + (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ') } else { (Get-VictoryMessage rig-page-none) }
+    $pf = if ($rig.PageAuto) { Get-VictoryMessage rig-page-auto } elseif ($rig.PageFiles.Count) { Get-VictoryMessage rig-page-files @{files = (($rig.PageFiles | ForEach-Object { '{0} {1:N0} GB' -f $_.Name, ($_.AllocatedBaseSize / 1024) }) -join ', ')} } else { Get-VictoryMessage rig-page-none }
     Write-Host (Get-VictoryMessage rig-commit @{free = ('{0:N1}' -f $rig.CommitFreeGB); total = ('{0:N1}' -f $rig.CommitLimitGB); page = $pf})
     if ($rig.Disk) { Write-Host (Get-VictoryMessage rig-disk @{drive = $rig.Disk.Letter; bus = $rig.Disk.Bus; media = $rig.Disk.Media; name = $rig.Disk.Name}) }
-    $win = if ($rig.Windows10) { "Windows 10 build $($rig.Build)" } else { "Windows 11 build $($rig.Build)" }
-    if ($rig.Windows10) { $win += if ($rig.Agility) { ", D3D12 Agility runtime beside victory.exe ($($rig.Agility))" } else { ', no D3D12 Agility runtime beside victory.exe yet' } }
+    $win = Get-VictoryMessage rig-windows-build @{version = $(if ($rig.Windows10) { 10 } else { 11 }); build = $rig.Build}
+    if ($rig.Windows10) { $win += ', ' + $(if ($rig.Agility) { Get-VictoryMessage rig-windows-agility-present @{path = $rig.Agility} } else { Get-VictoryMessage rig-windows-agility-missing }) }
     Write-Host ("  Windows  {0}" -f $win)
     Write-Host (Get-VictoryMessage rig-display @{width = $rig.Gpu.Width; height = $rig.Gpu.Height; hz = $rig.Gpu.Refresh; hags = $(if ($rig.Hags) { Get-VictoryMessage rig-on } else { Get-VictoryMessage rig-off }); plan = $rig.Plan})
 }
@@ -348,7 +353,7 @@ function Test-Rig($rig, [string]$victoryExe) {
     if ($left.Count) {
         foreach ($v in $left) {
             $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
-            Write-Line $tag (Get-VictoryMessage rig-process-running @{pid = $v.Id; kind = $v.Kind; commit = ('{0:N1}' -f $v.CommitGB); state = $v.State})
+            Write-Line $tag (Get-VictoryMessage rig-process-running @{pid = $v.Id; kind = (Get-VictoryMessage "rig-process-kind-$($v.Kind)"); commit = ('{0:N1}' -f $v.CommitGB); state = (Get-VictoryMessage $v.State)})
         }
         $stale = @($left | Where-Object LeftBehind)
         if ($stale.Count -and (Read-YesNo (Get-VictoryMessage rig-end-stale @{count = $stale.Count}) $false)) {
@@ -359,8 +364,7 @@ function Test-Rig($rig, [string]$victoryExe) {
             Write-Line 'OK' (Get-VictoryMessage rig-ended-stale @{free = ('{0:N1}' -f $rig.CommitFreeGB)})
         }
         if (@($left | Where-Object { -not $_.LeftBehind }).Count) {
-            Write-Host '         The others look like work in progress (a running game, or a preload or warm run whose parent is'
-            Write-Host '         still there); close them yourself if they are yours and not needed.'
+            Write-Host "         $(Get-VictoryMessage rig-process-active)"
         }
     } else {
         Write-Line 'OK' (Get-VictoryMessage rig-none-running)
@@ -372,21 +376,19 @@ function Test-Rig($rig, [string]$victoryExe) {
     } else {
         $tag = if ($rig.CommitFreeGB -lt $CommitTightGB) { 'FIX' } else { 'WARN' }
         Write-Line $tag (Get-VictoryMessage rig-commit-low @{free = ('{0:N1}' -f $rig.CommitFreeGB); total = ('{0:N1}' -f $rig.CommitLimitGB); needed = $CommitComfortGB})
-        Write-Host  '         ("no shared buffer") when it ran out. What holds the most now:'
+        Write-Host "         $(Get-VictoryMessage rig-commit-top-processes)"
         Get-Process | Group-Object Name | ForEach-Object {
             [pscustomobject]@{ Name = $_.Name; GB = ($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum / 1GB; Count = $_.Count }
         } | Sort-Object GB -Descending | Select-Object -First 6 | ForEach-Object {
-            Write-Host ("           {0,-22} {1,5:N1} GB{2}" -f $_.Name, $_.GB, $(if ($_.Count -gt 1) { "  ($($_.Count) processes)" } else { '' }))
+            $instances = if ($_.Count -gt 1) { '  ' + (Get-VictoryMessage rig-process-instances @{count = $_.Count}) } else { '' }
+            Write-Host ("           {0,-22} {1,5:N1} GB{2}" -f $_.Name, $_.GB, $instances)
         }
-        Write-Host  '         Closing browsers and chat apps before playing gives it back. This launcher also'
-        Write-Host  '         makes fewer pipelines at a time (VICTORY_PIPELINE_WORKERS) while room is short.'
+        Write-Host "         $(Get-VictoryMessage rig-commit-reduce-usage)"
     }
     $wantLimit = $rig.RamGB + 32
     if ($rig.CommitLimitGB -lt $wantLimit) {
-        Write-Line 'WARN' ("the commit limit is {0:N1} GB (RAM + page file). A page file that lets it reach {1:N0} GB or more" -f $rig.CommitLimitGB, $wantLimit)
-        Write-Host  '         keeps the game from running out (docs/windows-memory.md): sysdm.cpl > Advanced > Performance'
-        Write-Host  '         Settings > Advanced > Virtual memory > Change: "System managed size" on the NVMe drive, or a'
-        Write-Host ("         custom size of at least {0:N0} MB, then restart Windows." -f (($wantLimit - $rig.RamGB) * 1024))
+        Write-Line 'WARN' (Get-VictoryMessage rig-commit-limit @{limit = ('{0:N1}' -f $rig.CommitLimitGB); needed = ('{0:N0}' -f $wantLimit)})
+        Write-Host "         $(Get-VictoryMessage rig-commit-page-settings @{minimum = ('{0:N0}' -f (($wantLimit - $rig.RamGB) * 1024))})"
     }
 
     # The card.
@@ -414,14 +416,13 @@ function Test-Rig($rig, [string]$victoryExe) {
 
     # Memory speed: the layer leans on the CPU and its memory more than on the card.
     if ($rig.RamRated -gt $rig.RamSpeed + 200) {
-        Write-Line 'WARN' ("RAM runs at {0} MT/s, the sticks are rated {1}: turning on XMP/EXPO in the BIOS speeds up the CPU-bound layer" -f $rig.RamSpeed, $rig.RamRated)
+        Write-Line 'WARN' (Get-VictoryMessage rig-ram-speed-warning @{speed = $rig.RamSpeed; rated = $rig.RamRated})
     }
     if ($rig.Plan -and $rig.Plan -match 'saver|Energiebesparing|Economie') {
         Write-Line 'WARN' (Get-VictoryMessage rig-power-plan @{plan = $rig.Plan})
     }
     if ($rig.Hybrid -and $rig.Windows10) {
-        Write-Line 'INFO' ("Windows 10 places threads on fast and slow cores without Intel's Thread Director. The layer keeps its own frame threads on the {0} fast" -f $rig.FastLogical)
-        Write-Host  '         threads already; -Cores pcores asks the same for the title''s threads (compare runs with -Summary).'
+        Write-Line 'INFO' (Get-VictoryMessage rig-windows-hybrid-scheduling @{threads = $rig.FastLogical})
     }
 }
 
@@ -437,14 +438,14 @@ function Get-RigSettings($rig) {
     # The picture: native 1440p where the monitor has the lines for it.
     if ($Res -ne 'auto') { $o.Res = $Res }
     elseif ($rig.Gpu.Height -ge 1440 -or $rig.Gpu.Height -eq 0) { $o.Res = '1440' }
-    else { $o.Res = '1080to1440'; $why.Add("res 1080to1440: the monitor has $($rig.Gpu.Height) lines") }
-    if ($o.Console -eq 'series-x' -and $o.Res -eq '1440') { $why.Add("Series X at a native 2560x1440: the monitor is $($rig.Gpu.Width)x$($rig.Gpu.Height)") }
+    else { $o.Res = '1080to1440'; $why.Add((Get-VictoryMessage rig-setting-res-upscale @{height = $rig.Gpu.Height})) }
+    if ($o.Console -eq 'series-x' -and $o.Res -eq '1440') { $why.Add((Get-VictoryMessage rig-setting-res-native @{width = $rig.Gpu.Width; height = $rig.Gpu.Height})) }
 
     # DLSS: on any RTX card; Quality, as tested. The card is rarely the limit on this layer (the run's log: about
     # 9 % busy while the CPU side worked), so -Dlss dlaa is the picture to try next.
     if ($Dlss -ne 'auto') { $o.Dlss = $Dlss }
     elseif ($rig.Gpu.Nvidia -and $rig.RtxGeneration -ge 20) { $o.Dlss = 'quality' }
-    else { $o.Dlss = 'off'; $why.Add('DLSS off: no RTX card') }
+    else { $o.Dlss = 'off'; $why.Add((Get-VictoryMessage rig-setting-dlss-off)) }
 
     # Frame generation: DLSS's on an RTX 40/50 with GPU scheduling on. 2x: what an RTX 40 does, and the least
     # latency on an RTX 50. The layer is CPU-bound near 30 frames a second, so this is where smoothness comes from.
@@ -452,7 +453,8 @@ function Get-RigSettings($rig) {
     elseif ($FrameGen -ge 0) { $o.FrameGen = if ($FrameGen -eq 1) { 2 } else { $FrameGen } }
     elseif ($o.Dlss -ne 'off' -and $rig.RtxGeneration -ge 40 -and $rig.Hags) { $o.FrameGen = 2 }
     if ($o.FrameGen -ge 2) {
-        $why.Add(("DLSS frame generation {0}x: RTX {1} with GPU scheduling on; the layer renders near 30 fps, shown {2}" -f $o.FrameGen, $rig.RtxGeneration, $(if ($o.FrameGen -eq 2) { 'near 60' } else { 'more' })))
+        $shown = if ($o.FrameGen -eq 2) { Get-VictoryMessage rig-setting-framegen-shown-60 } else { Get-VictoryMessage rig-setting-framegen-shown-more }
+        $why.Add((Get-VictoryMessage rig-setting-framegen @{rate = $o.FrameGen; gpu = $rig.RtxGeneration; shown = $shown}))
         # The launcher keeps a fifth of the card's budget out of the texture pool for frame generation, sized for a
         # 12 GB card. Frame generation itself takes about 2 GB; on a bigger card the rest can hold textures.
         if ($rig.Gpu.VramMB -gt 0) {
@@ -461,33 +463,33 @@ function Get-RigSettings($rig) {
             $percent = [math]::Max(80, [math]::Min(90, $percent))
             if ($percent -gt 80) {
                 $switchSet.VICTORY_TEXTURE_ROOM_PERCENT = [string]$percent
-                $why.Add(("VICTORY_TEXTURE_ROOM_PERCENT=$percent : {0:N0} GB card, about {1:N1} GB kept for frame generation instead of the 12 GB card's fifth" -f ($rig.Gpu.VramMB / 1024), ((100 - $percent) * $budget / 100 / 1024)))
+                $why.Add((Get-VictoryMessage rig-setting-texture-room @{percent = $percent; vram = ('{0:N0}' -f ($rig.Gpu.VramMB / 1024)); reserved = ('{0:N1}' -f ((100 - $percent) * $budget / 100 / 1024))}))
             }
         }
     }
 
-    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add("frame cap $Fps") }
-    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
+    if ($Fps -gt 0) { $o.Fps = $Fps; $why.Add((Get-VictoryMessage rig-setting-frame-cap @{fps = $Fps})) }
+    elseif ($rig.Gpu.Refresh -ge 100) { $why.Add((Get-VictoryMessage rig-setting-frame-uncapped @{hz = $rig.Gpu.Refresh})) }
 
     # Commit room: fewer pipelines made at a time while it is short (docs/windows-memory.md: the 32 GB reports that
     # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
     # choice on a 32 GB PC is 8. A preload makes most of them before the game, so few are left to make in play.
     if ($rig.CommitFreeGB -lt $CommitTightGB) {
         $switchSet.VICTORY_PIPELINE_WORKERS = '2'
-        $why.Add(("VICTORY_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
+        $why.Add((Get-VictoryMessage rig-setting-workers-tight @{commit = ('{0:N1}' -f $rig.CommitFreeGB)}))
     } elseif ($rig.CommitFreeGB -lt $CommitComfortGB) {
         $switchSet.VICTORY_PIPELINE_WORKERS = '4'
-        $why.Add(("VICTORY_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
+        $why.Add((Get-VictoryMessage rig-setting-workers-low @{commit = ('{0:N1}' -f $rig.CommitFreeGB); needed = $CommitComfortGB}))
     }
 
     if ($Cores -eq 'pcores' -and $rig.Hybrid) {
-        $why.Add("-Cores pcores: the title's threads prefer the $($rig.FastLogical) fast threads too")
+        $why.Add((Get-VictoryMessage rig-setting-pcores @{threads = $rig.FastLogical}))
     }
 
     foreach ($pair in $Set) {
         # Split before each further VICTORY_ name only: a value can hold commas (VICTORY_LEAVE_OUT).
         foreach ($item in ($pair -split ',(?=\s*VICTORY_)')) {
-            if ($item -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add("$($Matches[1])=$($Matches[2].Trim()) : given with -Set") }
+            if ($item -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $switchSet[$Matches[1]] = $Matches[2].Trim(); $why.Add((Get-VictoryMessage rig-setting-override @{setting = "$($Matches[1])=$($Matches[2].Trim())"})) }
             elseif ($item.Trim()) { Write-Line 'WARN' (Get-VictoryMessage rig-switch-invalid @{setting = $item}) }
         }
     }
@@ -570,7 +572,12 @@ function Get-RunSummary([string]$path) {
 function Show-RunSummary($s) {
     Write-Host ''
     Write-Host (Get-VictoryMessage rig-run-log @{log = $s.Log}) -ForegroundColor Cyan
-    Write-Host ("  settings  {0} {1}, DLSS {2}, frame generation {3}, pipeline workers {4}, texture room {5}" -f $s.Console, $s.Res, $s.Dlss, $(if ($s.FrameGen -and $s.FrameGen -ne '0') { "$($s.FrameGen)x" } else { 'off' }), $(if ($s.Workers) { $s.Workers } else { "layer's" }), $(if ($s.Room) { "$($s.Room) %" } else { "layer's" }))
+    $framegen = if ($s.FrameGen -and $s.FrameGen -ne '0') { "$($s.FrameGen)x" } else { Get-VictoryMessage rig-off }
+    $layerDefault = Get-VictoryMessage rig-run-use-layer-default
+    Write-Host (Get-VictoryMessage rig-run-settings @{
+        console = $s.Console; resolution = $s.Res; dlss = $s.Dlss; framegen = $framegen
+        workers = $(if ($s.Workers) { $s.Workers } else { $layerDefault }); room = $(if ($s.Room) { "$($s.Room) %" } else { $layerDefault })
+    })
     Write-Host (Get-VictoryMessage rig-run-duration @{duration = ('{0}:{1:00}' -f [math]::Floor($s.Seconds / 60), ($s.Seconds % 60)); game = $s.GameSeconds})
     if ($s.GameSeconds) {
         Write-Host (Get-VictoryMessage rig-run-frames @{median = ('{0:N1}' -f $s.FpsMedian); low = ('{0:N1}' -f $s.FpsLow); stalls = $s.Stalls})
@@ -636,7 +643,8 @@ function Show-Compare {
     if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host (Get-VictoryMessage rig-records-missing @{path = $runsFile}); return }
     $rows = @(Import-Csv -LiteralPath $runsFile)
     Write-Host ''
-    Write-Host "Runs in $runsFile : $($rows.Count) ($(@($rows | Where-Object { [int]("0$($_.GameSeconds)") -ge $MinGameSeconds }).Count) with a minute or more in the game)" -ForegroundColor Cyan
+    $longRuns = @($rows | Where-Object { [int]("0$($_.GameSeconds)") -ge $MinGameSeconds }).Count
+    Write-Host (Get-VictoryMessage rig-compare-count @{path = $runsFile; count = $rows.Count; long = $longRuns}) -ForegroundColor Cyan
     $key = { param($r) if ($r.PSObject.Properties['Variant'] -and $r.Variant) { $r.Variant } else { "cores=$($r.Cores) room=$(if ($r.Room) { $r.Room } else { 'layer' }) workers=$(if ($r.Workers) { $r.Workers } else { 'layer' }) fg=$($r.FrameGen)" } }
     $groups = $rows | Group-Object { & $key $_ }
     $table = foreach ($g in $groups) {
@@ -652,12 +660,20 @@ function Show-Compare {
             Crashes = @($g.Group | Where-Object { $_.Ended -eq 'crashed' }).Count
         }
     }
-    $table | Format-Table -AutoSize | Out-String | Write-Host
+    $columns = (
+        @{Label = (Get-VictoryMessage rig-compare-column-settings); Expression = {$_.Settings}},
+        @{Label = (Get-VictoryMessage rig-compare-column-runs); Expression = {$_.Runs}},
+        @{Label = (Get-VictoryMessage rig-compare-column-fps); Expression = {$_.'Fps median'}},
+        @{Label = (Get-VictoryMessage rig-compare-column-fps-low); Expression = {$_.'Fps low 5%'}},
+        @{Label = (Get-VictoryMessage rig-compare-column-stalls); Expression = {$_.'Stalls/min'}},
+        @{Label = (Get-VictoryMessage rig-compare-column-crashes); Expression = {$_.Crashes}}
+    )
+    $table | Format-Table -AutoSize -Property $columns | Out-String | Write-Host
     # The A/B pairs: a verdict only with three runs of each, and a difference larger than run-to-run noise.
     foreach ($kind in 'cores', 'room') {
         # Only rows an A/B start tagged ("cores=pcores"), not the settings key of untagged runs.
         $pair = @($table | Where-Object { $_.Settings -match "^$kind=\S+$" })
-        if ($pair.Count -lt 2) { if ($pair.Count) { Write-Host "  -Try ${kind}: only $($pair[0].Settings) so far; the next -Try $kind start takes the other." }; continue }
+        if ($pair.Count -lt 2) { if ($pair.Count) { Write-Host (Get-VictoryMessage rig-compare-one-variant @{kind = $kind; settings = $pair[0].Settings}) }; continue }
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
         if ($few.Count) { Write-Host (Get-VictoryMessage rig-compare-few @{kind = $kind; runs = (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')}); continue }
         $a = $pair[0]; $b = $pair[1]
@@ -862,9 +878,10 @@ $watchScript = {
             $games++
             try { $gameMB += $p.PrivateMemorySize64 / 1MB } catch { }
             if ($PinIds -and -not $st.Pinned) {
-                $r = [RigNative]::PreferCpuSets($p.Id, [uint32[]]$PinIds)
+                $cpuError = 0
+                $result = [RigNative]::PreferCpuSets($p.Id, [uint32[]]$PinIds, [ref]$cpuError)
                 $st.Pinned = $true
-                [void]$Sync.Notes.Add("pid $($p.Id): the title's threads prefer the fast cores: $r")
+                [void]$Sync.Notes.Add(@{Id = $p.Id; Pin = $result; Error = $cpuError})
             }
             # Not while the title starts: a style and size change 3 s after the window appeared froze a start in
             # its DirectStorage set-up (2026-11-28; the log stopped there, Windows closed it as hung). Only once
@@ -882,7 +899,7 @@ $watchScript = {
                     elseif (((Get-Date) - $st.WindowAt).TotalSeconds -ge 3 -and ((Get-Date) - $st.FramesAt).TotalSeconds -ge $SettleSeconds) {
                         $size = [RigNative]::Borderless($h)
                         $st.Done = $true
-                        [void]$Sync.Notes.Add("pid $($p.Id): window made borderless full screen ($size)")
+                        [void]$Sync.Notes.Add(@{Id = $p.Id; Size = $size})
                     }
                 }
             }
@@ -940,7 +957,16 @@ if ($ps.Streams.Error.Count) {
     Write-Line 'WARN' (Get-VictoryMessage rig-watch-error @{count = $ps.Streams.Error.Count; error = $first.Exception.Message; line = $first.InvocationInfo.ScriptLineNumber})
 }
 $ps.Dispose()
-foreach ($n in $sync.Notes) { Write-Host "  $n" }
+foreach ($n in $sync.Notes) {
+    $note = if ($n.Pin) {
+        Get-VictoryMessage rig-note-pin @{pid = $n.Id; status = (Get-VictoryMessage $n.Pin @{error = $n.Error})}
+    } elseif ($n.Size) {
+        Get-VictoryMessage rig-note-borderless @{pid = $n.Id; size = $n.Size}
+    } else {
+        Get-VictoryMessage rig-note-no-monitor @{pid = $n.Id}
+    }
+    Write-Host "  $note"
+}
 
 # Use the preload's result event, then the legacy process exit and closing line.
 $builtAfter = Get-PreloadDoneCount
@@ -960,7 +986,9 @@ if ($doPreload) {
 
 $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB = $rig.CommitLimitGB; MinCommitFreeMB = $sync.MinCommitMB; PeakGameMB = $(if ($sync.PeakGameMB) { $sync.PeakGameMB } else { $null }) }
 if ($null -ne $sync.MinCommitMB) {
-    Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
+    Write-Host (Get-VictoryMessage rig-run-memory-samples @{
+        start = ('{0:N1}' -f $rig.CommitFreeGB); minimum = ('{0:N1}' -f ($sync.MinCommitMB / 1024)); peak = ('{0:N1}' -f ($sync.PeakGameMB / 1024))
+    })
 }
 $logs = @(foreach ($record in ($records | Where-Object event -eq 'log_path')) { Get-Item -LiteralPath $record.path -ErrorAction SilentlyContinue })
 if (-not $logs.Count) {

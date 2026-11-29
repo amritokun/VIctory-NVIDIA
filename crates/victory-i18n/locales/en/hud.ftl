@@ -362,6 +362,7 @@ hud-menu-saved-when-launched = SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME
 hud-menu-settings-save-error = COULD NOT SAVE THE SETTINGS FILE
 hud-menu-saved-manual-restart = SAVED. START THE LAUNCHER AGAIN YOURSELF
 hud-menu-saved-restart-error = SAVED, BUT THE RESTART FAILED
+hud-menu-restart-console-error = The start failed (see above). Press Enter to close this window
 hud-menu-warmup-mark-error = WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON
 hud-menu-unknown-save-folder = SAVE FOLDERS NOT KNOWN IN THIS START
 hud-menu-nothing-to-export = NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET

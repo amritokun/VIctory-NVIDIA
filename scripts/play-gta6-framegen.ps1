@@ -94,33 +94,36 @@ if (Test-Path -LiteralPath $menuFile) {
 $needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
 $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
 $fsrText = if ($hasFsr) {
-    "present ($fx)"
+    Get-VictoryMessage framegen-check-fsr-present @{path = $fx}
 } elseif ($needsFsr) {
-    'not yet (downloaded at first start: frame generation on this card needs it)'
+    Get-VictoryMessage framegen-check-fsr-required
 } else {
-    'not needed (this card does DLSS frame generation)'
+    Get-VictoryMessage framegen-check-fsr-optional
 }
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
 $hagsOn = ($hags -eq 2) -or ($null -eq $hags -and $isWin11)
 $hagsOff = -not $hagsOn
 $hagsText = if ($hags -eq 2) {
-    'on'
+    Get-VictoryMessage rig-on
 } elseif ($null -eq $hags -and $isWin11) {
-    'default (on in Windows 11)'
+    Get-VictoryMessage framegen-check-hags-default
 } else {
-    'off: frame generation needs it (Settings > Display > Graphics)'
+    Get-VictoryMessage framegen-check-hags-off
 }
 
 if ($Check) {
-    Write-Host "repo:    $repo"
-    Write-Host "game:    $gameExe"
-    Write-Host "mode:    $Mode ($what)"
-    Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
-    Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
-    Write-Host "FSR 3:   $fsrText"
-    Write-Host "built:   $(if (Test-Path $victory) { 'yes' } else { 'no (built at first start)' })"
-    Write-Host "HAGS:    $hagsText"
+    $dlssText = if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { Get-VictoryMessage framegen-check-dlss-present } else { Get-VictoryMessage framegen-check-dlss-download }
+    $gpuText = if ($gpuName) { $gpuName } else { Get-VictoryMessage framegen-check-no-nvidia }
+    $buildText = if (Test-Path $victory) { Get-VictoryMessage framegen-check-built } else { Get-VictoryMessage framegen-check-build-required }
+    Write-Host (Get-VictoryMessage framegen-check-repo @{path = $repo})
+    Write-Host (Get-VictoryMessage framegen-check-game @{path = $gameExe})
+    Write-Host (Get-VictoryMessage framegen-check-mode @{mode = $Mode; description = $what})
+    Write-Host (Get-VictoryMessage framegen-check-dlss @{status = $dlssText})
+    Write-Host (Get-VictoryMessage framegen-check-gpu @{gpu = $gpuText})
+    Write-Host (Get-VictoryMessage framegen-check-fsr @{status = $fsrText})
+    Write-Host (Get-VictoryMessage framegen-check-build @{status = $buildText})
+    Write-Host (Get-VictoryMessage framegen-check-hags @{status = $hagsText})
     exit 0
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host (Get-VictoryMessage framegen-already-running); exit 1 }
@@ -196,7 +199,7 @@ elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_T
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host (Get-VictoryMessage framegen-defaults) }
-else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+else { Write-Host (Get-VictoryMessage framegen-tuning @{cpus = $cpus; values = (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')}) }
 if ($FaceMeshFix) {
     $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
     Write-Host (Get-VictoryMessage framegen-faces-fix @{hash = $FACE_MESH_RELOCATION_HASH})

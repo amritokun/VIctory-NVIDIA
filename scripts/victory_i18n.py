@@ -31,6 +31,18 @@ def _settings_language():
 
 
 def _system_languages():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        get_languages = ctypes.windll.kernel32.GetUserPreferredUILanguages
+        count = wintypes.ULONG()
+        length = wintypes.ULONG()
+        mui_language_name = 8
+        if get_languages(mui_language_name, ctypes.byref(count), None, ctypes.byref(length)) and length.value:
+            buffer = ctypes.create_unicode_buffer(length.value)
+            if get_languages(mui_language_name, ctypes.byref(count), buffer, ctypes.byref(length)):
+                return buffer[:].split("\0")[:count.value]
     for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         if os.environ.get(key):
             return os.environ[key].split(":")
@@ -45,12 +57,13 @@ def _catalog():
     lookup = {key.lower(): value for key, value in all_messages.items()}
     for candidate in candidates:
         tag = re.split(r"[.@]", candidate.strip())[0].replace("_", "-").lower()
-        if tag == "zh-sg" or tag == "zh-hans" or tag.startswith("zh-hans-"):
-            tag = "zh-cn"
+        simplified = tag in {"zh-sg", "zh-hans"} or tag.startswith("zh-hans-")
         while tag:
             if tag in lookup:
                 return lookup[tag], all_messages["en"]
             tag = tag.rpartition("-")[0]
+        if simplified:
+            return all_messages["zh-CN"], all_messages["en"]
     return all_messages["en"], all_messages["en"]
 
 

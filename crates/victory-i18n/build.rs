@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -31,16 +32,24 @@ fn main() {
             .filter(|file| file.extension().is_some_and(|ext| ext == "ftl")).collect();
         files.sort();
         assert!(!files.is_empty(), "{tag} has no Fluent resources");
+        let mut messages = BTreeSet::new();
         for file in files {
             let text = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-            if let Err((_, errors)) = fluent_syntax::parser::parse(text.as_str()) {
-                panic!("{}: {errors:?}", file.display());
+            let resource = fluent_syntax::parser::parse(text.as_str())
+                .unwrap_or_else(|(_, errors)| panic!("{}: {errors:?}", file.display()));
+            for entry in resource.body {
+                if let fluent_syntax::ast::Entry::Message(message) = entry {
+                    assert!(messages.insert(message.id.name.to_owned()),
+                        "{}: duplicate message {}", file.display(), message.id.name);
+                }
             }
             writeln!(resources, "        include_str!({:?}),", file.as_os_str()).unwrap();
         }
         resources.push_str("    ],\n");
     }
-    assert!(dirs.iter().any(|path| path.ends_with("en")), "English fallback catalog");
+    for tag in ["en", "zh-CN"] {
+        assert!(dirs.iter().any(|path| path.ends_with(tag)), "required catalog: {tag}");
+    }
     locales.push_str("];\n");
     resources.push_str("];\n");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("catalog.rs");

@@ -557,11 +557,11 @@ pub fn start(data: &Path, game: &Path) -> Option<String> {
         Ok(None) => None,
         Ok(Some(backup)) => {
             victory_i18n::log!(tracing::Level::INFO, "log-gpu-save-share-save-import-put-in-place-the-save", {}, backup = %backup.display(),);
-            Some(format!("save imported (the save it replaced was zipped to {})", backup.display()))
+            Some(victory_i18n::tr!("run-save-import-applied", "backup" => backup.display().to_string()))
         }
         Err(e) => {
             victory_i18n::log!(tracing::Level::WARN, "log-gpu-save-share-save-import-could-not-be-applied", {}, error = %e,);
-            Some(format!("the save import failed ({e})"))
+            Some(victory_i18n::tr!("run-save-import-failed", "error" => e.to_string()))
         }
     }
 }

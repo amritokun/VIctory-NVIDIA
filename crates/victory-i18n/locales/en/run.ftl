@@ -46,3 +46,12 @@ run-run-upscaling-the-title-s-fidelityfx-path-was = upscaling      the title's F
 run-run-upscaling-the-title-s-own-fidelityfx-at = upscaling      the title's own FidelityFX at the { $value1 } scale (VICTORY_FSR_PATH=1)
 run-run-upscaling-why = upscaling      { $why }
 run-run-victory-victory-capture-is-set-but-this = VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured
+run-saves-status = saves          { $status }
+run-save-import-applied = save imported (the save it replaced was zipped to { $backup })
+run-save-import-failed = the save import failed ({ $error })
+run-gamepad-prompts = prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off
+run-title-timers = VIctory: the title's timers at { $elapsed } ms: frame_us { $frameUs } limiter { $limiter } frames { $frames }; timers (time ms, frames, step s, step ms): { $timers }
+run-watchdog-not-found = VIctory: the title's watchdog was not found where it is in the image this was made for: left alone
+run-watchdog-disabled = VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 (VICTORY_TITLE_WATCHDOG=1: left alone)
+run-watchdog-disable-failed = VIctory: the title's watchdog could not be told to quit: { $error }
+run-title-loaded-dll = title dll      { $name } at { $address } (loaded by the title)

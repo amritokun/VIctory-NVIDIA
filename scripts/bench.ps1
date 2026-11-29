@@ -159,16 +159,7 @@ if ($Switches -isnot [hashtable]) {
 }
 
 # The summary's columns: the frame line's fields, per frame.
-$metrics = @(
-    @{ key = 'fps'; head = 'fps' },
-    @{ key = 'ms'; head = 'ms/frame' },
-    @{ key = 'prep'; head = 'preparing' },
-    @{ key = 'gpu'; head = 'GPU' },
-    @{ key = 'back'; head = 'copying back' },
-    @{ key = 'draws'; head = 'draws' },
-    @{ key = 'dropped'; head = 'dropped' },
-    @{ key = 'making'; head = 'being made' }
-)
+$metrics = 'fps', 'ms', 'prep', 'gpu', 'back', 'draws', 'dropped', 'making'
 $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropped', 'making'
 # The 5-second frame line (victory_gpu::host, Meter::frame; its numbers are those of the last
 # second's frames, and its text goes on after "being made)").
@@ -201,11 +192,11 @@ function Show-Compare([string[]]$dirs) {
         if (-not (Test-Path -LiteralPath $path)) { throw (Get-VictoryMessage bench-summary-not-found @{path = $d}) }
         Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
     }
-    $heads = ($metrics | ForEach-Object { $_.head }) -join ' | '
-    ('| run | setup | frame lines | ' + $heads + ' | p99 frame time ms | 1 % low fps | 0.1 % low fps | GPU busy % | VRAM MB (peak) | not translated | refused | crashes |')
+    $heads = ($metrics | ForEach-Object { Get-VictoryMessage "bench-metric-$_" }) -join ' | '
+    Get-VictoryMessage bench-compare-head @{metrics = $heads}
     ('|' + ('---|' * ($metrics.Count + 11)))
     foreach ($r in $runs) {
-        $cells = ($metrics | ForEach-Object { Format-Number $r.median.($_.key) }) -join ' | '
+        $cells = ($metrics | ForEach-Object { Format-Number $r.median.$_ }) -join ' | '
         $setup = if ($r.config) { 'RT ' + $r.config.ray_tracing + ', DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation } else { '-' }
         ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
@@ -213,13 +204,13 @@ function Show-Compare([string[]]$dirs) {
             $r.untranslated + ' | ' + $r.refused + ' | ' + $r.crashes + ' |')
     }
     ''
-    'Medians of the 5-second frame lines in each run''s window; the ms columns are per frame; fps are frames the title renders.'
-    'p99 frame time: the 99th percentile of every frame''s time in the window (frame log); 1 % low fps = 1000 / p99 ms.'
-    'GPU busy % and VRAM: window means of nvidia-smi samples (a busy share says nothing about the limit by itself).'
+    Get-VictoryMessage bench-compare-median
+    Get-VictoryMessage bench-compare-percentile
+    Get-VictoryMessage bench-compare-gpu
     ''
     # The same runs band by band: fps of the median frame line in each.
     $bandHeads = ($bands | ForEach-Object { Format-Band $_ }) -join ' | '
-    ('| run | ' + $bandHeads + ' |')
+    Get-VictoryMessage bench-compare-bands-head @{bands = $bandHeads}
     ('|' + ('---|' * ($bands.Count + 1)))
     foreach ($r in $runs) {
         $cells = foreach ($b in $bands) {
@@ -232,7 +223,7 @@ function Show-Compare([string[]]$dirs) {
         ('| ' + $r.label + ' | ' + ($cells -join ' | ') + ' |')
     }
     ''
-    'fps of the median frame line by draws per frame (frame lines in the band; interquartile range of ms/frame).'
+    Get-VictoryMessage bench-compare-bands-caption
 }
 
 # A log line for the notes, with absolute paths (user and machine names) left out.
@@ -240,9 +231,14 @@ function Hide-Paths([string]$text) {
     return ($text -replace '[A-Za-z]:[\\/](?:[^\\/:\r\n"''<>|*?]*[\\/])*[^\\/:\s"''<>|*?,;()]*', '<path>')
 }
 
+function Format-BenchNote($note, [string]$language = $script:VictoryLanguage) {
+    if ($note -is [string]) { return $note }
+    return (Get-VictoryMessage $note.Id $note.Values -Language $language)
+}
+
 function Format-Band($band) {
-    if ($band[1] -eq [int]::MaxValue) { return ('{0}+ draws' -f $band[0]) }
-    return ('{0}-{1} draws' -f $band[0], $band[1])
+    if ($band[1] -eq [int]::MaxValue) { return (Get-VictoryMessage bench-band-open @{from = $band[0]}) }
+    return (Get-VictoryMessage bench-band-range @{from = $band[0]; to = $band[1]})
 }
 
 # The value below which a share `p` (0 to 1) of the values lie.
@@ -266,7 +262,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $rows = New-Object System.Collections.Generic.List[object]
     $untranslated = @{}
     $refused = @{}
-    $notes = New-Object System.Collections.Generic.List[string]
+    $notes = New-Object System.Collections.Generic.List[object]
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
@@ -347,8 +343,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                     # is left out of the mean and the peak, and the summary says how many.
                     $kept = [double[]]@($values | Where-Object { $_ -le 1048576 })
                     if ($kept.Count -lt $values.Count) {
-                        $notes.Add(('video memory: ' + ($values.Count - $kept.Count) + ' of ' + $values.Count +
-                            ' samples over 1 TB left out of the mean and the peak (a counter that underflowed)'))
+                        $notes.Add(@{Id = 'bench-note-vram'; Values = @{skipped = ($values.Count - $kept.Count); total = $values.Count}})
                     }
                     $values = $kept
                 }
@@ -362,17 +357,15 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         # none near the window's end, means the run stopped early.
         $lastAt = if ($window.Count) { $window[-1].at } else { $from }
         if ($window.Count -lt $Seconds / 7 -or $lastAt -lt $to.AddSeconds(-14)) {
-            $notes.Insert(0, ('incomplete run: ' + $window.Count + ' frame lines in the window, about ' +
-                (Format-Number ($Seconds / 5.5)) + ' expected'))
+            $notes.Insert(0, @{Id = 'bench-note-incomplete'; Values = @{lines = $window.Count; expected = (Format-Number ($Seconds / 5.5))}})
         }
     } else {
-        $notes.Add('the world never started (no frame line with 500 draws or more)')
+        $notes.Add(@{Id = 'bench-note-no-world'; Values = @{}})
     }
     foreach ($n in @($facts.notes)) { if ($n) { $notes.Add($n) } }
     $alt = @($facts.switches.Keys | Where-Object { "$($facts.switches[$_])" -match '^alt' })
     if ($alt.Count) {
-        $notes.Insert(0, ('switch ' + ($alt -join ', ') + ' alternates: this summary mixes the two regimes; ' +
-            'compare them band by band from the log'))
+        $notes.Insert(0, @{Id = 'bench-note-alternating'; Values = @{switches = ($alt -join ', ')}})
     }
     $median = [ordered]@{}
     $mean = [ordered]@{}
@@ -391,10 +384,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
     $asked = $facts.config
     if ($asked -and $window.Count) {
-        if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add('DLSS was asked off but the log shows it upscaling') }
-        if ($asked.dlss -ne 'off' -and -not ($dlssUp -gt 0.5)) { $notes.Add('DLSS was asked on but the log shows (almost) no upscalings by it') }
-        if ($asked.frame_generation -match '^[2-6]$' -and -not ($fgOn -gt 0)) { $notes.Add('frame generation was asked on but never presented with it on') }
-        if ($asked.frame_generation -notmatch '^[2-6]$' -and $fgOn -gt 0) { $notes.Add('frame generation was asked off but presented with it on: the fps are rendered frames, the frames shown are more') }
+        if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add(@{Id = 'bench-note-dlss-unrequested'; Values = @{}}) }
+        if ($asked.dlss -ne 'off' -and -not ($dlssUp -gt 0.5)) { $notes.Add(@{Id = 'bench-note-dlss-inactive'; Values = @{}}) }
+        if ($asked.frame_generation -match '^[2-6]$' -and -not ($fgOn -gt 0)) { $notes.Add(@{Id = 'bench-note-framegen-inactive'; Values = @{}}) }
+        if ($asked.frame_generation -notmatch '^[2-6]$' -and $fgOn -gt 0) { $notes.Add(@{Id = 'bench-note-framegen-unrequested'; Values = @{}}) }
     }
     $bandRows = foreach ($b in $bands) {
         $in = @($window | Where-Object { $_.draws -ge $b[0] -and $_.draws -lt $b[1] })
@@ -433,14 +426,14 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         untranslated    = $untranslated.Count
         refused         = $refused.Count
         crashes         = if (Test-Path -LiteralPath $crashes) { @(Get-Content -LiteralPath $crashes).Count } else { 0 }
-        notes           = $notes
+        notes           = @($notes | ForEach-Object { Format-BenchNote $_ 'en' })
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.json')
 
     $switchText = if ($facts.switches.Count) {
         ($facts.switches.Keys | Sort-Object | ForEach-Object { '`' + $_ + '=' + $facts.switches[$_] + '`' }) -join ' '
-    } else { 'none' }
-    $heads = ($metrics | ForEach-Object { $_.head }) -join ' | '
+    } else { Get-VictoryMessage bench-report-no-switches }
+    $heads = ($metrics | ForEach-Object { Get-VictoryMessage "bench-metric-$_" }) -join ' | '
     $md = New-Object System.Collections.Generic.List[string]
     $md.Add('## ' + $facts.label)
     $md.Add('')
@@ -448,44 +441,49 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add((Get-VictoryMessage bench-report-switches @{values = $switchText}))
     if ($facts.config) {
         $c = $facts.config
-        $md.Add('- setup: ray tracing ' + $c.ray_tracing + ', DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
-            ', pipeline book ' + $c.pipeline_book + '; fps and frame times are frames the title renders (not generated ones)')
+        $md.Add((Get-VictoryMessage bench-report-setup @{rt = $c.ray_tracing; dlss = $c.dlss; framegen = $c.frame_generation; pipelines = $c.pipeline_book}))
     }
-    $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
-    $md.Add('- shaders not translated: ' + $untranslated.Count + '; host pipelines refused: ' + $refused.Count +
-        '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
+    $md.Add((Get-VictoryMessage bench-report-window @{world = $summary.world_after_s; window = $summary.window; lines = $window.Count}))
+    $md.Add((Get-VictoryMessage bench-report-diagnostics @{
+        untranslated = $untranslated.Count; refused = $refused.Count; crashes = $summary.crashes; exit = $facts.exit; memory = $facts.peak_private_gb
+    }))
     $md.Add('')
     $md.Add('| | ' + $heads + ' |')
     $md.Add('|---|' + ('---|' * $metrics.Count))
-    $md.Add((Get-VictoryMessage bench-report-median @{cells = (($metrics | ForEach-Object { Format-Number $median[$_.key] }) -join ' | ')}))
-    $md.Add((Get-VictoryMessage bench-report-mean @{cells = (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ')}))
+    $md.Add((Get-VictoryMessage bench-report-median @{cells = (($metrics | ForEach-Object { Format-Number $median[$_] }) -join ' | ')}))
+    $md.Add((Get-VictoryMessage bench-report-mean @{cells = (($metrics | ForEach-Object { Format-Number $mean[$_] }) -join ' | ')}))
     $md.Add('')
     if ($frameTimes.Count) {
-        $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
-            ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
-            ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
+        $md.Add((Get-VictoryMessage bench-report-percentiles @{
+            p99 = (Format-Number $p99); low1 = (Format-Number $summary.low1_fps); frames = $frameTimes.Count
+            p999 = (Format-Number $p999); low01 = (Format-Number $summary.low01_fps)
+        }))
         if ($fgWin.Count) {
-            $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
-                (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
+            $md.Add((Get-VictoryMessage bench-report-framegen @{
+                dlss = (Format-Number $dlssUp); enabled = (Format-Number $fgOn); disabled = (Format-Number $fgOff); shown = (Format-Number $fgShown)
+            }))
         }
     } else {
         $md.Add((Get-VictoryMessage bench-report-no-frames))
     }
-    $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
-        (($bandRows | Where-Object { $_.lines } | ForEach-Object {
-            (Format-Band @($_.from, $_.to)) + ' ' + (Format-Number $_.fps) + ' fps (' + (Format-Number $_.ms) +
-                ' ms, IQR ' + (Format-Number $_.ms_p25) + '-' + (Format-Number $_.ms_p75) + ' ms; ' + $_.lines + ')' }) -join ', '))
+    $bandText = ($bandRows | Where-Object { $_.lines } | ForEach-Object {
+        Get-VictoryMessage bench-report-band @{
+            band = (Format-Band @($_.from, $_.to)); fps = (Format-Number $_.fps); ms = (Format-Number $_.ms)
+            p25 = (Format-Number $_.ms_p25); p75 = (Format-Number $_.ms_p75); lines = $_.lines
+        }
+    }) -join ', '
+    $md.Add((Get-VictoryMessage bench-report-bands @{bands = $bandText}))
     if ($load.Count) {
-        $md.Add('- load, window mean: processor ' + (Format-Number $load.cpu_pct) + ' % of all cores, private ' +
-            (Format-Number $load.private_gb) + ' GB, commit ' + (Format-Number $load.commit_gb) + ' GB, card ' +
-            (Format-Number $load.gpu_pct) + ' % (busy share, not proof of a GPU limit), video memory ' + (Format-Number $load.vram_mb) +
-            ' MB (peak ' + (Format-Number $load.vram_peak_mb) + '), ' + (Format-Number $load.power_w) + ' W')
+        $md.Add((Get-VictoryMessage bench-report-load @{
+            cpu = (Format-Number $load.cpu_pct); private = (Format-Number $load.private_gb); commit = (Format-Number $load.commit_gb)
+            gpu = (Format-Number $load.gpu_pct); vram = (Format-Number $load.vram_mb); peak = (Format-Number $load.vram_peak_mb); watts = (Format-Number $load.power_w)
+        }))
     }
     if ($notes.Count) {
         $md.Add('')
         $md.Add((Get-VictoryMessage bench-report-notes))
         $md.Add('')
-        foreach ($n in $notes) { $md.Add('- ' + $n) }
+        foreach ($n in $notes) { $md.Add('- ' + (Format-BenchNote $n)) }
     }
     $md | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.md')
     $md | ForEach-Object { Write-Host $_ }
@@ -602,7 +600,7 @@ $config = [ordered]@{
 }
 
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
-$menuNotes = New-Object System.Collections.Generic.List[string]
+$menuNotes = New-Object System.Collections.Generic.List[object]
 $menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
@@ -611,25 +609,25 @@ if (Test-Path -LiteralPath $menuFile) {
         if ($null -ne $v -and $n.Trim() -cmatch '^VICTORY_[A-Z0-9_]+$') { $saved[$n.Trim()] = $v.Trim() }
     }
     $wantFg = if ($FrameGen -match '^[2-6]$') { $FrameGen } else { '0' }
-    $clash = New-Object System.Collections.Generic.List[string]
+    $clash = New-Object System.Collections.Generic.List[hashtable]
     $expect = @{
         VICTORY_MENU_CONSOLE = 'series-x'; VICTORY_MENU_RES = '1440'; VICTORY_MENU_DLSS = $Dlss; VICTORY_MENU_FPS = '1000'
     }
     foreach ($k in $expect.Keys) {
-        if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add("$k=$($saved[$k]) (the run wants $($expect[$k]))") }
+        if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add(@{key = $k; saved = $saved[$k]; expected = $expect[$k]}) }
     }
     if ($saved.ContainsKey('VICTORY_MENU_FRAMEGEN')) {
         $fg = $saved['VICTORY_MENU_FRAMEGEN']
         if ($fg -eq '1') { $fg = '2' }
-        if ($fg -ne $wantFg) { $clash.Add("VICTORY_MENU_FRAMEGEN=$($saved['VICTORY_MENU_FRAMEGEN']) (the run wants $wantFg)") }
+        if ($fg -ne $wantFg) { $clash.Add(@{key = 'VICTORY_MENU_FRAMEGEN'; saved = $saved['VICTORY_MENU_FRAMEGEN']; expected = $wantFg}) }
     }
     if ($clash.Count -and -not $AllowMenuFile) {
-        throw ("the F1 menu's saved choices in $menuFile would override the options: " + ($clash -join '; ') +
-            '. Put them back in the menu, or pass -AllowMenuFile (the summary then records what play used).')
+        $choices = ($clash | ForEach-Object { Get-VictoryMessage bench-menu-choice $_ }) -join '; '
+        throw (Get-VictoryMessage bench-menu-clash @{path = $menuFile; choices = $choices})
     }
-    foreach ($c in $clash) { $menuNotes.Add("the F1 menu's file overrides the options: $c") }
+    foreach ($c in $clash) { $menuNotes.Add(@{Id = 'bench-note-menu-clash'; Values = $c}) }
     foreach ($k in $saved.Keys | Where-Object { $_ -notlike 'VICTORY_MENU_*' } | Sort-Object) {
-        $menuNotes.Add("the F1 menu's file sets $k=$($saved[$k]) (overridden by the run's own --set where it has one)")
+        $menuNotes.Add(@{Id = 'bench-note-menu-switch'; Values = @{key = $k; value = $saved[$k]}})
     }
 }
 # Without NVIDIA's files `play` asks on its console whether to fetch them (and waits): looked for here as it
@@ -898,7 +896,7 @@ try {
             $frame = Get-Frame
             $screen = if ($frame) { [BenchScreen]::Classify($frame) } else { 'other' }
             if ($screen -ne $lastScreen) {
-                Write-Host ('{0,5:0}s  {1}' -f $t, $screen)
+                Write-Host (Get-VictoryMessage bench-boot-screen @{seconds = ('{0,5:0}' -f $t); screen = $screen})
                 $lastScreen = $screen
             } elseif ($frame) {
                 # One frame per screen is kept, to see where a run stopped.
@@ -958,11 +956,11 @@ try {
     }
 } catch { Write-Warning (Get-VictoryMessage bench-header-error @{error = $_}) }
 if ($effective.Count -eq 0) {
-    $menuNotes.Add("play's switches could not be read from its log header")
+    $menuNotes.Add(@{Id = 'bench-note-header-unreadable'; Values = @{}})
 } else {
     $bvh = $effective['VICTORY_BVH_BUILDER']
-    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's VICTORY_BVH_BUILDER is '$bvh'") }
-    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's VICTORY_BVH_BUILDER is 1") }
+    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add(@{Id = 'bench-note-rt-inactive'; Values = @{value = $bvh}}) }
+    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add(@{Id = 'bench-note-rt-unrequested'; Values = @{}}) }
 }
 $cards = @(Get-CimInstance Win32_VideoController)
 # `-dirty`: the build may hold changes that are not in the commit. No git (or

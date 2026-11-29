@@ -362,6 +362,7 @@ hud-menu-saved-when-launched = 已保存。通过 VICTORY.EXE 启动游戏时生
 hud-menu-settings-save-error = 无法写入设置文件
 hud-menu-saved-manual-restart = 已保存。请手动重新运行启动器
 hud-menu-saved-restart-error = 已保存，重启失败
+hud-menu-restart-console-error = 启动失败，请查看上方信息。按 Enter 关闭此窗口
 hud-menu-warmup-mark-error = 预热完成，但标记写入失败。游戏继续运行
 hud-menu-unknown-save-folder = 本次启动找不到存档文件夹
 hud-menu-nothing-to-export = 无法导出：游戏尚未保存存档

@@ -46,3 +46,12 @@ run-run-upscaling-the-title-s-fidelityfx-path-was = 超分辨率    无法启用
 run-run-upscaling-the-title-s-own-fidelityfx-at = 超分辨率    游戏内置 FidelityFX，模式 { $value1 }（VICTORY_FSR_PATH=1）
 run-run-upscaling-why = 超分辨率    { $why }
 run-run-victory-victory-capture-is-set-but-this = VIctory：当前构建缺少诊断功能，已忽略 VICTORY_CAPTURE。
+run-saves-status = 存档　{ $status }
+run-save-import-applied = 已导入存档，原存档已备份到 { $backup }
+run-save-import-failed = 导入存档失败（{ $error }）
+run-gamepad-prompts = 按键提示　显示手柄图标。操控未选键盘，键鼠模式已关闭。
+run-title-timers = VIctory：{ $elapsed } ms 时的游戏计时。帧间隔 { $frameUs } µs，限帧状态 { $limiter }，帧数 { $frames }。计时器（时间 ms、帧数、步长 s、步长 ms）：{ $timers }
+run-watchdog-not-found = VIctory：在这个游戏版本中找不到对应的卡死检测逻辑，保留原有行为。
+run-watchdog-disabled = VIctory：已关闭游戏的 30 秒卡死检测，长时间停顿不会因此触发 +0x23cf683 崩溃。（设置 VICTORY_TITLE_WATCHDOG=1 可保留检测。）
+run-watchdog-disable-failed = VIctory：关闭游戏卡死检测失败：{ $error }
+run-title-loaded-dll = 游戏已在地址 { $address } 加载 DLL { $name }

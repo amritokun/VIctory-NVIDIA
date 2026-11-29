@@ -338,3 +338,130 @@ rig-preload-required = 当前 victory.exe 和驱动 { $driver } 尚未预加载�
 rig-compare-no-winner = -Try { $kind }：{ $candidate } 对比 { $base }，帧率中位数相差 { $diff }%，处于正常波动范围内。还可对比最慢的 5% 帧率和卡顿。
 rig-compare-winner = -Try { $kind }：{ $candidate } 对比 { $base }，帧率中位数变化 { $diff }%。
 rig-compare-few = -Try { $kind }：运行次数不足（{ $runs }）。每种设置需要在相同游戏区域运行至少三次，每次至少一分钟。
+
+# Frame generation check and preload image fallback.
+framegen-check-repo = 仓库：{ $path }
+framegen-check-game = 游戏：{ $path }
+framegen-check-mode = 模式：{ $mode }（{ $description }）
+framegen-check-dlss = DLSS：{ $status }
+framegen-check-gpu = 显卡：{ $gpu }
+framegen-check-fsr = FSR 3：{ $status }
+framegen-check-build = 已构建：{ $status }
+framegen-check-hags = 硬件加速 GPU 调度：{ $status }
+framegen-check-dlss-present = 已安装
+framegen-check-dlss-download = 尚未安装（首次启动时下载）
+framegen-check-no-nvidia = 未找到 NVIDIA 显卡
+framegen-check-fsr-present = 已安装（{ $path }）
+framegen-check-fsr-required = 尚未安装（此显卡的帧生成需要 FSR 3，首次启动时下载）
+framegen-check-fsr-optional = 无需安装（此显卡支持 DLSS 帧生成）
+framegen-check-built = 是
+framegen-check-build-required = 否（首次启动时构建）
+framegen-check-hags-default = 默认（Windows 11 中开启）
+framegen-check-hags-off = 已关闭。帧生成需要开启此功能（设置 > 显示 > 图形）
+framegen-tuning = 按 { $cpus } 个逻辑处理器调整设置：{ $values }
+splash-image-download-error = 无法下载 { $path }（{ $error }），将使用游戏自带的启动图片。
+splash-image-missing = 找不到 { $path }，将使用游戏自带的启动图片。
+
+# Rig diagnostics, settings and run reports.
+rig-tag-ok = 正常
+rig-tag-warn = 警告
+rig-tag-fix = 待解决
+rig-tag-info = 提示
+rig-this-pc = 本机配置
+rig-cpu-hybrid = { $fast } 个性能核心（{ $fastThreads } 线程）+ { $slow } 个能效核心（{ $slowThreads } 线程）
+rig-cpu-uniform = { $threads } 个线程，核心类型相同
+rig-ram-rated = （内存条标称速率 { $rate } MT/s）
+rig-page-files = 页面文件 { $files }
+rig-windows-build = Windows { $version }，内部版本 { $build }
+rig-windows-agility-present = 已在 victory.exe 旁找到 D3D12 Agility 运行库（{ $path }）
+rig-windows-agility-missing = victory.exe 旁尚无 D3D12 Agility 运行库
+rig-process-kind-game = 游戏
+rig-process-kind-preload = 预加载
+rig-process-kind-warm = 管线预热
+rig-process-kind-other = 其他
+rig-process-window = 有窗口
+rig-process-no-window = 无窗口（残留进程）
+rig-process-parent-running = 父进程仍在运行
+rig-process-parent-gone = 父进程已退出（残留进程）
+rig-process-not-launched = 由启动器之外的程序启动
+rig-process-active = 其余进程仍在运行游戏，或仍有父进程的预加载和预热任务。可手动关闭自己发起且已无需继续的任务。
+rig-process-instances = （{ $count } 个进程）
+rig-commit-top-processes = 提交内存耗尽时可能报出“no shared buffer”。当前占用最多的进程：
+rig-commit-reduce-usage = 游玩前关闭浏览器和聊天软件可释放内存。提交内存不足时，启动器也会减少并行编译管线的工作线程数（VICTORY_PIPELINE_WORKERS）。
+rig-commit-limit = 当前提交内存上限为 { $limit } GB（物理内存加页面文件）。通过增大页面文件将上限提高至至少 { $needed } GB，可避免游戏内存不足。
+rig-commit-page-settings = 打开 sysdm.cpl，依次进入「高级 > 性能设置 > 高级 > 虚拟内存 > 更改」，在 NVMe 驱动器上选择「系统管理的大小」，或将自定义大小设为至少 { $minimum } MB，然后重启 Windows。见 docs/windows-memory.md。
+rig-ram-speed-warning = 内存当前以 { $speed } MT/s 运行，标称速率为 { $rated } MT/s。在 BIOS 中开启 XMP/EXPO，可提高运行层受 CPU 限制时的性能。
+rig-windows-hybrid-scheduling = Windows 10 缺少 Intel Thread Director，仍会把线程分配到性能核心和能效核心。运行层已将自己的帧线程安排在 { $threads } 个性能线程上。-Cores pcores 让游戏线程也优先使用它们（可用 -Summary 对比）。
+rig-setting-res-upscale = 分辨率 1080to1440：显示器高度为 { $height } 像素
+rig-setting-res-native = Series X 原生 2560x1440：显示器分辨率为 { $width }x{ $height }
+rig-setting-dlss-off = DLSS 已关闭，未检测到 RTX 显卡
+rig-setting-framegen = DLSS 帧生成 { $rate } 倍：RTX { $gpu } 已开启 GPU 调度。运行层渲染约 30 FPS，显示{ $shown }。
+rig-setting-framegen-shown-60 = 约 60 FPS
+rig-setting-framegen-shown-more = 更高帧率
+rig-setting-texture-room = VICTORY_TEXTURE_ROOM_PERCENT={ $percent }：{ $vram } GB 显卡为帧生成预留约 { $reserved } GB。12 GB 显卡默认预留五分之一
+rig-setting-frame-cap = 帧率上限 { $fps } FPS
+rig-setting-frame-uncapped = 无帧率上限：显示器的 { $hz } Hz 刷新率高于运行层的渲染帧率
+rig-setting-workers-tight = VICTORY_PIPELINE_WORKERS=2：提交内存仅剩 { $commit } GB
+rig-setting-workers-low = VICTORY_PIPELINE_WORKERS=4：提交内存剩余 { $commit } GB，低于游戏所需的 { $needed } GB
+rig-setting-pcores = -Cores pcores：游戏线程也优先使用 { $threads } 个性能线程
+rig-setting-override = { $setting }：由 -Set 指定
+rig-run-use-layer-default = 运行层默认值
+rig-run-settings = 设置  { $console } { $resolution }，DLSS { $dlss }，帧生成 { $framegen }，管线工作线程 { $workers }，纹理显存配额 { $room }
+rig-run-memory-samples = 内存：开始时剩余 { $start } GB 提交内存，最低剩余 { $minimum } GB，游戏内存占用峰值为 { $peak } GB
+rig-compare-count = { $path } 中有 { $count } 次运行（{ $long } 次进入游戏至少一分钟）
+rig-compare-column-settings = 设置
+rig-compare-column-runs = 运行次数
+rig-compare-column-fps = FPS 中位数
+rig-compare-column-fps-low = 最慢 5% FPS
+rig-compare-column-stalls = 卡顿次数/分钟
+rig-compare-column-crashes = 崩溃次数
+rig-compare-one-variant = -Try { $kind }：目前仅记录了 { $settings }。下次用 -Try { $kind } 启动时会测试另一项设置。
+rig-pin-open-error = 无法打开进程（错误 { $error }）
+rig-pin-ok = 成功
+rig-pin-refused = Windows 拒绝设置（错误 { $error }）
+rig-note-pin = 进程 { $pid }：优先在性能核心上运行游戏线程，设置结果：{ $status }
+rig-note-borderless = 进程 { $pid }：窗口已切换为无边框全屏（{ $size }）
+rig-note-no-monitor = 进程 { $pid }：找不到用于无边框全屏的显示器
+
+# Benchmark reports and notes.
+bench-metric-fps = 帧率
+bench-metric-ms = 毫秒/帧
+bench-metric-prep = 准备帧
+bench-metric-gpu = GPU
+bench-metric-back = 回读
+bench-metric-draws = 绘制调用
+bench-metric-dropped = 丢弃
+bench-metric-making = 编译中
+bench-compare-head = | 运行 | 设置 | 帧统计行数 | { $metrics } | P99 帧耗时（ms） | 最慢 1% FPS | 最慢 0.1% FPS | GPU 利用率 | 显存（峰值，MB） | 未翻译 | 被拒绝 | 崩溃 |
+bench-compare-median = 每次运行在统计窗口内取每 5 秒帧统计的中位数。耗时按帧计算，帧率统计游戏实际渲染的帧。
+bench-compare-percentile = P99 帧耗时取统计窗口内所有帧耗时的第 99 百分位（来自帧日志）。最慢 1% FPS = 1000 / P99 帧耗时（ms）。
+bench-compare-gpu = GPU 利用率和显存取统计窗口内 nvidia-smi 采样的平均值。利用率只能反映 GPU 的忙碌程度。
+bench-compare-bands-head = | 运行 | { $bands } |
+bench-compare-bands-caption = 按每帧绘制调用数分组，展示各组帧统计中位数的 FPS（组内帧统计行数、帧耗时的四分位区间）。
+bench-band-open = { $from } 次及以上
+bench-band-range = { $from }–{ $to } 次
+bench-report-no-switches = 无
+bench-report-setup = - 设置：光线追踪 { $rt }，DLSS { $dlss }，帧生成 { $framegen }，管线记录 { $pipelines }。帧率及帧耗时基于游戏实际渲染的帧。
+bench-report-window = - { $world } 秒后进入游戏；统计窗口 { $window } 内有 { $lines } 行帧统计
+bench-report-diagnostics = - 未翻译的着色器：{ $untranslated }；被拒绝的主机管线：{ $refused }；crashes.log 行数：{ $crashes }；退出码：{ $exit }；私有内存峰值：{ $memory } GB
+bench-report-percentiles = - P99 帧耗时：{ $p99 } ms（最慢 1% 为 { $low1 } FPS，取 { $frames } 帧耗时的第 99 百分位）；P99.9 为 { $p999 } ms（最慢 0.1% 为 { $low01 } FPS）
+bench-report-framegen = - 每帧 DLSS 放大次数（中位数）：{ $dlss }；帧生成开启时呈现 { $enabled } 次，关闭时呈现 { $disabled } 次，通过帧生成显示 { $shown } 帧
+bench-report-band = { $band }，{ $fps } FPS（{ $ms } ms，四分位区间 { $p25 }–{ $p75 } ms；{ $lines } 行）
+bench-report-bands = - 按每帧绘制调用数分组（帧统计中位数、每帧耗时的四分位区间、帧统计行数）：{ $bands }
+bench-report-load = - 统计窗口内的平均负载：CPU 总利用率 { $cpu}%，私有内存 { $private } GB，提交内存 { $commit } GB，GPU 利用率 { $gpu }%（仅表示忙碌程度），显存 { $vram } MB（峰值 { $peak } MB），功耗 { $watts } W
+bench-note-vram = 显存：计数器发生下溢。{ $total } 个样本中，超过 1 TB 的 { $skipped } 个样本已从平均值和峰值统计中排除
+bench-note-incomplete = 运行提前结束：统计窗口内只有 { $lines } 行帧统计，预计约 { $expected } 行
+bench-note-no-world = 游戏世界未启动（没有绘制调用数达到 500 的帧统计）
+bench-note-alternating = 开关 { $switches } 在两种设置间交替。本报告混合了两种设置的数据，请从日志按绘制调用数分组比较
+bench-note-dlss-unrequested = 已请求关闭 DLSS，但日志显示 DLSS 执行了放大
+bench-note-dlss-inactive = 已请求开启 DLSS，但日志显示 DLSS 几乎未执行放大
+bench-note-framegen-inactive = 已请求开启帧生成，但呈现时帧生成一直未启用
+bench-note-framegen-unrequested = 已请求关闭帧生成，但呈现时实际启用了帧生成。报告统计的是渲染帧率，实际显示帧率更高
+bench-menu-choice = { $key }={ $saved }（本次运行需要 { $expected }）
+bench-menu-clash = { $path } 中保存的 F1 菜单设置会覆盖本次选项：{ $choices }。可在菜单中恢复设置，或通过 -AllowMenuFile 保留覆盖并在汇总中记录实际选项。
+bench-note-menu-clash = F1 菜单文件覆盖了选项：{ $key }={ $saved }（本次运行需要 { $expected }）
+bench-note-menu-switch = F1 菜单文件设置了 { $key }={ $value }（如本次运行提供相同选项的 --set，则以 --set 为准）
+bench-boot-screen = 已等待 { $seconds } 秒，当前画面代码：{ $screen }
+bench-note-header-unreadable = 无法从 play 的日志头读取其开关设置
+bench-note-rt-inactive = 已请求开启光线追踪，但 play 使用的 VICTORY_BVH_BUILDER 为「{ $value }」
+bench-note-rt-unrequested = 已请求关闭光线追踪，但 play 使用的 VICTORY_BVH_BUILDER 为 1

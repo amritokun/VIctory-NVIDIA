@@ -46,18 +46,18 @@ pub fn english() -> Locale {
 
 fn lookup(tag: &str) -> Option<Locale> {
     let id: LanguageIdentifier = tag.trim().replace('_', "-").parse().ok()?;
-    let mut normalized = id.to_string();
-    // Windows can identify Simplified Chinese by script or by region. A
-    // requested Traditional Chinese tag must not select the Simplified pack.
-    if normalized == "zh-SG" || normalized == "zh-Hans" || normalized.starts_with("zh-Hans-") {
-        normalized = "zh-CN".into();
-    }
+    let normalized = id.to_string();
+    let mut candidate = normalized.as_str();
     loop {
-        if let Some(locale) = LOCALES.iter().find(|locale| locale.tag == normalized) {
+        if let Some(locale) = LOCALES.iter().find(|locale| locale.tag == candidate) {
             return Some(*locale);
         }
-        normalized.truncate(normalized.rfind('-')?);
+        let Some((base, _)) = candidate.rsplit_once('-') else { break };
+        candidate = base;
     }
+    // Windows can identify the Simplified Chinese resource by script or region.
+    let simplified = ["zh-SG", "zh-Hans"].contains(&normalized.as_str()) || normalized.starts_with("zh-Hans-");
+    LOCALES.iter().copied().find(|locale| simplified && locale.tag == "zh-CN")
 }
 
 /// Resolve the OS's preferences in their given order.

@@ -5,15 +5,12 @@ use clap::{Command, CommandFactory, FromArgMatches};
 use victory_core::i18n::{Args, LANGUAGE_SETTING, current, english, tr, try_format};
 
 pub fn parse<T: CommandFactory + FromArgMatches>(args: Vec<OsString>) -> T {
-    let explicit = args.windows(2).filter_map(|pair| {
-        (pair[0] == "--set").then(|| pair[1].to_str()).flatten()
-            .and_then(|arg| arg.split_once('='))
-            .filter(|(key, _)| key.trim() == LANGUAGE_SETTING)
-            .map(|(_, value)| value.trim())
-    }).last().or_else(|| args.iter().filter_map(|arg| {
-        arg.to_str()?.strip_prefix("--set=")?.split_once('=')
-            .filter(|(key, _)| key.trim() == LANGUAGE_SETTING).map(|(_, value)| value.trim())
-    }).last());
+    let explicit = args.iter().take_while(|arg| *arg != "--").enumerate().filter_map(|(i, arg)| {
+        let arg = arg.to_str()?;
+        let setting = if arg == "--set" { args.get(i + 1)?.to_str()? } else { arg.strip_prefix("--set=")? };
+        let (key, value) = setting.split_once('=')?;
+        (key.trim() == LANGUAGE_SETTING).then_some(value.trim())
+    }).last();
     victory_core::init_ui_language(explicit, false);
     let command = localize(T::command(), "cli");
     let result = command.try_get_matches_from(args).and_then(|matches| T::from_arg_matches(&matches));

@@ -584,7 +584,7 @@ pub fn run(
     if let Some(data) = storage.parent()
         && let Some(line) = victory_hle::save_share::start(data, title_dir)
     {
-        println!("saves          {line}");
+        println!("{}", victory_core::i18n::tr!("run-saves-status", "status" => line));
     }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
@@ -661,7 +661,7 @@ pub fn run(
     if execute && keyboard_selected() {
         show_keys_in_prompts(&image, build);
     } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+        println!("{}", victory_core::i18n::tr!("run-gamepad-prompts"));
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -928,14 +928,10 @@ fn timers(base: usize, size: usize) {
                     format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
                 })
                 .collect();
-            eprintln!(
-                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
-                start.elapsed().as_millis(),
-                u32_at(FRAME_US),
-                u32_at(LIMITER_ON) & 0xff,
-                victory_hle::frames_begun(),
-                timers.join(" | ")
-            );
+            eprintln!("{}", victory_core::i18n::tr!("run-title-timers",
+                "elapsed" => start.elapsed().as_millis().to_string(),
+                "frameUs" => u32_at(FRAME_US), "limiter" => u32_at(LIMITER_ON) & 0xff,
+                "frames" => victory_hle::frames_begun(), "timers" => timers.join(" | ")));
         }
     });
 }
@@ -963,13 +959,10 @@ fn quiet_title_watchdog(base: usize, size: usize) {
     // SAFETY: inside the mapped image (checked above); code is readable.
     let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
     if found != TRAP_BYTES {
-        eprintln!("VIctory: the title's watchdog was not found where it is in the image this was made for: left alone");
+        eprintln!("{}", victory_core::i18n::tr!("run-watchdog-not-found"));
         return;
     }
-    eprintln!(
-        "VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
-         (VICTORY_TITLE_WATCHDOG=1: left alone)"
-    );
+    eprintln!("{}", victory_core::i18n::tr!("run-watchdog-disabled"));
     let flag = base + QUIT;
     let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
         loop {
@@ -980,7 +973,7 @@ fn quiet_title_watchdog(base: usize, size: usize) {
         }
     });
     if let Err(error) = started {
-        eprintln!("VIctory: the title's watchdog could not be told to quit: {error}");
+        eprintln!("{}", victory_core::i18n::tr!("run-watchdog-disable-failed", "error" => error.to_string()));
     }
 }
 
@@ -1120,10 +1113,8 @@ impl LateDlls {
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
-                    println!(
-                        "title dll      {name} at {:#x} (loaded by the title)",
-                        dll.base()
-                    );
+                    println!("{}", victory_core::i18n::tr!("run-title-loaded-dll",
+                        "name" => name.as_str(), "address" => format!("{:#x}", dll.base())));
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
                 }

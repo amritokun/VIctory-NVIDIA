@@ -1197,8 +1197,12 @@ impl Menu {
         // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
         // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
         // fails keeps its window until Enter.
+        // Pass the translated prompt as UTF-16 units so punctuation cannot
+        // be interpreted as PowerShell syntax by the new console.
+        let prompt = tr!("hud-menu-restart-console-error").encode_utf16()
+            .map(|unit| unit.to_string()).collect::<Vec<_>>().join(",");
         let command = format!(
-            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host (-join [char[]] @({prompt})) }}",
             then.switch()
         );
         let shell = format!(
@@ -1849,6 +1853,10 @@ mod tests {
         let second = font::bitmap(row, style).unwrap();
         assert!(std::rc::Rc::ptr_eq(&first, &second));
         assert!(first.alpha.iter().any(|&pixel| pixel != 0));
+        let text = format!("{} {row} \u{10FFFF} {row}", tr!("locale-title"));
+        let wrapped = font::bitmap(&text, Style::new(18, 120, 200, true)).unwrap();
+        assert!(wrapped.height > first.height);
+        assert!(wrapped.alpha.iter().any(|&pixel| pixel != 0));
     }
 
     #[test]

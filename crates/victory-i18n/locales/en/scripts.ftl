@@ -338,3 +338,130 @@ rig-preload-required = shader preload: not done yet for this victory.exe and dri
 rig-compare-no-winner = -Try { $kind }: { $candidate } vs { $base }: { $diff } % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too).
 rig-compare-winner = -Try { $kind }: { $candidate } vs { $base }: { $diff } % median fps.
 rig-compare-few = -Try { $kind }: not enough runs yet ({ $runs }); three of a minute or more each, in the same part of the game.
+
+# Frame generation check and preload image fallback.
+framegen-check-repo = repo:    { $path }
+framegen-check-game = game:    { $path }
+framegen-check-mode = mode:    { $mode } ({ $description })
+framegen-check-dlss = DLSS:    { $status }
+framegen-check-gpu = GPU:     { $gpu }
+framegen-check-fsr = FSR 3:   { $status }
+framegen-check-build = built:   { $status }
+framegen-check-hags = HAGS:    { $status }
+framegen-check-dlss-present = present
+framegen-check-dlss-download = not yet (downloaded at first start)
+framegen-check-no-nvidia = no NVIDIA card found
+framegen-check-fsr-present = present ({ $path })
+framegen-check-fsr-required = not yet (downloaded at first start: frame generation on this card needs it)
+framegen-check-fsr-optional = not needed (this card does DLSS frame generation)
+framegen-check-built = yes
+framegen-check-build-required = no (built at first start)
+framegen-check-hags-default = default (on in Windows 11)
+framegen-check-hags-off = off: frame generation needs it (Settings > Display > Graphics)
+framegen-tuning = Tuning for { $cpus } logical CPUs: { $values }
+splash-image-download-error = Could not get { $path } ({ $error }): the title's own splash instead.
+splash-image-missing = No { $path }: the title's own splash instead.
+
+# Rig diagnostics, settings and run reports.
+rig-tag-ok = OK
+rig-tag-warn = WARN
+rig-tag-fix = FIX
+rig-tag-info = INFO
+rig-this-pc = This PC
+rig-cpu-hybrid = { $fast } fast cores ({ $fastThreads } threads) + { $slow } slow cores ({ $slowThreads } threads)
+rig-cpu-uniform = { $threads } threads, all alike
+rig-ram-rated = (sticks rated { $rate } MT/s)
+rig-page-files = page file { $files }
+rig-windows-build = Windows { $version } build { $build }
+rig-windows-agility-present = D3D12 Agility runtime beside victory.exe ({ $path })
+rig-windows-agility-missing = no D3D12 Agility runtime beside victory.exe yet
+rig-process-kind-game = game
+rig-process-kind-preload = preload
+rig-process-kind-warm = warm
+rig-process-kind-other = other
+rig-process-window = with a window
+rig-process-no-window = no window (left behind)
+rig-process-parent-running = its parent is still running
+rig-process-parent-gone = its parent is gone (left behind)
+rig-process-not-launched = not started by the launcher
+rig-process-active = The others look like work in progress (a running game, or a preload or warm run whose parent is still there). Close them yourself if they are yours and no longer needed.
+rig-process-instances = ({ $count } processes)
+rig-commit-top-processes = ("no shared buffer") when it ran out. What holds the most now:
+rig-commit-reduce-usage = Closing browsers and chat apps before playing gives it back. This launcher also makes fewer pipelines at a time (VICTORY_PIPELINE_WORKERS) while room is short.
+rig-commit-limit = The commit limit is { $limit } GB (RAM + page file). A page file that raises it to at least { $needed } GB helps keep the game from running out of memory.
+rig-commit-page-settings = In sysdm.cpl > Advanced > Performance Settings > Advanced > Virtual memory > Change, choose "System managed size" on the NVMe drive or set a custom size of at least { $minimum } MB, then restart Windows. See docs/windows-memory.md.
+rig-ram-speed-warning = RAM runs at { $speed } MT/s and is rated for { $rated } MT/s. Enabling XMP/EXPO in the BIOS speeds up the CPU-bound layer.
+rig-windows-hybrid-scheduling = Windows 10 places threads on fast and slow cores without Intel's Thread Director. The layer keeps its frame threads on the { $threads } fast threads. With -Cores pcores the game's threads prefer them too (compare runs with -Summary).
+rig-setting-res-upscale = res 1080to1440: the monitor has { $height } lines
+rig-setting-res-native = Series X at a native 2560x1440: the monitor is { $width }x{ $height }
+rig-setting-dlss-off = DLSS off: no RTX card
+rig-setting-framegen = DLSS frame generation { $rate }x: RTX { $gpu } with GPU scheduling on. The layer renders around 30 fps and displays { $shown }.
+rig-setting-framegen-shown-60 = around 60 fps
+rig-setting-framegen-shown-more = more frames per second
+rig-setting-texture-room = VICTORY_TEXTURE_ROOM_PERCENT={ $percent }: on the { $vram } GB card, about { $reserved } GB is kept for frame generation instead of the 12 GB card's fifth
+rig-setting-frame-cap = frame cap { $fps }
+rig-setting-frame-uncapped = no frame cap: a { $hz } Hz monitor is above anything the layer renders
+rig-setting-workers-tight = VICTORY_PIPELINE_WORKERS=2: only { $commit } GB of commit free
+rig-setting-workers-low = VICTORY_PIPELINE_WORKERS=4: { $commit } GB of commit free, under the { $needed } GB the game wants
+rig-setting-pcores = -Cores pcores: the title's threads prefer the { $threads } fast threads too
+rig-setting-override = { $setting }: given with -Set
+rig-run-use-layer-default = layer's default
+rig-run-settings = settings  { $console } { $resolution }, DLSS { $dlss }, frame generation { $framegen }, pipeline workers { $workers }, texture room { $room }
+rig-run-memory-samples = memory: { $start } GB of commit free at the start, { $minimum } GB at the least; the game held up to { $peak } GB
+rig-compare-count = Runs in { $path }: { $count } ({ $long } with a minute or more in the game)
+rig-compare-column-settings = Settings
+rig-compare-column-runs = Runs
+rig-compare-column-fps = Fps median
+rig-compare-column-fps-low = Fps low 5%
+rig-compare-column-stalls = Stalls/min
+rig-compare-column-crashes = Crashes
+rig-compare-one-variant = -Try { $kind }: only { $settings } so far; the next -Try { $kind } start takes the other.
+rig-pin-open-error = could not open it (error { $error })
+rig-pin-ok = ok
+rig-pin-refused = refused (error { $error })
+rig-note-pin = pid { $pid }: the title's threads prefer the fast cores: { $status }
+rig-note-borderless = pid { $pid }: window made borderless full screen ({ $size })
+rig-note-no-monitor = pid { $pid }: could not find the monitor for borderless full screen
+
+# Benchmark reports and notes. English notes are also written to summary.json.
+bench-metric-fps = fps
+bench-metric-ms = ms/frame
+bench-metric-prep = preparing
+bench-metric-gpu = GPU
+bench-metric-back = copying back
+bench-metric-draws = draws
+bench-metric-dropped = dropped
+bench-metric-making = being made
+bench-compare-head = | run | setup | frame lines | { $metrics } | p99 frame time ms | 1 % low fps | 0.1 % low fps | GPU busy % | VRAM MB (peak) | not translated | refused | crashes |
+bench-compare-median = Medians of the 5-second frame lines in each run's window; the ms columns are per frame; fps are frames the title renders.
+bench-compare-percentile = p99 frame time: the 99th percentile of every frame's time in the window (frame log); 1 % low fps = 1000 / p99 ms.
+bench-compare-gpu = GPU busy % and VRAM: window means of nvidia-smi samples (a busy share says nothing about the limit by itself).
+bench-compare-bands-head = | run | { $bands } |
+bench-compare-bands-caption = fps of the median frame line by draws per frame (frame lines in the band; interquartile range of ms/frame).
+bench-band-open = { $from }+ draws
+bench-band-range = { $from }-{ $to } draws
+bench-report-no-switches = none
+bench-report-setup = - setup: ray tracing { $rt }, DLSS { $dlss }, frame generation { $framegen }, pipeline book { $pipelines }; fps and frame times are frames the title renders (not generated ones)
+bench-report-window = - world after { $world } s; window { $window }: { $lines } frame lines
+bench-report-diagnostics = - shaders not translated: { $untranslated }; host pipelines refused: { $refused }; crashes.log lines: { $crashes }; exit: { $exit }; peak private memory: { $memory } GB
+bench-report-percentiles = - p99 frame time: { $p99 } ms (1 % low { $low1 } fps; 99th percentile of { $frames } frame times); p99.9 { $p999 } ms (0.1 % low { $low01 } fps)
+bench-report-framegen = - DLSS upscalings per frame (median) { $dlss }; frame generation: { $enabled } presents on, { $disabled } off, { $shown } frames shown by it
+bench-report-band = { $band } { $fps } fps ({ $ms } ms, IQR { $p25 }-{ $p75 } ms; { $lines })
+bench-report-bands = - by draws per frame (median frame line; IQR of ms/frame; frame lines): { $bands }
+bench-report-load = - load, window mean: processor { $cpu } % of all cores, private { $private } GB, commit { $commit } GB, card { $gpu } % (busy share, not proof of a GPU limit), video memory { $vram } MB (peak { $peak }), { $watts } W
+bench-note-vram = video memory: { $skipped } of { $total } samples over 1 TB left out of the mean and the peak (a counter that underflowed)
+bench-note-incomplete = incomplete run: { $lines } frame lines in the window, about { $expected } expected
+bench-note-no-world = the world never started (no frame line with 500 draws or more)
+bench-note-alternating = switch { $switches } alternates: this summary mixes the two regimes; compare them band by band from the log
+bench-note-dlss-unrequested = DLSS was asked off but the log shows it upscaling
+bench-note-dlss-inactive = DLSS was asked on but the log shows (almost) no upscalings by it
+bench-note-framegen-inactive = frame generation was asked on but never presented with it on
+bench-note-framegen-unrequested = frame generation was asked off but presented with it on: the fps are rendered frames, the frames shown are more
+bench-menu-choice = { $key }={ $saved } (the run wants { $expected })
+bench-menu-clash = the F1 menu's saved choices in { $path } would override the options: { $choices }. Put them back in the menu, or pass -AllowMenuFile (the summary then records what play used).
+bench-note-menu-clash = the F1 menu's file overrides the options: { $key }={ $saved } (the run wants { $expected })
+bench-note-menu-switch = the F1 menu's file sets { $key }={ $value } (overridden by the run's own --set where it has one)
+bench-boot-screen = { $seconds }s  { $screen }
+bench-note-header-unreadable = play's switches could not be read from its log header
+bench-note-rt-inactive = ray tracing was asked on but play's VICTORY_BVH_BUILDER is '{ $value }'
+bench-note-rt-unrequested = ray tracing was asked off but play's VICTORY_BVH_BUILDER is 1

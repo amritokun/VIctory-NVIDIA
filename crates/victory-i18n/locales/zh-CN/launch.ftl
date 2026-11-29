@@ -123,3 +123,4 @@ translate-warm-progress = 预热：已处理 { $done } 个着色器，耗时 { $
 translate-warm-all = 全部
 translate-warm-time-limit = （已达到时间上限）
 translate-warm-summary = 预热：请求 { $asked } 个哈希，找到 { $found } 个，新转换 { $translated } 个，已缓存 { $cached } 个，失败 { $failed } 个；使用 { $threads } 个线程，耗时 { $seconds } 秒{ $stopped }
+translate-validator = DXIL 验证器　{ $path }
