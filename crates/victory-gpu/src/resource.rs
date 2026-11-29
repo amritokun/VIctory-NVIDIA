@@ -4886,12 +4886,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     drop(map);
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
-    if placed_copied()
-        && let Some(source) = crate::texture::host_written_block_like(address, desc)
-    {
+    let seed = placed_copied().then(|| crate::texture::host_written_block_like(address, desc)).flatten();
+    if let Some(source) = seed {
         crate::texture::seed_later(out as This, source);
     }
-    crate::texture::placed_in_host_written(address, desc);
+    crate::texture::placed_in_host_written(address, desc, seed.is_some());
     placed_inside_target(address, out);
     resource(out)
         .host

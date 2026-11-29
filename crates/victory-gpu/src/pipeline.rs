@@ -617,10 +617,29 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
-/// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Draws and dispatches dropped since the last [`take_drops`], by reason.
+/// Release builds opt in with `VICTORY_DROP_REASONS=1`: the total alone
+/// cannot distinguish a failed translation from deliberately omitted passes.
+#[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn drop_reasons_on() -> bool {
+    cfg!(feature = "diagnostics") || crate::asked_for!("VICTORY_DROP_REASONS")
+}
+
+/// Keep diagnostics bounded even when many different pipelines fail. The
+/// overflow bucket retains the count, and known reasons keep accumulating.
+#[cfg(windows)]
+fn count_drop(drops: &mut HashMap<String, u64>, why: String) {
+    const LIMIT: usize = 128;
+    let why = if drops.len() >= LIMIT && !drops.contains_key(&why) {
+        "other reasons (reason limit reached)".to_owned()
+    } else {
+        why
+    };
+    *drops.entry(why).or_default() += 1;
+}
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -665,33 +684,49 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// for want of a host pipeline. This only inspects the result; it must not
+/// call `host_pipeline` again and queue work or count a deliberate skip twice.
+#[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
+    if !drop_reasons_on() {
+        return;
+    }
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        #[cfg(feature = "diagnostics")]
+        if let Some(hash) = skipped_shader(p) {
+            note_why(format!("skipped shader {hash}"));
+            return;
+        }
+        make::missing(&p.host).or_else(|| {
+            Some("pipeline available when sampled; check draw setup or compile completion".to_owned())
+        })
     };
     if let Some(why) = why {
         note_why(why);
     }
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Counts a draw or dispatch dropped for `why`.
+#[cfg(windows)]
 pub(crate) fn note_why(why: String) {
+    if !drop_reasons_on() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    count_drop(drops.get_or_insert_with(HashMap::new), why);
 }
 
 /// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
+    if !drop_reasons_on() {
+        return Vec::new();
+    }
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
@@ -1282,6 +1317,20 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn drop_reasons_are_bounded_without_losing_counts() {
+        let mut drops = std::collections::HashMap::new();
+        for i in 0..1000 {
+            super::count_drop(&mut drops, format!("reason {i}"));
+        }
+        super::count_drop(&mut drops, "reason 0".to_owned());
+        assert_eq!(drops.len(), 129);
+        assert_eq!(drops["reason 0"], 2);
+        assert_eq!(drops["other reasons (reason limit reached)"], 872);
+        assert_eq!(drops.values().sum::<u64>(), 1001);
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]

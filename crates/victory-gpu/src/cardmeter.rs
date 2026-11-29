@@ -50,6 +50,9 @@ pub(crate) enum Kind {
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+// A full query ring makes timing coverage incomplete; report that instead
+// of silently treating the unmeasured work as free.
+static MISSED_PAIRS: AtomicU64 = AtomicU64::new(0);
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
@@ -172,6 +175,11 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
+    let missed = MISSED_PAIRS.swap(0, Relaxed);
+    if missed > 0 {
+        tracing::warn!(missed, "card meter query ring full: timing coverage incomplete");
+    }
+    dispatch_line();
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
     tracing::info!(
@@ -198,6 +206,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     };
     // The ring must not come round to pairs that were not read yet.
     if m.pending.len() as u32 >= PAIRS - 64 {
+        MISSED_PAIRS.fetch_add(1, Relaxed);
         return Span::NONE;
     }
     let pair = m.next;
@@ -232,6 +241,44 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
 pub(crate) fn pipelines() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+/// Selected compute workloads, without a dump for every command. The names
+/// come from the run's measured table, not title-specific constants in code.
+/// Counts describe direct commands recorded on CPU lists, not GPU executions;
+/// indirect dispatches and resubmissions are deliberately not inferred.
+fn selected_compute(name: &str) -> bool {
+    static SELECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SELECTED.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_COMPUTE").unwrap_or_default()
+            .split(',').map(str::trim).filter(|s| !s.is_empty())
+            .take(8).map(str::to_owned).collect()
+    }).iter().any(|hash| name.contains(hash))
+}
+
+type DispatchKey = (String, [u32; 3], Option<[u32; 3]>);
+static DISPATCHES: Mutex<std::collections::BTreeMap<DispatchKey, u64>> = Mutex::new(std::collections::BTreeMap::new());
+static DISPATCH_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn dispatch_named(name: &str, groups: [u32; 3], threads: Option<[u32; 3]>) {
+    if !selected_compute(name) { return; }
+    let mut entries = DISPATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (name.to_owned(), groups, threads);
+    if entries.len() < 128 || entries.contains_key(&key) {
+        let count = entries.entry(key).or_default();
+        *count = count.saturating_add(1);
+    } else {
+        DISPATCH_OVERFLOW.fetch_add(1, Relaxed);
+    }
+}
+
+fn dispatch_line() {
+    let entries = std::mem::take(&mut *DISPATCHES.lock().unwrap_or_else(|e| e.into_inner()));
+    for ((pipeline, groups, threads), recorded) in entries {
+        tracing::info!(pipeline, ?groups, ?threads, recorded, "selected compute direct commands recorded");
+    }
+    let omitted = DISPATCH_OVERFLOW.swap(0, Relaxed);
+    if omitted > 0 { tracing::warn!(omitted, "selected compute shape limit reached"); }
 }
 
 /// The pipeline `name` is bound on `list` here: the first timestamp of a

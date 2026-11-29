@@ -4946,6 +4946,100 @@ pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
 
+/// The 2026-11-29 laptop run grew from 4.3 to 6.3 GiB of logical copies.
+/// The total alone cannot tell live title buffers from oversized windows or
+/// views kept by old descriptors. Opt-in, read-only metadata on procmem's
+/// worker: no buffer-byte reads, no eviction, no waiting for a cache lock.
+/// Categories are sampled separately, so they are not an atomic partition
+/// of LIVE. Extra references can include another cache, not just GPU work.
+pub(crate) fn log_copy_census() {
+    if !crate::asked_for!("VICTORY_COPY_CENSUS") { return; }
+    #[derive(Default)]
+    struct Census {
+        seen: std::collections::HashSet<usize>,
+        copies: u64,
+        logical: u64,
+        allocation: u64,
+        in_place: u64,
+        extra_arc: u64,
+        extra_buffer: u64,
+        before: u64,
+        busy_before: u64,
+        copied_pages: u64,
+        idle: u64,
+        unsized_bytes: u64,
+        below_asks: u64,
+        past_asks: u64,
+    }
+    impl Census {
+        fn add(&mut self, s: &Arc<Shadow>) {
+            if !self.seen.insert(Arc::as_ptr(s) as usize) { return; }
+            if s.place.is_some() { self.in_place += s.len; return; }
+            self.copies += 1;
+            self.logical += s.len;
+            self.allocation += s.width();
+            if Arc::strong_count(s) > 1 { self.extra_arc += s.len; }
+            if crate::host::references(&s.buffer) > 1 { self.extra_buffer += s.len; }
+            match s.before.try_lock() {
+                Ok(before) => self.before += before.as_ref().map_or(0, |b| b.capacity() as u64),
+                Err(_) => self.busy_before += 1,
+            }
+            self.copied_pages += (s.copied.iter().filter(|p| p.load(Ordering::Relaxed) != 0).count() as u64
+                * PAGE as u64).min(s.len);
+            // `used` is maintained for windows; exact views use a separate
+            // frame counter, and title buffers follow their owner's lifetime.
+            if s.window && crate::host::long_ago(s.used.load(Ordering::Relaxed), 5000, 4) { self.idle += s.len; }
+            let unsized_ask = s.unsized_asks.load(Ordering::Relaxed) > 0;
+            if unsized_ask { self.unsized_bytes += s.len; }
+            let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
+            let cut = trim(std::iter::once((s.start, s.len, asked, unsized_ask)));
+            self.below_asks += cut[0];
+            self.past_asks += cut[2];
+        }
+        fn log(self, kind: &str) {
+            tracing::info!(kind, copies = self.copies, logical_bytes = self.logical,
+                buffer_width_bytes = self.allocation, in_place_bytes = self.in_place,
+                extra_arc_bytes = self.extra_arc, extra_buffer_ref_bytes = self.extra_buffer,
+                snapshot_capacity_bytes = self.before, busy_snapshot_locks = self.busy_before,
+                ever_copied_page_bytes = self.copied_pages, window_idle_5s_4frames_bytes = self.idle,
+                unsized_ask_bytes = self.unsized_bytes, below_asks_bytes = self.below_asks,
+                past_sized_asks_bytes = self.past_asks,
+                "host copy census: logical extents and overlapping retention indicators, not physical residency");
+        }
+    }
+    let mut skipped = 0u32;
+    // One table lock at a time, dropped before logging. No strong references
+    // are cloned: the census does not itself delay release or skew counts.
+    if let Ok(map) = BUFFERS.try_read() {
+        let mut c = Census::default();
+        for s in map.values().filter_map(|e| e.shadow.as_ref()) { c.add(s); }
+        drop(map);
+        c.log("title_buffers");
+    } else { skipped += 1; }
+    if let Ok(map) = LOOSE.try_read() {
+        let mut c = Census::default();
+        for s in map.values() { c.add(s); }
+        drop(map);
+        c.log("windows");
+    } else { skipped += 1; }
+    if let Ok(map) = EXACT.map.try_read() {
+        let mut c = Census::default();
+        for (s, _) in map.values() { c.add(s); }
+        drop(map);
+        c.log("exact_views");
+    } else { skipped += 1; }
+    if let Ok(map) = TAKEN_OVER.try_read() {
+        let mut c = Census::default();
+        for s in map.values() { c.add(s); }
+        drop(map);
+        c.log("replaced_windows");
+    } else { skipped += 1; }
+    if let Ok(pool) = EXACT.pool.try_lock() {
+        tracing::info!(bytes = pool.bytes, quarantined = pool.quarantined_count(), "host exact buffer pool");
+    } else { skipped += 1; }
+    if skipped > 0 { tracing::info!(skipped, "host copy census tables busy: incomplete sample"); }
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
