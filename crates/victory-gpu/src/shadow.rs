@@ -122,7 +122,10 @@ pub(crate) struct Shadow {
     /// through this one is through them too, so whatever reads them reads
     /// the same bytes ([`Shadow::forward`]).
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
-    /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
+    /// Lock-free fast-path mirror of `!before_me.is_empty()` for [`Shadow::forward`].
+    has_before: std::sync::atomic::AtomicBool,
+    /// A newer shadow took this one's place (`grow`, VRAM promote/demote, or
+    /// remapped in-place section; [`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
 }
 
@@ -504,6 +507,9 @@ fn carded(shadow: &Arc<Shadow>) {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
+    if card.touched.load(Ordering::Acquire) {
+        TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push(Arc::downgrade(shadow));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
@@ -846,8 +852,19 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+    if !host.mapped_card_memory() {
+        return None;
+    }
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size
+            > window_line(
+                budget,
+                window_card_percent(budget),
+                card_room_kept() + crate::resource::targets_room_kept(memory),
+                crate::resource::room_line(budget),
+            )
+            || !crate::resource::card_copy_fits(budget, used, size))
     {
         return None;
     }
@@ -875,8 +892,16 @@ fn window_direct_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !host.mapped_card_memory() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size
+            > window_line(
+                budget,
+                window_card_percent(budget),
+                card_room_kept() + crate::resource::targets_room_kept(memory),
+                crate::resource::room_line(budget),
+            )
+            || !crate::resource::card_copy_fits(budget, used, size))
     {
         return None;
     }
@@ -1000,25 +1025,52 @@ fn card_late() -> u32 {
     })
 }
 
-/// Most windows [`card_late_windows`] moves at one submission: each is a
-/// buffer made on the card, and its window copied again and sent up whole.
+/// Most windows [`card_late_windows`] moves at one sweep: each is a buffer made
+/// on the card (ReBAR `GPU_UPLOAD` first, else two-sided `Card`), seeded from
+/// title memory, with existing descriptor slots rebound via [`TAKEN_OVER`].
 const LATE_AT_ONCE: usize = 8;
 
-/// Gives the windows due ([`card_late`]) their side on the card. The window
-/// becomes a new copy whose CPU's side is the old copy's buffer, with the
-/// same bytes: slots made earlier still show that buffer, and as the new
-/// copy is brought up to date there they read what they read before, over
-/// the bus. Slots made after, root views and the copy's own refreshes take
-/// the new copy and its card side.
+/// Most cold VRAM windows [`demote_idle_card_windows`] demotes to L0 at one sweep.
+const DEMOTE_WINDOWS_AT_ONCE: usize = 8;
+
+/// Most cold VRAM title buffers [`demote_idle_card_buffers`] demotes (or
+/// [`promote_hot_buffers`] promotes) at one sweep.
+const LRU_BUFFERS_AT_ONCE: usize = 4;
+
+/// Lifetime counts of VRAM LRU transitions:
+/// `[windows_promoted, windows_demoted, buffers_promoted, buffers_demoted]`.
+static VRAM_LRU_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// How long a read-only title buffer in [`BUFFERS`] with a VRAM copy may sit
+/// unused before [`demote_idle_card_buffers`] demotes it to L0 to make room
+/// for hot buffers (`VICTORY_CARD_BUFFERS_IDLE_MS`; 0, the default: off).
+fn card_buffers_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_BUFFERS_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Gives the hot L0 windows due ([`card_late`]) a VRAM copy (preferring
+/// single-sided ReBAR `GPU_UPLOAD` via [`window_mapped_for`], falling back to
+/// two-sided [`window_room_for`] + [`CardCpu::allocate`]).
 ///
-/// Only windows that only the table holds (no list, no pass), that were
-/// asked for in the last frame, that shaders never wrote, and with no side
-/// of their own. The buffers are made with no lock held; a window handed
-/// out in the meantime stays as it is. Called by [`let_go_idle`].
-fn card_late_windows() {
+/// The new shadow is seeded from `old` before swapping into [`LOOSE`]; `old` is
+/// chained into `before_me` and placed in [`TAKEN_OVER`] so existing bindless
+/// and tabled descriptor slots rebind to VRAM and release `old`. Returns how
+/// many windows were promoted.
+fn card_late_windows() -> usize {
     let late = card_late();
-    if late == 0 || !cards() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
-        return;
+    if late == 0 {
+        return 0;
+    }
+    let can_map = window_mapped_most() > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) < window_mapped_most();
+    let can_card = cards() && WINDOW_CARD_BYTES.load(Ordering::Relaxed) < window_card_most();
+    if !can_map && !can_card {
+        return 0;
     }
     let frame = crate::host::moment() >> 32;
     let mut due: Vec<((u64, u64), Arc<Shadow>)> = {
@@ -1027,44 +1079,52 @@ fn card_late_windows() {
             .filter(|(_, s)| {
                 s.window
                     && s.card.is_none()
-                    && s.place.is_none()
                     && !s.mapped
                     && !s.written.load(Ordering::Relaxed)
+                    && !s.has_pending.load(Ordering::Relaxed)
                     && s.frames.load(Ordering::Relaxed) >= late
                     && frame.saturating_sub(s.used.load(Ordering::Relaxed) >> 32) <= 1
-                    && Arc::strong_count(s) == 1
             })
             .map(|(key, s)| (*key, s.clone()))
             .collect()
     };
     if due.is_empty() {
-        return;
+        return 0;
     }
     due.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.frames.load(Ordering::Relaxed)));
     due.truncate(LATE_AT_ONCE);
     let mut made = Vec::new();
     for (key, old) in due {
-        let Some(on_card) = window_room_for(old.len) else {
+        let (start, len) = (old.start, old.len);
+        let shadow = if let Some((buffer, data)) = window_mapped_for(len) {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut s = Shadow::new(buffer, data, gpu, start, len);
+            s.window = true;
+            s.mapped = true;
+            s
+        } else if let Some(on_card) = window_room_for(len) {
+            let Some((staging, data)) = CardCpu::allocate(len) else {
+                WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                continue;
+            };
+            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            if let Some(cpu) = staging.shared() {
+                crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
+            }
+            // SAFETY: a live buffer.
+            let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+            let mut s = Shadow::new(on_card, data, gpu, start, len);
+            s.window = true;
+            s.card = Some(Card::new(staging, len, Arena::No));
+            s
+        } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::CardLateRefused, 1);
             break;
         };
-        let (start, len) = (old.start, old.len);
-        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
-        shadow.window = true;
-        shadow.card = Some(Card::new(CardCpu::Shared(old.buffer.clone()), len, Arena::No));
-        for (to, from) in [
-            (&shadow.used, &old.used),
-            (&shadow.asked[0], &old.asked[0]),
-            (&shadow.asked[1], &old.asked[1]),
-            (&shadow.unsized_asks, &old.unsized_asks),
-        ] {
-            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        shadow.seed_from(&old);
         made.push((key, old, Arc::new(shadow)));
     }
     let mut moved = Vec::new();
@@ -1072,9 +1132,14 @@ fn card_late_windows() {
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         for (key, old, shadow) in made {
-            // Ours and the table's: nothing took it since.
-            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
-                carded(&shadow);
+            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old))
+                && !old.written.load(Ordering::Relaxed)
+                && !old.has_pending.load(Ordering::Relaxed)
+            {
+                shadow.attach_before(&old);
+                if shadow.card.is_some() {
+                    carded(&shadow);
+                }
                 map.insert(key, shadow);
                 moved.push(old);
             } else {
@@ -1083,14 +1148,284 @@ fn card_late_windows() {
         }
     }
     drop(unused);
-    for old in moved {
+    let count = moved.len();
+    if count > 0 {
         #[cfg(feature = "diagnostics")]
-        {
+        for old in &moved {
             crate::copystat::add(crate::copystat::C::CardLateMoved, 1);
             crate::copystat::add(crate::copystat::C::CardLateMovedBytes, old.len);
         }
-        crate::host::retire(old);
+        take_over_batch(moved);
+        let total = VRAM_LRU_STATS[0].fetch_add(count as u64, Ordering::Relaxed) + count as u64;
+        if total == count as u64 || total.is_power_of_two() {
+            tracing::info!(
+                promoted = count,
+                total_promoted = total,
+                window_card_mb = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+                window_mapped_mb = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >> 20,
+                "vram lru: promoted hot windows to card"
+            );
+        }
     }
+    count
+}
+
+/// Demotes cold VRAM loose windows (`card` or `mapped`) back to L0 (zero-copy
+/// `SEC_COMMIT` section view when available, else `shared_buffer`) so cold
+/// windows pinned by descriptor slots release their VRAM for hot gameplay
+/// windows. Active when `VICTORY_CARD_WINDOWS_IDLE_MS > 0`.
+fn demote_idle_card_windows(idle_frames: u64) -> usize {
+    let card_ms = card_windows_idle_ms();
+    if card_ms == 0 {
+        return 0;
+    }
+    let mut cold: Vec<((u64, u64), Arc<Shadow>, u64)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(key, s)| {
+                let used = s.used.load(Ordering::Relaxed);
+                let eligible = s.window
+                    && (s.card.is_some() || s.mapped)
+                    && !s.written.load(Ordering::Relaxed)
+                    && !s.has_pending.load(Ordering::Relaxed)
+                    && crate::host::long_ago(used, card_ms, idle_frames);
+                eligible.then(|| (*key, s.clone(), used))
+            })
+            .collect()
+    };
+    if cold.is_empty() {
+        return 0;
+    }
+    cold.sort_unstable_by_key(|(_, _, used)| *used);
+    cold.truncate(DEMOTE_WINDOWS_AT_ONCE);
+    let mut made = Vec::new();
+    for (key, old, _) in cold {
+        let (start, len) = (old.start, old.len);
+        let shadow = if let Some(placed) = crate::inplace::place_section_for(start, len, true) {
+            let s = Shadow::placed(placed, start, len, true);
+            s.seed_from(&old);
+            s
+        } else {
+            let Some(h) = host() else { break };
+            let Some((buffer, data)) = h.shared_buffer(len) else { break };
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut s = Shadow::new(buffer, data, gpu, start, len);
+            s.window = true;
+            s.seed_from(&old);
+            s
+        };
+        made.push((key, old, Arc::new(shadow)));
+    }
+    let mut moved = Vec::new();
+    let mut unused = Vec::new();
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        for (key, old, shadow) in made {
+            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old))
+                && crate::host::long_ago(old.used.load(Ordering::Relaxed), card_ms, idle_frames)
+                && !old.written.load(Ordering::Relaxed)
+                && !old.has_pending.load(Ordering::Relaxed)
+            {
+                shadow.attach_before(&old);
+                map.insert(key, shadow);
+                moved.push(old);
+            } else {
+                unused.push(shadow);
+            }
+        }
+    }
+    drop(unused);
+    let count = moved.len();
+    if count > 0 {
+        let bytes: u64 = moved.iter().map(|s| s.len).sum();
+        take_over_batch(moved);
+        let total = VRAM_LRU_STATS[1].fetch_add(count as u64, Ordering::Relaxed) + count as u64;
+        if total == count as u64 || total.is_power_of_two() {
+            tracing::info!(
+                demoted = count,
+                demoted_mb = bytes >> 20,
+                total_demoted = total,
+                "vram lru: demoted idle card windows to L0"
+            );
+        }
+    }
+    count
+}
+
+/// Demotes cold read-only VRAM title buffers in [`BUFFERS`] back to L0
+/// (`shared_buffer`) so stale buffers from earlier areas/loading release VRAM
+/// for hot gameplay buffers. Active when `VICTORY_CARD_BUFFERS_IDLE_MS > 0`.
+fn demote_idle_card_buffers(idle_frames: u64) -> usize {
+    let idle_ms = card_buffers_idle_ms();
+    if idle_ms == 0 {
+        return 0;
+    }
+    let mut cold: Vec<((u64, usize), Arc<Shadow>, u64)> = {
+        let map = buffers_read();
+        map.iter()
+            .filter_map(|(key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                let used = s.used.load(Ordering::Relaxed);
+                let eligible = !s.window
+                    && (s.card.is_some() || s.mapped)
+                    && !s.written.load(Ordering::Relaxed)
+                    && !s.has_pending.load(Ordering::Relaxed)
+                    && crate::host::long_ago(used, idle_ms, idle_frames);
+                eligible.then(|| (*key, s.clone(), used))
+            })
+            .collect()
+    };
+    if cold.is_empty() {
+        return 0;
+    }
+    cold.sort_unstable_by_key(|(_, _, used)| *used);
+    cold.truncate(LRU_BUFFERS_AT_ONCE);
+    let mut made = Vec::new();
+    for (key, old, _) in cold {
+        let size = old.len.next_multiple_of(1 << 16);
+        let Some(h) = host() else { break };
+        let Some((buffer, data)) = h.shared_buffer(size) else { break };
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{:#x}", old.start, old.len));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = Shadow::new(buffer, data, gpu, old.start, old.len);
+        shadow.seed_from(&old);
+        made.push((key, old, Arc::new(shadow)));
+    }
+    let mut moved = Vec::new();
+    let mut unused = Vec::new();
+    if !made.is_empty() {
+        let mut map = buffers();
+        for (key, old, shadow) in made {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &old))
+                && crate::host::long_ago(old.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+                && !old.written.load(Ordering::Relaxed)
+                && !old.has_pending.load(Ordering::Relaxed)
+            {
+                shadow.attach_before(&old);
+                entry.shadow = Some(shadow);
+                moved.push(old);
+            } else {
+                unused.push(shadow);
+            }
+        }
+    }
+    drop(unused);
+    let count = moved.len();
+    if count > 0 {
+        let bytes: u64 = moved.iter().map(|s| s.len).sum();
+        take_over_batch(moved);
+        let total = VRAM_LRU_STATS[3].fetch_add(count as u64, Ordering::Relaxed) + count as u64;
+        if total == count as u64 || total.is_power_of_two() {
+            tracing::info!(
+                demoted = count,
+                demoted_mb = bytes >> 20,
+                total_demoted = total,
+                "vram lru: demoted idle card buffers to L0"
+            );
+        }
+    }
+    count
+}
+
+/// Promotes hot read-only L0 title buffers in [`BUFFERS`] (previously refused
+/// VRAM when the card was full) into VRAM once [`demote_idle_card_buffers`]
+/// frees headroom under `card_limits()`. Active when
+/// `VICTORY_CARD_BUFFERS_IDLE_MS > 0`.
+fn promote_hot_buffers() -> usize {
+    if card_buffers_idle_ms() == 0 || !cards() {
+        return 0;
+    }
+    let (least, most) = card_limits();
+    if CARD_BYTES[0].load(Ordering::Relaxed) >= most {
+        return 0;
+    }
+    const HOT_FRAMES: u32 = 3;
+    let frame = crate::host::moment() >> 32;
+    let mut hot: Vec<((u64, usize), Arc<Shadow>)> = {
+        let map = buffers_read();
+        map.iter()
+            .filter_map(|(key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                let size = s.len.next_multiple_of(1 << 16);
+                let eligible = !s.window
+                    && s.card.is_none()
+                    && !s.mapped
+                    && s.place.is_none()
+                    && !s.written.load(Ordering::Relaxed)
+                    && !s.has_pending.load(Ordering::Relaxed)
+                    && card_copy_size_allowed(size, least)
+                    && s.frames.load(Ordering::Relaxed) >= HOT_FRAMES
+                    && frame.saturating_sub(s.used.load(Ordering::Relaxed) >> 32) <= 1;
+                eligible.then(|| (*key, s.clone()))
+            })
+            .collect()
+    };
+    if hot.is_empty() {
+        return 0;
+    }
+    hot.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.frames.load(Ordering::Relaxed)));
+    hot.truncate(LRU_BUFFERS_AT_ONCE);
+    let mut made = Vec::new();
+    for (key, old) in hot {
+        let size = old.len.next_multiple_of(1 << 16);
+        let Some(on_card) = card_room_for(size) else {
+            break;
+        };
+        let Some((staging, data)) = CardCpu::allocate(size) else {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            continue;
+        };
+        crate::host::name(&on_card, || format!("title buffer {:#x}+{:#x} on the card", old.start, old.len));
+        if let Some(cpu) = staging.shared() {
+            crate::host::name(cpu, || format!("title buffer {:#x}+{:#x}", old.start, old.len));
+        }
+        // SAFETY: a live buffer.
+        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(on_card, data, gpu, old.start, old.len);
+        shadow.card = Some(Card::new(staging, size, Arena::No));
+        shadow.seed_from(&old);
+        made.push((key, old, Arc::new(shadow)));
+    }
+    let mut moved = Vec::new();
+    let mut unused = Vec::new();
+    if !made.is_empty() {
+        let mut map = buffers();
+        for (key, old, shadow) in made {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &old))
+                && !old.written.load(Ordering::Relaxed)
+                && !old.has_pending.load(Ordering::Relaxed)
+            {
+                shadow.attach_before(&old);
+                carded(&shadow);
+                entry.shadow = Some(shadow);
+                moved.push(old);
+            } else {
+                unused.push(shadow);
+            }
+        }
+    }
+    drop(unused);
+    let count = moved.len();
+    if count > 0 {
+        let bytes: u64 = moved.iter().map(|s| s.len).sum();
+        take_over_batch(moved);
+        let total = VRAM_LRU_STATS[2].fetch_add(count as u64, Ordering::Relaxed) + count as u64;
+        if total == count as u64 || total.is_power_of_two() {
+            tracing::info!(
+                promoted = count,
+                promoted_mb = bytes >> 20,
+                total_promoted = total,
+                card_buffers_mb = CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                "vram lru: promoted hot buffers to card"
+            );
+        }
+    }
+    count
 }
 
 /// Windows turned away from the card's memory since the start, by its budget
@@ -5266,26 +5601,40 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            let card_ms = card_windows_idle_ms();
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    let ms = if card_ms > 0 && (s.card.is_some() || s.mapped) {
+                        idle_ms.min(card_ms)
+                    } else {
+                        idle_ms
+                    };
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                        // Slots made before a window went to the card late
+                        // show its CPU's side ([`card_late_windows`]).
+                        && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
-    card_late_windows();
+    let mut lru_moved = 0usize;
+    lru_moved += demote_idle_card_windows(IDLE_FRAMES);
+    lru_moved += card_late_windows();
+    lru_moved += demote_idle_card_buffers(IDLE_FRAMES);
+    lru_moved += promote_hot_buffers();
+    if lru_moved > 0 {
+        // Rebind both active and cold descriptor slots pointing to replaced
+        // shadows with no shadow locks held (`SHADER_HEAPS` -> `shadow`).
+        crate::descriptor::rebind_taken_over();
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -5560,21 +5909,26 @@ impl Shadow {
         self.forward(address, len, |before, address, len| before.refresh(list, address, len));
     }
 
-    /// With [`grow`]: `f` for each window this one took the place of that a
-    /// descriptor slot still shows, with the part of `[address, address +
+    /// `f` for each shadow this one took the place of (`grow`, VRAM promote/demote)
+    /// that a descriptor slot still shows, with the part of `[address, address +
     /// len)` it holds. Only those: [`TAKEN_OVER`] holds each until it is let
     /// go, and forwarding to one no slot shows would put it in this list
     /// too, so that one in use every frame would keep it for good.
     fn forward(&self, address: u64, len: u64, f: impl Fn(&Arc<Shadow>, u64, u64)) {
-        if !grow() {
+        if !self.has_before.load(Ordering::Relaxed) {
             return;
         }
         let before: Vec<Arc<Shadow>> = {
             let mut before = self.before_me.lock().unwrap_or_else(|e| e.into_inner());
             if before.is_empty() {
+                self.has_before.store(false, Ordering::Relaxed);
                 return;
             }
             before.retain(|w| w.strong_count() > 0);
+            if before.is_empty() {
+                self.has_before.store(false, Ordering::Relaxed);
+                return;
+            }
             before
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
@@ -5584,6 +5938,83 @@ impl Shadow {
         for shadow in before {
             if let Some((from, bytes)) = overlap(address, len, shadow.start, shadow.len) {
                 f(&shadow, from, bytes);
+            }
+        }
+    }
+
+    /// Chains `old` (and any live predecessors of `old`) onto `self.before_me`
+    /// so in-flight refreshes/writes forward to `old` while any slot still shows it.
+    fn attach_before(&self, old: &Arc<Shadow>) {
+        let before = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), old);
+        *self.before_me.lock().unwrap_or_else(|e| e.into_inner()) = before;
+        self.has_before.store(true, Ordering::Release);
+    }
+
+    /// Copies metadata and already-copied title pages from `old` into `self`
+    /// before `self` replaces `old` in `LOOSE` or `BUFFERS`, ensuring `self`
+    /// holds valid bytes immediately when descriptor slots rebind to it.
+    fn seed_from(&self, old: &Shadow) {
+        for (to, from) in [
+            (&self.used, &old.used),
+            (&self.asked[0], &old.asked[0]),
+            (&self.asked[1], &old.asked[1]),
+            (&self.unsized_asks, &old.unsized_asks),
+        ] {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        if self.place.is_some() {
+            return;
+        }
+        let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
+        if old.place.is_some() {
+            let low = old.asked[0].load(Ordering::Relaxed);
+            let high = old.asked[1].load(Ordering::Relaxed);
+            let unsized_asks = old.unsized_asks.load(Ordering::Relaxed) > 0;
+            let (from, to) = if !unsized_asks && low < high {
+                ((low as usize).max(start), (high as usize).min(end))
+            } else {
+                (start, end)
+            };
+            if from < to {
+                self.copy_staged(from, to);
+            }
+            return;
+        }
+        let base = start / PAGE;
+        let pages = self.copied.len().min(old.copied.len());
+        let mut any_page = false;
+        let mut i = 0usize;
+        while i < pages {
+            if old.copied[i].load(Ordering::Acquire) == 0 {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < pages && old.copied[i].load(Ordering::Acquire) != 0 {
+                i += 1;
+            }
+            let from = ((base + run_start) * PAGE).max(start);
+            let to = ((base + i) * PAGE).min(end);
+            if from < to {
+                self.copy_staged(from, to);
+                for p in run_start..i {
+                    let at = old.copied[p].load(Ordering::Acquire);
+                    self.copied[p].store(at, Ordering::Release);
+                }
+                any_page = true;
+            }
+        }
+        if !any_page {
+            let low = old.asked[0].load(Ordering::Relaxed);
+            let high = old.asked[1].load(Ordering::Relaxed);
+            if low < high {
+                let from = (low as usize).max(start);
+                let to = (high as usize).min(end);
+                if from < to {
+                    self.copy_staged(from, to);
+                }
             }
         }
     }
@@ -5652,6 +6083,7 @@ impl Shadow {
             ro: false,
             place: None,
             before_me: Mutex::default(),
+            has_before: Default::default(),
             taken_over: Default::default(),
         }
     }
@@ -8187,19 +8619,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     if !gone.is_empty() {
-        use windows::core::Interface;
-        let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
-        for shadow in gone {
-            // Keep remapped in-place buffers in `TAKEN_OVER` so cached descriptor
-            // slots pointing to them are rebuilt on the next pass, and the old
-            // buffer is retired once no slot or list references it.
-            if !shadow.taken_over.swap(true, Ordering::Relaxed) {
-                taken.insert(shadow.buffer.as_raw() as usize, shadow);
-            } else {
-                crate::host::retire(shadow);
-            }
-        }
-        TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
+        // Keep remapped in-place buffers in `TAKEN_OVER` so cached descriptor
+        // slots pointing to them are rebuilt on the next pass, and the old
+        // buffer is retired once no slot or list references it.
+        take_over_batch(gone);
     }
     n
 }
@@ -8299,9 +8722,24 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
     out
 }
 
+/// Updates `shadow.used` and `shadow.frames` with a read-first check so shared
+/// cache lines are not dirtied on hot paths unless `moment()` actually advanced.
+#[inline]
+fn touch_used(shadow: &Shadow) {
+    let now = crate::host::moment();
+    let was = shadow.used.load(Ordering::Relaxed);
+    if was != now {
+        shadow.used.store(now, Ordering::Relaxed);
+        if was >> 32 != now >> 32 {
+            shadow.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touch_used(&shadow);
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -8310,6 +8748,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                touch_used(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -8660,8 +9099,28 @@ static TAKEN_OVER_N: AtomicU64 = AtomicU64::new(0);
 /// the longer window, and the slots of draws' tables the draws moved.
 pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Marks each shadow in `replaced` as `taken_over` and inserts it into
+/// [`TAKEN_OVER`] so descriptor slots viewing it are rebuilt and the old buffer
+/// is retired once no slot or list references it.
+fn take_over_batch(replaced: Vec<Arc<Shadow>>) {
+    if replaced.is_empty() {
+        return;
+    }
+    use windows::core::Interface;
+    let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
+    for old in replaced {
+        if !old.taken_over.swap(true, Ordering::Relaxed) {
+            taken.insert(old.buffer.as_raw() as usize, old);
+        } else {
+            crate::host::retire(old);
+        }
+    }
+    TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
+}
+
 /// Whether `buffer` is a window's that a longer window took the place of,
-/// or an in-place buffer whose underlying title memory was remapped.
+/// a promoted/demoted shadow, or an in-place buffer whose underlying title
+/// memory was remapped.
 pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {
     use windows::core::Interface;
     TAKEN_OVER_N.load(Ordering::Relaxed) > 0
@@ -8839,14 +9298,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        let was = shadow.used.load(Ordering::Relaxed);
-        if was != now {
-            shadow.used.store(now, Ordering::Relaxed);
-            if was >> 32 != now >> 32 {
-                shadow.frames.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        touch_used(shadow);
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         }
@@ -9069,17 +9521,11 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     let (from, to) = grown_extent(address, reach, now.as_ref().map(|(key, _)| *key));
     let shadow = made_window(from, to - from)?;
     if let Some((key, old)) = now {
-        use windows::core::Interface;
         map.remove(&key);
         // A copy, not taken: a thread that got `old` from `find` before
         // this may still bring it up to date, and must forward to them.
-        let before = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), &old);
-        *shadow.before_me.lock().unwrap_or_else(|e| e.into_inner()) = before;
-        if !old.taken_over.swap(true, Ordering::Relaxed) {
-            let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
-            taken.insert(old.buffer.as_raw() as usize, old.clone());
-            TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
-        }
+        shadow.attach_before(&old);
+        take_over_batch(vec![old.clone()]);
         shadow.asked[0].fetch_min(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
         shadow.asked[1].fetch_max(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
         shadow.unsized_asks.fetch_add(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -10653,6 +11099,73 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod vram_lru_tests {
+    use super::{PAGE, Shadow, TOUCHED, carded, touch_used};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn seed_from_copies_pages_metadata_and_queues_card_upload() {
+        let backing = vec![0xA5u8; 3 * PAGE];
+        let base = backing.as_ptr() as usize;
+        let start = base.next_multiple_of(PAGE);
+        let len = 2 * PAGE;
+        let mut old_mem = vec![0u8; len];
+        let mut new_mem = vec![0u8; len];
+        let old = Shadow::unbacked(start as u64, old_mem.as_mut_ptr(), len as u64, false);
+        old.used.store((7u64 << 32) | 42, Ordering::Relaxed);
+        old.frames.store(5, Ordering::Relaxed);
+        old.asked[0].store(start as u64 + 16, Ordering::Relaxed);
+        old.asked[1].store(start as u64 + 1024, Ordering::Relaxed);
+        old.unsized_asks.store(2, Ordering::Relaxed);
+        old.copied[0].store(11, Ordering::Release);
+
+        let new = Shadow::unbacked(start as u64, new_mem.as_mut_ptr(), len as u64, true);
+        new.seed_from(&old);
+        assert_eq!(new.used.load(Ordering::Relaxed), (7u64 << 32) | 42);
+        assert_eq!(new.frames.load(Ordering::Relaxed), 5);
+        assert_eq!(new.asked[0].load(Ordering::Relaxed), start as u64 + 16);
+        assert_eq!(new.asked[1].load(Ordering::Relaxed), start as u64 + 1024);
+        assert_eq!(new.unsized_asks.load(Ordering::Relaxed), 2);
+        assert_eq!(new.copied[0].load(Ordering::Acquire), 11);
+        assert_eq!(new.copied[1].load(Ordering::Acquire), 0);
+        assert!(new_mem[..PAGE].iter().all(|&b| b == 0xA5));
+        assert!(new_mem[PAGE..].iter().all(|&b| b == 0));
+
+        // Dirty ranges queued before `carded(&new)` must be flushed into `TOUCHED`
+        // as soon as `carded(&new)` installs `card.me`.
+        let card = new.card.as_ref().expect("card side");
+        assert!(card.touched.load(Ordering::Acquire));
+        assert_eq!(new.take_dirty(), [(0, PAGE)]);
+        let before = TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        carded(&new);
+        let after = TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(after > before, "pre-touched card shadow must be registered in TOUCHED");
+        drop(backing);
+    }
+
+    #[test]
+    fn attach_before_enables_forward_without_grow_and_touch_used_tracks_frames() {
+        let mut a_mem = vec![0u8; PAGE];
+        let mut b_mem = vec![0u8; PAGE];
+        let old = Shadow::unbacked(0x1_0000_0000, a_mem.as_mut_ptr(), PAGE as u64, false);
+        let new = Shadow::unbacked(0x1_0000_0000, b_mem.as_mut_ptr(), PAGE as u64, false);
+        assert!(!new.has_before.load(Ordering::Relaxed));
+        new.attach_before(&old);
+        assert!(new.has_before.load(Ordering::Relaxed));
+
+        // Force `used` to an older moment so `touch_used` advances it and increments `frames`.
+        new.used.store(0, Ordering::Relaxed);
+        let frames_before = new.frames.load(Ordering::Relaxed);
+        let now = crate::host::moment();
+        touch_used(&new);
+        assert_eq!(new.used.load(Ordering::Relaxed), now);
+        if now >> 32 != 0 {
+            assert_eq!(new.frames.load(Ordering::Relaxed), frames_before + 1);
+        }
     }
 }
 
