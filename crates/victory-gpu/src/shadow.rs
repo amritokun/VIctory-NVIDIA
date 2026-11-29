@@ -7588,9 +7588,51 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Title buffers of more than [`BIG`] bytes, by (start, resource), with
+/// their end: where [`holding`] looks when the 64 entries below an address
+/// hold none of it. A heap's buffer can have far more than 64 buffers
+/// placed in it below the address. Changed only under `BUFFERS`' write
+/// lock, so it stays steady for whoever holds `BUFFERS`.
+static BIG_BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), u64>> = std::sync::RwLock::new(BTreeMap::new());
+
+const BIG: u64 = 1 << 20;
+
+/// `VICTORY_LOOKUP_SPAN=0`: the 64 entries below the address only, as
+/// before (on: then 64 of the big buffers).
+fn big_lookup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_SPAN").is_none_or(|v| v != "0"))
+}
+
+/// The key of the innermost title buffer holding `[address, end)`.
+fn holding(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+    if let Some((k, _)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        return Some(*k);
+    }
+    if !big_lookup() {
+        return None;
+    }
+    let big = BIG_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    big.range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(k, e)| **e >= end && map.get(k).is_some_and(|e| e.end >= end))
+        .map(|(k, _)| *k)
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    // The same key can come again with a new length: a big entry left from
+    // the longer one would answer for bytes the buffer no longer holds.
+    let mut big = BIG_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    if len > BIG {
+        big.insert((start, resource), start + len);
+    } else {
+        big.remove(&(start, resource));
+    }
+    drop(big);
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -7601,18 +7643,17 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    BIG_BUFFERS.write().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (which buffer a dropped program's root view names, and what a dispatch's root views touch for `VICTORY_BARRIER_STATS`).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers();
+    let key = holding(&map, address, address.saturating_add(1))?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7703,7 +7744,8 @@ fn take_longer() -> bool {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    map.get(&holding(&map, address, end)?)?.shadow.clone()
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -7750,7 +7792,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match holding(&map, address, end).and_then(|k| map.get_key_value(&k)) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
@@ -7767,13 +7809,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    let Some(key) = holding(&map, address, end) else {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
@@ -8182,8 +8218,8 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let key = holding(&map, address, end)?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
@@ -9878,3 +9914,50 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_buffer_is_found_past_many_inside_it() {
+        // High above anything a test maps; resource numbers no live
+        // resource has.
+        let base = 0x7f00_0000_0000;
+        let len = 512 * MIB;
+        register(1, base, len);
+        for i in 0..100u64 {
+            register(2 + i as usize, base + i * 0x1000, 0x1000);
+        }
+        let found = in_buffer(base + len - 64, 64);
+        let inner = in_buffer(base + 50 * 0x1000 + 8, 8);
+        let across = in_buffer(base + 51 * 0x1000 - 8, 16);
+        let past = in_buffer(base + len, 1);
+        for i in 0..100u64 {
+            unregister(2 + i as usize, base + i * 0x1000);
+        }
+        unregister(1, base);
+        assert_eq!(found, Some((base, len)), "the parent is more than 64 entries back");
+        assert_eq!(inner, Some((base + 50 * 0x1000, 0x1000)));
+        assert_eq!(across, Some((base, len)));
+        assert_eq!(past, None);
+    }
+
+    #[test]
+    fn a_buffer_registered_again_shorter_holds_only_its_new_length() {
+        let base = 0x7e00_0000_0000;
+        register(300, base, 64 * MIB);
+        register(300, base, MIB / 2);
+        for i in 0..100u64 {
+            register(301 + i as usize, base + MIB + i * 0x1000, 0x1000);
+        }
+        let past = in_buffer(base + 32 * MIB, 64);
+        for i in 0..100u64 {
+            unregister(301 + i as usize, base + MIB + i * 0x1000);
+        }
+        unregister(300, base);
+        assert_eq!(past, None, "no buffer holds it since the second register");
+    }
+}
