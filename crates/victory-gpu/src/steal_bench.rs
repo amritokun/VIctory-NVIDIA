@@ -1,10 +1,11 @@
 //! Benchmark: how the wide pool hands chunks to its threads.
 //!
-//! Three modes, run in turn within every pass (no drift between them):
+//! Four modes, run in turn within every pass (no drift between them):
 //!
-//! - **counter**: the threads take chunks from one shared counter (`VICTORY_WIDE_STEAL` off);
-//! - **steal**: shares of equal count, stolen from when a thread runs dry;
-//! - **steal+cost**: shares of equal cost (prefix sum), stolen from when a thread runs dry.
+//! - **counter**: the threads take chunks from one shared counter, in order (switch off);
+//! - **steal+cost**: shares of equal cost (prefix sum), stolen from when a thread runs dry;
+//! - **lpt**: the shared counter over the chunks ordered by cost, highest first;
+//! - **lpt+steal**: heaviest first, then shares of equal cost over that order, with stealing.
 //!
 //! Two kinds of job: **busy** (a wait of `cost * 20 us`, which isolates the scheduling) and
 //! **copy** (a copy of `cost * 64 KiB` from a random place in 1 GiB into the thread's own
@@ -33,24 +34,28 @@ const JOBS: [usize; 3] = [64, 512, 4096];
 const WARMUP: usize = 20;
 const SLOTS: usize = 64;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Counter,
-    Steal,
-    StealByCost,
+use crate::steal::Mode;
+
+/// The modes compared, run in turn within every pass: `VICTORY_BENCH_MODES` (names joined by
+/// commas), else the four of the second sweep. Every call gives the cost; the counter ignores it.
+fn modes() -> &'static [Mode] {
+    static MODES: OnceLock<Vec<Mode>> = OnceLock::new();
+    let asked = || std::env::var("VICTORY_BENCH_MODES").unwrap_or_else(|_| "counter,steal+cost,lpt,lpt+steal".into());
+    MODES.get_or_init(|| asked().split(',').map(|n| mode_named(n.trim())).collect())
 }
 
-const MODES: [Mode; 3] = [Mode::Counter, Mode::Steal, Mode::StealByCost];
+fn mode_named(name: &str) -> Mode {
+    let all = [Mode::Counter, Mode::CostShares, Mode::HeaviestFirst, Mode::HeaviestFirstShares, Mode::Auto];
+    all.into_iter().find(|&m| mode_name(m) == name).unwrap_or_else(|| panic!("no mode named {name}"))
+}
 
-impl Mode {
-    fn name(self) -> &'static str {
-        ["counter", "steal", "steal+cost"][self as usize]
-    }
-
-    /// Switches the pool to this mode; whether the call gives the cost.
-    fn select(self) -> bool {
-        crate::steal::set_on(Some(self != Mode::Counter));
-        self == Mode::StealByCost
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Counter => "counter",
+        Mode::CostShares => "steal+cost",
+        Mode::HeaviestFirst => "lpt",
+        Mode::HeaviestFirstShares => "lpt+steal",
+        Mode::Auto => "auto",
     }
 }
 
@@ -187,10 +192,10 @@ fn take_imbalance() -> f64 {
 
 /// One pass in `mode`: microseconds and imbalance.
 fn one_pass(jobs: &Jobs, mode: Mode) -> (f64, f64) {
-    let by_cost = mode.select();
+    crate::steal::set_mode(Some(mode));
     let cost = |i: usize| jobs.costs[i];
     let started = Instant::now();
-    wide_each_scoped_by(jobs.costs.len(), 1, by_cost.then_some(&cost), &|lo, hi| timed_chunk(jobs, lo, hi));
+    wide_each_scoped_by(jobs.costs.len(), 1, Some(&cost), &|lo, hi| timed_chunk(jobs, lo, hi));
     let us = started.elapsed().as_secs_f64() * 1e6;
     jobs.check_and_clear();
     (us, take_imbalance())
@@ -226,11 +231,12 @@ fn mean(v: &[f64]) -> f64 {
 
 /// Warm-up, then `passes` passes with the modes in a rotating order.
 fn measure(jobs: &Jobs, passes: usize) -> Vec<(Vec<f64>, Vec<f64>)> {
-    let mut got = vec![(Vec::new(), Vec::new()); MODES.len()];
+    let modes = modes();
+    let mut got = vec![(Vec::new(), Vec::new()); modes.len()];
     for pass in 0..WARMUP + passes {
-        for k in 0..MODES.len() {
-            let m = (pass + k) % MODES.len();
-            let (us, imbalance) = one_pass(jobs, MODES[m]);
+        for k in 0..modes.len() {
+            let m = (pass + k) % modes.len();
+            let (us, imbalance) = one_pass(jobs, modes[m]);
             if pass >= WARMUP {
                 got[m].0.push(us);
                 got[m].1.push(imbalance);
@@ -248,11 +254,11 @@ struct Config {
 
 /// One CSV line and one printed line per mode.
 fn report(config: &Config, seq_us: f64, got: Vec<(Vec<f64>, Vec<f64>)>) {
-    for (mode, (mut us, imbalance)) in MODES.iter().zip(got) {
+    for (mode, (mut us, imbalance)) in modes().iter().zip(got) {
         let (med, p, avg) = (median(&mut us), p90(&mut us), mean(&us));
         let row = format!(
             "{},{},{},{},{},{},{},{:.1},{:.1},{:.1},{:.3},{:.1}",
-            config.kind, config.skew, config.jobs, wide_threads(), wide_threads() + 1, load(), mode.name(), med, p, avg, mean(&imbalance), seq_us
+            config.kind, config.skew, config.jobs, wide_threads(), wide_threads() + 1, load(), mode_name(*mode), med, p, avg, mean(&imbalance), seq_us
         );
         println!("{row}");
         append_csv(&row);
@@ -307,7 +313,7 @@ fn steal_benchmark() {
         let seq = sequential_us(&jobs);
         report(&Config { kind: kn, skew: sn, jobs: n }, seq, measure(&jobs, passes()));
     }
-    crate::steal::set_on(None);
+    crate::steal::set_mode(None);
     stop.store(true, Ordering::Relaxed);
     threads.into_iter().for_each(|t| t.join().unwrap());
 }
@@ -318,14 +324,4 @@ fn itertools<'a>(
     skews: &'a [(Skew, &'static str)],
 ) -> impl Iterator<Item = ((Kind, &'static str), (Skew, &'static str), usize)> + 'a {
     kinds.iter().flat_map(move |&k| skews.iter().flat_map(move |&s| JOBS.iter().map(move |&n| (k, s, n))))
-}
-
-/// The shares cover every chunk once, whatever the cost (a check that costs nothing to run).
-#[test]
-fn cost_bounds_cover_all_chunks_in_order() {
-    for costs in [vec![1u64; 10], vec![50, 1, 1, 1, 50, 1, 1, 1], vec![0, 0, 0, 0], vec![7]] {
-        let bounds = crate::steal::cost_bounds(&costs, 4);
-        assert_eq!((bounds[0], bounds[4]), (0, costs.len() as u32));
-        assert!(bounds.windows(2).all(|w| w[0] <= w[1]));
-    }
 }

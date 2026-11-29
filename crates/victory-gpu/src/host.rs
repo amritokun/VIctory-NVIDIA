@@ -12726,7 +12726,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                // Bytes to refresh: with `VICTORY_WIDE_STEAL=1` the threads' first shares hold equal bytes.
+                // Bytes to refresh, for `VICTORY_WIDE_STEAL` (shares of equal bytes, or the largest first).
                 let bytes = |i: usize| (self.refreshes[i].2 - self.refreshes[i].1) as u64;
                 crate::shadow::wide_each_scoped_by(self.refreshes.len(), if check_noop { 8 } else { 1 }, Some(&bytes), &|lo, hi| {
                     let mut noops = 0u64;
