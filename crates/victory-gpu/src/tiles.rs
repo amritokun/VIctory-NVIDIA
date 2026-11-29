@@ -47,8 +47,15 @@
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
 //! every other texture is made as before. Enabled automatically when the
-//! adapter's DXGI budget is at most 8 GiB; `VICTORY_LEVELS_ON_DEMAND=0`
+//! adapter's DXGI budget is at most 12 GiB; `VICTORY_LEVELS_ON_DEMAND=0`
 //! disables it and `=1` enables it on any supported adapter.
+//!
+//! Twelve rather than eight because the card that needed it most sat above
+//! eight: a 12 GB RTX 5070 Ti Laptop (budget 10,857 MB) at Series X runs the
+//! card's own memory to 9,816 MB of it while 7,626 MB is already shared with
+//! the card, and then refuses 157 pipelines with `0x8007000e` and drops a
+//! third of each frame's draws: 0.3 fps. With this on it was 6 fps at 11,917
+//! MB. The 8 GiB line was chosen before a card in that band was measured.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -73,7 +80,7 @@ const HEAP_TILES: u32 = 1024;
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Whether textures are made this way: automatic for adapters with a DXGI
-/// budget up to 8 GiB, unless `VICTORY_LEVELS_ON_DEMAND=0`; `=1` opts in on
+/// budget up to 12 GiB, unless `VICTORY_LEVELS_ON_DEMAND=0`; `=1` opts in on
 /// larger adapters too. Requires a card that reads zeros from, and drops
 /// writes to, levels without memory (tiled resources tier 2).
 pub(crate) fn wanted() -> bool {
@@ -88,7 +95,7 @@ pub(crate) fn wanted() -> bool {
             Some("1") => true,
             Some("auto") | None => host
                 .video_memory()
-                .is_some_and(|[budget, ..]| budget <= (8u64 << 30)),
+                .is_some_and(|[budget, ..]| budget <= (12u64 << 30)),
             Some(_) => false,
         };
         if !wanted {
