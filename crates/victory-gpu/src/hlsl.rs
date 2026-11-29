@@ -109,6 +109,18 @@ fn system_compile_for(
     entry: &str,
     target: &str,
 ) -> Result<Vec<u8>, (windows::core::Error, String)> {
+    system_compile_inner(name, source, entry, target, true)
+}
+
+/// [`system_compile_for`] without the root-signature check: for
+/// [`compile_apart`], which supplies the root signature beside the code.
+fn system_compile_inner(
+    name: &str,
+    source: &str,
+    entry: &str,
+    target: &str,
+    need_root: bool,
+) -> Result<Vec<u8>, (windows::core::Error, String)> {
     let cname = std::ffi::CString::new(name).unwrap_or_default();
     let centry = std::ffi::CString::new(entry).unwrap_or_default();
     let ctarget = std::ffi::CString::new(target).unwrap_or_default();
@@ -154,7 +166,7 @@ fn system_compile_for(
     // Wine for that (the depth planes' pass, keeping the card awake, the
     // scatter, the upload check, the tiles' look). Such code is refused, so
     // that DXC compiles it.
-    if declares_root_signature(source, entry) && !parts(&code).any(|p| &p == b"RTS0") {
+    if need_root && declares_root_signature(source, entry) && !parts(&code).any(|p| &p == b"RTS0") {
         return Err((
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
             "its code holds no root signature: the compiler left out [RootSignature]".to_owned(),
@@ -249,6 +261,23 @@ pub(crate) fn dxc_compile(name: &str, source: &str) -> windows::core::Result<Vec
 
 /// [`dxc_compile`] of function `entry` for `target` (a 6.x target).
 pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    dxc_run(name, source, entry, target)
+}
+
+/// [`compile_for`] for a shader whose root signature is made apart from its
+/// code ([`crate::ambient`]): the system compiler's code even when it left
+/// out `[RootSignature]` (Wine's does), with no turn to DXC — for the
+/// shaders whose DXIL vkd3d-proton refuses (the ambient passes: "vsir_parse:
+/// Failed to parse shader", 2026-11-29). Their DXBC compiles in Wine's own
+/// compiler once the HLSL is written for it.
+pub(crate) fn system_code(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    system_compile_inner(name, source, entry, target, false).map_err(|(e, messages)| {
+        tracing::warn!(error = %e, "{name} ({entry}, {target}): the system's HLSL compiler refused it ({messages})");
+        e
+    })
+}
+
+fn dxc_run(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::Graphics::Direct3D::Dxc::{
         CLSID_DxcCompiler, DXC_CP_UTF8, DxcBuffer, IDxcCompiler3, IDxcResult,
     };
