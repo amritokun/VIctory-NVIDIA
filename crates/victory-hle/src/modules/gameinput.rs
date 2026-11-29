@@ -153,13 +153,15 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
 /// and the letter a US layout prints there.
-const LETTER_POSITIONS: [(u32, u8); 17] = [
+const LETTER_POSITIONS: [(u32, u8); 21] = [
     (0x10, b'Q'),
     (0x11, b'W'),
     (0x12, b'E'),
     (0x13, b'R'),
+    (0x14, b'T'),
     (0x15, b'Y'),
     (0x17, b'I'),
+    (0x19, b'P'),
     (0x1E, b'A'),
     (0x1F, b'S'),
     (0x20, b'D'),
@@ -171,6 +173,8 @@ const LETTER_POSITIONS: [(u32, u8); 17] = [
     (0x2C, b'Z'),
     (0x2D, b'X'),
     (0x2E, b'C'),
+    (0x2F, b'V'),
+    (0x32, b'M'),
 ];
 
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
@@ -290,11 +294,103 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// GTA V's PC keys on the stand-in pad (`VICTORY_KEYS=gtav`; else the
+/// layer's own keys, [`FALLBACK_BUTTONS`]). The mouse stays as it is (aim,
+/// fire and look come from it, by seat), and so do W/A/S/D and I/J/K/L.
+/// On foot: Shift sprint (A), Space jump (X), F get in or out (Y), R reload
+/// (B), Q cover (RB), Tab the weapon wheel (LB), Ctrl crouch (L3), C look
+/// behind (R3), V camera (View), E the context action (right on the d-pad),
+/// Z the map (down on the d-pad), Esc or P pause. Driving: W throttle (RT),
+/// S brake and reverse (LT), Space the handbrake (A, the title's "hold A
+/// while steering" turn), E the horn (L3), Shift and Ctrl pitch as before.
+static GTA_V_KEYS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("VICTORY_KEYS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("gtav")));
+
+/// The keys of [`GTA_V_KEYS`] that press buttons on foot (and as a passenger).
+const GTA_V_ON_FOOT: [(u8, u32); 23] = [
+    (0x1B, MENU), // Esc
+    (b'P', MENU),
+    (b'V', VIEW),
+    (0xA0, A), // LShift: sprint
+    (0xA1, A), // RShift
+    (0x0D, A), // Enter
+    (b'R', B), // reload, melee
+    (0x08, B), // Backspace
+    (0x20, X), // Space: jump
+    (b'F', Y), // get in or out
+    (0x09, LEFT_SHOULDER), // Tab: weapon wheel
+    (b'Q', RIGHT_SHOULDER), // cover
+    (0xA2, LEFT_STICK), // LCtrl: crouch
+    (0xA3, LEFT_STICK), // RCtrl
+    (b'C', RIGHT_STICK), // look behind
+    (0x26, UP), // arrows: the d-pad
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (b'Z', DOWN), // map
+    (b'E', RIGHT), // context action
+    (b'T', UP), // phone
+    (b'M', MENU), // map (pause menu)
+];
+
+/// The keys of [`GTA_V_KEYS`] that press buttons in the driver's seat.
+const GTA_V_DRIVING: [(u8, u32); 18] = [
+    (0x1B, MENU),
+    (b'P', MENU),
+    (b'V', VIEW),
+    (0x20, A), // Space: handbrake, sharper turn
+    (0x0D, A),
+    (0x08, B),
+    (b'F', Y), // get out
+    (0x09, LEFT_SHOULDER),
+    (b'E', LEFT_STICK), // horn
+    (b'C', RIGHT_STICK), // look behind
+    (0x26, UP),
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (b'Z', DOWN),
+    (b'T', UP),
+    (b'M', MENU),
+    (b'R', B),
+];
+
+/// The stand-in pad with [`GTA_V_KEYS`].
+fn gta_v_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    let on_key = |vk: u8| -> f32 { if keys.iter().any(|k| pad_key(k) == vk) { 1.0 } else { 0.0 } };
+    let on = |control| on_key(fallback_key(control));
+    let driving = seat == VehicleSeat::Driver;
+    let table: &[(u8, u32)] = if driving { &GTA_V_DRIVING } else { &GTA_V_ON_FOOT };
+    let buttons = table.iter().filter(|&&(vk, _)| on_key(vk) != 0.0).fold(0, |all, (_, bit)| all | bit);
+    let (left_trigger, right_trigger, left_y) = if driving {
+        (
+            on(PadControl::LeftStickDown),
+            on(PadControl::LeftStickUp),
+            (on_key(0xA0).max(on_key(0xA1))) - (on_key(0xA2).max(on_key(0xA3))),
+        )
+    } else {
+        // On foot the triggers are the mouse's (aim, fire): Z and C have jobs of their own.
+        (0.0, 0.0, on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown))
+    };
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+        left_y,
+        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+    }
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
+    }
+    if *GTA_V_KEYS {
+        return gta_v_pad(keys, seat);
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -4012,6 +4108,35 @@ mod tests {
         assert_eq!(first.rt_override, Some(1.0));
         assert_eq!((ws.cx, ws.cy), (0.0, 0.0));
         assert!(ws.cursor_initialized);
+    }
+
+    #[test]
+    fn gta_v_keys_on_foot_and_driving() {
+        let p = |keys: &[u8], seat| gta_v_pad(&keys.iter().map(|&k| key(k)).collect::<Vec<_>>(), seat);
+        // On foot: W moves, F gets in, Space jumps, Shift sprints, Tab is the wheel, no trigger from keys.
+        let w = p(&[b'W'], VehicleSeat::None);
+        assert_eq!((w.left_y, w.right_trigger, w.buttons), (1.0, 0.0, 0));
+        assert_eq!(p(&[b'F'], VehicleSeat::None).buttons, Y);
+        assert_eq!(p(&[0x20], VehicleSeat::None).buttons, X);
+        assert_eq!(p(&[0xA0], VehicleSeat::None).buttons, A);
+        assert_eq!(p(&[0x09], VehicleSeat::None).buttons, LEFT_SHOULDER);
+        assert_eq!(p(&[b'V'], VehicleSeat::None).buttons, VIEW);
+        assert_eq!(p(&[b'C'], VehicleSeat::None).buttons, RIGHT_STICK);
+        assert_eq!(p(&[b'Q'], VehicleSeat::None).buttons, RIGHT_SHOULDER);
+        assert_eq!(p(&[0xA2], VehicleSeat::None).buttons, LEFT_STICK);
+        assert_eq!(p(&[b'E'], VehicleSeat::None).buttons, RIGHT);
+        assert_eq!(p(&[b'Z', b'C'], VehicleSeat::None).left_trigger, 0.0);
+        // A passenger keeps the on-foot keys.
+        assert_eq!(p(&[b'F', 0x20], VehicleSeat::Passenger), p(&[b'F', 0x20], VehicleSeat::None));
+        // Driving: W throttle, S brake, A/D steer, Space handbrake, E horn, F out.
+        let d = p(&[b'W', b'A'], VehicleSeat::Driver);
+        assert_eq!((d.right_trigger, d.left_trigger, d.left_y, d.left_x), (1.0, 0.0, 0.0, -1.0));
+        assert_eq!(p(&[b'S'], VehicleSeat::Driver).left_trigger, 1.0);
+        assert_eq!(p(&[0x20], VehicleSeat::Driver).buttons, A);
+        assert_eq!(p(&[b'E'], VehicleSeat::Driver).buttons, LEFT_STICK);
+        assert_eq!(p(&[b'F'], VehicleSeat::Driver).buttons, Y);
+        let pitch = p(&[0xA0], VehicleSeat::Driver);
+        assert_eq!((pitch.left_y, pitch.buttons), (1.0, 0));
     }
 
     #[test]
