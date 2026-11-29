@@ -2597,6 +2597,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 let mut state = abi::DlssgState::default();
                 // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
                 let code = unsafe { get_state(&viewport, &mut state, &options) };
+                if state_read(code) && state.num_frames_to_generate_max != 0 {
+                    DLSS_FG_LIMIT.store(state.num_frames_to_generate_max.saturating_add(1), Relaxed);
+                }
                 most_generated(code, state.num_frames_to_generate_max)
             })
         });
@@ -2740,6 +2743,9 @@ const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
+/// Zero until the DLSS presenter reports the device's maximum multiplier.
+static DLSS_FG_LIMIT: AtomicU32 = AtomicU32::new(0);
+
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
@@ -2761,6 +2767,28 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
         Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
     } else {
         None
+    }
+}
+
+/// The current DLSS multiplier range. Before Streamline reports its limit,
+/// use a conservative adapter-based startup value: 2X for older cards and
+/// 6X for Blackwell/RTX 50. FSR providers have their own two-choice range.
+pub(crate) fn dlss_framegen_multiplier_limit() -> usize {
+    match DLSS_FG_LIMIT.load(Relaxed) {
+        0 => {
+            static STARTUP_LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *STARTUP_LIMIT.get_or_init(|| {
+                if adapter_name().is_some_and(|name| {
+                    let name = name.to_ascii_uppercase();
+                    dlss_framegen_card(&name) && (name.contains("BLACKWELL") || name.contains("RTX 50"))
+                }) {
+                    6
+                } else {
+                    2
+                }
+            })
+        }
+        limit => limit as usize,
     }
 }
 
@@ -2839,6 +2867,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
+            if state.num_frames_to_generate_max != 0 {
+                DLSS_FG_LIMIT.store(state.num_frames_to_generate_max.saturating_add(1), Relaxed);
+            }
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);

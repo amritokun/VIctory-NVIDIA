@@ -278,3 +278,14 @@ mod world_tests {
 }
 #[doc(hidden)]
 pub use watch::set_range_lock;
+
+/// Settings shared by the title's native Graphics page and the F1 overlay.
+#[cfg(windows)]
+pub mod graphics_settings {
+    pub use crate::host::{
+        ConsoleProfile, DlssQuality, FrameGenProvider, FrameGeneration, FrameGenerationActivity,
+        FrameGenerationChange, FrameGenerationState, GraphicsChoice, GraphicsUpscaler, Requirement,
+        SeriesSResolution, SeriesXResolution,
+        frame_generation_option_count, frame_generation_provider_ready, frame_generation_state, log_graphics_memory, request_frame_generation,
+    };
+}

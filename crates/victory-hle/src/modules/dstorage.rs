@@ -1261,6 +1261,10 @@ fn work(scheduler: &'static Scheduler) {
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
+        #[cfg(feature = "diagnostics")]
+        if result.is_ok() {
+            recent_reads::landed(&job.request);
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1971,6 +1975,72 @@ extern "system" fn submit(this: QueueRef) {
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
+}
+
+#[cfg(feature = "diagnostics")]
+/// Watches loaded data for one 4-byte word (such as a reflected type hash),
+/// so a structure the title loads from a file is known the moment its read
+/// lands, on the reading thread, instead of being searched for later.
+pub mod recent_reads {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{BCPACK, PAGE_DESTINATION, Request};
+
+    /// Hits kept, newest last: only words found, so loads never push a
+    /// rare structure out.
+    const KEPT: usize = 256;
+    /// Larger reads are bulk data (models, audio), not small tables.
+    const MAX_SIZE: usize = 16 << 20;
+    /// Bit 32 set: watching the low 32 bits.
+    static WATCHED: AtomicU64 = AtomicU64::new(0);
+    static HITS: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+
+    /// From now on, every plain read that lands is checked for `word` at
+    /// 8-aligned addresses.
+    pub fn watch(word: u32) {
+        WATCHED.store(1 << 32 | u64::from(word), Ordering::Release);
+    }
+
+    /// Addresses of the watched word in loaded data, newest first. The data
+    /// may have changed since: check before use.
+    pub fn hits() -> Vec<usize> {
+        let hits = HITS.lock().unwrap_or_else(|e| e.into_inner());
+        hits.iter().rev().copied().collect()
+    }
+
+    /// A read completed successfully.
+    pub(super) fn landed(request: &Request) {
+        let watched = WATCHED.load(Ordering::Acquire);
+        let size = request.destination_size as usize;
+        if watched == 0
+            || request.options & (PAGE_DESTINATION | BCPACK) != 0
+            || size == 0
+            || size > MAX_SIZE
+        {
+            return;
+        }
+        let at = request.destination as usize;
+        // SAFETY: a plain read just wrote `destination_size` bytes there on
+        // this thread; the title gets the completion only after this.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        let needle = (watched as u32).to_le_bytes();
+        let found: Vec<usize> = memchr::memmem::find_iter(bytes, &needle)
+            .map(|hit| at + hit)
+            .filter(|addr| addr.is_multiple_of(8))
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let mut hits = HITS.lock().unwrap_or_else(|e| e.into_inner());
+        for addr in found {
+            if hits.len() == KEPT {
+                hits.pop_front();
+            }
+            hits.push_back(addr);
+        }
+    }
 }
 
 /// `EnqueueSignal`: sets the fence to `value` once every read enqueued

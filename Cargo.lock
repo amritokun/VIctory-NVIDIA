@@ -637,9 +637,11 @@ dependencies = [
  "clap",
  "memchr",
  "tempfile",
+ "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-pe",
@@ -686,6 +688,7 @@ dependencies = [
  "blake3",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
@@ -698,6 +701,7 @@ dependencies = [
 name = "victory-hle"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "opus-pure",
  "tempfile",
  "tracing",
