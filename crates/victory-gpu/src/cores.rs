@@ -595,6 +595,12 @@ pub(crate) mod log {
 
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_CPU_LOG").is_some_and(|v| v == "1"));
 
+    /// Whether per-CPU timing (`VICTORY_CPU_LOG=1`) is enabled.
+    #[inline]
+    pub(crate) fn on() -> bool {
+        *ON
+    }
+
     struct Thread {
         name: String,
         micros: [[AtomicU64; CPUS]; 2],

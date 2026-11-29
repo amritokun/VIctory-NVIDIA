@@ -60,7 +60,8 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
         if self.sync_epochs {
-            WRITTEN_EPOCHS.set(page, now);
+            let effective_parts = if parts_on() { parts } else { WHOLE };
+            WRITTEN_EPOCHS.set_with_parts(page, now, effective_parts, before);
         }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -90,6 +91,9 @@ impl Journal {
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     if pages.is_empty() {
         return Vec::new();
+    }
+    if !parts_on() {
+        return vec![WHOLE; pages.len()];
     }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
@@ -137,6 +141,8 @@ fn next_asking() -> u64 {
 /// the time follows the megabytes, not the number of askings), to find the
 /// few pages `crate::memory` itself had just written.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Lock-free flag mirroring `!OWNED.is_empty()` so non-RT runs skip `OWNED.read()`.
+static OWNED_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
@@ -155,6 +161,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
+    OWNED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -162,10 +169,14 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
+    OWNED_NONEMPTY.store(!owned.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
+    if !OWNED_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
     owned_in(&owned, first, last)
 }
@@ -257,19 +268,74 @@ pub(crate) fn is_kept() -> bool {
     KEPT.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Snapshot of the current `ahead` page ranges into a reusable buffer so
-/// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
-pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
-    out.clear();
-    out.extend_from_slice(&journal().ahead);
+/// Snapshot of the current `ahead` page ranges and asking epoch so lock-free
+/// refresh checks and dirty-page scans avoid locking [`JOURNAL`] or allocating.
+#[derive(Default)]
+pub(crate) struct AheadSnapshot {
+    pub(crate) ranges: Vec<(usize, usize)>,
+    pub(crate) asked: u64,
+}
+
+/// Snapshot of both `ahead` ranges and `ahead_asked` under a single [`JOURNAL`]
+/// read lock so [`ahead_walk_epochs`] and [`ahead_all_within`] run lock-free.
+pub(crate) fn ahead_snapshot_full_into(out: &mut AheadSnapshot) {
+    let j = journal();
+    out.ranges.clear();
+    out.ranges.extend_from_slice(&j.ahead);
+    out.asked = j.ahead_asked;
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
-type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+/// Sentinel `prev_epoch` forcing a `Journal::parts` fallback (written >1 time
+/// before refresh or concurrent leaf update).
+pub(crate) const PREV_EPOCH_FALLBACK: u64 = (1u64 << 48) - 1;
+const META_MASK: u64 = 0xFFFF;
+
+/// Cache-line separated per-leaf page write epochs (`epochs` scanned by
+/// `nothing_new_with` without touching `prev_and_mask`) and SeqLock-protected
+/// `(prev_epoch_48 << 16) | last_mask_16` metadata for lock-free sub-page masks.
+#[repr(C, align(64))]
+struct EpochLeaf {
+    epochs: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN],
+    meta_seq: std::sync::atomic::AtomicU64,
+    prev_and_mask: [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN],
+}
+
+impl EpochLeaf {
+    fn new() -> Self {
+        Self {
+            epochs: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN],
+            meta_seq: std::sync::atomic::AtomicU64::new(0),
+            prev_and_mask: [const { std::sync::atomic::AtomicU64::new(0) }; PageEpochs::L2_LEN],
+        }
+    }
+
+    #[inline]
+    fn read_meta(&self, idx: usize) -> (u64, u64, u16) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let s1 = self.meta_seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return (self.epochs[idx].load(Acquire), PREV_EPOCH_FALLBACK, WHOLE);
+        }
+        let w = self.epochs[idx].load(Relaxed);
+        let meta = self.prev_and_mask[idx].load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if self.meta_seq.load(Relaxed) != s1 {
+            return (self.epochs[idx].load(Acquire), PREV_EPOCH_FALLBACK, WHOLE);
+        }
+        (w, meta >> 16, (meta & META_MASK) as u16)
+    }
+}
+
 type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
+
+pub(crate) enum EpochVisit {
+    Clean(usize, usize),
+    Page(usize, u64, u64, u16),
+}
 
 impl PageEpochs {
     const L0_LEN: usize = 1 << 15;
@@ -283,8 +349,13 @@ impl PageEpochs {
         Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
     }
 
+    #[cfg(test)]
     fn set(&self, page: usize, now: u64) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        self.set_with_parts(page, now, WHOLE, 0);
+    }
+
+    fn set_with_parts(&self, page: usize, now: u64, parts: u16, before: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
         let l0 = page >> Self::L0_SHIFT;
         let Some(slot0) = self.0.get(l0) else {
             return;
@@ -307,7 +378,7 @@ impl PageEpochs {
         let slot1 = &mid[l1];
         let mut leaf_ptr = slot1.load(Acquire);
         if leaf_ptr.is_null() {
-            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            let fresh = Box::into_raw(Box::new(EpochLeaf::new()));
             match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => leaf_ptr = fresh,
                 Err(existing) => {
@@ -318,9 +389,65 @@ impl PageEpochs {
             }
         }
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
-        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
+        // Exclusive `JOURNAL` write lock serializes writers.
         let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        let idx = page & (Self::L2_LEN - 1);
+        let seq = leaf.meta_seq.load(Relaxed);
+        leaf.meta_seq.store(seq.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        let new_meta = if parts == WHOLE {
+            u64::from(WHOLE)
+        } else if now == before && before != 0 {
+            let old = leaf.prev_and_mask[idx].load(Relaxed);
+            let old_prev = old >> 16;
+            let old_mask = (old & META_MASK) as u16;
+            (old_prev << 16) | u64::from(old_mask | parts)
+        } else if now > before && before < PREV_EPOCH_FALLBACK {
+            (before << 16) | u64::from(parts)
+        } else {
+            (PREV_EPOCH_FALLBACK << 16) | u64::from(WHOLE)
+        };
+        leaf.prev_and_mask[idx].store(new_meta, Relaxed);
+        leaf.epochs[idx].store(now, Release);
+        leaf.meta_seq.store(seq.wrapping_add(2), Release);
+    }
+
+    fn walk_meta(&self, first: usize, last: usize, mut visit: impl FnMut(EpochVisit)) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                visit(EpochVisit::Clean(page, l0_end));
+                page = l0_end;
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    visit(EpochVisit::Clean(page, l1_end));
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let (w, prev, mask) = leaf.read_meta(page & (Self::L2_LEN - 1));
+                    visit(EpochVisit::Page(page, w, prev, mask));
+                    page += 1;
+                }
+            }
+        }
+        true
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -347,7 +474,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf.epochs[first & (Self::L2_LEN - 1)].load(Acquire);
             return w <= t;
         }
         if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
@@ -375,7 +502,7 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    let w = leaf.epochs[page & (Self::L2_LEN - 1)].load(Acquire);
                     if w != 0 {
                         let t = taken[page - first].load(Acquire).max(ranged);
                         if w > t {
@@ -388,6 +515,49 @@ impl PageEpochs {
         }
         true
     }
+}
+
+/// Lock-free dirty-page and sub-page-mask scan for `[start, end)` when `snap`
+/// covers the range (`snap.asked != 0`). Returns `Some(snap.asked)` if handled
+/// without touching [`JOURNAL`], or `None` to fall back to [`writes`].
+pub(crate) fn ahead_walk_epochs(
+    snap: &AheadSnapshot,
+    start: usize,
+    end: usize,
+    visit: impl FnMut(EpochVisit),
+) -> Option<u64> {
+    if snap.asked == 0 {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !ahead_contains(&snap.ranges, first, last) {
+        return None;
+    }
+    WRITTEN_EPOCHS.walk_meta(first, last, visit).then_some(snap.asked)
+}
+
+/// Lock-free check whether `[start, end)` has nothing newer than `copied_at` /
+/// `ranged` when `snap` covers the range (used to short-circuit clean pending
+/// gaps in `Shadow::update_ranges` before taking `copy_lock`).
+pub(crate) fn ahead_all_within(
+    snap: &AheadSnapshot,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    if snap.asked == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !ahead_contains(&snap.ranges, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
@@ -1512,14 +1682,18 @@ pub(crate) fn nothing_new_with(
     ranged: u64,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let known = known || owned(first, last);
-    if !known && !ahead_contains(ahead, first, last) {
-        return false;
+    // `ahead` holds `MEM_WRITE_WATCH` ranges disjoint from `PUBLISHED` view
+    // memory, so checking it first avoids `heap_hooks::tell_watch()` and
+    // `OWNED.read()` on ~99% of calls.
+    if !ahead_contains(ahead, first, last) {
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known && !owned(first, last) {
+            return false;
+        }
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;
@@ -7027,5 +7201,88 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+#[cfg(test)]
+mod epoch_meta_tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::{EpochVisit, Journal, PREV_EPOCH_FALLBACK, PageEpochs, WHOLE};
+
+    fn new_journal() -> Journal {
+        Journal {
+            written: BTreeMap::new(),
+            parts: HashMap::default(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+            sync_epochs: false,
+        }
+    }
+
+    fn record(epochs: &PageEpochs, j: &mut Journal, page: usize, parts: u16, now: u64) {
+        let before = j.note(page, parts, now);
+        epochs.set_with_parts(page, now, parts, before);
+    }
+
+    fn check(epochs: &PageEpochs, j: &Journal, page: usize, taken: u64) {
+        let mut got = None;
+        epochs.walk_meta(page, page + 1, |v| {
+            if let EpochVisit::Page(p, w, prev, mask) = v
+                && p == page
+            {
+                got = Some((w, prev, mask));
+            }
+        });
+        let (w, prev, mask) = got.expect("page visited");
+        let j_w = j.written.get(&page).copied().unwrap_or(0);
+        assert_eq!(w, j_w);
+        let expected = j.parts_since(page, taken);
+        if mask == WHOLE {
+            assert_eq!(expected, WHOLE, "page={page} taken={taken}");
+        } else if taken >= prev && prev < PREV_EPOCH_FALLBACK {
+            assert_eq!(mask, expected, "page={page} taken={taken} prev={prev}");
+        } else {
+            assert!(taken < prev || prev >= PREV_EPOCH_FALLBACK);
+        }
+    }
+
+    #[test]
+    fn epoch_leaf_meta_matches_journal_parts_since() {
+        let epochs = PageEpochs::new();
+        let mut j = new_journal();
+
+        // Single partial write.
+        record(&epochs, &mut j, 100, 0b0000_0010_0000_0101, 5);
+        for taken in [1, 4] {
+            check(&epochs, &j, 100, taken);
+        }
+
+        // Same-epoch merge.
+        record(&epochs, &mut j, 100, 0b1000_0000_0000_0010, 5);
+        for taken in [1, 4] {
+            check(&epochs, &j, 100, taken);
+        }
+
+        // Second write at newer epoch: `taken >= 5` resolves lock-free, `taken < 5` triggers fallback.
+        record(&epochs, &mut j, 100, 0b0000_0000_0100_0000, 12);
+        check(&epochs, &j, 100, 5);
+        check(&epochs, &j, 100, 8);
+        check(&epochs, &j, 100, 11);
+        let mut meta = (0u64, 0u64, 0u16);
+        epochs.walk_meta(100, 101, |v| {
+            if let EpochVisit::Page(_, w, prev, mask) = v {
+                meta = (w, prev, mask);
+            }
+        });
+        assert_eq!(meta, (12, 5, 0b0000_0000_0100_0000));
+        assert_eq!(j.parts_since(100, 4), 0b1000_0010_0100_0111);
+
+        // WHOLE write resets mask to WHOLE for all `taken`.
+        record(&epochs, &mut j, 100, WHOLE, 20);
+        for taken in [1, 5, 12, 19] {
+            check(&epochs, &j, 100, taken);
+        }
     }
 }
