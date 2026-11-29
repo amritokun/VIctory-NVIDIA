@@ -275,7 +275,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("1", "ALL"), ("copies", "COPIES"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
@@ -441,9 +441,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "OFF ONLY TO TEST A MISSING PART OF THE PICTURE.",
         ],
         "VICTORY_SOFT_VIEWS" => [
-            "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
+            "COPIES: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
             "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
-            "",
+            "ALL: ITS MAPPING CALLS TOO. FASTER UNDER PROTON.",
         ],
         "VICTORY_TEXTURE_NO_WAIT" => [
             "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
