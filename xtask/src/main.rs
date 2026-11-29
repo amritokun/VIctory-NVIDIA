@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod i18n;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +18,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Validate the message catalogs or generate their script projection.
+    I18n {
+        #[command(subcommand)]
+        action: I18nAction,
+    },
     /// Enforce the asset policy: the repository holds only small text files
     /// we wrote. Checks tracked and untracked-but-not-ignored files.
     Policy {
@@ -28,9 +34,17 @@ enum Cmd {
     InstallHooks,
 }
 
+#[derive(Subcommand)]
+enum I18nAction {
+    Check,
+    Generate,
+}
+
 fn main() -> Result<()> {
+    victory_i18n::init(None, None);
     let root = workspace_root();
     match Cli::parse().command {
+        Cmd::I18n { action } => i18n::run(&root, matches!(action, I18nAction::Generate)),
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::InstallHooks => {
             let status = Command::new("git")

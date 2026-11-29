@@ -1,0 +1,10 @@
+locale-auto = 跟随系统
+locale-title = 界面语言
+common-ok = 确定
+common-cancel = 取消
+common-error = 错误
+common-yes = 是
+common-no = 否
+logging-dropped = [日志] 写入线程未能跟上，已丢弃 { $count } 行
+logging-file-unavailable = VICTORY_LOG_FILE：无法打开日志文件（{ $error }），本次日志仅显示在此窗口
+i18n-checked = 已核对 { $locales } 种语言中的 { $messages } 条消息

@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+fluent-syntax.workspace = true
+serde_json.workspace = true
+victory-i18n.workspace = true
 walkdir.workspace = true
 
 [lints]

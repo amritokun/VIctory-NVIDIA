@@ -152,6 +152,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     // The launcher ships the root bindings.ini as its default key bindings.
     let allowed = path == "bindings.ini"
+        || (path.starts_with("crates/victory-i18n/locales/") && ext.as_deref() == Some("ftl"))
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

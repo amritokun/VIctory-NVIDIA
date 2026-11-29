@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 victory-core = { path = "crates/victory-core" }
+victory-i18n = { path = "crates/victory-i18n" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
@@ -26,10 +27,14 @@ victory-game = { path = "crates/victory-game" }
 # External crates
 anyhow = "1.0.104"
 thiserror = "2.0.21"
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.9", features = ["derive", "string"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
 toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
