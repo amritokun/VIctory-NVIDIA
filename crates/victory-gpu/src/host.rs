@@ -13467,12 +13467,16 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// HDR10 on the 10-bit swap chain while the title renders HDR.
+/// HDR10 on the 10-bit swap chain while the title renders HDR, and SDR again
+/// once it renders SDR.
 fn colour_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    if !crate::hdr::on() {
+    static HDR10: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hdr10 = crate::hdr::on() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if !hdr10 && !HDR10.swap(false, Ordering::Relaxed) {
         return;
     }
-    let space = if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+    HDR10.store(hdr10, Ordering::Relaxed);
+    let space = if hdr10 {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
@@ -14435,7 +14439,9 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
+        if planes.is_some()
+            && p.composer.as_ref().is_none_or(|c| c.format() != format || c.output() != crate::hdr::output())
+        {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
@@ -14754,9 +14760,9 @@ impl Host {
                 [width, height],
                 format,
                 (texture, state_u32),
-                // With HDR the game's planes fit no tag: the interface plane is SDR
+                // The game's HDR planes fit no tag: the interface plane is SDR
                 // and the HDR10 scene plane is smaller than the back buffer.
-                composed && overlay.is_some() && !hdr,
+                composed && overlay.is_some() && crate::hdr::output() == crate::hdr::Output::Sdr,
                 video,
             );
             copy.close();
@@ -14800,7 +14806,7 @@ impl Host {
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed && !hdr),
+                    overlay: overlay.filter(|_| composed && crate::hdr::output() == crate::hdr::Output::Sdr),
                     size: [width, height],
                 },
                 video,

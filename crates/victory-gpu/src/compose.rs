@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
 
+use crate::hdr::Output;
 use crate::host::Host;
 
 /// Display-space lift of dark scene pixels, before the interface is blended.
@@ -121,6 +122,21 @@ float3 nits(float3 c, uint space) {
     float3 l = pow(saturate(c), 2.2) * paper_white;
     return space == 3 || space == 17 ? l : mul(BT709_TO_BT2020, l);
 }
+#if !HDR_OUT
+static const float3x3 BT2020_TO_BT709 = {
+    1.6604910, -0.5876411, -0.0728499,
+    -0.1245505, 1.1328999, -0.0083494,
+    -0.0181508, -0.1005789, 1.1187297
+};
+// SDR output of HDR light (nits): its luminance as it is up to 0.75 of SDR
+// white, and rolled off above, so that highlights stay under SDR white.
+float3 roll_off(float3 light) {
+    const float k = 0.75;
+    float l = dot(light, float3(0.2627, 0.6780, 0.0593)) / paper_white;
+    float t = l <= k ? l : k + (1 - k) * (1 - exp(-(l - k) / (1 - k)));
+    return l > 0 ? light * (t / l) : 0;
+}
+#endif
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
     // The title presents its HDR scene as the second plane and the SDR
@@ -128,14 +144,22 @@ float4 ps(V v) : SV_Target {
     bool flip = has_over != 0 && pq(over_space) && !pq(scene_space);
     float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     float4 bottom = flip ? o : s, top = flip ? s : o;
-    float3 light = nits(finite(bottom.rgb), flip ? over_space : scene_space);
+    uint bottom_space = flip ? over_space : scene_space;
+    float3 light = nits(finite(bottom.rgb), bottom_space);
+#if !HDR_OUT
+    if (pq(bottom_space) || bottom_space == 1) light = roll_off(light);
+#endif
     if (has_over != 0) {
         float a = clean1(top.a);
         float3 ui = a > 0 ? nits(finite(top.rgb) / a, flip ? scene_space : over_space) : 0;
         light = ui * a + light * (1 - a);
     }
+#if HDR_OUT
     float3 y = pow(saturate(light / 10000.0), M1);
     return float4(pow((C1 + C2 * y) / (1 + C3 * y), M2), 1);
+#else
+    return float4(pow(saturate(mul(BT2020_TO_BT709, light / paper_white)), 1 / 2.2), 1);
+#endif
 }
 #else
 float4 ps(V v) : SV_Target {
@@ -169,8 +193,9 @@ pub(crate) struct Composer {
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
     format: DXGI_FORMAT,
-    /// HDR: the nits of SDR white; the shader writes HDR10.
-    paper_white: Option<f32>,
+    /// What the shader writes, and the nits of SDR white it converts with.
+    output: Output,
+    paper_white: f32,
     /// HDR: the planes' formats and colour spaces last logged.
     seen: [u32; 4],
 }
@@ -179,11 +204,12 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR, hdr: bool) -> windows::core::Result<ID3DBlob> {
+fn compile(entry: PCSTR, target: PCSTR, output: Output) -> windows::core::Result<ID3DBlob> {
     let source = format!(
-        "#define CLEAN {}\n#define HDR {}\n{SOURCE}",
+        "#define CLEAN {}\n#define HDR {}\n#define HDR_OUT {}\n{SOURCE}",
         u8::from(clean()),
-        u8::from(hdr)
+        u8::from(output != Output::Sdr),
+        u8::from(output == Output::Hdr10)
     );
     // The system's compiler, then DXC (`crate::hlsl::compile_for`).
     // SAFETY: both are NUL-terminated literals of our own.
@@ -193,18 +219,14 @@ fn compile(entry: PCSTR, target: PCSTR, hdr: bool) -> windows::core::Result<ID3D
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        Self::for_device(
-            &host.device,
-            format,
-            crate::hdr::on().then(crate::hdr::paper_white),
-        )
+        Self::for_device(&host.device, format, crate::hdr::output())
     }
 
     /// Draws the first plane alone into a swap chain of `format`: for a
     /// plane no swap chain can be copied from (the packed float formats).
     /// [`Composer::record`] is given that plane twice; the second is unread.
     pub(crate) fn single(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        Self::with_entry(&host.device, format, s!("ps_single"), None)
+        Self::with_entry(&host.device, format, s!("ps_single"), Output::Sdr)
     }
 
     /// The back buffer format its pipeline draws into.
@@ -212,23 +234,27 @@ impl Composer {
         self.format
     }
 
+    pub(crate) fn output(&self) -> Output {
+        self.output
+    }
+
     fn for_device(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
-        paper_white: Option<f32>,
+        output: Output,
     ) -> windows::core::Result<Self> {
-        Self::with_entry(device, format, s!("ps"), paper_white)
+        Self::with_entry(device, format, s!("ps"), output)
     }
 
     fn with_entry(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
         entry: PCSTR,
-        paper_white: Option<f32>,
+        output: Output,
     ) -> windows::core::Result<Self> {
         let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"), false)?,
-            compile(entry, s!("ps_5_1"), paper_white.is_some())?,
+            compile(s!("vs"), s!("vs_5_1"), Output::Sdr)?,
+            compile(entry, s!("ps_5_1"), output)?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -270,7 +296,8 @@ impl Composer {
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 format,
-                paper_white,
+                output,
+                paper_white: if output == Output::Sdr { 0.0 } else { crate::hdr::paper_white() },
                 seen: [u32::MAX; 4],
             })
         }
@@ -304,8 +331,8 @@ impl Composer {
         let spaces = crate::hdr::PLANE_SPACES
             .each_ref()
             .map(|s| s.load(std::sync::atomic::Ordering::Relaxed));
-        if let Some(paper_white) = self.paper_white {
-            constants[18..].copy_from_slice(&[spaces[0], spaces[1], paper_white.to_bits()]);
+        if self.output != Output::Sdr {
+            constants[18..].copy_from_slice(&[spaces[0], spaces[1], self.paper_white.to_bits()]);
             let seen = [
                 base.1.0 as u32,
                 spaces[0],
@@ -449,7 +476,7 @@ mod tests {
         for lift in [0.0f32, 0.03, 0.12, 0.3] {
             let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let composer = Composer::for_device(&gpu.device, format, None).unwrap();
+            let composer = Composer::for_device(&gpu.device, format, Output::Sdr).unwrap();
             let (readback, mapped, _) = gpu.shared_buffer(256);
             // SAFETY: every resource and descriptor remains alive until the
             // harness fence completes; all transitions and view formats agree.

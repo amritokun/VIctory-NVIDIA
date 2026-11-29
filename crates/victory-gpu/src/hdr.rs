@@ -20,20 +20,63 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::Interface;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// The title was told HDR is enabled once in this run: from then on it
+/// presents its HDR planes, until it starts again.
+static EVER: AtomicBool = AtomicBool::new(false);
+/// Makes the title ask for HDR again: `victory_hle` gives it a suspend and a
+/// resume.
+static ASK_AGAIN: OnceLock<fn()> = OnceLock::new();
 
 /// The DXGI colour spaces the title gave its scene and interface planes at
 /// its last Present.
 pub(crate) static PLANE_SPACES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// What the composer writes: the title's planes as they are, the title's HDR
+/// planes as SDR (HDR off after it was on), or HDR10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Sdr,
+    SdrFromHdr,
+    Hdr10,
+}
+
+pub(crate) fn output() -> Output {
+    if on() {
+        Output::Hdr10
+    } else if EVER.load(Ordering::Relaxed) {
+        Output::SdrFromHdr
+    } else {
+        Output::Sdr
+    }
+}
+
+/// Whether HDR is asked for: `VICTORY_HDR=1` at the start, then the F1 menu.
+fn wanted() -> &'static AtomicBool {
+    static WANTED: OnceLock<AtomicBool> = OnceLock::new();
+    WANTED.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")))
+}
+
+pub fn on_ask_again(ask: fn()) {
+    let _ = ASK_AGAIN.set(ask);
+}
+
+/// Asks for HDR on or off, and makes the title ask for it again at once.
+pub(crate) fn set_wanted(on: bool) {
+    if wanted().swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    tracing::info!(on, "HDR asked for: the title asks again");
+    if let Some(&ask) = ASK_AGAIN.get() {
+        std::thread::spawn(ask);
+    }
+}
+
 /// Turns HDR output on and returns the primary display's minimum, peak and
-/// full-frame luminance in nits, while `VICTORY_HDR=1` and the display shows
-/// HDR10.
+/// full-frame luminance in nits, while HDR is asked for and the display shows
+/// HDR10. Turns it off otherwise.
 pub fn enable() -> Option<[f32; 3]> {
     static DISPLAY: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    let display = *DISPLAY.get_or_init(|| {
-        if std::env::var_os("VICTORY_HDR").is_none_or(|v| v != "1") {
-            return None;
-        }
+    let display = wanted().load(Ordering::Relaxed).then(|| *DISPLAY.get_or_init(|| {
         // SAFETY: plain queries of the system's displays.
         let desc = unsafe {
             let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
@@ -49,15 +92,16 @@ pub fn enable() -> Option<[f32; 3]> {
             min = desc.MinLuminance,
             max = desc.MaxLuminance,
             full_frame = desc.MaxFullFrameLuminance,
-            "VICTORY_HDR=1: the primary display (colour space 12: HDR10)"
+            "HDR: the primary display (colour space 12: HDR10)"
         );
         (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).then_some([
             desc.MinLuminance,
             desc.MaxLuminance,
             desc.MaxFullFrameLuminance,
         ])
-    });
+    })).flatten();
     ON.store(display.is_some(), Ordering::Relaxed);
+    EVER.fetch_or(display.is_some(), Ordering::Relaxed);
     display
 }
 

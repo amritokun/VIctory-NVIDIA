@@ -1275,7 +1275,7 @@ extern "system" fn present(
         release_at_present(this);
     }
     #[cfg(windows)]
-    if crate::hdr::on() {
+    if crate::hdr::output() != crate::hdr::Output::Sdr {
         for (i, space) in crate::hdr::PLANE_SPACES
             .iter()
             .enumerate()

@@ -260,7 +260,7 @@ const ITEMS: &[Item] = &[
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
     // HDR10 where Windows shows HDR on the main display (hdr.rs).
-    Item { var: "VICTORY_HDR", label: "HDR (NEEDS HDR IN WINDOWS)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_HDR", label: "HDR (NEEDS HDR IN WINDOWS)", values: UNSET_ON, live: true },
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
@@ -1188,6 +1188,7 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_HDR" => crate::hdr::set_wanted(value == "1"),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             _ => {}
         }
