@@ -1336,7 +1336,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 /// commits about 28 GB; when the PC ran low, Windows cut its working set
 /// from 15 GB to 2 GB at once and the game ran at half speed for minutes
 /// while it read its memory back from disk. Other programs are paged out
-/// instead. Too large a number for the PC, and Windows refuses it (logged).
+/// instead. Too large a number for the PC, and Windows refuses it (logged) —
+/// and one it takes can still drive the PC out of memory: the minimum is
+/// held even as the game's commit grows past what the PC can hold, its free
+/// memory falls to nothing, host allocations begin to fail, and the title
+/// dies of it (RTX 5070 12 GB, 31 GB RAM, 20 GB kept: the PC at 980 MB
+/// free, 43 GB committed, 202 host allocations refused, and the title's own
+/// code reading through a NULL pointer 4 minutes 49 seconds in;
+/// #2464's reporter lost the device the same way, its 32 GB of page file
+/// had kept the host's own allocations alive). So the maximum is left as
+/// Windows keeps it by default: the memory manager may trim the set back
+/// under pressure, where the old `QUOTA_LIMITS_HARDWS_MAX_DISABLE` here
+/// forbade it and the process then claimed the whole PC. And while the game
+/// runs, the PC's free memory is watched: under [`KEEP_RAM_DISARM_UNDER`],
+/// the hard minimum is let go (logged), and Windows trims the game again as
+/// it would without the switch, before the PC runs out. Once let go it
+/// stays off, whatever the PC's memory does later: arming the two policies
+/// against each other again would thrash the game's pages between them.
 fn keep_ram() {
     let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
         .ok()
@@ -1349,21 +1365,112 @@ fn keep_ram() {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
         fn GetLastError() -> u32;
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     }
     // QUOTA_LIMITS_HARDWS_MIN_ENABLE: the minimum is kept even under
-    // pressure; QUOTA_LIMITS_HARDWS_MAX_DISABLE: the maximum is only a hint.
-    const FLAGS: u32 = 0x1 | 0x8;
+    // pressure. The maximum stays soft (no QUOTA_LIMITS_HARDWS_MAX_DISABLE):
+    // under pressure the memory manager may trim back to it.
+    const FLAGS: u32 = 0x1;
     let min = gb << 30;
     // SAFETY: our own process's pseudo handle and plain sizes.
     let (ok, error) = unsafe {
-        let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0;
+        let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min, FLAGS) != 0;
         (ok, if ok { 0 } else { GetLastError() })
     };
     if ok {
         println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
+        let mut status = MemoryStatusEx::zeroed();
+        // SAFETY: our own buffer, its length set first, as the call expects.
+        let asked = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        let total_gb = asked.then(|| status.total_phys >> 30).unwrap_or(0);
+        if total_gb > 0 && gb * 2 > total_gb {
+            let disarm_gb = KEEP_RAM_DISARM_UNDER >> 30;
+            println!(
+                "Memory: {gb} GB is past half of this PC's memory ({total_gb} GB). It is kept, but a hard minimum the PC cannot spare drives the PC's memory out, and the game dies of it; it is let go below {disarm_gb} GB free."
+            );
+        }
+        watch_ram_disarm(min);
     } else {
         println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
     }
+}
+
+/// The PC's free memory under which the hard working-set minimum
+/// (`VICTORY_KEEP_RAM_GB`) is let go: holding it past this point is what
+/// drove the PC's memory to nothing and the game to its death (see
+/// [`keep_ram`]). 2 GB: enough for the driver and the desktop to breathe,
+/// far under the 15 GB the switch's own case protects.
+const KEEP_RAM_DISARM_UNDER: usize = 2 << 30;
+
+/// Whether the hard working-set minimum is let go at `free` bytes of the
+/// PC's free memory ([`KEEP_RAM_DISARM_UNDER`]).
+fn keep_ram_let_go(free: usize) -> bool {
+    free < KEEP_RAM_DISARM_UNDER
+}
+
+/// What [`GlobalMemoryStatusEx`] fills (MEMORYSTATUSEX, x86-64 pointers).
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: usize,
+    avail_phys: usize,
+    total_page_file: usize,
+    avail_page_file: usize,
+    total_virtual: usize,
+    avail_virtual: usize,
+    avail_extended_virtual: usize,
+}
+
+impl MemoryStatusEx {
+    fn zeroed() -> Self {
+        // SAFETY: plain integers, nothing to preserve.
+        let mut status: Self = unsafe { std::mem::zeroed() };
+        status.length = std::mem::size_of::<Self>() as u32;
+        status
+    }
+}
+
+/// Watches the PC's free memory while the hard working-set minimum
+/// (`VICTORY_KEEP_RAM_GB`) is held, and lets it go before the PC runs out:
+/// the game dies of something else first if the PC's memory is gone (see
+/// [`keep_ram`]). Runs for the rest of the process; a failed spawn only
+/// means no watching, and the switch works as it did.
+fn watch_ram_disarm(min: usize) {
+    std::thread::Builder::new()
+        .name("victory-keep-ram".to_owned())
+        .spawn(move || {
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+                fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+            }
+            // QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            // with the sizes kept as they were set.
+            const UNSET_HARD: u32 = 0x4 | 0x8;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let mut status = MemoryStatusEx::zeroed();
+                // SAFETY: our own buffer, its length set first.
+                if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+                    continue;
+                }
+                if !keep_ram_let_go(status.avail_phys) {
+                    continue;
+                }
+                // SAFETY: our own process's pseudo handle.
+                let let_go =
+                    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min, UNSET_HARD) != 0 };
+                if let_go {
+                    println!(
+                        "Memory: the PC is under {} GB free: the hard working-set minimum of VICTORY_KEEP_RAM_GB is let go, and Windows trims the game as it would without it.",
+                        KEEP_RAM_DISARM_UNDER >> 30
+                    );
+                }
+                return;
+            }
+        })
+        .ok();
 }
 
 /// A PowerShell word holding `text` as it is.
@@ -1416,6 +1523,18 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hard working-set minimum is let go under [`KEEP_RAM_DISARM_UNDER`]
+    /// of the PC's free memory, and not at it or above: 0 goes, a byte below
+    /// it goes, the line itself and everything past it stays.
+    #[test]
+    fn the_hard_minimum_is_let_go_when_the_pc_runs_out() {
+        assert!(keep_ram_let_go(0));
+        assert!(keep_ram_let_go(KEEP_RAM_DISARM_UNDER - 1));
+        assert!(!keep_ram_let_go(KEEP_RAM_DISARM_UNDER));
+        assert!(!keep_ram_let_go(KEEP_RAM_DISARM_UNDER + 1));
+        assert!(!keep_ram_let_go(usize::MAX));
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
