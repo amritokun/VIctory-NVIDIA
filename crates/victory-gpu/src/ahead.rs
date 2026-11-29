@@ -129,7 +129,7 @@ fn card_pressure(was: bool, budget: u64, used: u64) -> bool {
     budget == 0 || used >= budget / 100 * if was { 65 } else { 80 }
 }
 
-fn system_commit_free() -> Option<u64> {
+pub(crate) fn system_commit_free() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     let mut info = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
