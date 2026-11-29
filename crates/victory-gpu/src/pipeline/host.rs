@@ -1906,6 +1906,7 @@ mod tests {
                 root_srvs,
                 root_uavs,
                 root_indexed_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
             },
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),

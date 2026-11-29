@@ -2830,7 +2830,7 @@ void main() {
         let _ = list2.fill_scratch_shared((src0 as usize, 0x20), src0, 0x20).unwrap();
         let reused_raw = list2.shared_scratch.lock().unwrap().chunks[0].0.buffer.as_raw();
         assert_eq!(reused_raw, raw_chunk, "SPARE_SHARED must recycle reset shared_scratch chunks");
-        let (big_buf, big_gpu, big_at, _) = list2.scratch_alloc_from(&list2.shared_scratch, SCRATCH_CHUNK + 256, true).unwrap();
+        let (big_buf, big_gpu, big_at, _, _) = list2.scratch_alloc_from(&list2.shared_scratch, SCRATCH_CHUNK + 256, true).unwrap();
         let big_buf = big_buf.unwrap();
         assert_eq!(big_at, 0);
         assert_eq!(big_gpu % 256, 0);
