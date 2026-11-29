@@ -312,6 +312,14 @@ pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
 /// The bit of a sent event's second word (the timestamps' place plus one)
 /// that says it was a submission of a compute queue of the title's.
 pub(super) const COMPUTE: u64 = 1 << 63;
+/// A list of our own went to the card between `t0` and now, outside a
+/// submission of the title's (`name`: what it does), with the timestamps at
+/// `stamp`: on the card's line as ours.
+pub(crate) fn sent_ours(name: &'static str, t0: u64, stamp: Option<usize>) {
+    if on() {
+        put(Kind::Sent, name, (t0, ticks()), 0, stamp.map_or(0, |s| s as u64 + 1), 0);
+    }
+}
 
 /// `value` is being stored at `at`, where the title looks for it.
 #[inline(always)]

@@ -239,6 +239,9 @@ struct Wait {
 /// to when it ran there.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Run {
+    /// `ExecuteCommandLists` for the title's submissions, else what a list of
+    /// ours does (`record::sent_ours`).
+    pub(super) name: &'static str,
     pub(super) fence: u64,
     pub(super) t0: u64,
     pub(super) t1: u64,
@@ -296,6 +299,7 @@ impl Trace {
                     let at = e.b & !COMPUTE;
                     let on = (at as usize).checked_sub(1).and_then(|at| stamps.get(at)).copied().unwrap_or((0, 0));
                     trace.runs.push(Run {
+                        name: e.name,
                         fence: e.a,
                         t0: e.t0,
                         t1: e.t1,
@@ -549,7 +553,10 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     }
 
     // The card.
-    let runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 > start && r.on.0 < stop).collect();
+    let mut runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 > start && r.on.0 < stop).collect();
+    // In the card's order: a list of ours is recorded ahead of the
+    // submission it runs behind (`record::sent_ours`).
+    runs.sort_by_key(|r| r.on.0);
     let (mut busy, mut reach) = (0, start);
     let mut idle: BTreeMap<String, u64> = BTreeMap::new();
     let mut idle_all = 0;
@@ -567,12 +574,23 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         busy += b.saturating_sub(a.max(reach));
         reach = reach.max(b);
     }
+    // Of the running: lists of ours outside the title's submissions, by what
+    // they do (`record::sent_ours`).
+    let mut ours: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for r in runs.iter().filter(|r| r.name != "ExecuteCommandLists") {
+        let e = ours.entry(r.name).or_default();
+        e.0 += r.on.1.clamp(start, stop).saturating_sub(r.on.0.clamp(start, stop));
+        e.1 += 1;
+    }
+    let ours_text: Vec<String> =
+        ours.iter().map(|(name, (t, n))| format!("{name} {:.2} ms in {:.1}", ms(*t) / frames, *n as f64 / frames)).collect();
     let _ = writeln!(
         text,
-        "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
-         next submission was",
+        "\nthe card, per frame: {:.2} ms running {:.1} submissions and lists of ours ({}), {:.2} ms idle between them; of the idle \
+         time, by what the chain to the next submission was",
         ms(busy) / frames,
         runs.len() as f64 / frames,
+        if ours_text.is_empty() { "none of ours timed".to_string() } else { ours_text.join(", ") },
         ms(idle_all) / frames
     );
     let mut idle: Vec<(String, u64)> = idle.into_iter().collect();
@@ -770,12 +788,12 @@ pub(super) fn chrome(
         }
     }
     for r in trace.runs.iter().filter(|r| r.on != (0, 0)) {
+        let name = if r.name == "ExecuteCommandLists" { format!("submission {}", r.fence) } else { escaped(r.name).to_string() };
         write!(
             out,
-            ",\n{{\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"submission {}\",\"args\":{{\"sent by\":{}}}}}",
+            ",\n{{\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"{name}\",\"args\":{{\"sent by\":{}}}}}",
             us(r.on.0),
             us(r.on.1) - us(r.on.0),
-            r.fence,
             r.thread
         )?;
     }

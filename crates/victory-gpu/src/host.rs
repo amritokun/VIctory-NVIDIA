@@ -7472,7 +7472,17 @@ impl Host {
                         own.copied();
                     }
                     before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    // (For the timeline: on the card as ours.)
+                    #[cfg(feature = "diagnostics")]
+                    let (ours, began) = (stamps::take(), crate::timeline::ticks());
+                    let one: ID3D12CommandList = list.cast()?;
+                    #[cfg(feature = "diagnostics")]
+                    if let Some((a, b)) = ours.and_then(stamps::lists) {
+                        self.queue.ExecuteCommandLists(&[Some(a), Some(one), Some(b)]);
+                        crate::timeline::sent_ours("ours: title bytes up to the card", began, ours);
+                        return Ok(());
+                    }
+                    self.queue.ExecuteCommandLists(&[Some(one)]);
                     Ok(())
                 })()
             };
