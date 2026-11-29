@@ -4102,6 +4102,10 @@ impl HostHeap {
                     made.recording = recording;
                     made.listed.ready = (0, 0, false);
                     made.listed.tabled = None;
+                    let pair = (made.at / 2) as usize;
+                    if let Some(owner) = views.owners.get_mut(pair) {
+                        owner.1 = recording;
+                    }
                     return Some(emit(&views.made[&words], views));
                 }
                 again = Some(made.at);
@@ -4112,7 +4116,12 @@ impl HostHeap {
                 return None;
             }
             let at = match again {
-                Some(at) => at,
+                Some(at) => {
+                    if let Some(owner) = views.owners.get_mut((at / 2) as usize) {
+                        owner.1 = recording;
+                    }
+                    at
+                }
                 None if keep => 2 * views.pair_for(words, recording),
                 None => 2 * views.made.len() as u32,
             };
@@ -8605,8 +8614,9 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// With [`list_views_keep`]: the record each pair of slots was given to.
-    owners: Vec<[u32; 3]>,
+    /// With [`list_views_keep`]: the record each pair of slots was given to,
+    /// and the recording that last used it.
+    owners: Vec<([u32; 3], u64)>,
     /// Where [`ListViews::pair_for`] looks for a pair to take next.
     hand: usize,
     /// Whether the views were kept across recordings in the last one.
@@ -8631,14 +8641,13 @@ impl ListViews {
     fn pair_for(&mut self, words: [u32; 3], recording: u64) -> u32 {
         let pairs = (Self::slots() / 2) as usize;
         if self.owners.len() < pairs {
-            self.owners.push(words);
+            self.owners.push((words, recording));
             return self.owners.len() as u32 - 1;
         }
-        let used = |owner: &[u32; 3]| self.made.get(owner).is_some_and(|m| m.recording == recording);
         // shortcut: up to 8 looked at, a clock; a real LRU only if views in use get evicted often.
-        let pair = (0..8).map(|i| (self.hand + i) % pairs).find(|&p| !used(&self.owners[p])).unwrap_or(self.hand);
+        let pair = (0..8).map(|i| (self.hand + i) % pairs).find(|&p| self.owners[p].1 != recording).unwrap_or(self.hand);
         self.hand = (pair + 1) % pairs;
-        let old = std::mem::replace(&mut self.owners[pair], words);
+        let (old, _) = std::mem::replace(&mut self.owners[pair], (words, recording));
         // (Not a view that failed to be made here and was made in another pair since.)
         if self.made.get(&old).is_some_and(|m| m.at == 2 * pair as u32) {
             self.made.remove(&old);
