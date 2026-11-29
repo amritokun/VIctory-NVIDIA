@@ -122,6 +122,10 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// The copy with a side on the card that took this window's place
+    /// ([`card_late_windows`]): what this one brings into the CPU's side,
+    /// which both share, goes up to that card side too.
+    moved: std::sync::OnceLock<std::sync::Weak<Shadow>>,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -902,13 +906,22 @@ const LATE_AT_ONCE: usize = 8;
 /// the bus. Slots made after, root views and the copy's own refreshes take
 /// the new copy and its card side.
 ///
-/// Only windows that only the table holds (no list, no pass), that were
-/// asked for in the last frame, that shaders never wrote, and with no side
-/// of their own. The buffers are made with no lock held; a window handed
-/// out in the meantime stays as it is. Called by [`let_go_idle`].
+/// Lists recorded before, and passes, keep the old copy and bring it up to
+/// date at their submission as before: into the same CPU side, which is
+/// all they read, and what that changes goes up to the new copy's card
+/// side too ([`Shadow::moved`]). So nothing in flight reads other bytes
+/// than it would have, and the new copy writes the CPU side only where the
+/// title changed it, as the old one would have. The new copy starts with
+/// the old one's pages as copied, and all of it goes up once.
+///
+/// Only windows asked for in the last frame, that shaders never wrote nor
+/// store in by address, with nothing pending, and with no side of their
+/// own; not with [`grow`], whose windows bring each other up to date. A
+/// window must still be the table's when the new copy takes its place; the
+/// buffers are made with no lock held. Called by [`let_go_idle`].
 fn card_late_windows() {
     let late = card_late();
-    if late == 0 || !cards() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
+    if late == 0 || !cards() || grow() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
         return;
     }
     let frame = crate::host::moment() >> 32;
@@ -921,9 +934,9 @@ fn card_late_windows() {
                     && s.place.is_none()
                     && !s.mapped
                     && !s.written.load(Ordering::Relaxed)
+                    && !s.changes_only.load(Ordering::Relaxed)
                     && s.frames.load(Ordering::Relaxed) >= late
                     && frame.saturating_sub(s.used.load(Ordering::Relaxed) >> 32) <= 1
-                    && Arc::strong_count(s) == 1
             })
             .map(|(key, s)| (*key, s.clone()))
             .collect()
@@ -973,14 +986,37 @@ fn card_late_windows() {
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         for (key, old, shadow) in made {
-            // Ours and the table's: nothing took it since.
-            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
-                carded(&shadow);
-                map.insert(key, shadow);
-                moved.push(old);
-            } else {
+            if !map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) {
                 unused.push(shadow);
+                continue;
             }
+            // No refresh of the old copy runs while its pages are taken
+            // over, and those after it go up through `moved`.
+            let held = old.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if old.written.load(Ordering::Relaxed)
+                || old.changes_only.load(Ordering::Relaxed)
+                || old.taken_over.load(Ordering::Relaxed)
+                || old.has_pending.load(Ordering::Acquire)
+            {
+                unused.push(shadow);
+                continue;
+            }
+            for (to, from) in shadow.copied.iter().zip(old.copied.iter()) {
+                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            for (to, from) in shadow.ranged.iter().zip(old.ranged.iter()) {
+                to.0.store(from.0.load(Ordering::Relaxed), Ordering::Relaxed);
+                to.1.store(from.1.load(Ordering::Relaxed), Ordering::Relaxed);
+                to.2.store(from.2.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            shadow.watched.store(old.watched.load(Ordering::Relaxed), Ordering::Relaxed);
+            shadow.wc.store(old.wc.load(Ordering::Relaxed), Ordering::Relaxed);
+            carded(&shadow);
+            shadow.card_changed(0, shadow.len as usize);
+            let _ = old.moved.set(Arc::downgrade(&shadow));
+            drop(held);
+            map.insert(key, shadow);
+            moved.push(old);
         }
     }
     drop(unused);
@@ -991,6 +1027,31 @@ fn card_late_windows() {
             crate::copystat::add(crate::copystat::C::CardLateMovedBytes, old.len);
         }
         crate::host::retire(old);
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::Shadow;
+    use std::sync::Arc;
+
+    /// What a list's refresh of the old copy brings into the CPU's side, which
+    /// both share, goes up to the card side of the copy that took its place.
+    #[test]
+    fn the_old_copy_sends_its_refreshes_up_through_the_new() {
+        const LEN: usize = 3 * 4096;
+        let title: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+        let mut cpu = vec![0u8; LEN];
+        let at = title.as_ptr() as usize;
+        let old = Shadow::unbacked(at as u64, cpu.as_mut_ptr(), LEN as u64, false);
+        let new = Shadow::unbacked(at as u64, cpu.as_mut_ptr(), LEN as u64, true);
+        old.copy(at, at + 64);
+        assert_eq!(new.take_dirty(), []);
+        old.moved.set(Arc::downgrade(&new)).unwrap();
+        old.copy(at + 100, at + 5000);
+        assert_eq!(new.take_dirty(), [(100, 5000)]);
+        assert_eq!(cpu[100..5000], title[100..5000]);
+        assert_eq!(cpu[64..100], [0; 36]);
     }
 }
 
@@ -5291,6 +5352,7 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            moved: std::sync::OnceLock::new(),
         }
     }
 
@@ -6787,6 +6849,9 @@ impl Shadow {
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
+            if let Some(now) = self.moved.get().and_then(|m| m.upgrade()) {
+                now.card_changed_runs(runs);
+            }
             return;
         };
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();

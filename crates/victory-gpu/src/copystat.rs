@@ -1899,6 +1899,13 @@ pub(crate) fn log(frames: f64) {
         c[C::TableEntriesSame as usize]
     );
     tracing::info!(
+        "  windows given their side on the card late, since the last line: {:.0}, {:.1} MB; {:.0} times one due \
+         found no room (VICTORY_CARD_WINDOWS_LATE)",
+        c[C::CardLateMoved as usize] * frames,
+        mb(c[C::CardLateMovedBytes as usize] * frames),
+        c[C::CardLateRefused as usize] * frames
+    );
+    tracing::info!(
         "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \
          slots",
         c[C::FreshSameUsed as usize],
