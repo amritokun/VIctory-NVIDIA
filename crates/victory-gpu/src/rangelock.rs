@@ -200,7 +200,13 @@ mod tests {
                 done.store(true, Ordering::SeqCst);
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        // The writer thread may be scheduled late on a busy runner. Wait
+        // until it has announced its range and is blocked by `meeting`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock.state().writing.is_empty() {
+            assert!(Instant::now() < deadline, "the writer never announced its range");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
         // While it waits, new readers of its range wait too; others do not.
         assert!(lock.try_read((150, 160)).is_none());

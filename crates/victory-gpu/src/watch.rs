@@ -5801,6 +5801,7 @@ mod tests {
         // the protection, so the memory is still read-only. As `open_unlocked`
         // does, tell the other view as written and mark both views beside a
         // guard, clearing PUBLISHED, before queuing the entry.
+        let mut g = guards();
         assert!(!OPENING.swap_on(block(two)));
         TOLD.set(block(one));
         BESIDE.set(block(one));
@@ -5816,9 +5817,9 @@ mod tests {
         assert!(unsettled(block(two), block(two) + 1));
         assert!(!writable(two));
         {
-            // Whoever takes the lock next settles it: only this entry's bits
-            // go; the guard taken since keeps its notes at both views.
-            let g = guards();
+            // Keep the lock from queuing through the pre-settle assertions so
+            // another test cannot drain the entry before they run.
+            settle(&mut g);
             assert!(g.protected.contains(block(two)) && g.clean.contains(block(two)));
             assert!(g.protected.contains(block(one)) && g.clean.contains(block(one)));
             assert!(PROTECTED.any(block(two), block(two) + 1) && PROTECTED.any(block(one), block(one) + 1));
@@ -5826,6 +5827,7 @@ mod tests {
             assert!(!unsettled(block(one), block(one) + 1));
             assert!(!OPENING.any(block(two), block(two) + 1) && !unsettled(block(two), block(two) + 1));
         }
+        drop(g);
         assert!(!writable(one) && !writable(two), "the guard taken since is still there");
 
         // The block is still ours: a genuine fault opens it, and the next

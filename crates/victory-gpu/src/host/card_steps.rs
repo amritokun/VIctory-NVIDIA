@@ -2121,7 +2121,10 @@ mod tests {
         assert!(late::written(changed, changed + 240));
         // The whole page: another constant buffer in it waits too.
         assert!(late::written(page + 4096, page + 4096 + 16));
-        drop(memory);
+        // Never given back: the pages it learned stay learned (`late` has no
+        // forgetting), and the other test of `late` must not be handed this
+        // memory and find them so before it learns anything.
+        std::mem::forget(memory);
     }
 
     /// A fill the CPU did into upload memory, whose place the title wrote
@@ -2140,7 +2143,9 @@ mod tests {
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
-        drop((memory, upload));
+        // As above: its learned pages are never another test's memory.
+        std::mem::forget(memory);
+        drop(upload);
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
@@ -2842,9 +2847,28 @@ void main() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const ENV_MODE: &str = "VICTORY_SCRATCH_E2E_CHILD";
         let Ok(mode) = std::env::var(ENV_MODE) else {
-            let Some(_) = host() else {
+            let Some(h) = host() else {
                 return;
             };
+            // The timing comparison describes a hardware GPU. The separate
+            // root-constants test covers the fill path directly.
+            {
+                use windows::Win32::Graphics::Dxgi::{
+                    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
+                    IDXGIFactory4,
+                };
+                // SAFETY: plain queries of the device's own adapter.
+                let software = unsafe {
+                    CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                        .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(h.device.GetAdapterLuid()))
+                        .and_then(|adapter| adapter.GetDesc1())
+                        .map(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+                };
+                if software.unwrap_or(true) {
+                    eprintln!("shared_scratch_eliminates_flight_settle_end_to_end: a software adapter, not timed");
+                    return;
+                }
+            }
             let exe = std::env::current_exe().unwrap();
             for (mode, shared) in [("upload", "0"), ("shared", "1")] {
                 let out = std::process::Command::new(&exe)

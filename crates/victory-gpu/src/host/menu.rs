@@ -1814,6 +1814,10 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Held by the tests that set or clear `VICTORY_MENU_FILE` / `VICTORY_HOME`:
+    /// the save note reads them, so two such tests at once see each other's.
+    static MENU_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1839,6 +1843,7 @@ mod tests {
 
     #[test]
     fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        let _env = MENU_ENV.lock().unwrap_or_else(|e| e.into_inner());
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1968,6 +1973,7 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _env = MENU_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         // SAFETY: no other test in this crate reads these two.
