@@ -76,6 +76,9 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// How many times its compile was put off for the PC's memory: from
+    /// [`STARVED_AFTER`] on it is held to the starved floor.
+    put_off: AtomicU32,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -375,6 +378,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            put_off: AtomicU32::new(0),
         }
     }
 
@@ -402,9 +406,12 @@ impl Pending {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
+                // Put off again and again while draws still ask for it: held
+                // to the starved floor ([`crate::memguard::starved_compile`]).
+                let starved = self.put_off.load(Ordering::Relaxed) >= STARVED_AFTER;
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
+                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| crate::memguard::starved_compile(starved, build))) {
                     Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
@@ -412,8 +419,15 @@ impl Pending {
                         (None, false)
                     }
                 };
+                let made = built.is_some();
                 if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer();
+                } else if starved && made {
+                    tracing::info!(
+                        shaders = ?self.shaders,
+                        put_off = self.put_off.load(Ordering::Relaxed),
+                        "host pipeline made past the ordinary commit floor: draws had asked for it through every put-off"
+                    );
                 }
             }
         }
@@ -426,6 +440,10 @@ impl Pending {
 /// How long a pipeline whose compile the memory guard put off waits before it
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
+
+/// Put off this many times (each retried [`RETRY_AFTER_MS`] later, at the next
+/// draw that asks): starved, held to the lower floor.
+const STARVED_AFTER: u32 = 3;
 
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
@@ -458,6 +476,7 @@ impl Pending {
                 "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
+        self.put_off.fetch_add(1, Ordering::Relaxed);
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
@@ -1925,6 +1944,34 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// A pipeline put off [`STARVED_AFTER`] times is built held to the starved
+    /// commit floor, and only then: the floor is back for the next build.
+    #[test]
+    fn a_pipeline_put_off_again_and_again_is_made_on_the_starved_floor() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let ordinary = crate::memguard::floors().commit;
+        let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+        for _ in 0..STARVED_AFTER {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.retry_at.store(0, Ordering::Relaxed);
+            p.make_with(|| {
+                assert_eq!(crate::memguard::floors_now().commit, ordinary, "not starved yet");
+                crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
+                None
+            });
+            assert!(p.made.get().is_none());
+        }
+        let mut floor = u64::MAX;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.retry_at.store(0, Ordering::Relaxed);
+        p.make_with(|| {
+            floor = crate::memguard::floors_now().commit;
+            None
+        });
+        assert!(floor < ordinary, "held to the starved floor: {floor} against {ordinary}");
+        assert_eq!(crate::memguard::floors_now().commit, ordinary, "and only while it is made");
     }
 
     /// A panic after a compile was put off on the thread is a failure of its

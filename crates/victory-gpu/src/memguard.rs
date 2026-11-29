@@ -77,10 +77,12 @@ impl Verdict {
 
 /// The floors the switches name; a value that is not a number is the default.
 pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
-    let mb = |v: Option<&str>, default: u64| {
-        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
-    };
     Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
+}
+
+/// A switch's MB in bytes; a value that is not a number is the default.
+fn mb(v: Option<&str>, default: u64) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -128,6 +130,51 @@ thread_local! {
     /// Set when a compile on this thread was refused for the PC's memory
     /// ([`take_deferred`]).
     static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while this thread makes a pipeline put off again and again
+    /// ([`starved_compile`]).
+    static STARVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The commit floor for a pipeline put off again and again while draws still
+/// ask for it (`VICTORY_STARVED_COMMIT_FLOOR_MB`, default 1024; not above the
+/// ordinary floor). Under Proton free commit sat at 3.2 to 3.4 GB for minutes,
+/// under the 4096 MB floor: every new pipeline was put off for good, a pass
+/// over the screen waited 10 s a frame for one, and the title ended
+/// (2026-11-29, on entering a highlight view).
+const STARVED_COMMIT_FLOOR_MB: u64 = 1024;
+
+/// Runs `make` with this thread's compiles held to the starved floor if
+/// `starved` ([`floors_now`]).
+pub(crate) fn starved_compile<T>(starved: bool, make: impl FnOnce() -> T) -> T {
+    // Put back on drop: a build that panics is caught by its caller, and the
+    // thread goes on to make other pipelines.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STARVED.set(self.0);
+        }
+    }
+    let _restore = Restore(STARVED.replace(starved));
+    make()
+}
+
+/// The floors a compile on this thread is held to now: the run's
+/// ([`floors`]), the commit floor lowered for a starved pipeline.
+pub(crate) fn floors_now() -> Floors {
+    starved_floors(floors(), STARVED.get(), starved_commit_floor())
+}
+
+fn starved_floors(floors: Floors, starved: bool, starved_commit: u64) -> Floors {
+    if starved {
+        Floors { commit: floors.commit.min(starved_commit), ..floors }
+    } else {
+        floors
+    }
+}
+
+fn starved_commit_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| mb(std::env::var("VICTORY_STARVED_COMMIT_FLOOR_MB").ok().as_deref(), STARVED_COMMIT_FLOOR_MB))
 }
 
 /// A compile the gate (`crate::compilemem`) did not let start: counted, said
@@ -180,6 +227,35 @@ mod tests {
 
     fn floors() -> Floors {
         floors_of(None, None)
+    }
+
+    /// A starved compile is held to the lower commit floor, never to a higher
+    /// one, and not where the commit check is off.
+    #[test]
+    fn a_starved_compile_has_the_lower_commit_floor() {
+        use super::starved_floors;
+        let f = floors();
+        let starved = starved_floors(f, true, GB);
+        assert_eq!(starved.commit, GB);
+        assert_eq!(starved.physical, f.physical);
+        assert_eq!(starved_floors(f, false, GB), f);
+        assert_eq!(starved_floors(f, true, 8 * GB).commit, f.commit, "never raised");
+        let off = Floors { commit: 0, ..f };
+        assert_eq!(starved_floors(off, true, GB).commit, 0, "a check turned off stays off");
+        // The run that ended: 3.3 GB of commit left, refused ordinarily; starved, only the
+        // soft physical floor is met (one compile at a time), nothing refused.
+        let left = figures(400 * MB, 3300 * MB);
+        assert_eq!(decide(256 * MB, left, f), Verdict::Commit);
+        assert_eq!(decide(256 * MB, left, starved), Verdict::Throttle);
+        assert!(!decide(256 * MB, left, starved).refuses());
+    }
+
+    /// A starved build that panics leaves the thread on the ordinary floor.
+    #[test]
+    fn a_starved_build_that_panics_gives_the_floor_back() {
+        let caught = std::panic::catch_unwind(|| super::starved_compile(true, || panic!("a build")));
+        assert!(caught.is_err());
+        assert_eq!(super::floors_now(), super::floors());
     }
 
     #[test]
