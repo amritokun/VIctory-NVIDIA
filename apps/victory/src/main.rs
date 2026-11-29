@@ -506,7 +506,14 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
     },
-    /// Print the highest shader model the card the game runs on runs here
+    /// Check the selected GPU and Direct3D 12 runtime without launching a title.
+    #[cfg(windows)]
+    GpuCheck {
+        /// Run the checks on the Microsoft WARP software adapter.
+        #[arg(long)]
+        warp: bool,
+    },
+    /// Print the highest shader model of the selected Direct3D 12 device
     /// (`play` asks it in a process of its own).
     #[cfg(windows)]
     #[command(hide = true)]
@@ -591,6 +598,38 @@ enum Console {
     SeriesS,
 }
 
+#[cfg(windows)]
+fn gpu_check(warp: bool) -> Result<()> {
+    use victory_hle::streamline::{SHADER_MODEL_NEEDED, StartupDevice, d3d12_core_path, probe_startup_gpu};
+
+    let selection = if warp { StartupDevice::Warp } else { StartupDevice::Renderer };
+    let probe = probe_startup_gpu(selection);
+    if let Some(runtime) = d3d12_core_path() {
+        println!("D3D12 runtime: {}", runtime.display());
+    } else {
+        println!("D3D12 runtime: no D3D12Core.dll reported");
+    }
+    let probe = probe?;
+    println!("D3D12 feature level 12.0 device: created");
+    if let Some(adapter) = probe.adapter {
+        println!("Adapter: {}", adapter.name);
+        println!("Dedicated video memory: {} MiB", adapter.dedicated_video_memory >> 20);
+    } else {
+        println!("Adapter: unknown");
+    }
+    let model = probe.shader_model.map_or("unknown".to_owned(), |(major, minor)| format!("{major}.{minor}"));
+    println!("Shader model: {model}");
+    let heaps = if probe.direct_heaps { "supported" } else { "refused" };
+    println!("Directly indexed descriptor heaps: {heaps}");
+    anyhow::ensure!(
+        probe.shader_model.is_some_and(|model| model >= SHADER_MODEL_NEEDED) && probe.direct_heaps,
+        "the selected device needs Shader Model {}.{} and support for directly indexed descriptor heaps",
+        SHADER_MODEL_NEEDED.0,
+        SHADER_MODEL_NEEDED.1
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     match_d3d12_core();
@@ -646,6 +685,10 @@ fn main() -> Result<()> {
             play::hold_window();
         }
         return done;
+    }
+    #[cfg(windows)]
+    if let Command::GpuCheck { warp } = &cli.command {
+        return gpu_check(*warp);
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -737,16 +780,21 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        Command::GpuCheck { .. } => unreachable!("handled above"),
+        #[cfg(windows)]
         Command::ShaderModel => {
             // The card asked: the game's (`victory play` reads the last line, the model).
-            if let Some(card) = victory_hle::streamline::adapter_name() {
-                println!("card {card}");
+            use victory_hle::streamline::{StartupDevice, probe_startup_gpu};
+            let probe = probe_startup_gpu(StartupDevice::Renderer)
+                .inspect_err(|e| eprintln!("{e:#}"))
+                .ok();
+            if let Some(adapter) = probe.as_ref().and_then(|p| p.adapter.as_ref()) {
+                println!("card {}", adapter.name);
             }
-            let model = victory_hle::streamline::highest_shader_model();
             if let Some(core) = victory_hle::streamline::d3d12_core_path() {
                 println!("runtime {}", core.display());
             }
-            match model {
+            match probe.and_then(|p| p.shader_model) {
                 Some((major, minor)) => println!("{major}.{minor}"),
                 None => println!("none"),
             }

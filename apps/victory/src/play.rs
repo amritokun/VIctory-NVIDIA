@@ -900,22 +900,41 @@ fn d3d12_dir() -> Result<PathBuf> {
 /// a process of our own (`victory shader-model`: a process keeps the first
 /// Direct3D 12 runtime it loads, and this one is yet to choose). `None`: no
 /// answer.
-fn shader_model() -> Option<((u32, u32), Option<String>)> {
+fn shader_model(planned: &BTreeMap<String, String>) -> Option<((u32, u32), Option<String>)> {
     let program = std::env::current_exe().ok()?;
-    let out = std::process::Command::new(program)
-        .arg("shader-model")
+    let out = shader_model_command(&program, planned)
         .env_remove("VICTORY_LOG_FILE")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     read_shader_model(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// What `victory shader-model` printed: the model (the last line with a dot) and the card it
+/// Match the adapter switches the renderer will see after the launcher
+/// clears old switches and applies saved settings and `--set` overrides.
+fn shader_model_command(program: &Path, planned: &BTreeMap<String, String>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.arg("shader-model");
+    for name in ["VICTORY_ADAPTER", "VICTORY_D3D12_WARP"] {
+        // Windows treats the names as case-insensitive. The last value applied to
+        // the renderer's environment wins if the settings contain both spellings.
+        if let Some((_, value)) = planned.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            command.env(name, value);
+        } else if stale_switch(name) {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// What `victory shader-model` printed: the model (the last line) and the card it
 /// asked (its `card ...` line), so that a refusal names the card it measured (#1035).
 fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
-    let (major, minor) = text.lines().rev().find_map(|l| l.trim().split_once('.'))?;
+    let (major, minor) = text.lines().last()?.trim().split_once('.')?;
     let card = text.lines().find_map(|l| l.trim().strip_prefix("card ")).map(str::trim).filter(|c| !c.is_empty());
     Some(((major.parse().ok()?, minor.parse().ok()?), card.map(str::to_owned)))
 }
@@ -962,21 +981,21 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// but its Direct3D 12 is vkd3d-proton, which never loads Microsoft's
 /// D3D12Core.dll and takes those root signatures (and the fetcher needs a
 /// PowerShell that Proton does not have, so it asked at every start).
-fn check_shader_model() -> Result<()> {
+fn check_shader_model(planned: &BTreeMap<String, String>) -> Result<Option<String>> {
     if crate::on_wine() {
-        return Ok(());
+        return Ok(None);
     }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
     // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
     // D3D12\ beside victory.exe), so there is no shader model to answer: fetch as below 6.6.
-    let asked = shader_model();
+    let asked = shader_model(planned);
     let on = asked.as_ref().and_then(|(_, card)| card.as_deref()).map(|c| format!(" on {c}")).unwrap_or_default();
-    let found = asked.map(|(model, _)| model);
+    let found = asked.as_ref().map(|(model, _)| *model);
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
     if found.is_some_and(|found| found >= needed) && !windows_10 {
-        return Ok(());
+        return Ok(asked.and_then(|(_, card)| card));
     }
     if !had {
         match found {
@@ -1011,12 +1030,13 @@ fn check_shader_model() -> Result<()> {
                 Ok(()) => {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    match shader_model().map(|(model, _)| model) {
-                        Some(now) if now >= needed => {
+                    match shader_model(planned) {
+                        Some((now, card)) if now >= needed => {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
-                            return Ok(());
+                            return Ok(card);
                         }
-                        Some(now) => {
+                        Some((now, card)) => {
+                            let on = card.map_or(String::new(), |card| format!(" on {card}"));
                             println!("With Microsoft's runtime the GPU{on} still runs shader model {}.{}.", now.0, now.1);
                         }
                         None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
@@ -1029,13 +1049,14 @@ fn check_shader_model() -> Result<()> {
     if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
         println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
-        return Ok(());
+        return Ok(asked.and_then(|(_, card)| card));
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
-    let Some(now) = shader_model().map(|(model, _)| model).or(found) else { return Ok(()) };
+    let Some((now, card)) = shader_model(planned).or(asked) else { return Ok(None) };
     if now >= needed {
-        return Ok(());
+        return Ok(card);
     }
+    let on = card.map_or(String::new(), |card| format!(" on {card}"));
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
@@ -1193,19 +1214,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let exe =
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
-    check_shader_model()?;
+    let home = home()?;
+    let menu_file = home.join("victory-settings.txt");
+    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
+    let probed_adapter = check_shader_model(&planned)?;
+    let adapter_name = || probed_adapter.clone().or_else(victory_hle::streamline::adapter_name);
     if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
         println!("{warning}");
     }
 
-    let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
@@ -1231,7 +1253,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
         if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
-            let card = victory_hle::streamline::adapter_name().unwrap_or_default();
+            let card = adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
             }
@@ -1247,7 +1269,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
-        && let Some(card) = victory_hle::streamline::adapter_name().filter(|c| older_rtx(c))
+        && let Some(card) = adapter_name().filter(|c| older_rtx(c))
         && offer_mfg(&card, &menu_file)
     {
         s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
@@ -1849,6 +1871,32 @@ VICTORY_MENU_S_RES=360
         let none = "card Intel(R) UHD Graphics 630\r\nruntime C:\\WINDOWS\\SYSTEM32\\D3D12Core.dll\r\nnone\r\n";
         assert_eq!(read_shader_model(none), None);
         assert_eq!(read_shader_model(""), None);
+    }
+
+    #[test]
+    fn shader_model_probe_uses_the_launch_adapter_settings() {
+        use std::ffi::OsStr;
+
+        let program = Path::new("victory.exe");
+        let mut o = options();
+        let menu = parse_menu("VICTORY_ADAPTER=Radeon\r\nVICTORY_D3D12_WARP=1\r\n");
+        let saved = settings(&o, &menu, None).0;
+        let probe = shader_model_command(program, &saved);
+        let env: BTreeMap<_, _> = probe.get_envs().collect();
+        assert_eq!(env[OsStr::new("VICTORY_ADAPTER")], Some(OsStr::new("Radeon")));
+        assert_eq!(env[OsStr::new("VICTORY_D3D12_WARP")], Some(OsStr::new("1")));
+
+        o.more = vec!["victory_adapter= RTX 3060 ".to_owned(), "VICTORY_D3D12_WARP=0".to_owned()];
+        let planned = settings(&o, &menu, None).0;
+        let probe = shader_model_command(program, &planned);
+        let env: BTreeMap<_, _> = probe.get_envs().collect();
+        assert_eq!(env[OsStr::new("VICTORY_ADAPTER")], Some(OsStr::new("RTX 3060")));
+        assert_eq!(env[OsStr::new("VICTORY_D3D12_WARP")], Some(OsStr::new("0")));
+
+        let probe = shader_model_command(program, &BTreeMap::new());
+        let env: BTreeMap<_, _> = probe.get_envs().collect();
+        assert!(!env.contains_key(OsStr::new("VICTORY_ADAPTER")));
+        assert_eq!(env[OsStr::new("VICTORY_D3D12_WARP")], None);
     }
 
     /// MFG Unlocker on is loaded only in a start with DLSS frame generation on or ready, the one

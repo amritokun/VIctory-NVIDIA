@@ -1358,36 +1358,11 @@ fn create() -> anyhow::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        // Diagnostics: the software adapter, on which a shader's wild access
-        // is an access violation in this process (a crash report with the
-        // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
-            let adapter = warp_adapter().context("selecting the WARP adapter")?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                .context("D3D12CreateDevice(WARP, FL 12_0, ID3D12Device)")?;
-            tracing::info!("host device on the software adapter (WARP)");
-        } else {
-            // The card the monitor is on, else the one with the most memory (or the one
-            // VICTORY_ADAPTER names), not Windows' first adapter, which is
-            // often an integrated GPU.
-            if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
-                && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                    .inspect_err(|e| tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"))
-                    .is_ok()
-            {
-                tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
-            }
-            if device.is_none() {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
-                    .context("D3D12CreateDevice(default adapter, FL 12_0, ID3D12Device)")?;
-            }
+        let device = create_device()?;
+        if !using_warp() {
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
-        let device = device
-            .ok_or_else(windows::core::Error::empty)
-            .context("D3D12CreateDevice returned an empty device")?;
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -1538,6 +1513,45 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+}
+
+fn using_warp() -> bool {
+    cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP")
+}
+
+fn open_device(adapter: impl windows::core::Param<windows::core::IUnknown>) -> windows::core::Result<ID3D12Device> {
+    let mut device = None;
+    // SAFETY: D3D12 writes an owned device interface into the supplied option.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    device.ok_or_else(windows::core::Error::empty)
+}
+
+pub(crate) fn create_warp_device() -> anyhow::Result<ID3D12Device> {
+    let adapter = warp_adapter().context("selecting the WARP adapter")?;
+    let device = open_device(&adapter).context("D3D12CreateDevice(WARP, FL 12_0, ID3D12Device)")?;
+    tracing::info!("host device on the software adapter (WARP)");
+    Ok(device)
+}
+
+/// Open just the device, so the launch probe uses the renderer's feature
+/// level, adapter selection and fallback without making a queue or window.
+pub(crate) fn create_device() -> anyhow::Result<ID3D12Device> {
+    // In diagnostics, a shader's wild access on WARP is a process access
+    // violation instead of a GPU fault and driver reset.
+    if using_warp() {
+        return create_warp_device();
+    }
+
+    if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter() {
+        match open_device(&adapter) {
+            Ok(device) => {
+                tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
+                return Ok(device);
+            }
+            Err(e) => tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"),
+        }
+    }
+    open_device(None).context("D3D12CreateDevice(default adapter, FL 12_0, ID3D12Device)")
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -16196,19 +16210,14 @@ pub(crate) fn transition(
 /// of why (RTX 2080 Ti and RTX 2070 reports, Windows 10, 2026-11-27). Said
 /// plainly here, and the process ends.
 fn require_direct_heaps(device: &ID3D12Device) {
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-    // SAFETY: the feature query writes the structure of the given size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
-    };
-    let model_ok = asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+    let model = crate::streamline::device_shader_model(device);
     let root_ok = root_with_direct_heaps(device);
-    if model_ok && root_ok {
+    if model.is_some_and(|model| model >= crate::streamline::SHADER_MODEL_NEEDED) && root_ok {
         return;
     }
+    let model = model.map_or("unknown".to_owned(), |(major, minor)| format!("{major}.{minor}"));
     let text = format!(
-        "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.",
-        model.HighestShaderModel.0,
+        "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {model}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.",
         if root_ok { "made" } else { "refused" }
     );
     tracing::error!("{text}");
@@ -16216,7 +16225,7 @@ fn require_direct_heaps(device: &ID3D12Device) {
     std::process::exit(3);
 }
 
-fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
+pub(crate) fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
