@@ -904,7 +904,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
-            if text.contains("NGX evaluate feature failed") {
+            // Ray Reconstruction's refusals are its own: it is given up, DLSS SR goes on ([`rr::refused_by_ngx`]).
+            if rr::refusal_is_ours(text) {
+                rr::refused_by_ngx(text);
+            } else if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
         }

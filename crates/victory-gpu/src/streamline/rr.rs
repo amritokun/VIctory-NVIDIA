@@ -444,6 +444,37 @@ pub(super) fn failed(why: &str) {
     }
 }
 
+/// Evaluations of Ray Reconstruction the driver's NGX refused ([`refused_by_ngx`]), in the run.
+static NGX_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a line of Streamline's log is NGX refusing an evaluation of Ray Reconstruction:
+/// sl.common says `[sl.dlss_d] NGX evaluate feature failed 0x...`, with the plugin it ran for
+/// (`evaluateNGXFeature`, `commonEntry.cpp` of 2.14.16).
+pub(super) fn refusal_is_ours(text: &str) -> bool {
+    text.contains("NGX evaluate feature failed") && text.contains("[sl.dlss_d]")
+}
+
+/// NGX refused an evaluation of Ray Reconstruction (said in Streamline's log, from its log
+/// thread: [`refusal_is_ours`]). `slEvaluateFeature` answered ok all the same (sl.dlss_d drops
+/// NGX's answer, `dlss_dEntry.cpp`), so [`evaluate`] took the frame as done and [`failed`] never
+/// counted it, while the output kept what it had. Counted here instead, apart from DLSS SR's
+/// own refusals (`super::ngx_evaluate_failed`, which gives up DLSS and frame generation for the
+/// run once nearly every evaluation fails: with these counted there, a Ray Reconstruction the
+/// driver refuses took DLSS SR and frame generation down with it after 90 black frames). After
+/// [`GIVE_UP_AFTER`] of them Ray Reconstruction is off for the run and DLSS SR upscales. Not in
+/// a row: an evaluation NGX took is not said, and the log comes later than the frame.
+pub(super) fn refused_by_ngx(text: &str) {
+    let refused = NGX_REFUSED.fetch_add(1, Relaxed) + 1;
+    if refused >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
+        tracing::warn!(
+            refused,
+            used = USED.load(Relaxed),
+            last = text,
+            "Ray Reconstruction: the driver (NGX) refused {GIVE_UP_AFTER} of its evaluations, which leaves the picture as it was; off for this run, DLSS SR upscales"
+        );
+    }
+}
+
 /// What DLSS RR answered for a mode and output: its render range (`[optimal, min, max]`).
 static OPTIMAL: Mutex<Vec<(u32, [u32; 2], Option<[[u32; 2]; 3]>)>> = Mutex::new(Vec::new());
 
@@ -611,6 +642,16 @@ mod tests {
         assert_eq!(refuse(Check::Motion, 34), None);
         assert!(refuse(Check::Motion, 10).is_some());
         assert_eq!(refuse(Check::Any, 61), None);
+    }
+
+    /// sl.common names the plugin an evaluation ran for (`[%s] NGX evaluate feature failed 0x%x`):
+    /// Ray Reconstruction's refusals are told from DLSS SR's, which give up DLSS for the run.
+    #[test]
+    fn ngx_refusals_of_ray_reconstruction_are_told_from_dlss_srs() {
+        assert!(refusal_is_ours("[12-01-02][streamline][error]commonEntry.cpp:792[evaluateNGXFeature] [sl.dlss_d] NGX evaluate feature failed 0xbad00005"));
+        assert!(!refusal_is_ours("[12-01-02][streamline][error]commonEntry.cpp:792[evaluateNGXFeature] [sl.dlss] NGX evaluate feature failed 0xbad00005"));
+        assert!(!refusal_is_ours("[sl.dlss_g] NGX evaluate feature failed 0xbad00005"));
+        assert!(!refusal_is_ours("[sl.dlss_d] Missing DLSSDContext inputs"));
     }
 
     #[test]
