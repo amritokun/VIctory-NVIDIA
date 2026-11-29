@@ -1839,6 +1839,7 @@ impl TextureQueue {
                 c[2] += 1;
             }
             let sampled_wake = e.due > frame
+                && !self.held.is_empty()
                 && self.held.get(&e.index) == Some(&e.write)
                 && crate::sampled::sampled_lately(e.index, 24) == Some(true);
             if e.due <= frame || sampled_wake {
