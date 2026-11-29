@@ -8,7 +8,10 @@ param(
     # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
     [string]$To = '',
     # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
-    [switch]$SkipSignatureCheck
+    [switch]$SkipSignatureCheck,
+    # Also DLSS Ray Reconstruction (sl.dlss_d.dll and nvngx_dlssd.dll, about 48 MB more), for VICTORY_RR=1
+    # (F1 > RAY RECONSTRUCTION). From the same NVIDIA archive, signature-checked the same way.
+    [switch]$RayReconstruction
 )
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -17,6 +20,7 @@ $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
 # What is loaded when the game runs: Streamline's interposer and plugins, DLSS and the frame generation model.
 $dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+if ($RayReconstruction) { $dlls += 'sl.dlss_d.dll', 'nvngx_dlssd.dll' }
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {

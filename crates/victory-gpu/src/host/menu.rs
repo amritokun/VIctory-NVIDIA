@@ -346,6 +346,8 @@ const ITEMS: &[Item] = &[
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // DLSS Ray Reconstruction in place of SR where the G-buffer is named (streamline/rr.rs).
+    Item { var: "VICTORY_RR", label: "RAY RECONSTRUCTION (RESTART)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -593,6 +595,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
             "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
             "CPU TIME, MORE CARD MEMORY.",
+        ],
+        "VICTORY_RR" => [
+            "ON: DLSS RAY RECONSTRUCTION UPSCALES AND DENOISES WHERE",
+            "THE GAME'S G-BUFFER IS NAMED (VICTORY_RR_GBUFFER), ELSE",
+            "DLSS SR AS BEFORE; THE LOG SAYS WHY. AT NEXT START.",
         ],
         "VICTORY_GPU_DIRTY" => [
             "ON: THE CARD FINDS WHAT ITS SHADERS CHANGED IN BUFFERS",
