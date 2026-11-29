@@ -136,7 +136,7 @@ const ABOUT_NO_DLSS: [&str; 3] = [
 /// a restart; a run started with it on changes it, or turns it off, live.
 const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN",
-    "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
+    "STARTED WITHOUT IT. ALSO NEEDS RELAY WITH THIN OR ASYNC.",
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
@@ -2160,6 +2160,7 @@ mod tests {
         for line in ABOUT_FRAMEGEN_RESTART {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
+        assert!(ABOUT_FRAMEGEN_RESTART.iter().any(|line| line.contains("RELAY WITH THIN OR ASYNC")));
         let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
         menu.at = fg;
         menu.values[fg] = "0".to_owned();
