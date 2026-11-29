@@ -399,7 +399,7 @@ struct PadOverlay {
 
 /// Host input, or a fake in tests.
 trait Source: Send {
-    fn mouse(&mut self) -> Option<MouseState> { None }
+    fn mouse(&mut self) -> (Option<MouseState>, bool) { (None, false) }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Extra pad overlay (mouse triggers & radial wheel while captured).
@@ -880,7 +880,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, overlay) = {
+        let (pads, keys, (mouse, reset_look), overlay) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
@@ -889,9 +889,14 @@ impl Hub {
             let overlay = source.overlay(&pads, &keys);
             (pads, keys, mouse, overlay)
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, overlay);
+        let events = {
+            let mut state = self.state();
+            if reset_look {
+                // The sample's displacement is already in the new source's units.
+                state.look = MouseLook { last: state.look.last, ..Default::default() };
+            }
+            state.poll(&self.devices, self.one_pad, pads, keys, mouse, overlay)
+        };
         self.deliver(events);
     }
 
@@ -945,9 +950,22 @@ impl State {
         // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
-        let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
-        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let visible_mouse = mouse.filter(|_| !pads_only);
+        let look = if pads_only && legacy_raw_rmb_enabled() {
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+            let captured = mouse.filter(|_| !menu_open);
+            if let Some(m) = captured.filter(|m| m.buttons & 0b10 == 0) {
+                // Keep a baseline for the first RMB poll without exposing
+                // cursor motion or mouse buttons outside the experimental hold.
+                self.look = MouseLook { last: Some((m.position_x, m.position_y)), ..Default::default() };
+                PadState::default()
+            } else {
+                self.look.pad(captured, &LOOK)
+            }
+        } else {
+            self.look.pad(visible_mouse, &LOOK)
+        };
+        self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
         if one_pad {
@@ -1121,6 +1139,12 @@ fn host() -> Box<dyn Source> {
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
     Box::new(Nothing)
+}
+
+pub(super) fn legacy_raw_rmb_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_RMB_RAW").is_some_and(|v| v == "1"));
+    *ENABLED
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
@@ -2702,17 +2726,16 @@ mod host {
     }
 
     impl Source for Host {
-        fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let buttons = if menu_open {
-                0
-            } else {
+        fn mouse(&mut self) -> (Option<MouseState>, bool) {
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+            let (sample, reset_look) = crate::modules::lifecycle::captured_mouse_delta(menu_open, || {
+                if menu_open { return 0; }
                 [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
-                    // SAFETY: virtual-key state query.
+                    // SAFETY: virtual-key state query after checking that the captured window has focus.
                     .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
-            };
-            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
+            });
+            let mouse = sample.map(|(delta, buttons)| super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open));
+            (mouse, reset_look)
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
             let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -3319,7 +3342,7 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn mouse(&mut self) -> Option<MouseState> { self.0.lock().unwrap().mouse }
+        fn mouse(&mut self) -> (Option<MouseState>, bool) { (self.0.lock().unwrap().mouse, false) }
         fn pad_overlay(&mut self) -> PadState {
             self.0.lock().unwrap().overlay
         }
