@@ -426,3 +426,18 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+## Accesses by title address across a 64 KiB page (VICTORY_SEAM_LOADS=1, off by default)
+
+A load or store of several dwords by title address (`global_load_dwordx2..x4`,
+`global_store_dwordx2..x4`, a scalar load's pieces of four, a global load through a root view by
+address, the walking programs' shared looks) found the copy of its first byte's 64 KiB page and
+took every dword from there. In an arena the next 64 KiB is whatever page has the next place, so
+an access that crosses the page's end read (or wrote) its last dwords in another title page. The
+WARP tests in `crates/victory-shader/src/emit/seam_tests.rs` reproduce the wrong result without
+the switch and the right one with it (store and load across a page, arena laid out page 0x10,
+then 0x50, then 0x11). With the switch, only lanes whose access crosses take each dword from its
+own page, in a branch; the others are as before. `=count` (diagnostic builds): as before, and
+counted; the frame line `title memory by address (VICTORY_SEAM_LOADS ...)` gives the crossings a
+frame. The shader cache keys on it only while it is set. Not run on the card yet.
+Ported from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0d (GPL-3.0-or-later).

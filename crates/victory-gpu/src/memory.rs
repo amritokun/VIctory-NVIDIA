@@ -211,6 +211,8 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// (`VICTORY_SEAM_LOADS`.) Dword 0 of the faults buffer when last read.
+    seam_last: u32,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -240,6 +242,9 @@ struct Stats {
     put_off: u64,
     /// Of `micros`, in the write watch's answer.
     asked: u64,
+    /// (`VICTORY_SEAM_LOADS`, diagnostic builds.) Accesses by title address
+    /// of several dwords that crossed a 64 KiB page.
+    seams: u64,
 }
 
 /// Pages taken from faults and still held. The order is only a hint: a page
@@ -426,6 +431,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            seam_last: 0,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -939,6 +945,15 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        // (`VICTORY_SEAM_LOADS`, diagnostic builds: the card counts the
+        // accesses across a page in dword 0, which no fault's place uses;
+        // only added to there, so read without being set back.)
+        if victory_shader::emit::seam_count() {
+            // SAFETY: dword 0 of the faults' mapping.
+            let now = unsafe { self.faults.1.read_volatile() };
+            self.stats.seams += u64::from(now.wrapping_sub(self.seam_last));
+            self.seam_last = now;
+        }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -1115,6 +1130,19 @@ impl Memory {
             ms(land),
             calls(land)
         );
+        if victory_shader::emit::seam_count() {
+            tracing::info!(
+                "title memory by address (VICTORY_SEAM_LOADS {:?}): {:.1} accesses a frame of several dwords crossed a 64 KiB page ({} since the last line){}",
+                victory_shader::emit::seam_loads(),
+                s.seams as f64 / frames,
+                s.seams,
+                if victory_shader::emit::seam_loads() == victory_shader::emit::Seams::On {
+                    ", each dword taken from its own page"
+                } else {
+                    ", read as before from the first byte's page"
+                }
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }

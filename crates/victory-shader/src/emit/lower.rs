@@ -1761,6 +1761,9 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        // (`VICTORY_SEAM_LOADS`: the root view and the byte in it, of title
+        // memory by address.)
+        let mut root = None;
         let h = if a.param == CODE {
             None
         } else {
@@ -1774,12 +1777,19 @@ impl<'a> Lower<'a> {
             }
             match self.root_memory(&src, off, guard, false, None) {
                 Some((h, byte)) => {
+                    root = Some((src, off));
                     off = byte;
                     Some(h)
                 }
                 None => Some(self.handle((b, i), &src, false, (11, 0))?),
             }
         };
+        if let (Some((src, view)), Some(h), None) = (root, h, sub)
+            && n > 1
+            && super::seam_loads() != super::Seams::Off
+        {
+            return self.root_seam_load(inst, reg, (src, view), (h, off), n as u8, guard);
+        }
         let c = self.cur;
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
@@ -3534,6 +3544,97 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
+    /// (`VICTORY_SEAM_LOADS`, [`super::seam_loads`].) Whether an access of
+    /// `n` dwords at the title address whose low dword is `lo` runs past
+    /// the end of its 64 KiB page, and whether it does not.
+    fn seam(&mut self, lo: V, n: u8) -> (V, V) {
+        let c = self.cur;
+        let (mask, most) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - 4 * u32::from(n)));
+        let within = self.s.m.bin(c, Bin::And, lo, mask);
+        (self.s.m.cmp(c, pred::IUGT, within, most), self.s.m.cmp(c, pred::IULE, within, most))
+    }
+
+    /// (`VICTORY_SEAM_LOADS`.) Lanes under `guard` whose access crosses a
+    /// page (`crosses`): counted in diagnostic builds (dword 0 of the faults
+    /// buffer), and with the switch on each of `vals`' dwords after the
+    /// first read again from its own page (`dword`, in the branch those
+    /// lanes alone run). `vals`: the dwords as read from the first byte's
+    /// page. The values.
+    fn seam_load(&mut self, crosses: V, guard: Option<V>, vals: Vec<V>, mut dword: impl FnMut(&mut Self, u8) -> V) -> Vec<V> {
+        let c = self.cur;
+        let g = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, crosses, g),
+            None => crosses,
+        };
+        let at = self.begin_guarded(Some(g));
+        self.count_seam();
+        if super::seam_loads() != super::Seams::On {
+            self.end_guarded(at, &[]);
+            return vals;
+        }
+        let mut inside = vec![vals[0]];
+        for k in 1..vals.len() as u8 {
+            inside.push(dword(self, k));
+        }
+        let pairs: Vec<(V, V)> = inside.into_iter().zip(vals).collect();
+        self.end_guarded(at, &pairs)
+    }
+
+    /// (`VICTORY_SEAM_LOADS`, diagnostic builds.) One more access that
+    /// crosses a page, in dword 0 of the faults buffer (no fault's place).
+    fn count_seam(&mut self) {
+        if !super::seam_count() {
+            return;
+        }
+        let c = self.cur;
+        let faults = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let (i32t, iu) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let (add, zero, one) = (self.s.m.i32(0), self.s.m.i32(0), self.s.m.i32(1));
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, add, zero, iu, iu, one]);
+    }
+
+    /// (`VICTORY_SEAM_LOADS`.) A dword of title memory by address (`lo`,
+    /// `hi` plus `4 * k`) read through its own page's copy.
+    fn memory_dword(&mut self, lo: V, hi: V, k: u8, guard: Option<V>) -> V {
+        let (lo, hi) = self.address_plus(lo, hi, 4 * i32::from(k));
+        let (h, byte) = self.memory(lo, hi, guard, false);
+        self.memory_words(h, byte, 1)[0]
+    }
+
+    /// (`VICTORY_SEAM_LOADS`.) A `global_load_dwordx2..x4` through a root
+    /// view by address (`src`, its byte `view`; the copy `h` and byte `byte`
+    /// of the first dword): an access across a page takes each dword from
+    /// its own.
+    fn root_seam_load(&mut self, inst: &Inst, reg: u16, (src, view): (Source, V), (h, byte): (V, V), n: u8, guard: Option<V>) -> Result<(), Why> {
+        let mut xs = Vec::new();
+        for k in 0..n {
+            let c = self.cur;
+            let four = self.s.m.i32(4 * u32::from(k));
+            let at = self.s.m.bin(c, Bin::Add, byte, four);
+            xs.push(self.memory_words(h, at, 1)[0]);
+        }
+        let (lo, _) = self.root_address(&src).ok_or("a root view by address")?;
+        let c = self.cur;
+        let first = self.s.m.bin(c, Bin::Add, lo, view);
+        let (crosses, _) = self.seam(first, n);
+        let xs = self.seam_load(crosses, guard, xs, |l, k| {
+            let c = l.cur;
+            let four = l.s.m.i32(4 * u32::from(k));
+            let at = l.s.m.bin(c, Bin::Add, view, four);
+            match l.root_memory(&src, at, guard, false, None) {
+                Some((h, byte)) => l.memory_words(h, byte, 1)[0],
+                None => l.s.m.i32(0),
+            }
+        });
+        // (The view for the rest of the instruction: the first dword's,
+        // which is outside the branch.)
+        self.root_copy = Some(h);
+        for (k, x) in (0..n).zip(xs) {
+            self.write(inst, Reg::V(reg + u16::from(k)), x, guard);
+        }
+        Ok(())
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -3579,14 +3680,29 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            // (`VICTORY_SEAM_LOADS`: across a page, each dword from its own.)
+            let seams = n > 1 && super::seam_loads() != super::Seams::Off;
             if self.memory_shares() {
-                let words = self.memory_near_words(lo, hi, base, guard, n);
+                let mut words = self.memory_near_words(lo, hi, base, guard, n);
+                if seams {
+                    let (crosses, _) = self.seam(lo, n);
+                    words = self.seam_load(crosses, guard, words, |l, k| l.memory_dword(lo, hi, k, guard));
+                }
                 for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
             let (h, byte) = self.memory(lo, hi, guard, false);
+            if seams {
+                let words = self.memory_words(h, byte, n);
+                let (crosses, _) = self.seam(lo, n);
+                let words = self.seam_load(crosses, guard, words, |l, k| l.memory_dword(lo, hi, k, guard));
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
+                }
+                return Ok(());
+            }
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3614,10 +3730,36 @@ impl<'a> Lower<'a> {
             args.resize(3 + 4, iu);
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(align);
-            let at = self.begin_guarded(guard);
+            // (`VICTORY_SEAM_LOADS=1`: lanes whose store crosses a page store
+            // each dword in its own, below; the others as before.)
+            let seams = n > 1 && super::seam_loads() != super::Seams::Off;
+            let (crosses, fits) = if seams { self.seam(lo, n) } else { (iu, iu) };
+            let whole = match guard {
+                _ if !seams || super::seam_loads() != super::Seams::On => guard,
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, fits, g)),
+                None => Some(fits),
+            };
+            let at = self.begin_guarded(whole);
             self.s
                 .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
             self.end_guarded(at, &[]);
+            if seams {
+                let split = match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, crosses, g),
+                    None => crosses,
+                };
+                let at = self.begin_guarded(Some(split));
+                self.count_seam();
+                if super::seam_loads() == super::Seams::On {
+                    let one = self.s.m.i8(1);
+                    for (k, &x) in vals.iter().enumerate() {
+                        let (lo, hi) = self.address_plus(lo, hi, 4 * k as i32);
+                        let (h, byte) = self.memory(lo, hi, guard, true);
+                        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, x, iu, iu, iu, one, align]);
+                    }
+                }
+                self.end_guarded(at, &[]);
+            }
             return Ok(());
         }
         let Some(op) = name.strip_prefix("global_atomic_") else {
@@ -3771,6 +3913,17 @@ impl<'a> Lower<'a> {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
             let (h, byte) = self.memory(lo, hi, None, false);
+            // (`VICTORY_SEAM_LOADS`: a piece across a page, each dword from
+            // its own.)
+            if n > 1 && super::seam_loads() != super::Seams::Off {
+                let xs = self.memory_words(h, byte, n);
+                let (crosses, _) = self.seam(lo, n);
+                let xs = self.seam_load(crosses, None, xs, |l, k| l.memory_dword(lo, hi, k, None));
+                for (k, x) in (0..n).zip(xs) {
+                    self.write(inst, Reg::S(code + first + k), x, None);
+                }
+                continue;
+            }
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

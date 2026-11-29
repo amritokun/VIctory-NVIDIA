@@ -133,6 +133,15 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
         }
+        // So is whether accesses by title address across a 64 KiB page are
+        // counted or take each dword from its own (`VICTORY_SEAM_LOADS`):
+        // only while it is set, as the early depth test below.
+        let seams = victory_shader::emit::seam_loads();
+        if seams != victory_shader::emit::Seams::Off {
+            tracing::info!(?seams, "VICTORY_SEAM_LOADS: accesses by title address across a 64 KiB page are counted, or (On) take each dword from its own page");
+            bytes.extend_from_slice(format!("VICTORY_SEAM_LOADS={seams:?}").as_bytes());
+            bytes.push(0);
+        }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -939,6 +948,8 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // Keyed by `seam_loads` only while it is set.
+            "VICTORY_SEAM_LOADS",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
