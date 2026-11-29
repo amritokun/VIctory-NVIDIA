@@ -558,6 +558,32 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     }
 }
 
+/// [`prioritise`] for a heap that holds render targets only: the physical
+/// chunks behind the aliased render targets (alias_rt.rs, on by default).
+/// [`prioritise`] gives a priority to committed resources only, so with
+/// target aliasing on, the render targets placed in these heaps kept a
+/// normal one and could be paged out before the textures (a Series S run on
+/// an RTX 5060 Ti 8 GB with 32 GB of RAM never logged the high priority,
+/// #1944). The heap's priority is its pieces', and nothing the title fills
+/// lives in these heaps. Failures change nothing and are not errors.
+pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !residency_priority_on() {
+        return;
+    }
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priority = D3D12_RESIDENCY_PRIORITY_HIGH;
+    // SAFETY: one live object and one priority.
+    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!("aliased render targets' heaps: high residency priority (VICTORY_RESIDENCY_PRIORITY=0: normal)");
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 /// It is given its residency priority first ([`prioritise`]).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
