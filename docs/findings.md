@@ -266,6 +266,20 @@ Two things follow that the earlier sections could not say:
   faster, is what a 104 -> 80 ms frame (12.5 fps) needs - and it is the same settle the section above
   found at 43.0 ms of preparing, seen from the other column.
 
+The relay's own line says what that column is made of, at Series S with DLSS Performance:
+
+```
+the relay per frame: 17.9 flights landed in 10.9 landings by the thread that copies back,
+beside the submitting thread; that thread waited 54.9 ms for the card with nothing to land and
+14.3 ms for fetches of card copies' pieces, and was 36.7 ms landing in all
+```
+
+So it is **17.9 submissions a frame, landed 10.9 times, 3.4 ms of landing each**, with 14.3 ms of that
+being the fetches themselves - and the thread that copies back spends **54.9 ms a frame waiting for a
+flight to be worth landing**, which is more than twice what it spends landing. That wait is the frame
+line's idle on the other side of the split: fewer, larger submissions would remove both, and this is
+the number to move if anyone wants to know whether it is worth doing.
+
 # What was learned on an RTX 5080 (2026-11-27)
 
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
