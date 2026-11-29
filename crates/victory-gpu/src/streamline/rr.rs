@@ -283,6 +283,20 @@ impl Map {
             || self.pass.get(self.albedo).is_some_and(|&f| srgb(f))
     }
 
+    /// Why [`convert`]'s pass cannot read the normals from a slot it reads as `format`, if it
+    /// cannot: normals kept as NVIDIA takes them (`normals:<n>` without an encoding) are read
+    /// as they are, and only the float formats hold a signed normal. The same check the slot
+    /// gets when it is tagged as it is ([`refuse`]); a map that goes through the pass for
+    /// another reason (an sRGB albedo, F0) skipped it, and 8-bit or 10:10:10:2 normals came out
+    /// as their unsigned bytes.
+    fn plain_normals_refused(&self, format: u32) -> Option<String> {
+        if self.normals_kind != Normals::Plain {
+            return None;
+        }
+        let check = if self.roughness == Roughness::Packed { Check::NormalRoughness } else { Check::Normals };
+        refuse(check, format)
+    }
+
     /// Each guide's slot, the Streamline buffer it is tagged as, and the format check it gets
     /// (the title's textures tagged as they are, when nothing [`converts`](Map::converts)).
     fn guides(&self) -> Vec<(usize, u32, Check)> {
@@ -644,12 +658,32 @@ pub(super) fn gather(host: &crate::host::HostList, camera: &plan::Camera) -> Opt
             Ok(inputs) => inputs,
             Err(why) => return fallback(&why),
         };
+        if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
+            return fallback(&format!("normals (slot {}): {why}", map.normals));
+        }
+        // Specular motion vectors are tagged as the title has them, beside what the pass makes;
+        // prepared before the pass is recorded, so that nothing is refused after it.
+        let mut specular_motion = None;
+        if let Some(slot) = map.specular_motion {
+            let name = buffer_name(abi::BUFFER_SPECULAR_MOTION_VECTORS);
+            let (texture, legal) = match prepared(host, &bound, slot, name, &mut held, camera.render) {
+                Ok(prepared) => prepared,
+                Err(why) => return fallback(&why),
+            };
+            // SAFETY: a live texture.
+            let desc = unsafe { texture.GetDesc() };
+            if let Some(why) = refuse(Check::Motion, desc.Format.0 as u32) {
+                return fallback(&format!("{name} (slot {slot}): {why}"));
+            }
+            specular_motion = Some((texture, legal, abi::BUFFER_SPECULAR_MOTION_VECTORS));
+        }
         let made = match convert::record(host, camera.render, convert::Kinds::of(map), &inputs) {
             Ok(made) => made,
             Err(why) => return fallback(&format!("the conversion pass: {why}")),
         };
         let kinds = [abi::BUFFER_ALBEDO, abi::BUFFER_SPECULAR_ALBEDO, abi::BUFFER_NORMAL_ROUGHNESS];
-        let textures = made.into_iter().zip(kinds).map(|(t, kind)| (t, convert::STATE, kind)).collect();
+        let mut textures: Vec<_> = made.into_iter().zip(kinds).map(|(t, kind)| (t, convert::STATE, kind)).collect();
+        textures.extend(specular_motion);
         return Some(Guides { textures, packed: true, converted: true, _held: held });
     }
     let mut textures = Vec::new();
@@ -922,6 +956,20 @@ mod tests {
         assert!(err("pass:28/28,albedo:0,specular:0,normals:1oct12,roughness:1a").contains("not oct24"));
         assert!(err("pass:28/28,albedo:0,specular:0,normals:1,roughness:1b").contains("not a or gloss"));
         assert!(err("pass:28/28,albedo:0srgb,specular:0,normals:1,roughness:1a").contains("means nothing here"));
+    }
+
+    /// Normals kept plain that go through the pass for another reason (an sRGB albedo) get the
+    /// format check tagged ones get; encoded normals are the pass's to decode.
+    #[test]
+    fn plain_normals_through_the_pass_are_checked_like_tagged_ones() {
+        let map = Map::parse("pass:29/24/28,albedo:0,specular:2,normals:1,roughness:2").unwrap();
+        assert!(map.converts());
+        assert!(map.plain_normals_refused(24).unwrap().contains("not RGB16F or RGB32F"));
+        assert_eq!(map.plain_normals_refused(10), None);
+        let packed = Map::parse("pass:29/10/28,albedo:0,specular:2,normals:1,roughness:1a").unwrap();
+        assert_eq!(packed.plain_normals_refused(10), None);
+        assert!(packed.plain_normals_refused(6).is_some(), "RGB32F has no alpha for the roughness");
+        assert_eq!(Map::parse(BUILT_IN).unwrap().plain_normals_refused(28), None);
     }
 
     /// Fable's review: going between Ray Reconstruction and SR starts the history anew, once.

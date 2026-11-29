@@ -253,7 +253,7 @@ pub(super) struct Input {
 
 /// The format a shader view of `input` takes: the one it was rendered with when the texture is
 /// typeless (an sRGB view of a typeless texture reads linear), else the texture's own.
-fn view_format(input: &Input) -> DXGI_FORMAT {
+pub(super) fn view_format(input: &Input) -> DXGI_FORMAT {
     // SAFETY: a live texture.
     let own = unsafe { input.texture.GetDesc() }.Format;
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
