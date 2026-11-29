@@ -2128,6 +2128,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len == 0 || !known_holes() {
         return;
     }
@@ -3099,8 +3100,91 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     }
 }
 
+/// Uncommitted regions found by [`uncommitted_end`] (start and end block)
+/// and the stretch of frames they were found in. Under Wine every asking
+/// looked the absent blocks of each region up again: 75,000-216,000
+/// `VirtualQuery` a second from here, each under Wine's process-wide lock
+/// that every thread of ours queued at (kroeeee-eeee/VIctory-Linux-Proton-
+/// Wine-7900XT-XTX f5c30ef, carried in ErRusso/ViceTux 34bc73ab). Regions
+/// become memory through the runtime (`title_memory_remapped`,
+/// `title_memory_made_real`) or `XMemVirtualAlloc` (`title_memory_allocated`),
+/// which drop what they cover; every 8 frames everything is asked again, for
+/// any other way.
+// shortcut: memory committed by a way none of those hears of is taken for a
+// hole for up to 8 frames.
+static UNCOMMITTED: Mutex<(BTreeMap<usize, usize>, u64)> = Mutex::new((BTreeMap::new(), u64::MAX));
+
+/// Whether [`UNCOMMITTED`] is kept: `VICTORY_ABSENT_CACHE=1`, meant for
+/// Wine and Proton, where each question takes the process-wide lock (on
+/// Windows a `VirtualQuery` is cheap). Off by default: memory committed
+/// without the runtime hearing of it (`VirtualAlloc(MEM_COMMIT)` on a
+/// reserved view, as `writes_in_partly_committed_view_blocks_are_reported`
+/// does) is taken for a hole until the next 8 frames, and its writes are
+/// seen only then. Not yet measured on this tree, which asks fewer such
+/// questions since the placeholder fix (`title_placeholder_reserved`).
+fn absent_cache() -> bool {
+    crate::asked_for!("VICTORY_ABSENT_CACHE")
+}
+
+/// Drops the remembered uncommitted regions that touch blocks `[first, last)`.
+fn forget_uncommitted(first: usize, last: usize) {
+    if !absent_cache() {
+        return;
+    }
+    drop_touching(&mut UNCOMMITTED.lock().unwrap_or_else(|e| e.into_inner()).0, first, last);
+}
+
+/// Removes from `regions` (start to end) every region that touches `[first, last)`.
+fn drop_touching(regions: &mut BTreeMap<usize, usize>, first: usize, last: usize) {
+    if regions.is_empty() || first >= last {
+        return;
+    }
+    let gone: Vec<usize> = regions
+        .range(..first)
+        .next_back()
+        .filter(|&(_, &end)| end > first)
+        .map(|(&start, _)| start)
+        .into_iter()
+        .chain(regions.range(first..last).map(|(&start, _)| start))
+        .collect();
+    for start in gone {
+        regions.remove(&start);
+    }
+}
+
+/// The end of the region of `regions` that holds `block`, if one does.
+fn region_end(regions: &BTreeMap<usize, usize>, block: usize) -> Option<usize> {
+    regions.range(..=block).next_back().map(|(_, &end)| end).filter(|&end| block < end)
+}
+
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
+    if !absent_cache() {
+        return uncommitted_end_asked(block);
+    }
+    let epoch = crate::queue::presented() / 8;
+    {
+        let mut cache = UNCOMMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.1 != epoch {
+            cache.0.clear();
+            cache.1 = epoch;
+        }
+        if let Some(end) = region_end(&cache.0, block) {
+            return end;
+        }
+    }
+    let end = uncommitted_end_asked(block);
+    if end > block {
+        let mut cache = UNCOMMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.1 == epoch && cache.0.len() < 1 << 18 {
+            cache.0.insert(block, end);
+        }
+    }
+    end
+}
+
+/// [`uncommitted_end`] as the system answers it.
+fn uncommitted_end_asked(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -3685,6 +3769,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3930,6 +4015,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    forget_uncommitted(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -6595,5 +6681,37 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+#[cfg(test)]
+mod uncommitted_tests {
+    use super::{drop_touching, region_end};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_remembered_hole_is_found_from_any_of_its_blocks() {
+        let regions = BTreeMap::from([(10, 20), (30, 31)]);
+        assert_eq!(region_end(&regions, 10), Some(20));
+        assert_eq!(region_end(&regions, 19), Some(20));
+        assert_eq!(region_end(&regions, 20), None);
+        assert_eq!(region_end(&regions, 9), None);
+        assert_eq!(region_end(&regions, 30), Some(31));
+    }
+
+    #[test]
+    fn memory_given_anywhere_in_a_hole_forgets_the_whole_hole() {
+        let mut regions = BTreeMap::from([(10, 20), (20, 25), (30, 40), (50, 60)]);
+        // inside the first, reaching into the second
+        drop_touching(&mut regions, 15, 21);
+        assert_eq!(regions, BTreeMap::from([(30, 40), (50, 60)]));
+        // touching none: the end of one and the start of the next are not in it
+        drop_touching(&mut regions, 40, 50);
+        assert_eq!(regions, BTreeMap::from([(30, 40), (50, 60)]));
+        // an empty range drops nothing
+        drop_touching(&mut regions, 35, 35);
+        assert_eq!(regions.len(), 2);
+        drop_touching(&mut regions, 0, usize::MAX);
+        assert!(regions.is_empty());
     }
 }
