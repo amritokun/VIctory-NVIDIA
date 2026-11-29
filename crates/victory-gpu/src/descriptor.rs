@@ -962,23 +962,34 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Makes dynamic slot `index` of each host heap behind the title heap at
+/// `heap`, if that heap still exists, the constant buffer view of `size` bytes
+/// of `buffer` at `gpu`, acquiring `SHADER_HEAPS` once and caching the last
+/// resolved `HostHeap`.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+pub(crate) fn constant_slots_batch(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
+    buffer_gpu: u64,
+    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
+    for (heap, index, gpu, size) in slots {
+        let host = if heap == cached.0 && heap != 0 {
+            cached.1
+        } else {
+            let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+            } else {
+                None
+            };
+            cached = (heap, resolved);
+            resolved
+        };
+        if let Some(host) = host {
+            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+        }
     }
 }
 
@@ -2079,24 +2090,33 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // Snapshot each range as (start, count). A null size array means one
+    // descriptor per range.
+    let range = |i: usize, starts: *const u64, sizes: *const u32| {
+        // SAFETY: the title passes the indicated starts and sizes (or null sizes).
+        unsafe {
+            (
+                *starts.add(i),
+                if sizes.is_null() { 1 } else { *sizes.add(i) },
+            )
+        }
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
+    if src_ranges == 1 && dst_ranges == 1 {
+        let (from, left) = range(0, src_starts, src_sizes);
+        let (to, room) = range(0, dst_starts, dst_sizes);
+        let count = left.min(room);
+        if count != 0 {
+            copy_simple(std::ptr::null(), count, to, from, kind);
+        }
+        return;
+    }
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
+        (0..n as usize).map(|i| range(i, starts, sizes)).collect()
+    };
+
     let src = ranges(src_ranges, src_starts, src_sizes);
     let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
@@ -2228,6 +2248,80 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn single_range_dispatch_preserves_complete_descriptor_bytes() {
+        use std::ptr::null;
+
+        for kind in 0..4 {
+            let step = increment(kind).unwrap() as usize;
+            let words = step / size_of::<u64>();
+            for (source_size, destination_size) in [
+                (None, None),
+                (None, Some(4)),
+                (Some(3), None),
+                (Some(4), Some(4)),
+                (Some(3), Some(2)),
+                (Some(0), Some(4)),
+                (Some(2), Some(0)),
+            ] {
+                for destination in [1, 4] {
+                    let mut actual: [u64; 128] = std::array::from_fn(|i| i as u64 + 17);
+                    let mut expected = actual;
+                    let copied =
+                        source_size.unwrap_or(1).min(destination_size.unwrap_or(1)) as usize;
+                    expected.copy_within(..copied * words, destination * words);
+                    let src = actual.as_mut_ptr() as u64;
+                    let dst = src + (destination * step) as u64;
+
+                    copy(
+                        null(),
+                        1,
+                        &dst,
+                        destination_size.as_ref().map_or(null(), std::ptr::from_ref),
+                        1,
+                        &src,
+                        source_size.as_ref().map_or(null(), std::ptr::from_ref),
+                        kind,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "{kind} {source_size:?} {destination_size:?} {destination}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn general_path_snapshots_metadata_before_overwriting_it() {
+        let mut descriptors = [11u64, 12, 13, 14, 21, 22, 23, 24, 0, 0, 0, 0, 0, 0, 0, 0];
+        let slots = descriptors.as_mut_ptr();
+        let start = slots as u64;
+        let dest = [start + 64, start + 96];
+        // SAFETY: both initialized source handle entries are in the first
+        // destination slot, and all descriptor accesses stay in the array.
+        unsafe {
+            slots.add(8).write(start);
+            slots.add(9).write(start + 32);
+            copy(
+                std::ptr::null(),
+                2,
+                dest.as_ptr(),
+                std::ptr::null(),
+                2,
+                slots.add(8),
+                std::ptr::null(),
+                0,
+            );
+        }
+        assert_eq!(
+            descriptors,
+            [
+                11, 12, 13, 14, 21, 22, 23, 24, 11, 12, 13, 14, 21, 22, 23, 24
+            ]
+        );
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

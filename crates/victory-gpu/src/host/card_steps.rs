@@ -317,11 +317,27 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     if copies.is_empty() {
         return false;
     }
+    let mut seen_sets: Vec<usize> = Vec::new();
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+            Step::RefreshSet(set) => {
+                let ptr = Arc::as_ptr(set) as usize;
+                if seen_sets.contains(&ptr) {
+                    return false;
+                }
+                seen_sets.push(ptr);
+                if set.min_at >= set.max_end || !copies.iter().any(|w| w.from < set.max_end && set.min_at < w.to) {
+                    return false;
+                }
+                set.members.iter().any(|(shadow, at, len)| {
+                    copies
+                        .iter()
+                        .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+                })
+            }
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
             Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
             _ => false,
@@ -613,15 +629,43 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
+    let mut seen_sets: Vec<usize> = Vec::new();
     for list in runs {
+        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            match step {
+                Step::RefreshSet(set) => {
+                    let ptr = Arc::as_ptr(set) as usize;
+                    if !seen_sets.contains(&ptr) {
+                        seen_sets.push(ptr);
+                        for (shadow, at, len) in &set.members {
+                            does.push(Does::Refresh {
+                                shadow: Arc::as_ptr(shadow) as usize,
+                                from: *at,
+                                to: *at + *len,
+                            });
+                            steps.push((list_ptr, i));
+                        }
+                    }
+                    continue;
+                }
+                Step::GpuWrite(..) => {
+                    seen_sets.clear();
+                    continue;
+                }
+                Step::Host(_, (from, to)) if from >= to => continue,
+                _ => {}
+            }
             does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
-                    dst,
-                    src,
-                    len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
-                },
+                &Step::Copy(dst, src, len) => {
+                    seen_sets.clear();
+                    Does::Copy {
+                        dst,
+                        src,
+                        len,
+                        asked: copy_blocked(written, dst, src, len).is_some(),
+                    }
+                }
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
@@ -647,11 +691,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     from: *at,
                     to: *at + *len,
                 },
-                Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
+                Step::Run(_) => {
+                    seen_sets.clear();
+                    Does::Run
+                }
+                Step::Placed(p) => {
+                    seen_sets.clear();
+                    Does::Placed { dst: p.dst, src: p.src, len: p.len }
+                }
+                Step::RefreshSet(..) | Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((list_ptr, i));
         }
     }
     (does, steps)
@@ -1108,19 +1158,22 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
-            }
-        });
+        // Inline constant_slots_batch (PR #1157 + 2fbac6ef): holds SHADER_HEAPS
+        // once per heap and avoids 8-way scatter/wakeup overhead.
+        crate::descriptor::constant_slots_batch(
+            &own.between,
+            gpu,
+            ops.iter().filter_map(|op| match op.to {
+                To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                _ => None,
+            }),
+        );
         for s in &shown {
-            crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
+            crate::descriptor::constant_slots_batch(
+                &s.shadow.buffer,
+                s.shadow.buffer_gpu(),
+                std::iter::once((s.heap, s.index, s.gpu, s.len)),
+            );
         }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);

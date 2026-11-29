@@ -134,8 +134,23 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Tables that found no dynamic slots and read a run another list made
+    /// this frame from the same records at another table, and their slots
+    /// (`VICTORY_SAME_TABLES`).
+    FreshSameUsed,
+    FreshSameUsedSlots,
+    /// Watch: write faults in the descriptor heaps' guarded blocks that
+    /// opened one 4 KiB part, ones that opened the whole block because
+    /// enough parts were open or because the block has other views, and,
+    /// as guards made them read-only again, the blocks with parts open and
+    /// those parts (`VICTORY_GUARD_PARTS`).
+    GuardPartFaults,
+    GuardPartWhole,
+    GuardPartAliased,
+    GuardPartBlocks,
+    GuardPartParts,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 96;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1411,6 +1426,12 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsEndWrites as usize],
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
+    );
+    tracing::info!(
+        "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \
+         slots",
+        c[C::FreshSameUsed as usize],
+        c[C::FreshSameUsedSlots as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();

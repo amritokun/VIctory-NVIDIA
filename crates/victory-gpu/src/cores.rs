@@ -131,6 +131,34 @@ fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32
     (!others.is_empty()).then_some((primary_id, others))
 }
 
+/// Hybrid CPU split: (fast P-core sets, slow E-core sets), if the CPU has multiple efficiency classes.
+fn hybrid_halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static HYBRID: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    HYBRID.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        let fast = fast_of(&classes);
+        if fast.is_empty() {
+            return None;
+        }
+        let slow: Vec<u32> = sets.iter().filter(|s| !fast.contains(&s.0)).map(|s| s.0).collect();
+        (!slow.is_empty()).then_some((fast, slow))
+    }).as_ref()
+}
+
+/// On hybrid CPUs (e.g. Intel P-cores + E-cores), carves one dedicated physical P-core
+/// (both SMT siblings removed from helpers) for `victory-submit`, unless `VICTORY_SUBMIT_CORE=0`.
+fn fast_carved() -> Option<&'static (u32, Vec<u32>)> {
+    static CARVED: std::sync::OnceLock<Option<(u32, Vec<u32>)>> = std::sync::OnceLock::new();
+    CARVED.get_or_init(|| {
+        if submit_core_mode() == SubmitCore::Off {
+            return None;
+        }
+        let (fast, _) = hybrid_halves()?;
+        carve_core(&cpu_sets(), fast)
+    }).as_ref()
+}
+
 /// This PC's [`split`].
 fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
@@ -263,10 +291,13 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the half the process was not put on ([`place_process`]) or on E-cores on hybrid CPUs. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let rest = placed()
+        .map(|(_, r)| r.as_slice())
+        .or_else(|| (stage() > 0).then(|| hybrid_halves().map(|(_, s)| s.as_slice())).flatten());
+    let Some(rest) = rest else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -299,18 +330,22 @@ pub(crate) fn keep_submit_core(what: &str) {
         THREAD_PRIORITY_HIGHEST,
     };
     keep_on_fast_cores(what);
+    let hybrid_id = fast_carved().map(|&(id, _)| id).unwrap_or(0);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
-        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) || hybrid_id != 0 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
-    let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    let id = {
+        let vcache_id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+        if vcache_id != 0 { vcache_id } else { hybrid_id }
+    };
     if id != 0 {
         let ids = [id];
         // SAFETY: our own thread and a valid system CPU set id.
         if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
+            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated P-core (VICTORY_SUBMIT_CORE)");
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
@@ -337,13 +372,38 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// `VICTORY_LIST_PRIORITY` (`-2..=2`) if set; else `BELOW_NORMAL` when placed
+/// on one V-Cache CCD, or `helper_prio` (`VICTORY_HELPER_PRIORITY`) otherwise.
+fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: Option<i32>) -> Option<i32> {
+    if let Some(p) = override_val.and_then(|v| v.trim().parse::<i32>().ok()) {
+        return Some(p.clamp(-2, 2));
+    }
+    if is_placed {
+        Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL)
+    } else {
+        helper_prio
+    }
+}
+
+/// Priority and core selection for command-list translators (`victory-list-*`).
+/// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+pub(crate) fn keep_list_worker(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    select_fast_cores(what, 3);
+    let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
+    let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
+    }
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
 /// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
+/// normal). On a placed V-Cache CCD, [`keep_list_worker`] overrides list
+/// translators to `BELOW_NORMAL` so they yield to submit helpers and title work.
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -352,18 +412,26 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
     }
+    select_fast_cores(what, from);
+}
+
+fn select_fast_cores(what: &str, from: u32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     if stage() < from {
         return;
     }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
+        if let Some((_, remaining_fast)) = fast_carved() {
+            return (remaining_fast.clone(), sets.len());
+        }
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
         (fast_of(&classes), sets.len())
     });
@@ -488,6 +556,22 @@ mod tests {
         assert!(unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) } != 0);
         assert_eq!(ids[..count as usize], *PROCESS_SETS.get().map_or(&[][..], Vec::as_slice));
         println!("placed on {count} of {} logical processors", cpu_sets().len());
+    }
+
+    #[test]
+    fn list_worker_priority_drops_below_normal_only_when_placed_or_overridden() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        // When not placed on one CCD, preserve `VICTORY_HELPER_PRIORITY` behaviour.
+        assert_eq!(list_priority_for(false, None, None), None);
+        assert_eq!(list_priority_for(false, None, Some(1)), Some(1));
+        assert_eq!(list_priority_for(false, Some("-1"), Some(1)), Some(-1));
+        // When placed on one V-Cache CCD, drop below normal unless explicitly overridden.
+        assert_eq!(list_priority_for(true, None, Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, None, None), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, Some("0"), Some(1)), Some(0));
+        assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
+        assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
+        assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

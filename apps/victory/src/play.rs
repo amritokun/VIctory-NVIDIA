@@ -66,6 +66,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_FAULT_UNLOCKED", "1"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
