@@ -1373,6 +1373,11 @@ impl PreludeUpload {
         self.staging.clone()
     }
 
+    /// Whether this upload's staging buffer is detiled on the card (`VICTORY_GPU_DETILE`).
+    pub(crate) fn is_gpu(&self) -> bool {
+        self.staging.is_gpu()
+    }
+
     /// On the submitting thread, once the check that refreshes the staging
     /// buffer has run for this submission: `Some(first upload)` if the
     /// list's prelude records the copy into the host texture, with what the
@@ -2467,7 +2472,10 @@ impl Staging {
     /// recorded.
     pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
+        let Some(gpu) = &self.gpu else {
+            return false;
+        };
+        let Some(detiler) = crate::gpudetile::detiler() else {
             return false;
         };
         if gpu.recorded.swap(submission, Relaxed) == submission {
