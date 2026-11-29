@@ -486,6 +486,8 @@ const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 const TO: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
 const FROM: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
 const ARGUMENTS: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+const UINT_SIZE: u32 = 4;
+const UINT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_UINT;
 
 /// A texture the frames do not touch: what each subresource holds, row by
 /// row, with the rows' distance in its copyable layout.
@@ -502,6 +504,7 @@ struct Outcome {
     picture: Vec<u8>,
     image: Vec<u8>,
     sum: Vec<u8>,
+    uint_target: Vec<u8>,
     shared: Vec<u8>,
 }
 
@@ -539,6 +542,7 @@ struct Scene {
     _heap: ID3D12Heap,
     image: ID3D12Resource,
     sum: ID3D12Resource,
+    uint_target: ID3D12Resource,
     arguments: ID3D12Resource,
     scratch: ID3D12Resource,
     budget: ID3D12Resource,
@@ -752,6 +756,12 @@ impl Scene {
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             let card = |size| committed(device, In::Card, &buffer_desc(size, uav), COMMON).0;
             let (sum, arguments, scratch, budget) = (card(1024), card(4096), card(4096), card(256));
+            let (uint_target, _) = committed(
+                device,
+                In::Card,
+                &texture_desc(UINT_SIZE, UINT_FORMAT, uav),
+                UAV,
+            );
             let shared = committed(device, In::Shared, &buffer_desc(70_000, uav), COMMON);
             let constants = committed(
                 device,
@@ -831,6 +841,7 @@ impl Scene {
             };
             for (r, n) in [
                 (&sum, "sum"),
+                (&uint_target, "integer clear target"),
                 (&image, "image"),
                 (&target, "target"),
                 (&shared.0, "shared"),
@@ -875,6 +886,7 @@ impl Scene {
                 _heap: memory,
                 image,
                 sum,
+                uint_target,
                 arguments,
                 scratch,
                 budget,
@@ -1420,7 +1432,7 @@ impl Scene {
             let clear_heap: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(
                 &D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 1,
+                    NumDescriptors: 2,
                     ..Default::default()
                 },
             ).unwrap();
@@ -1446,6 +1458,24 @@ impl Scene {
                 );
             }
             l.ClearUnorderedAccessViewFloat(clear_gpu, clear_cpu, &self.sum, &[1.0; 4], &[]);
+            l.ResourceBarrier(&[uav_barrier()]);
+            let uint_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: clear_cpu.ptr + self.step };
+            let uint_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: clear_gpu.ptr - self.step as u64 };
+            for at in [uint_cpu, self.cpu(clear_slot - 1)] {
+                self.device.CreateUnorderedAccessView(
+                    &self.uint_target, None::<&ID3D12Resource>, None, at,
+                );
+            }
+            l.ClearUnorderedAccessViewUint(uint_gpu, uint_cpu, &self.uint_target, &[n, 1, 2, 3], &[]);
+            l.ResourceBarrier(&[uav_barrier()]);
+            let rect = RECT { left: 1, top: 2, right: 3, bottom: 4 };
+            l.ClearUnorderedAccessViewUint(
+                uint_gpu,
+                uint_cpu,
+                &self.uint_target,
+                &[n, 0x0100_0001, 0x8000_0000, u32::MAX],
+                &[rect],
+            );
             l.ResourceBarrier(&[uav_barrier()]);
             l.SetComputeRootSignature(&self.add.root);
             l.SetPipelineState(&self.add.pso);
@@ -1510,6 +1540,12 @@ impl Scene {
             l.CopyTextureRegion(&to(1 << 18, 16), 0, 0, 0, &of(&self.image), None);
             l.ResourceBarrier(&[moved(&self.image, FROM, UAV)]);
             l.CopyBufferRegion(&self.back.0, 1 << 19, &self.sum, 0, 1024);
+            let uint_at = 3 << 18;
+            let mut uint = to(uint_at, UINT_SIZE);
+            uint.Anonymous.PlacedFootprint.Footprint.Format = UINT_FORMAT;
+            l.ResourceBarrier(&[moved(&self.uint_target, UAV, FROM)]);
+            l.CopyTextureRegion(&uint, 0, 0, 0, &of(&self.uint_target), None);
+            l.ResourceBarrier(&[moved(&self.uint_target, FROM, UAV)]);
             l.Close().unwrap();
             self.send(&[&l]);
             self.wait();
@@ -1521,6 +1557,7 @@ impl Scene {
                 picture: at(0, (SIZE * 512) as usize),
                 image: rows(&at(1 << 18, 4096)),
                 sum: at(1 << 19, 1024),
+                uint_target: rows(&at(uint_at as usize, (UINT_SIZE * 256) as usize)),
                 shared: std::slice::from_raw_parts(self.shared.1, 70_000).to_vec(),
             }
         }
@@ -1538,7 +1575,7 @@ fn sub_of(t: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     }
 }
 
-/// The 64 bytes of each row of a 16x16 texture.
+/// The 64 data bytes of each row in a 256-byte readback row.
 fn rows(bytes: &[u8]) -> Vec<u8> {
     bytes.chunks(256).flat_map(|r| r[..64].to_vec()).collect()
 }
@@ -1618,6 +1655,11 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
         player.contents(id).unwrap().unwrap()
     };
     assert_eq!(get("sum"), expected.sum, "{what}: sum");
+    assert_eq!(
+        rows(&get("integer clear target")),
+        expected.uint_target,
+        "{what}: integer clear target"
+    );
     assert_eq!(rows(&get("image")), expected.image, "{what}: image");
     assert_eq!(get("target"), expected.picture, "{what}: target");
     assert!(
@@ -1683,6 +1725,15 @@ fn a_frame_is_recorded_and_replayed() {
     eprintln!("ran without the recorder");
     // Something is in the picture.
     assert!(without.sum.iter().any(|&b| b != 0));
+    for (i, texel) in without.uint_target.chunks_exact(16).enumerate() {
+        let (x, y) = (i as u32 % UINT_SIZE, i as u32 / UINT_SIZE);
+        let values = if (1..3).contains(&x) && (2..4).contains(&y) {
+            [4, 0x0100_0001u32, 0x8000_0000, u32::MAX]
+        } else {
+            [4, 1, 2, 3]
+        };
+        assert_eq!(texel, values.map(u32::to_le_bytes).as_flattened());
+    }
     for s in &without.still {
         assert!(
             s.subs
@@ -1769,12 +1820,14 @@ fn a_frame_is_recorded_and_replayed() {
         "{}",
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
-    let (mut syncs, mut clears) = (0, 0);
+    let (mut syncs, mut float_clears, mut uint_clears) = (0, 0, 0);
     play::listing(&folder, (0, u32::MAX), &mut |line| {
         syncs += usize::from(line.contains("GlobalSync"));
-        clears += usize::from(line.contains("ClearUavFloat"));
+        float_clears += usize::from(line.contains("ClearUavFloat"));
+        uint_clears += usize::from(line.contains("ClearUavUint"));
     }).unwrap();
-    assert_eq!(clears, 1, "one floating-point UAV clear captured");
+    assert_eq!(float_clears, 1, "one floating-point UAV clear captured");
+    assert_eq!(uint_clears, 2, "two integer UAV clears captured");
     if enhanced_barriers(&device) {
         assert_eq!(syncs, 1, "one global synchronization call captured");
     }
@@ -1813,7 +1866,7 @@ fn a_frame_is_recorded_and_replayed() {
         );
     }
     assert_eq!(count("dispatches"), 6);
-    assert_eq!(count("clears"), 3);
+    assert_eq!(count("clears"), 5);
     assert!(
         report
             .shaders

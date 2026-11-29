@@ -1,9 +1,9 @@
 //! What a capture holds and how it is written: plain little-endian bytes,
-//! fields in order. Read on the machine that wrote it; nothing here is kept
-//! compatible between versions beyond the number in [`VERSION`].
+//! fields in order. Read on the machine that wrote it. Version 2 adds an
+//! integer UAV clear command; existing version 1 frames also read back.
 
 /// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 
@@ -375,12 +375,13 @@ wire_enum! {
         33 DepthBounds { min: f32, max: f32 },
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
+        36 ClearUavUint { heap: u32, index: u32, view: Slot, values: [u32; 4], rects: Vec<[i32; 4]> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 36;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -406,6 +407,7 @@ impl Cmd {
                     | Cmd::ClearDepth { .. }
                     | Cmd::ClearTarget { .. }
                     | Cmd::ClearUavFloat { .. }
+                    | Cmd::ClearUavUint { .. }
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
@@ -599,7 +601,7 @@ impl Frame {
         if from.take(8)? != MAGIC {
             return Err(Bad("it is not a frame").into());
         }
-        if u32::get(&mut from)? != VERSION {
+        if !matches!(u32::get(&mut from)?, 1 | VERSION) {
             return Err(Bad("it was made by another version of the recorder").into());
         }
         let frame = Frame::get(&mut from)?;
@@ -828,6 +830,13 @@ pub(crate) mod tests {
                 index: 7,
                 view: view(),
                 color: [0.0, 1.0, 0.5, -0.25],
+                rects: rects.clone(),
+            },
+            Cmd::ClearUavUint {
+                heap: 3,
+                index: 1,
+                view: Slot { kind: slot::UAV, ..view() },
+                values: [0, 5, 0x0100_0001, u32::MAX],
                 rects,
             },
         ]
@@ -895,6 +904,15 @@ pub(crate) mod tests {
             late: true,
             name: "a texture".into(),
         };
+        // A version 1 command stream ending in the float-clear layout. Keep
+        // its tag and fields independent of the current command writer.
+        let uav = Slot { kind: slot::UAV, ..view() };
+        let mut commands = vec![35];
+        6u32.put(&mut commands);
+        3u32.put(&mut commands);
+        uav.put(&mut commands);
+        [1.0f32, 2.0, 3.0, 4.0].put(&mut commands);
+        0u32.put(&mut commands);
         let frame = Frame {
             adapter: "a card".into(),
             vendor: 0x1002,
@@ -960,7 +978,7 @@ pub(crate) mod tests {
             }],
             lists: vec![List {
                 kind: 0,
-                commands: Blob(vec![1, 2]),
+                commands: Blob(commands),
             }],
             submits: vec![Submit {
                 frame: 0,
@@ -995,6 +1013,22 @@ pub(crate) mod tests {
         let path = dir.path().join("frame.bin");
         frame.write(&path).unwrap();
         assert_eq!(Frame::read(&path).unwrap(), frame);
+        let mut bytes = MAGIC.to_vec();
+        1u32.put(&mut bytes);
+        frame.put(&mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        let old = Frame::read(&path).unwrap();
+        assert_eq!(old, frame);
+        assert_eq!(
+            Cmd::all(&old.lists[0].commands.0).unwrap(),
+            [Cmd::ClearUavFloat {
+                heap: 6,
+                index: 3,
+                view: uav,
+                color: [1.0, 2.0, 3.0, 4.0],
+                rects: Vec::new(),
+            }],
+        );
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
     }

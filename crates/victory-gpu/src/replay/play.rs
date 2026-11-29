@@ -523,7 +523,7 @@ pub struct Player {
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
     version_of: Vec<usize>,
-    /// Render target and depth views by what they are of.
+    /// CPU-only render target, depth, and UAV clear views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
@@ -1347,7 +1347,9 @@ impl Player {
                 }
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
-                Cmd::ClearUavFloat { view, .. } => _ = views[2].insert(*view),
+                Cmd::ClearUavFloat { view, .. } | Cmd::ClearUavUint { view, .. } => {
+                    _ = views[2].insert(*view)
+                }
                 _ => {}
             }
         }
@@ -1745,7 +1747,9 @@ impl Player {
                 }
                 Cmd::Indirect { args, count, .. } => named.extend([*args, *count]),
                 Cmd::ResolveQuery { dst, .. } => _ = named.insert(*dst),
-                Cmd::ClearUavFloat { view, .. } => _ = named.insert(view.res),
+                Cmd::ClearUavFloat { view, .. } | Cmd::ClearUavUint { view, .. } => {
+                    _ = named.insert(view.res)
+                }
                 _ => {}
             }
         }
@@ -1815,7 +1819,9 @@ impl Player {
                         Cmd::CopyBuffer { dst, .. }
                         | Cmd::CopyResource { dst, .. }
                         | Cmd::ResolveQuery { dst, .. } => _ = written.insert(*dst),
-                        Cmd::ClearUavFloat { view, .. } => _ = written.insert(view.res),
+                        Cmd::ClearUavFloat { view, .. } | Cmd::ClearUavUint { view, .. } => {
+                            _ = written.insert(view.res)
+                        }
                         Cmd::CopyTexture {
                             dst: Loc::Sub { res, .. } | Loc::Placed { res, .. },
                             ..
@@ -2622,9 +2628,11 @@ impl Player {
                     Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
                         "draws"
                     }
-                    Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::ClearUavFloat { .. } | Cmd::Discard { .. } => {
-                        "clears"
-                    }
+                    Cmd::ClearDepth { .. }
+                    | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUavFloat { .. }
+                    | Cmd::ClearUavUint { .. }
+                    | Cmd::Discard { .. } => "clears",
                     Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "resolves",
                     _ => self.copy_kind(c),
                 };
@@ -2676,6 +2684,13 @@ impl Player {
     unsafe fn command(&self, l: &ID3D12GraphicsCommandList, c: &Cmd, version: usize) {
         let res = |id: u32| self.resource(id);
         let view = |s: &Slot| self.targets.get(s).copied().unwrap_or_default();
+        let uav_clear = |heap: &u32, index: u32, s: &Slot| {
+            let (versions, step) = self.descriptors.get(heap)?;
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: versions.get(version)?.gpu + u64::from(index) * step,
+            };
+            Some((gpu, *self.targets.get(s)?, res(s.res)?))
+        };
         // SAFETY: the caller's.
         unsafe {
             match c {
@@ -2974,15 +2989,15 @@ impl Player {
                     }
                 }
                 Cmd::ClearUavFloat { heap, index, view: v, color, rects } => {
-                    if let Some((versions, step)) = self.descriptors.get(heap)
-                        && let Some(version) = versions.get(version)
-                        && let (Some(resource), Some(cpu)) = (res(v.res), self.targets.get(v))
-                    {
-                        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                            ptr: version.gpu + u64::from(*index) * step,
-                        };
+                    if let Some((gpu, cpu, resource)) = uav_clear(heap, *index, v) {
                         let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
-                        l.ClearUnorderedAccessViewFloat(gpu, *cpu, resource, color, &rects);
+                        l.ClearUnorderedAccessViewFloat(gpu, cpu, resource, color, &rects);
+                    }
+                }
+                Cmd::ClearUavUint { heap, index, view: v, values, rects } => {
+                    if let Some((gpu, cpu, resource)) = uav_clear(heap, *index, v) {
+                        let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
+                        l.ClearUnorderedAccessViewUint(gpu, cpu, resource, values, &rects);
                     }
                 }
                 Cmd::Discard {
