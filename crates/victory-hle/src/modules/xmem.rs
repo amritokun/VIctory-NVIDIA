@@ -4903,7 +4903,20 @@ mod tests {
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        victory_gpu::set_range_lock(true);
+        const CHILD: &str = "VICTORY_TEST_RANGE_LOCK_CHILD";
+        // Other memory tests remap pages in this process. Give this test its
+        // own lock state and set the mode before the first memory operation.
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .env("VICTORY_RANGE_LOCK", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "range-lock test process exited with {status}");
+            return;
+        }
         let mut pages = [0usize; 6];
         let mut n = 6;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);

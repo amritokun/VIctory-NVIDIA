@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -47,9 +47,12 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 45] = [
+const KEYED: [&str; 48] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WATER_LIGHT",
+    "VICTORY_WATER_WAVE_PAIRS",
+    "VICTORY_WAVE_PAIRS_FP32",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
     "VICTORY_WAVE_LOCAL",
@@ -927,7 +930,8 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        // `VICTORY_BVH_BUILDER` too), `host_settings` (`host_rdna`), and the
+        // test-only `wave_pairs_on` bit in `translation_fingerprint`.
         const ELSEWHERE: &[&str] = &[
             "VICTORY_SHADER_LOOP_LIMIT",
             "VICTORY_GROUP_SYNC",
@@ -936,6 +940,7 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            "VICTORY_WAVE_PAIRS",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
         ];
@@ -961,6 +966,7 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            "VICTORY_NVIDIA_HARDWARE_TESTS",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

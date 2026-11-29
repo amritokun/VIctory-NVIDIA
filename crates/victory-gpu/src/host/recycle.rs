@@ -44,6 +44,7 @@ pub(crate) enum Kind {
     /// [`super::Host::upload_buffer`].
     Upload = 1,
     /// [`super::Host::uav_buffer`]: the card's memory.
+    #[expect(dead_code, reason = "the per-kind pool counters reserve this index for card buffers")]
     Card = 2,
 }
 

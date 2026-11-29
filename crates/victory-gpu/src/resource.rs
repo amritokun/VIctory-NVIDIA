@@ -2160,27 +2160,25 @@ fn first_upload_allowance_mb() -> u64 {
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
-    // One look at the free part of the texture heaps: the same bytes are
-    // subtracted from `used` below, and are what a placed texture takes before
-    // a new block is asked for (pool.rs `texture_room`).
+    // A placed texture takes the free room in the pool before a new block
+    // is needed. Measuring the widest range walks the pool's blocks, so it
+    // only matters when the card is already over budget (issue #1496).
     let free_blocks = crate::pool::texture_room();
-    let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
-    });
+    let room_ok = room(memory);
+    let explicit_limit = texture_budget_limit().is_some();
+    let widest_free = if memory.is_some_and(|[budget, used, ..]| used >= budget) {
+        crate::pool::texture_widest_free()
+    } else {
+        0
+    };
     let why = first_upload_decision(
         memory,
         reserve,
-        room(memory),
-        texture_budget_limit().is_some(),
+        room_ok,
+        explicit_limit,
         mb,
         filled,
-        counted,
-        free_blocks,
-        // Only looked at over budget (issue #1496); a walk of every block's
-        // ranges under the pool's lock otherwise.
-        // ponytail: a scan per over-budget decision; keep a running widest in
-        // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        (free_blocks, widest_free),
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2221,9 +2219,7 @@ fn first_upload_decision(
     explicit_limit: bool,
     allowance_mb: u64,
     filled: u64,
-    _counted: u64,
-    free_blocks: u64,
-    widest_free: u64,
+    (free_blocks, widest_free): (u64, u64),
 ) -> FirstUpload {
     if room_ok {
         return FirstUpload::Allow;
@@ -2256,8 +2252,7 @@ fn first_upload_decision(
     // charging the upload to that sum refused 60,000 faces in five seconds,
     // though nothing they needed would have grown the card's use. Only bytes
     // past the free blocks can ask for a new heap; those still have to fit
-    // under the budget. `counted` is kept for diagnostics and the line, not
-    // charged twice.
+    // under the budget.
     //
     // `free_blocks` overstates that room, though: it counts pieces given back
     // that rest for 2.5 s (pool.rs `REST`) and free space split into ranges
@@ -2372,7 +2367,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|mb| mb.min(8192) << 20)
     });
-    let most = requested.unwrap_or_else(|| match memory {
+    let most = requested.unwrap_or(match memory {
         Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
         _ => 3072 << 20,
     });
@@ -3557,7 +3552,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for at in oldest_covering(copies, need) {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
-        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (reset, _) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let outcome = {
             let all = textures();
@@ -6806,9 +6801,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted,
-                blocks,
-                blocks
+                (blocks, blocks)
             ),
             super::FirstUpload::Allow
         );
@@ -6848,9 +6841,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_old,
-                blocks,
-                blocks
+                (blocks, blocks)
             ),
             super::FirstUpload::Allow
         );
@@ -6862,9 +6853,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_new,
-                blocks,
-                blocks
+                (blocks, blocks)
             ),
             super::FirstUpload::Allow
         );
@@ -6880,9 +6869,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted_new,
-                blocks,
-                blocks
+                (blocks, blocks)
             ),
             super::FirstUpload::WholeCard
         );
@@ -6912,9 +6899,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                counted,
-                free_blocks,
-                free_blocks
+                (free_blocks, free_blocks)
             ),
             super::FirstUpload::Allow
         );
@@ -6953,9 +6938,7 @@ float4 lit() : SV_Target { return 1.0; }
                 false,
                 128,
                 filled,
-                0,
-                free_blocks,
-                widest,
+                (free_blocks, widest),
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
@@ -6992,29 +6975,29 @@ float4 lit() : SV_Target { return 1.0; }
         let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
         let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, true, 128, 0, (0, 0)),
             super::FirstUpload::ExplicitBudget
         );
         assert_eq!(
-            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(None, 0, false, false, 128, 0, (0, 0)),
             super::FirstUpload::NoMemory
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 0, 0, (0, 0)),
             super::FirstUpload::AllowanceOff
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 128, ceiling, (0, 0)),
             super::FirstUpload::FilledCeiling
         );
         // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
         // 7,051 MiB budget; a byte that fits in free blocks would not.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, (0, 0)),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::first_upload_decision(memory, 0, true, false, 128, ceiling, (0, 0)),
             super::FirstUpload::Allow
         );
     }

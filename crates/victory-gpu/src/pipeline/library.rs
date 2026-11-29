@@ -84,16 +84,23 @@ fn library_dir() -> Option<PathBuf> {
 /// temporary file at once. Tried for `wait`; `None` if another run still
 /// holds it.
 fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).ok()?;
     let began = std::time::Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => return None,
+        // SAFETY: the File owns a valid handle for the lifetime of the lock.
+        if unsafe { LockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } != 0 {
+            return Some(file);
         }
+        if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32)
+            || began.elapsed() >= wait
+        {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -773,7 +780,7 @@ fn load_sharded(
     let copies = shards(library);
     let at = shard_of(text, copies.len() + 1);
     let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
-    if done % 500 == 0 {
+    if done.is_multiple_of(500) {
         let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
         tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
     }
@@ -1465,6 +1472,15 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_library_has_one_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = writer(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert!(writer(dir.path(), std::time::Duration::ZERO).is_none());
+        drop(first);
+        assert!(writer(dir.path(), std::time::Duration::from_secs(1)).is_some());
+    }
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
     #[test]

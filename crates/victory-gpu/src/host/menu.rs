@@ -633,7 +633,7 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     ]
 }
 
-/// Starts `command_line` in a console window of its own, with that console's input and output.
+/// Starts Windows PowerShell in a console of its own, with that console's input and output.
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
@@ -641,17 +641,21 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let application: Vec<u16> = powershell.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
     let cwd = cwd.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
+    // SAFETY: the application path and writable command line are terminated UTF-16 strings.
+    // No handles are inherited and the child takes this
     // process's environment. The optional directory stays alive through the call.
     let made = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            application.as_ptr(),
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),

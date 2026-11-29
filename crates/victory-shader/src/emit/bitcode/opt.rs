@@ -6416,7 +6416,7 @@ mod tests {
             neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
 
             let hw = hw_host();
-            let warp = Host::new(true).ok();
+            let warp = Host::new(true);
 
             let check_192 = |out: &[u32], ctx: &str| {
                 for t in 0..64u32 {
@@ -6474,7 +6474,7 @@ mod tests {
                     assert_eq!(pa, opt_pat, "{label} mask=ALL pattern");
                     eprintln!("{label}: opt=0 `{p0}` -> BARRIERS `{pb}`, ALL `{pa}`");
                 }
-                for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
+                for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref().ok())] {
                     let Some(h) = host_opt else { continue };
                     let Ok((r0, p0)) = h.compute_pipeline(&s0) else {
                         // Older Windows 10 WARP refuses explicit `WaveSize(32)`;
@@ -6530,9 +6530,8 @@ mod tests {
                 }
             }
 
-            // Unconditional WARP execution (wave-width-neutral SM 6.6 `write -> read -> read -> overwrite -> read`,
-            // 5 -> 4 barriers) so even Windows 10 WARP without `WaveSize(32)` executes every lane & dword.
-            let warp = Host::new(true).expect("Microsoft D3D12 WARP adapter required");
+            // This wave-width-neutral fixture also runs on SM 6.6 WARP without an
+            // explicit WaveSize(32). Always validate DXIL and barrier counts.
             let build_warp_rar_cs = |passes: u32| -> (HostShader, usize) {
                 let (dxil, barriers_left): (Vec<u8>, usize) = with_shader_opt(passes, || {
                     let mut s = Shader::new(false);
@@ -6619,9 +6618,21 @@ mod tests {
             assert_eq!(b_cnt0, 5, "unoptimized fixture must have 5 barriers");
             assert_eq!(b_cntb, 4, "BARRIERS fixture must coalesce 5 -> 4 barriers");
             assert_eq!(b_cnta, 4, "ALL fixture must coalesce 5 -> 4 barriers");
-            for (lbl, sh) in [("warp_0", &w0), ("warp_BARRIERS", &wb), ("warp_ALL", &wa)] {
-                let (r, p) = warp.compute_pipeline(sh).expect("WARP compute_pipeline");
-                let out = warp
+            let (host_name, host) = match &warp {
+                Ok(host) => ("WARP", host),
+                Err(reason) if reason.starts_with("the device supports SM ") => {
+                    eprintln!("WARP cannot execute the SM 6.6 fixture: {reason}");
+                    let Some(host) = hw.as_ref() else {
+                        eprintln!("No SM 6.6 device available for the execution checks");
+                        return;
+                    };
+                    ("hardware", host)
+                }
+                Err(reason) => panic!("Could not create the WARP device: {reason}"),
+            };
+            for (mode, sh) in [("0", &w0), ("BARRIERS", &wb), ("ALL", &wa)] {
+                let (r, p) = host.compute_pipeline(sh).expect("wave-width-neutral compute_pipeline");
+                let out = host
                     .dispatch(
                         &r,
                         &p,
@@ -6632,8 +6643,8 @@ mod tests {
                             groups: [1, 1, 1],
                         },
                     )
-                    .expect("WARP dispatch");
-                check_192(&out[0], lbl);
+                    .expect("wave-width-neutral dispatch");
+                check_192(&out[0], &format!("{host_name} {mode}"));
             }
         }
 
