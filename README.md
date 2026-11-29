@@ -182,7 +182,7 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   pads (DirectInput pads), such as the no-name USB pads sold as "PC
   Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",
   0079:0126). An Xbox pad, while one is connected, is read instead of them.
-  Generic pads do not rumble. Their buttons follow the PlayStation
+  Generic pads' buttons follow the PlayStation
   look-alike layout (Logitech and Nintendo pads get those makers' usual
   numbering, not tested here). A flight stick or a wheel is read as a pad
   too; if one moves the camera by itself, turn generic pads off (below). If
@@ -193,6 +193,16 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   button). The default is `VICTORY_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
   `VICTORY_GENERIC_PADS=0` turns generic pads off (`VICTORY_DUALSENSE=0`
   turns off only the PlayStation pads).
+  Generic pads do not rumble, except those Linux runs with drivers of their
+  own: 0810:0001, 0810:0002, 0E8F:0003, 0E8F:0012 and 0F30:0111 (PantherLord,
+  GreenAsia, Jess), 0079:0006 (DragonRise), 0C12:0005 and 0C12:0030
+  (Zeroplus), 1A34:0802 and 1A34:F705 (ACRUX), 2006:0118 (EMS), 6666:8801,
+  0925:0005 and 0925:8888 (SmartJoy), and 1241:5015 (Holtek). They rumble
+  whether read here or through a remapper such as x360ce: while no slot reads
+  one, it takes the vibration of the Xbox (XInput) pads. Only 0E8F:0003, a
+  GreenAsia "2In1 USB Joystick", was tested. A listed pad whose output report
+  is not the one Linux's driver expects is left alone; the log says why.
+  `VICTORY_GENERIC_RUMBLE=0` turns their rumble off.
 - **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
   `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
 - **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse

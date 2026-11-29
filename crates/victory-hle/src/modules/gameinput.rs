@@ -35,6 +35,11 @@ mod playstation;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
+// Rumble for the generic pads Linux runs with drivers of their own (hid-pl,
+// hid-dr and the like), over HID output reports: neither a remapper showing
+// one through XInput nor `generic` runs their motors.
+#[cfg(any(windows, test))]
+mod generic_rumble;
 
 /// `victory pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `VICTORY_PAD_BUTTONS`).
@@ -67,13 +72,19 @@ mod stadia;
 #[cfg(any(windows, test))]
 mod menu_pad;
 
-/// Stops the motors of the PlayStation pads read over HID, before the
-/// process ends (XInput pads stop by themselves when it does).
+/// Stops the motors of the pads driven over HID (PlayStation pads, the ones
+/// `generic_rumble` runs), before the process ends (XInput pads stop by
+/// themselves when it does).
 pub(crate) fn stop_rumble() {
     #[cfg(windows)]
-    if playstation::stop_rumble() {
-        // Their readers send it with their next report.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    {
+        let playstation = playstation::stop_rumble();
+        let generic = generic_rumble::stop_rumble();
+        if playstation || generic {
+            // The PlayStation readers send it with their next report,
+            // `generic_rumble`'s worker at once.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -2774,10 +2785,13 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
+            // A slot a HID pad has is one XInput left empty. Of the generic
+            // pads, those `generic_rumble` knows rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
                     super::playstation::rumble(id, low, high);
+                } else {
+                    super::generic_rumble::rumble(&self.hid_slots, &self.pads, slot, low, high);
                 }
                 return;
             }
@@ -2796,6 +2810,9 @@ mod host {
                     XInputSetState(slot as u32, &speeds);
                 }
             }
+            // A remapper (x360ce) showing a pad `generic_rumble` knows here
+            // drops it.
+            super::generic_rumble::rumble(&self.hid_slots, &self.pads, slot, low, high);
         }
     }
 
