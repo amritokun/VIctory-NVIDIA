@@ -1,4 +1,4 @@
-# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -72,6 +72,216 @@ param(
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
     [object[]]$More = @()
 )
+function Resolve-FoxhoundSettings {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [switch]$SeriesS,
+        [string]$Res = '1440',
+        [string]$Dlss = 'quality',
+        [switch]$FrameGen,
+        [int]$FrameGenX = 2,
+        [switch]$FrameGenReady,
+        [switch]$NoFrameGenReady,
+        [string]$FgType = 'auto',
+        [int]$Fps = 1000,
+        [switch]$FixedStep,
+        [switch]$ForceMfg,
+        [System.Collections.IDictionary]$Menu = ([ordered]@{}),
+        [object[]]$More = @(),
+        [string]$StreamlineDir = '',
+        [string]$FidelityFxDir = '',
+        [nullable[uint64]]$PhysicalRamBytes = $null
+    )
+    $fpsWanted = $Fps
+    if ($Menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $Menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
+    if ($Menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $Menu['VICTORY_MENU_RES'] }
+    $hasSavedDlss = $Menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
+    if ($hasSavedDlss) { $Dlss = $Menu['VICTORY_MENU_DLSS'] }
+    $timesWanted = $FrameGenX
+    if ($Menu.Contains('VICTORY_MENU_FRAMEGEN')) {
+        # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
+        $FrameGen = $Menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
+        if ($Menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$Menu['VICTORY_MENU_FRAMEGEN'] }
+    }
+    if ($Menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $Menu['VICTORY_MENU_FG_TYPE'] }
+    # F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
+    # checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
+    # layer keeps 2x if the card still reports one generated frame at most.
+    if ($Menu.Contains('VICTORY_FORCE_MFG_RTX40')) { $ForceMfg = $Menu['VICTORY_FORCE_MFG_RTX40'] -eq '1' }
+    if ($ForceMfg -and $timesWanted -eq 2) { $timesWanted = 3 }
+    if ($Menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$Menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$Menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$Menu['VICTORY_MENU_FPS'] }
+    # Pipeline workers raise shader-build throughput but also increase the startup memory peak.
+    # Use fewer on 16 GiB hosts; `-More` can still override this for a specific run.
+    $physicalRam = if ($null -ne $PhysicalRamBytes) { $PhysicalRamBytes } else {
+        (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
+    }
+    $pipelineWorkers = '8'
+    if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else { '12' } }
+    $settings = @{
+        # Submission and copy machinery
+        # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
+        # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
+        # fxceless/victory-fork #89 found characters' skin missing with on an RTX 5070 Laptop.
+        VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+        VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
+        # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
+        # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
+        VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+        VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+        # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
+        VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+        # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
+        VICTORY_SOFT_VIEWS = 'copies'
+        # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
+        VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
+        VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'
+        # VICTORY_POOL_SMALL at its default (textures of 64 KiB and less at 4 KiB multiples in the pool): the 64 KiB
+        # placement was for device losses on an AMD card. On the RTX 5070 Ti the same ~18,000 textures took 1.52 GB
+        # instead of 2.24 and the pool's blocks 2.8 GB instead of 3.9; no device loss in six minutes.
+        # Small textures at 4 KiB. RTX 2060, Series S, one switch: about 10 fps to 13, about 800 MB less on the card (2026-11-28)
+        VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
+        VICTORY_QUEUE_HOST_TEXTURES = '0'
+        # Descriptor heaps' records
+        VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+        VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+        # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
+        # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
+        VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
+        # Light without the title's ray tracing: an estimate of indirect light and of reflections
+        VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+        # Pixel programs keep the console's early depth test
+        VICTORY_EARLY_DEPTH = '1'
+        # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
+        # Left out: the face-relocation compute and the heat-haze pass
+        VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+        # Pipelines the title makes are written down, so `victory warm` can make them ahead
+        VICTORY_PIPELINE_BOOK = '1'
+        # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
+        # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
+        # a face needs is dropped.
+        VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
+        # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
+        VICTORY_SLOT_EVICT = '1'
+        VICTORY_ALLOCATOR_TRIM = '1'
+        VICTORY_BUDGET_PACK = '1'
+    }
+    # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
+    # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
+    # RTX 5060 Laptop (8 GB) with 16 GB of RAM, Series S, the prison's day room (diagnostics build, memory line): the
+    # windows 3,400 -> 2,598 MB, of them those asked for without a length 2,732 -> 980 MB, the card's share of the PC's
+    # memory 6.0 -> 5.2 GB, and the slowest tenth of seconds 3.7 -> 11.9 fps (median 14.0 -> 14.4); release build,
+    # median 16.0 -> 16.4 fps. -More @{VICTORY_WINDOW_KB='4096'} restores the 4 MiB grid.
+    $ramGb = if ($physicalRam) { $physicalRam / 1GB } else { 0 }
+    if ($ramGb -gt 0 -and $ramGb -le 16.5) {
+        $settings.VICTORY_WINDOW_KB = '1024'; $settings.VICTORY_WINDOW_TAILS = '1'
+    }
+    if (-not $SeriesS) {
+        if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+        elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
+    }
+    # Where victory.exe keeps NVIDIA's and AMD's files (its get-dlss and get-fsr, and its first start): VICTORY_HOME,
+    # else %LOCALAPPDATA%\victory. Looked in after this repository's own folders, as victory.exe looks there before
+    # its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
+    # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
+    $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    if ($Dlss -ne 'off') {
+        # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
+        $sl = if ($StreamlineDir) { $StreamlineDir } elseif ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
+            @((Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
+                Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+        }
+        if (-not $sl) { $sl = Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
+        if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
+            # Absolute: the title is started from the repository's folder, where a relative path is not found.
+            $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
+            $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+            if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+            elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+            # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
+            # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
+            # is left a fifth of the budget; ready but off, a little less is held back.
+            if ($settings.VICTORY_FRAMEGEN -eq '1') {
+                $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
+                # (held back only when a frame-generation backend was made available on this adapter)
+                $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+            }
+        } else {
+            Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
+            Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
+        }
+    }
+    # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
+    # auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
+    if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+        $fx = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
+            @((Join-Path $Repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
+                Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+        }
+        if (-not $fx) { $fx = Join-Path $Repo 'amd-sdk\FidelityFX\bin' }
+        if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
+        # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
+        # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
+        # console: it needs DLSS for the upscaling.
+        $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
+        if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+            Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
+            Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
+        }
+        if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
+        if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
+        if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
+            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+        }
+    }
+    # Without frame generation, cap texture residency at 86% of the OS-reported DXGI budget
+    # rather than leaving it unset (the runtime defaults to 92.8%, which fills a 12 GB card
+    # to ~11.8 GB and halves frame rate, #1578). Applied after both DLSS and FSR FG blocks so
+    # active FG caps (74%/80%) keep precedence, and before $Menu / -More overrides.
+    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
+        $settings.VICTORY_TEXTURE_ROOM_PERCENT = '86'
+    }
+    if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
+    elseif ($fpsWanted -ge 1000) {
+        # No wait of ours, and the title told 59 (not its "no limit", which halves a per-frame scale of its own):
+        # real speed from 15 to 59 rendered frames a second, measured 0.985x at 30-36.
+        $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
+    }
+    else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+    foreach ($k in $Menu.Keys) {
+        if ($k -like 'VICTORY_MENU_*') { continue }
+        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
+        if ($Menu[$k]) { $settings[$k] = $Menu[$k] } else { $settings.Remove($k) }
+    }
+    # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
+    # (Steam's launch options, and anything else that starts this with -File, hand the arguments over
+    # as they were typed).
+    $moreSettings = [ordered]@{}
+    foreach ($item in $More) {
+        if ($item -is [System.Collections.IDictionary]) {
+            foreach ($k in $item.Keys) { $moreSettings["$k"] = "$($item[$k])" }
+            continue
+        }
+        # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
+        # comma-separated there. A comma inside a value is left alone — VICTORY_LEAVE_OUT has one —
+        # so only a comma in front of another NAME= separates.
+        foreach ($pair in ("$item" -split ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)')) {
+            if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
+                $moreSettings[$Matches[1]] = $Matches[2].Trim()
+            } elseif ("$pair") {
+                Write-Host "Ignoring -More `"$pair`": not NAME=VALUE."
+            }
+        }
+    }
+    foreach ($k in $moreSettings.Keys) {
+        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
+        if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
+    }
+    return $settings
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'preload-window.ps1')
 $preloadWindow = $null
@@ -104,170 +314,10 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
-# F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
-# checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
-# layer keeps 2x if the card still reports one generated frame at most.
 if ($menu.Contains('VICTORY_FORCE_MFG_RTX40')) { $ForceMfg = $menu['VICTORY_FORCE_MFG_RTX40'] -eq '1' }
 if ($ForceMfg -and $timesWanted -eq 2) { $timesWanted = 3 }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
-# Pipeline workers raise shader-build throughput but also increase the startup memory peak.
-# Use fewer on 16 GiB hosts; `-More` can still override this for a specific run.
-$physicalRam = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
-$pipelineWorkers = '8'
-if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else { '12' } }
-$settings = @{
-    # Submission and copy machinery
-    # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
-    # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
-    # fxceless/victory-fork #89 found characters' skin missing with on an RTX 5070 Laptop.
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
-    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
-    # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
-    # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
-    VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
-    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
-    # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
-    VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'
-    # VICTORY_POOL_SMALL at its default (textures of 64 KiB and less at 4 KiB multiples in the pool): the 64 KiB
-    # placement was for device losses on an AMD card. On the RTX 5070 Ti the same ~18,000 textures took 1.52 GB
-    # instead of 2.24 and the pool's blocks 2.8 GB instead of 3.9; no device loss in six minutes.
-    # Small textures at 4 KiB. RTX 2060, Series S, one switch: about 10 fps to 13, about 800 MB less on the card (2026-11-28)
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
-    VICTORY_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records
-    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
-    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-    # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
-    # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
-    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
-    # Pixel programs keep the console's early depth test
-    VICTORY_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
-    # Left out: the face-relocation compute and the heat-haze pass
-    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down, so `victory warm` can make them ahead
-    VICTORY_PIPELINE_BOOK = '1'
-    # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
-    # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
-    # a face needs is dropped.
-    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
-    # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'
-    VICTORY_ALLOCATOR_TRIM = '1'
-    VICTORY_BUDGET_PACK = '1'
-}
-# PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
-# length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
-# RTX 5060 Laptop (8 GB) with 16 GB of RAM, Series S, the prison's day room (diagnostics build, memory line): the
-# windows 3,400 -> 2,598 MB, of them those asked for without a length 2,732 -> 980 MB, the card's share of the PC's
-# memory 6.0 -> 5.2 GB, and the slowest tenth of seconds 3.7 -> 11.9 fps (median 14.0 -> 14.4); release build,
-# median 16.0 -> 16.4 fps. -More @{VICTORY_WINDOW_KB='4096'} restores the 4 MiB grid.
-$ramGb = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch { 0 }
-if ($ramGb -gt 0 -and $ramGb -le 16.5) {
-    $settings.VICTORY_WINDOW_KB = '1024'; $settings.VICTORY_WINDOW_TAILS = '1'
-}
-if (-not $SeriesS) {
-    if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
-    elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
-}
-# Where victory.exe keeps NVIDIA's and AMD's files (its get-dlss and get-fsr, and its first start): VICTORY_HOME,
-# else %LOCALAPPDATA%\victory. Looked in after this repository's own folders, as victory.exe looks there before
-# its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
-# window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
-$victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-if ($Dlss -ne 'off') {
-    # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
-        @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
-            Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
-    }
-    if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
-    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
-        # Absolute: the title is started from the repository's folder, where a relative path is not found.
-        $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
-        $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
-        if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
-        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
-            # (held back only when a frame-generation backend was made available on this adapter)
-            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-        }
-    } else {
-        Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
-        Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
-    }
-}
-# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
-# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
-    $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
-        @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
-            Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
-    }
-    if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
-    if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
-    # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
-    # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
-    # console: it needs DLSS for the upscaling.
-    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
-        Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
-        Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
-    }
-    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
-    if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-    }
-}
-if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
-elseif ($fpsWanted -ge 1000) {
-    # No wait of ours, and the title told 59 (not its "no limit", which halves a per-frame scale of its own):
-    # real speed from 15 to 59 rendered frames a second, measured 0.985x at 30-36.
-    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
-}
-else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
-foreach ($k in $menu.Keys) {
-    if ($k -like 'VICTORY_MENU_*') { continue }
-    if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
-}
-# -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
-# (Steam's launch options, and anything else that starts this with -File, hand the arguments over
-# as they were typed).
-$moreSettings = [ordered]@{}
-foreach ($item in $More) {
-    if ($item -is [System.Collections.IDictionary]) {
-        foreach ($k in $item.Keys) { $moreSettings["$k"] = "$($item[$k])" }
-        continue
-    }
-    # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
-    # comma-separated there. A comma inside a value is left alone — VICTORY_LEAVE_OUT has one —
-    # so only a comma in front of another NAME= separates.
-    foreach ($pair in ("$item" -split ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)')) {
-        if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
-            $moreSettings[$Matches[1]] = $Matches[2].Trim()
-        } elseif ("$pair") {
-            Write-Host "Ignoring -More `"$pair`": not NAME=VALUE."
-        }
-    }
-}
-foreach ($k in $moreSettings.Keys) {
-    if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
-}
+$settings = Resolve-FoxhoundSettings -Repo $repo -SeriesS:$SeriesS -Res $Res -Dlss $Dlss -FrameGen:$FrameGen -FrameGenX $FrameGenX -FrameGenReady:$FrameGenReady -NoFrameGenReady:$NoFrameGenReady -FgType $FgType -Fps $Fps -FixedStep:$FixedStep -ForceMfg:$ForceMfg -Menu $menu -More $More
 # A held mouse that is not put back in the middle stops at the window's edge, and with it the turning.
 if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('VICTORY_MOUSE_WARP')) { $settings.VICTORY_MOUSE_WARP = '1' }
 # Mouse and keyboard (F1, MOUSE AND KEYBOARD), as victory.exe play does it (play.rs): the keys and
