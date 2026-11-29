@@ -2356,15 +2356,6 @@ mod tests {
         // A bounded, paced workload for the refill experiment; the original
         // burst remains the default. All measured pieces stay live.
         let paced = std::env::var_os("VICTORY_PROFILE_STAGING_PACED").is_some_and(|v| v == "1");
-        let refill = std::env::var_os("VICTORY_PROFILE_STAGING_REFILL").is_some_and(|v| v == "1");
-        assert!(!refill || paced, "refill is only tested with paced requests");
-        assert!(!refill || !staging_refill_on(), "use only one refill worker");
-        let refill_limit: usize = std::env::var("VICTORY_PROFILE_STAGING_REFILL_LIMIT")
-            .unwrap_or_else(|_| "8".into())
-            .parse()
-            .expect("diagnostic refill limit");
-        assert!((1..=16).contains(&refill_limit), "diagnostic refill limit must be 1..=16");
-        let progress = std::sync::atomic::AtomicUsize::new(0);
         let calls = if paced { 4000 } else { 1000 };
         let mut keep = Vec::with_capacity(calls + 1);
         keep.push(staging(host, 64 << 10).expect("initial staging piece"));
@@ -2379,13 +2370,9 @@ mod tests {
         let mut prewarmed = 0;
         let mut prewarm_ms = 0.0;
         let mut initial = (0, 0, 0);
-        let mut refill_attempts = 0;
-        let mut refill_made = 0;
-        let mut refill_ms = 0.0;
         let mut producer_attempts = 0;
         let mut producer_successes = 0;
         let mut wall_ms = 0.0;
-        let mut last_refill_batch = 0;
         let mut sampled_peak_blocks = 0;
         let mut end_blocks = 0;
         let mut end_free = 0;
@@ -2425,39 +2412,9 @@ mod tests {
                 initial = (c.blocks, c.free, c.largest);
                 sampled_peak_blocks = c.blocks;
             }
-            if refill {
-                // Prototype only: keep the driver call off the measured
-                // thread. There is exactly one diagnostic refill producer.
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) && refill_attempts < refill_limit {
-                        let wanted = STAGING.try_lock().ok().is_some_and(|p| {
-                            p.free_bytes < BLOCK / 2 && p.may_grow(now())
-                        });
-                        if wanted
-                            && STAGING_SPARES.load(Ordering::Relaxed) > 0
-                            && !crate::residency::pressured()
-                            && !crate::residency::host_room_low()
-                            && !crate::residency::critical_commit()
-                            && crate::residency::allow_staging_growth(false)
-                        {
-                            refill_attempts += 1;
-                            let began = std::time::Instant::now();
-                            if let Some((buffer, data)) = host.upload_buffer(BLOCK) {
-                                crate::host::name(&buffer, || "staging of textures (a block)".into());
-                                lock(&STAGING).add(Upload(buffer, data), Ripe::ALL.started);
-                                refill_made += 1;
-                            }
-                            refill_ms += began.elapsed().as_secs_f64() * 1e3;
-                            last_refill_batch = progress.load(Ordering::Relaxed);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                });
-            }
             let measured_began = std::time::Instant::now();
             for i in 0..calls {
                 if paced && i > 0 && i % 64 == 0 {
-                    progress.store(i, Ordering::Relaxed);
                     // Sample outside the individual call timer. This is not
                     // an exact high-water mark: blocks can come and go between samples.
                     let blocks = lock(&STAGING).blocks.iter().flatten().count() as u64;
@@ -2474,7 +2431,6 @@ mod tests {
                 keep.extend(staged);
             }
             wall_ms = measured_began.elapsed().as_secs_f64() * 1e3;
-            progress.store(calls, Ordering::Relaxed);
             stop.store(true, Ordering::Relaxed);
             {
                 let pool = lock(&STAGING);
@@ -2492,11 +2448,10 @@ mod tests {
             initial.0, initial.1, initial.2, required_ns as f64 / 1e6, total_ns as f64 / 1e6
         );
         eprintln!(
-            "paced: {paced}, refill: {refill}, producer_attempts={producer_attempts}, producer_successes={producer_successes}, wall_ms={wall_ms:.6}, refill_attempts={refill_attempts}, refill_made={refill_made}, refill_ms={refill_ms:.6}"
+            "paced: {paced}, producer_attempts={producer_attempts}, producer_successes={producer_successes}, wall_ms={wall_ms:.6}"
         );
         eprintln!(
-            "refill budget: limit={refill_limit}, exhausted={}, last_refill_batch={last_refill_batch}, sampled_peak_blocks={sampled_peak_blocks}, end_blocks={end_blocks}, end_free_bytes={end_free}",
-            refill && refill_attempts == refill_limit
+            "pool samples: sampled_peak_blocks={sampled_peak_blocks}, end_blocks={end_blocks}, end_free_bytes={end_free}"
         );
         eprintln!(
             "runtime refill: enabled={}, attempts={}, made={} (sampled, a driver call may still be in flight)",
