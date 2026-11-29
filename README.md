@@ -311,6 +311,50 @@ on, so the launch options are the script's own.
   the title beside it. Its switches are the built-in launcher's own, though,
   and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
 
+**Experimental: DLSS 5 neural rendering through ReShade (F1 > RENDER PATH)**
+
+An experiment, not a supported feature. It runs NVIDIA's DLSS 5 model over the
+finished picture through three projects of other people, used unchanged and
+only configured for this launcher: [ReShade](https://reshade.me) 6.8.0 (the
+add-on build, as `dxgi.dll`),
+[DLSS5-Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder) 2.0.0, and the
+RenoDX DLSS 5 consumer 8.5.0-rc10. It works with the script launcher
+(`scripts\play-foxhound.ps1`) only.
+
+1. Set it up once:
+
+   ```powershell
+   .\Get-DLSS5-Feeder.cmd -NeuralRuntime 'C:\path\to\nvngx_dlssnr.dll'
+   ```
+
+   This downloads the three from their authors' releases and checks every file
+   against a pinned SHA-256 before it is used. Nothing it downloads is run: the
+   ReShade installer is only read as the archive it carries. It puts them, with
+   this repository's settings for them (`experiment-feeder-templates\`), in
+   `experiment-feeder\runtime` (`-To` or `VICTORY_FEEDER_DIR` for another
+   folder).
+2. **`nvngx_dlssnr.dll`, NVIDIA's DLSS 5 model, you supply yourself.** It is
+   not downloaded. Name it with `-NeuralRuntime`, or the script looks in the
+   Streamline folder. It is taken only with a valid signature of NVIDIA
+   Corporation. These files belong to NVIDIA and to the projects' authors,
+   under their licences, and are not in this repository.
+3. In the game, **F1 > RENDER PATH > DLSS5 FEEDER EXPERIMENTAL**, then restart
+   (SAVE AND RESTART NOW). The next start runs the same build with the same
+   settings from the feeder's folder. **DLSS SR** goes back to the usual start.
+4. **Home (Pos1)** opens the ReShade/RenoDX overlay with the DLSS 5 options.
+
+What to expect: in our tests the DLSS 5 pass was active once, not in every
+run, and nothing is promised beyond that. There is no Ray Reconstruction. If
+the feeder's files are missing, the start stops and says which one.
+
+**FAST INPUT**
+
+**F1 > FAST INPUT** makes the layer read the controller every 2 ms instead of
+every 8 ms (`VICTORY_FAST_INPUT=1`). The script launcher starts with it on.
+It applies after a restart. It shortens the gap between two reads of the pad;
+we have not measured a lower input latency in the game from it, and it is not
+NVIDIA Reflex.
+
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
