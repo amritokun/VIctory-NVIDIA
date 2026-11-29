@@ -561,11 +561,18 @@ const SAVE_NEXT: usize = 8;
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
+const NATIVE_BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY";
 const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
 const ABOUT_BINDS: [&str; 3] = [
     "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
+    "SAVED TO BINDINGS.INI AND USED AT ONCE.",
+];
+
+const ABOUT_NATIVE_BINDS: [&str; 3] = [
+    "THIS LIST SETS KEYBOARD BUTTONS WITH NATIVE AIMING.",
+    "REASSIGNED KEYS TAKE PRIORITY OVER DEFAULTS.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
 
@@ -1065,12 +1072,14 @@ impl Menu {
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
-        let total = binds::ROWS.len() + 1;
+        let help = if b.native { NATIVE_BINDS_HELP } else { BINDS_HELP };
+        let mut out = vec![BINDS_TITLE.to_owned(), help.to_owned(), String::new()];
+        let rows = b.rows();
+        let total = rows.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
             let cursor = if row == b.at { '>' } else { ' ' };
-            let line = match binds::ROWS.get(row) {
+            let line = match rows.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
                     format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
@@ -1083,7 +1092,8 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
+        let about = if b.native { ABOUT_NATIVE_BINDS } else { ABOUT_BINDS };
+        out.extend(about.into_iter().map(str::to_owned));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
@@ -1093,7 +1103,7 @@ impl Menu {
     fn hear_binding(&mut self) {
         let Some(b) = self.binds.as_mut() else { return };
         let Some(vk) = b.heard() else { return };
-        let (name, label) = binds::ROWS[b.at];
+        let (name, label) = b.rows()[b.at];
         let key = binds::name(vk);
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
         self.note = self.note.chars().take(COLUMNS as usize).collect();
@@ -1493,13 +1503,14 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                let rows = b.rows();
+                let n = rows.len() + 1;
+                let sensitivity = rows.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
                 if b.waiting.is_none() {
                     match vk {
                         VK_UP => b.at = (b.at + n - 1) % n,
                         VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
+                        VK_RETURN if b.at + 1 == n => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
                                 Some(v) => format!("MOUSE SENSITIVITY: {v}"),
@@ -1507,9 +1518,10 @@ impl Menu {
                             };
                         }
                         VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
+                            let label = rows[b.at].1;
+                            let prompt = if b.native { "PRESS A KEY" } else { "PRESS A KEY OR MOUSE BUTTON" };
                             b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                            self.note = format!("{prompt}: {label}").chars().take(COLUMNS as usize).collect();
                         }
                         _ => {}
                     }
@@ -1659,7 +1671,11 @@ mod binds {
     use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+    use victory_core::pad::{NATIVE_BUTTON_PREFIX, PadControl, fallback_key, native_mouse_enabled};
+
     pub(super) const SENSITIVITY: &str = "Sensitivity";
+    // The 14 digital buttons in ROWS, between the analog rows and sensitivity.
+    const DIGITAL_ROWS: std::ops::Range<usize> = 6..20;
     /// The name in the file, and on the line.
     pub(super) const ROWS: [(&str, &str); 21] = [
         ("MoveUp", "MOVE FORWARD"),
@@ -1688,6 +1704,7 @@ mod binds {
     pub(super) struct Binds {
         file: PathBuf,
         text: String,
+        pub(super) native: bool,
         pub(super) at: usize,
         /// Waiting for a key: what was held when the wait began (it must be let go first).
         pub(super) waiting: Option<[bool; 256]>,
@@ -1698,24 +1715,36 @@ mod binds {
         pub(super) fn open() -> Option<Binds> {
             let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
             let text = std::fs::read_to_string(&file).ok()?;
-            Some(Binds { file, text, at: 0, waiting: None })
+            Some(Binds { file, text, native: native_mouse_enabled(), at: 0, waiting: None })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { file: PathBuf::new(), text: text.to_owned(), native: false, at: 0, waiting: None }
+        }
+
+        pub(super) fn rows(&self) -> &'static [(&'static str, &'static str)] {
+            if self.native { &ROWS[DIGITAL_ROWS] } else { &ROWS }
+        }
+
+        fn setting_name(&self, name: &str) -> String {
+            if self.native { format!("{NATIVE_BUTTON_PREFIX}{name}") } else { name.to_owned() }
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
         pub(super) fn value(&self, name: &str) -> String {
-            self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
+            let setting_name = self.setting_name(name);
+            self.text.lines().find_map(|l| setting(l, &setting_name))
+                .map(|v| v.trim().to_ascii_uppercase())
+                .unwrap_or_else(|| if self.native { native_default(name) } else { String::new() })
         }
 
         /// `name` set to `value` (its first line replaced, others of it dropped), written.
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
-            self.text = with(&self.text, name, value);
-            let written = std::fs::write(&self.file, &self.text).is_ok();
+            let edited = with(&self.text, &self.setting_name(name), value);
+            let written = std::fs::write(&self.file, &edited).is_ok();
             if written {
+                self.text = edited;
                 crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             }
             written
@@ -1736,13 +1765,37 @@ mod binds {
         pub(super) fn heard(&mut self) -> Option<u8> {
             let was = self.waiting.as_mut()?;
             let now = held();
-            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
+            let first = if self.native { 8 } else { 1 };
+            let key = (first..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70))
+                .map(|vk| vk as u8);
             *was = now;
             if key.is_some() {
                 self.waiting = None;
             }
             key
         }
+    }
+
+    fn native_default(row: &str) -> String {
+        use PadControl::*;
+        let (control, alias) = match row {
+            "A" => (A, ", SPACE"),
+            "B" => (B, ", R"),
+            "X" => (X, ""),
+            "Y" => (Y, ""),
+            "LB" => (LeftShoulder, ""),
+            "RB" => (RightShoulder, ""),
+            "LS" => (LeftStick, ", SHIFT"),
+            "RS" => (RightStick, ", CTRL"),
+            "Menu" => (Menu, ""),
+            "View" => (View, ""),
+            "DpadUp" => (Up, ""),
+            "DpadDown" => (Down, ""),
+            "DpadLeft" => (Left, ""),
+            "DpadRight" => (Right, ""),
+            _ => return String::new(),
+        };
+        format!("{}{alias}", name(fallback_key(control)).to_ascii_uppercase())
     }
 
     fn held() -> [bool; 256] {
@@ -1795,6 +1848,7 @@ mod binds {
             16 => "Shift".into(),
             17 => "Ctrl".into(),
             18 => "Alt".into(),
+            27 => "Esc".into(),
             32 => "Space".into(),
             37 => "Left".into(),
             38 => "Up".into(),
@@ -1802,6 +1856,20 @@ mod binds {
             40 => "Down".into(),
             _ => format!("0x{vk:02X}"),
         }
+    }
+
+    #[test]
+    fn native_bindings_edit_the_active_keyboard_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut binds = Binds::of("Y = F\n");
+        binds.native = true;
+        binds.file = dir.path().join("bindings.ini");
+        assert_eq!(binds.value("Y"), "Y");
+        assert!(binds.rows().iter().any(|(name, _)| *name == "Y"));
+        assert!(!binds.rows().iter().any(|(name, _)| *name == SENSITIVITY));
+        assert!(binds.set("Y", "F"));
+        assert_eq!(binds.value("Y"), "F");
+        assert_eq!(std::fs::read_to_string(&binds.file).unwrap(), "Y = F\nNative.Y = F\n");
     }
 
     #[cfg(test)]

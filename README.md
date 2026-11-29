@@ -215,6 +215,10 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
     (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+  - **Key bindings**: F1 edits the native keyboard buttons in `bindings.ini`
+    under `Native.` names, such as `Native.Y = F`. Assigned keys take
+    precedence over the default layout. Reassign older bindings in F1
+    while native aiming is on to use them in this mode.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
     `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
