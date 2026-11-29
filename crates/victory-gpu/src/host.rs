@@ -8771,11 +8771,15 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        // Named `timing_spans`, not `timing`: the switch below is `timing()`,
+        // and a local of that name hid it from the diagnostic-only groups
+        // (the diagnostics build has not compiled since the two met).
+        let mut timing_spans =
+            (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
-                timing.next(name);
+            if let Some(spans) = &mut timing_spans {
+                spans.next(name);
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
