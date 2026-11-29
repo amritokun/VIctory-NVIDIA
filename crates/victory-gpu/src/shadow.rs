@@ -28,8 +28,10 @@ use crate::watch::PAGE;
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    /// at them ([`Shadow::take_landed`]); not there until then. Bits and not
+    /// a list under a lock: a refresh of scattered pages looks at them from
+    /// every helper at once ([`Shadow::take_all`]).
+    landings: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -108,6 +110,13 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Its title memory is read-only to the card ([`ro_bar`]): one copy, in
+    /// card memory the CPU maps (`mapped`), and nothing to come back.
+    ro: bool,
+    /// Of a copy with two sides: the part of it that is read-only to the
+    /// card, whose tiles of the card's side lie in card memory the CPU maps
+    /// ([`ro_tiles`]).
+    tiles: Option<Tiles>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -554,6 +563,16 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
 
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+    card_room_made(size, |host| {
+        // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
+        let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+        ahead.or_else(|| host.uav_buffer(size))
+    })
+}
+
+/// [`card_room_for`]'s rule, and `make`'s card side of `size` bytes where the
+/// rule gives it room (counted, unless `make` has none).
+fn card_room_made<T>(size: u64, make: impl FnOnce(&crate::host::Host) -> Option<T>) -> Option<T> {
     if !cards() {
         return None;
     }
@@ -603,13 +622,26 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
         return None;
     }
-    // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
-    let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
-    let buffer = ahead.or_else(|| host.uav_buffer(size));
+    let buffer = make(host);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// The two sides of a copy of `size` bytes whose offsets `[from, to)` are
+/// read-only to the card ([`ro_tiles`]): the card's side of two kinds of
+/// memory, where [`card_room_for`]'s rule gives it room and the host makes
+/// one, and a CPU's side as any.
+fn mixed_sides(size: u64, from: u64, to: u64) -> Option<(crate::host::mixed::Mixed, *mut u8, CardCpu)> {
+    let mixed = card_room_made(size, |host| host.mixed_card_buffer(size, from, to))?;
+    match CardCpu::allocate(size) {
+        Some((cpu, data)) => Some((mixed, data, cpu)),
+        None => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -1731,6 +1763,13 @@ fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mu
     if at < to {
         out.push((at - from, to - from));
     }
+}
+
+thread_local! {
+    /// While this thread takes title memory into a copy for
+    /// [`Shadow::telling_once`]: the copy (its address), and the offsets it
+    /// is to tell the card's side of when that is done.
+    static TOLD_LATER: std::cell::RefCell<Option<(usize, Vec<(usize, usize)>)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item = (usize, usize)>) {
@@ -3704,10 +3743,12 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
     let mut next = Vec::with_capacity(all.len() + 1);
+    let mut cut = false;
     for &(a, b) in all.iter() {
         if b <= start || a >= end {
             next.push((a, b));
         } else {
+            cut = true;
             if a < start {
                 next.push((a, start));
             }
@@ -3718,6 +3759,12 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     *all = next;
     update_gpu_ro_bounds(&all);
+    drop(all);
+    // (With the regions' lock given back: `lookup` asks for it under the
+    // buffers'.)
+    if cut {
+        ro_let_go(start, end);
+    }
 }
 
 /// Lock-free check whether any GPU-read-only interval extends past `at`.
@@ -3738,10 +3785,316 @@ pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
         return;
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
-    let before = all.len();
+    let gone = all.iter().find(|&&(a, _)| a == start).copied();
     all.retain(|&(a, _)| a != start);
-    if all.len() != before {
+    if gone.is_some() {
         update_gpu_ro_bounds(&all);
+    }
+    drop(all);
+    if let Some((a, b)) = gone {
+        ro_let_go(a, b);
+    }
+}
+
+/// Whether all of `[start, start + len)` lies in title memory that is
+/// read-only to the card: in one stretch of it (regions that touch are kept
+/// as one).
+fn is_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) < end
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) > start
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, b)| a <= start && end <= b)
+}
+
+/// Whether a title buffer that lies whole in memory the title made read-only
+/// to the card ([`title_memory_gpu_readonly`]) gets one copy, in card memory
+/// the CPU maps, where it would have had two sides (`VICTORY_RO_BAR=1`; off
+/// by default: no run of the title has had it).
+///
+/// A copy has a CPU's side for two things: what shaders wrote is found
+/// against it and merged into title memory with it, and what the title
+/// changed is found against it where the card's side may hold shader writes
+/// that did not come back yet. Neither is ever asked of memory the card
+/// cannot write: the console's own page protection refuses its stores there,
+/// and 320 compare passes a frame found none in such memory through boot,
+/// menu, cutscenes and gameplay (`VICTORY_GPU_RO_CHECK`, `docs/findings.md`).
+/// What is left of the CPU's side there is a second copy of every byte in the
+/// PC's memory, a second copy of every changed byte on its way up, and one
+/// `CopyBufferRegion` recorded for each run of them.
+///
+/// With it a refresh writes the title's pages into the mapping, as it writes
+/// a CPU's side, and that is all: `host::placement` has 16 MiB written
+/// before a submission prepared and sent in 0.9 ms so, against 2.4 ms with
+/// two sides. Unlike [`wc_bar`], which reasons from how the title's CPU
+/// treats the memory and so may leave on the card what the title reads, this
+/// rests on what the card may do, which the title declared.
+///
+/// The card's memory is what a card's side would take, counted with those
+/// ([`wc_mapped_for`]); where the host has no such memory, or no room, the
+/// copy is made as before. A copy made so is let go when the title makes any
+/// of its memory writable to the card ([`ro_let_go`]). A copy on the card
+/// into such memory (`Shadow::gpu_writes`), which the console would refuse,
+/// stays on the card and is said.
+fn ro_bar() -> bool {
+    crate::asked_for!("VICTORY_RO_BAR")
+}
+
+/// Whether a title buffer of which a part is read-only to the card, and whose
+/// copy has two sides, has that part of its card's side in card memory the
+/// CPU maps (`VICTORY_RO_TILES=1`; off by default: no run of the title has
+/// had it, and it leans on what Direct3D's documents do not speak of:
+/// `crate::host::mixed`). Not with `VICTORY_GPU_RO_SKIP=0`, nor with the
+/// upload checker: both look at such pages through the CPU's side.
+///
+/// [`ro_bar`] takes a buffer that lies whole in such memory. The title's
+/// 174 MiB heap does not: its first 27 MiB are the ring its CPU writes
+/// constants and commands into, read-only to the card, and the rest is what
+/// shaders write (`docs/findings.md`). Its copy keeps two sides, and every
+/// page of the ring the title writes is copied into the CPU's side, copied
+/// again into the submission's bytes, and copied on the card: for memory of
+/// which nothing ever comes back.
+///
+/// With it the card's side of such a copy is one sparse buffer over two
+/// heaps. A refresh writes the pages of the read-only part into the mapped
+/// one and is done with them: they are never told to the card's side
+/// ([`Shadow::card_changed_runs`]), so nothing of them is sent. The CPU's
+/// side is not written there (pages of it that are never touched are never
+/// there, where it is memory of the process's own). The rest of the copy is
+/// as it was.
+///
+/// The part is whole tiles of 64 KiB of the copy, the largest stretch there
+/// is, a megabyte at least. A copy on the card into it, which the console
+/// would refuse, is left on the card and said, as [`ro_bar`]'s. The copy is
+/// let go when the title makes any of the part writable to the card
+/// ([`ro_let_go`]).
+fn ro_tiles() -> bool {
+    crate::asked_for!("VICTORY_RO_TILES") && gpu_ro_skip() && !crate::host::upcheck::on()
+}
+
+/// The part of a copy [`ro_tiles`] has in card memory the CPU maps: its
+/// offsets in the copy, where the CPU writes the first of them, and what
+/// keeps that memory (nothing, for a test's).
+struct Tiles {
+    from: usize,
+    to: usize,
+    mapped: *mut u8,
+    _keep: Option<crate::host::mixed::Mixed>,
+}
+
+/// The smallest part [`ro_tiles`] takes.
+const TILES_LEAST: u64 = 1 << 20;
+
+/// Of a title buffer `[start, start + len)` whose copy is `size` bytes (`len`
+/// rounded up to 64 KiB): the largest stretch of whole 64 KiB tiles of the
+/// copy that lies in one of `regions` (memory read-only to the card, sorted,
+/// apart), as offsets, if it is of [`TILES_LEAST`] bytes. A region that
+/// reaches the buffer's end takes the copy's last tile with it: what lies
+/// past the buffer in that tile is nobody's.
+fn read_only_tiles(regions: &[(u64, u64)], start: u64, len: u64, size: u64) -> Option<(u64, u64)> {
+    const TILE: u64 = PIECE as u64;
+    let end = start + len;
+    regions
+        .iter()
+        .filter(|&&(a, b)| a < end && b > start)
+        .filter_map(|&(a, b)| {
+            let from = (a.max(start) - start).next_multiple_of(TILE);
+            let to = if b >= end { size } else { (b - start) / TILE * TILE };
+            (from < to && to - from >= TILES_LEAST).then_some((from, to))
+        })
+        .max_by_key(|&(from, to)| to - from)
+}
+
+/// [`read_only_tiles`] of the regions the title has now.
+fn read_only_part(start: u64, len: u64, size: u64) -> Option<(u64, u64)> {
+    if !overlaps_gpu_readonly(start, len) {
+        return None;
+    }
+    read_only_tiles(&GPU_READONLY.read().unwrap_or_else(|e| e.into_inner()), start, len, size)
+}
+
+/// Whether a title buffer that lies whole in memory read-only to the card,
+/// and whose copy would be in the PC's memory (too small for the card's, or
+/// the card had no room), is no copy at all: the title's memory is opened in
+/// place and the card reads it there (`VICTORY_RO_INPLACE=1`; off by default:
+/// no run of the title has had it).
+///
+/// `VICTORY_INPLACE=2` does this for every title buffer, and has to assume
+/// that nothing reads title memory which a submission not yet run writes
+/// through such a buffer, which does not hold with submissions sent ahead
+/// (`crate::inplace::level`). Memory the card cannot write has no such
+/// submission. What is left of in place there is what it gives: no second
+/// copy of the bytes in the PC's memory, no refresh, no asking what the title
+/// wrote; and what it costs where the copy would have been in the PC's memory
+/// too is nothing on the card's side, which crosses the bus for either.
+///
+/// What it does not cover: view memory (the title's page pool), which the
+/// host cannot open (`crate::inplace`); and the pages are locked into the
+/// PC's memory while open.
+///
+/// What it risks, as all of in place does: while the heap is open the title
+/// cannot free, decommit or protect the memory. The buffer is let go before
+/// such a call (`crate::inplace::title_memory_protecting`,
+/// `title_memory_freeing`) and when the title makes the memory writable to
+/// the card ([`ro_let_go`]), but its heap closes some 64 submissions later
+/// (`VICTORY_BURY_LAG`), and a call within that time fails. For memory the
+/// title allocates once and keeps that is never met; whether this title's
+/// read-only memory is such is for a run to say.
+fn ro_inplace() -> bool {
+    crate::asked_for!("VICTORY_RO_INPLACE")
+}
+
+/// A title buffer in memory read-only to the card, opened in place
+/// ([`ro_inplace`]).
+fn placed_read_only(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        "a buffer in memory read-only to the card is opened in place: no host copy (VICTORY_RO_INPLACE)"
+    );
+    let mut shadow = Shadow::placed(placed, start, len, false);
+    shadow.ro = true;
+    RO_COPIES.store(true, Ordering::Relaxed);
+    RO_STATS[5].fetch_add(1, Ordering::Relaxed);
+    RO_STATS[6].fetch_add(len, Ordering::Relaxed);
+    Arc::new(shadow)
+}
+
+/// Since the start, of title buffers that lie whole in memory read-only to
+/// the card: of those of a size for the card's memory, those whose copy got
+/// two sides, and their bytes; those [`ro_bar`] gave one mapped copy, and
+/// their bytes; and those it would have, where the host had no such memory
+/// or no room. And those [`ro_inplace`] opened in place, and their bytes.
+/// And the copies [`ro_tiles`] gave tiles the CPU maps, and those tiles'
+/// bytes.
+static RO_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Since the last frame-rate line: bytes of title memory refreshes wrote
+/// into tiles the CPU maps ([`ro_tiles`]).
+static RO_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether what goes up to the card's sides of copies is counted by whether
+/// it lies in memory read-only to the card (`VICTORY_RO_CENSUS=1`; off: it
+/// asks for each range sent). The frame-rate line then says what part of a
+/// frame's bytes it is: what [`ro_bar`] takes off the way up for buffers that
+/// lie whole in such memory, and what there is beyond it in buffers that lie
+/// in it in part, which [`ro_bar`] leaves as they were.
+pub(crate) fn ro_census() -> bool {
+    crate::asked_for!("VICTORY_RO_CENSUS")
+}
+
+/// Since the last frame-rate line, with [`ro_census`]: bytes taken to go up
+/// to the card's sides of copies, and those of them in memory read-only to
+/// the card.
+static RO_SENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`ro_census`]: title ranges (start, bytes) are taken to go up.
+pub(crate) fn ro_sent(ranges: impl Iterator<Item = (u64, u64)>) {
+    let (mut all, mut read_only) = (0, 0);
+    for (start, len) in ranges {
+        all += len;
+        read_only += gpu_readonly_bytes(start, len);
+    }
+    RO_SENT[0].fetch_add(all, Ordering::Relaxed);
+    RO_SENT[1].fetch_add(read_only, Ordering::Relaxed);
+}
+
+/// The bytes of `[start, start + len)` that lie in memory read-only to the
+/// card.
+fn gpu_readonly_bytes(start: u64, len: u64) -> u64 {
+    match writable_subranges(start, len) {
+        Some(writable) => len - writable.iter().map(|&(a, b)| b - a).sum::<u64>(),
+        None => 0,
+    }
+}
+
+/// With the frame-rate line, when [`RO_STATS`] changed: what `VICTORY_RO_BAR`
+/// does in this run, or would. A run without the switch says so how much
+/// there is for it. And [`ro_census`]'s count for the frames since the last.
+pub(crate) fn ro_line(frames: f64) {
+    let [sent, read_only] = [0, 1].map(|i| RO_SENT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    if sent > 0.0 {
+        tracing::info!(
+            "of {sent:.2} MB a frame taken to go up to the card's sides of copies, {read_only:.2} MB lay in memory read-only to the \
+             card (VICTORY_RO_CENSUS=1)"
+        );
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let taken = RO_TAKEN.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    if taken > 0.0 {
+        tracing::info!(
+            "{taken:.2} MB a frame of title memory read-only to the card went from the title into tiles of the card's sides that \
+             the CPU maps: no CPU's side, nothing sent up (VICTORY_RO_TILES)"
+        );
+    }
+    let n: [u64; 9] = std::array::from_fn(|i| RO_STATS[i].load(Ordering::Relaxed));
+    let all = n[0] + n[2] + n[4] + n[5] + n[7];
+    if all == 0 || SAID.swap(all, Ordering::Relaxed) == all {
+        return;
+    }
+    tracing::info!(
+        "title buffers that lie whole in memory read-only to the card, since the start: {} of {:.1} MB have a copy with two sides \
+         (VICTORY_RO_BAR=1 gives such a buffer one copy, in card memory the CPU maps: no CPU's side, nothing sent up); {} of {:.1} MB \
+         have that one copy; {} were turned down for it (no such memory on this host, or no room); {} of {:.1} MB are opened in \
+         place, no copy at all (VICTORY_RO_INPLACE=1); and of buffers that lie in such memory in part, {} have that part, {:.1} MB, \
+         in tiles of their card's side that the CPU maps (VICTORY_RO_TILES=1)",
+        n[0],
+        n[1] as f64 / 1e6,
+        n[2],
+        n[3] as f64 / 1e6,
+        n[4],
+        n[5],
+        n[6] as f64 / 1e6,
+        n[7],
+        n[8] as f64 / 1e6,
+    );
+}
+
+/// Whether a copy was ever made by [`ro_bar`]: until then [`ro_let_go`] has
+/// nothing to look for.
+static RO_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Title memory `[at, end)` is no longer read-only to the card: the copies
+/// [`ro_bar`] made of title buffers in it are taken out of the table, so
+/// that the next ask makes a copy with what shaders' writes need, and go when
+/// no list holds them any more. (As [`in_place_let_go`], of its copies.)
+fn ro_let_go(at: u64, end: u64) {
+    if !RO_COPIES.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        // Every buffer that starts in the range, however many (a region of
+        // gigabytes holds thousands), and of those that start before it the
+        // 256 nearest, as `lookup` finds a buffer that reaches into it.
+        let mut map = buffers();
+        let mut before = 0;
+        for (key, entry) in map.range_mut(..(end, 0)).rev() {
+            if key.0 < at {
+                before += 1;
+                if before > 256 {
+                    break;
+                }
+            }
+            // (A copy with a part in tiles the CPU maps: if that part is cut.)
+            let cut = |s: &Arc<Shadow>| s.ro || s.mapped_part().is_some_and(|(a, b)| (a as u64) < end && (b as u64) > at);
+            if entry.end > at && entry.shadow.as_ref().is_some_and(cut) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    for shadow in gone {
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "title memory is no longer read-only to the card: the copy made for it so is let go (VICTORY_RO_BAR, VICTORY_RO_TILES)"
+        );
+        crate::host::retire(shadow);
     }
 }
 
@@ -5255,7 +5608,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
-            landings: Mutex::default(),
+            landings: std::sync::OnceLock::new(),
             landing: Default::default(),
             width: Default::default(),
             buffer,
@@ -5288,6 +5641,8 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            ro: false,
+            tiles: None,
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -5325,6 +5680,31 @@ impl Shadow {
             list.note_batch_write(address, len);
             return;
         }
+        // Memory read-only to the card with one mapped copy ([`ro_bar`]): the
+        // console would refuse the write. Here it lands on the card, and
+        // there is no CPU's side to bring it back with.
+        if self.ro {
+            self.written.store(true, Ordering::Relaxed);
+            self.say_written_read_only(address, len);
+            return;
+        }
+        // The part of a copy that is read-only to the card and lies in
+        // tiles the CPU maps ([`ro_tiles`]): likewise, and what is declared
+        // beside it goes on as it would.
+        if let Some((a, b)) = self.mapped_part().map(|(a, b)| (a as u64, b as u64))
+            && address < b
+            && address + len > a
+        {
+            let end = address + len;
+            self.say_written_read_only(address.max(a), end.min(b) - address.max(a));
+            if address < a {
+                self.gpu_writes(list, address, a - address);
+            }
+            if end > b {
+                self.gpu_writes(list, b, end - b);
+            }
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -5349,6 +5729,13 @@ impl Shadow {
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
+            return;
+        }
+        // All of it is read-only to the card ([`ro_bar`]): what a view over
+        // it declares is what `VICTORY_GPU_RO_SKIP` clips, with or without
+        // that switch.
+        if self.ro {
+            GPU_RO_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
@@ -5396,6 +5783,35 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// A list copies on the card into a copy [`ro_bar`] made: said, for the
+    /// first sixteen and then every 4,096th, with where.
+    fn say_written_read_only(&self, address: u64, len: u64) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if said <= 16 || said.is_multiple_of(4096) {
+            tracing::warn!(
+                said,
+                copy_start = format_args!("{:#x}", self.start),
+                copy_bytes = self.len,
+                written = format_args!("{address:#x}+{len:#x}"),
+                "the card is told to write title memory that is read-only to it: what it writes stays on the card (VICTORY_RO_BAR, \
+                 VICTORY_RO_TILES)"
+            );
+        }
+    }
+
+    /// Whether a part of the copy lies in tiles the CPU maps ([`ro_tiles`]).
+    #[cfg(test)]
+    pub(crate) fn has_mapped_tiles(&self) -> bool {
+        self.tiles.is_some()
+    }
+
+    /// Whether the copy is the one [`ro_bar`] makes.
+    #[cfg(test)]
+    pub(crate) fn read_only_to_the_card(&self) -> bool {
+        self.ro
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -6589,28 +7005,87 @@ impl Shadow {
                 at = next;
             }
         }
+        // The parts in tasks of about `PART` bytes. A part was a task: of
+        // pages written here and there a run is a page or two, and a refresh
+        // of 14 MiB was 2,754 tasks.
+        let mut tasks: Vec<std::ops::Range<usize>> = Vec::with_capacity(bytes / PART + 1);
+        let (mut first, mut held) = (0, 0);
+        for (i, part) in parts.iter().enumerate() {
+            held += part.1 - part.0;
+            if held >= PART {
+                tasks.push(first..i + 1);
+                (first, held) = (i + 1, 0);
+            }
+        }
+        if first < parts.len() {
+            tasks.push(first..parts.len());
+        }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
+        wide_each(tasks.len(), move |i| {
+            // SAFETY: `wide_each` returns when every task is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
-            this.take(from, to, known);
+            // What the parts tell the card's side is told once, when the
+            // task's bytes are all in ([`Shadow::telling_once`]).
+            this.telling_once(|| {
+                for &(from, to, known) in &parts[tasks[i].clone()] {
+                    this.take(from, to, known);
+                }
+            });
         });
         bytes
+    }
+
+    /// Runs `work`, which takes title memory into this copy on this thread
+    /// ([`Shadow::take`]), and tells the card's side of what changed
+    /// ([`Shadow::card_changed_runs`]) once, afterwards, where `work` would
+    /// have told it piece by piece.
+    ///
+    /// Each telling takes the lock of the copy's list of what is to go up,
+    /// and [`Shadow::take_all`] has every helper at one copy: 2,754 tellings
+    /// for 14 MiB of scattered pages, 8 to 12 ms of the threads' time waiting
+    /// for one another, and the refresh 1.3 to 1.6 ms where a copy with one
+    /// side took 0.75 for the same pages (`host::placement`, RTX 5080 and
+    /// Ryzen 9 9950X3D).
+    ///
+    /// What stays as it was: a byte is told of only after it is in the CPU's
+    /// side, and before the refresh that took it returns. Nothing reads the
+    /// list in between for these bytes: what goes up is taken when the
+    /// submission's refreshes are done (`card_dirty`), and a landing looks
+    /// only at ranges flights declared, which no refresh takes.
+    fn telling_once(&self, work: impl FnOnce()) {
+        if self.card.is_none() {
+            return work();
+        }
+        let this = std::ptr::from_ref(self) as usize;
+        let before = TOLD_LATER.with_borrow_mut(|told| told.replace((this, Vec::new())));
+        // (Put back even if `work` unwinds: a thread of the pool lives on.)
+        struct Back(Option<(usize, Vec<(usize, usize)>)>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let before = self.0.take();
+                TOLD_LATER.with_borrow_mut(|told| *told = before);
+            }
+        }
+        let back = Back(before);
+        work();
+        let runs = TOLD_LATER.with_borrow_mut(|told| told.take()).map_or_else(Vec::new, |told| told.1);
+        drop(back);
+        self.card_changed_runs(runs.into_iter());
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-        if bits.is_empty() {
+        let bits = self.landings.get_or_init(|| {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
-            bits.resize(all.div_ceil(64), 0);
-        }
+            (0..all.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+        });
         for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+            if let Some(word) = bits.get(page / 64) {
+                word.fetch_or(1 << (page % 64), Ordering::Relaxed);
+            }
         }
         self.landing.store(true, Ordering::Release);
     }
@@ -6626,17 +7101,31 @@ impl Shadow {
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
+        //
+        // No lock: every part of a refresh came here, 2,770 of them for
+        // 14 MiB of scattered pages, and the helpers waited 6.5 ms for one
+        // another in all (`host::placement`). A bit set between the look and
+        // the clearing is of a page that a landing wrote and a refresh takes
+        // at once, which no page is whole: a refresh leaves out the ranges
+        // flights declared, and a landing writes nothing else. A page looked
+        // at in part keeps its bit. Were one lost, the page would be copied
+        // and sent up at its next refresh as it was before pages were noted.
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let bits = self.landings.get().map_or(&[][..], |bits| &bits[..]);
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let bit = 1u64 << (page % 64);
+                let word = bits.get(page / 64);
+                let noted = word.is_some_and(|word| word.load(Ordering::Relaxed) & bit != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+                if noted
+                    && next - at == KERNEL_PAGE
+                    && let Some(word) = word
+                {
+                    word.fetch_and(!bit, Ordering::Relaxed);
                 }
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
@@ -6677,9 +7166,55 @@ impl Shadow {
         to - from
     }
 
+    /// The title addresses of the part [`ro_tiles`] has in card memory the
+    /// CPU maps.
+    fn mapped_part(&self) -> Option<(usize, usize)> {
+        self.tiles.as_ref().map(|tiles| (self.start as usize + tiles.from, self.start as usize + tiles.to))
+    }
+
+    /// Title memory `[from, to)`, inside the part [`ro_tiles`] has in card
+    /// memory the CPU maps, goes there: on the card with that, with no CPU's
+    /// side and nothing told to send.
+    fn take_mapped(&self, tiles: &Tiles, from: usize, to: usize) {
+        let at = from - self.start as usize - tiles.from;
+        // SAFETY: inside the mapping of the part's heap (`from` and `to` lie
+        // in the part), which a refresh alone writes, its parts apart.
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(unsafe { tiles.mapped.add(at) }, from as *const u8, to - from, false);
+        RO_TAKEN.fetch_add((to - from) as u64, Ordering::Relaxed);
+    }
+
+    /// `[from, to)` cut at the part [`ro_tiles`] has in card memory the CPU
+    /// maps: what lies in it goes there ([`Shadow::take_mapped`]), what lies
+    /// before and after it to `sides`.
+    fn by_tiles(&self, from: usize, to: usize, mut sides: impl FnMut(usize, usize)) {
+        let Some((tiles, (a, b))) = self.tiles.as_ref().zip(self.mapped_part()) else {
+            return sides(from, to);
+        };
+        let (lo, hi) = (from.max(a), to.min(b));
+        if lo >= hi {
+            return sides(from, to);
+        }
+        if from < lo {
+            sides(from, lo);
+        }
+        self.take_mapped(tiles, lo, hi);
+        if hi < to {
+            sides(hi, to);
+        }
+    }
+
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        self.by_tiles(from, to, |from, to| {
+            self.take_sides(from, to, known);
+        });
+        to - from
+    }
+
+    /// [`Shadow::take`] of what is not in tiles the CPU maps.
+    fn take_sides(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -6737,6 +7272,18 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to {
+            self.by_tiles(from, to, |from, to| {
+                self.copy_sides(from, to);
+            });
+        }
+        to.saturating_sub(from)
+    }
+
+    /// [`Shadow::copy`] of what is not in tiles the CPU maps.
+    fn copy_sides(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -6789,8 +7336,27 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
-        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        // What lies in tiles the CPU maps is on the card already, and the
+        // CPU's side does not hold it ([`ro_tiles`]): never sent.
+        let part = self.tiles.as_ref().map_or((usize::MAX, usize::MAX), |tiles| (tiles.from, tiles.to));
+        let mut runs = runs
+            .flat_map(move |(a, b)| if a < part.1 && b > part.0 { [(a, b.min(part.0)), (a.max(part.1), b)] } else { [(a, b), (0, 0)] })
+            .filter(|r| r.0 < r.1)
+            .peekable();
         if runs.peek().is_none() {
+            return;
+        }
+        // Kept for one telling at the end of this thread's task
+        // ([`Shadow::telling_once`]), if it is this copy's.
+        let this = std::ptr::from_ref(self) as usize;
+        let later = TOLD_LATER.with_borrow_mut(|told| match told {
+            Some((copy, kept)) if *copy == this => {
+                kept.extend(&mut runs);
+                true
+            }
+            _ => false,
+        });
+        if later {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -7142,6 +7708,44 @@ impl Shadow {
                 arena: Arena::No,
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A copy as [`ro_bar`] makes one, at `data`, of title memory
+    /// `[start, start + len)`. Never let go, as [`Shadow::unbacked`]'s.
+    fn unbacked_read_only(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, data, 0, start, len);
+        shadow.mapped = true;
+        shadow.ro = true;
+        RO_COPIES.store(true, Ordering::Relaxed);
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A copy with two sides at `data`, as [`Shadow::unbacked`]'s, whose
+    /// offsets `[from, to)` are read-only to the card and go to `mapped`,
+    /// which stands in for tiles the CPU maps ([`ro_tiles`]).
+    pub(crate) fn unbacked_tiles(start: u64, data: *mut u8, len: u64, from: usize, to: usize, mapped: *mut u8) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.card = Some(Card {
+            staging: CardCpu::Shared(none()),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+        });
+        shadow.tiles = Some(Tiles { from, to, mapped, _keep: None });
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
@@ -7821,7 +8425,102 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        // Memory the title made read-only to the card, with `VICTORY_RO_BAR`:
+        // where the copy would have had two sides, the same one buffer the
+        // CPU maps, and nothing ever comes back ([`ro_bar`]). (Asked under
+        // the buffers' lock, which [`ro_let_go`] takes after the regions
+        // changed: a copy made of memory just made writable is found by it.)
+        let read_only = big && is_gpu_readonly(key.0, len);
+        let mapped = if read_only && ro_bar() { wc_mapped_for(size) } else { None };
+        if read_only && ro_bar() && mapped.is_none() {
+            // (No such memory on this host, or no room in it: as before.)
+            RO_STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((buffer, data)) = mapped {
+            RO_STATS[2].fetch_add(1, Ordering::Relaxed);
+            RO_STATS[3].fetch_add(len, Ordering::Relaxed);
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x} mapped on the card, read-only to it", key.0)
+            });
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "the host copy of a buffer in memory read-only to the card is in card memory the CPU maps (VICTORY_RO_BAR)"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            shadow.ro = true;
+            RO_COPIES.store(true, Ordering::Relaxed);
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
+        // Memory read-only to the card, with `VICTORY_RO_INPLACE`: a buffer
+        // too small for the card's memory is the title's own memory, opened
+        // in place ([`ro_inplace`]).
+        if !big
+            && ro_inplace()
+            && is_gpu_readonly(key.0, len)
+            && let Some(placed) = crate::inplace::place_read_only(key.0, len)
+        {
+            entry.shadow = Some(placed_read_only(placed, key.0, len));
+            return entry.shadow.clone();
+        }
+        // A part of it read-only to the card, with `VICTORY_RO_TILES`: two
+        // sides, the card's with that part in card memory the CPU maps
+        // ([`ro_tiles`]). Where the host makes none, as before.
+        if big
+            && !read_only
+            && ro_tiles()
+            && let Some((from, to)) = read_only_part(key.0, len, size)
+            && let Some((mixed, data, staging)) = mixed_sides(size, from, to)
+        {
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                read_only = format_args!("{from:#x}..{to:#x}"),
+                "a buffer's host copy is in the card's memory, the part of it that is read-only to the card in card memory the \
+                 CPU maps (VICTORY_RO_TILES)"
+            );
+            if let Some(cpu) = staging.shared() {
+                crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
+            }
+            RO_STATS[7].fetch_add(1, Ordering::Relaxed);
+            RO_STATS[8].fetch_add(to - from, Ordering::Relaxed);
+            RO_COPIES.store(true, Ordering::Relaxed);
+            // SAFETY: a live buffer.
+            let gpu = unsafe { mixed.buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(mixed.buffer.clone(), data, gpu, key.0, len);
+            shadow.card = Some(Card {
+                staging,
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size,
+                arena: Arena::No,
+            });
+            shadow.tiles = Some(Tiles { from: from as usize, to: to as usize, mapped: mixed.mapped, _keep: Some(mixed) });
+            let shadow = Arc::new(shadow);
+            carded(&shadow);
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // And so is one the card had no room for: the copy just made in the
+        // PC's memory is given back.
+        if cpu.is_none()
+            && read_only
+            && ro_inplace()
+            && let Some(placed) = crate::inplace::place_read_only(key.0, len)
+        {
+            drop(buffer);
+            entry.shadow = Some(placed_read_only(placed, key.0, len));
+            return entry.shadow.clone();
+        }
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -7861,6 +8560,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
+            if read_only {
+                // What `VICTORY_RO_BAR` would have given one copy.
+                RO_STATS[0].fetch_add(1, Ordering::Relaxed);
+                RO_STATS[1].fetch_add(len, Ordering::Relaxed);
+            }
         }
         entry.shadow = Some(shadow);
     }
@@ -9016,9 +9720,134 @@ mod write_combined_tests {
 #[cfg(test)]
 mod gpu_readonly_tests {
     use super::{
-        gpu_readonly_freed, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable,
-        writable_subranges,
+        Shadow, buffers, buffers_read, gpu_readonly_bytes, gpu_readonly_freed, is_gpu_readonly, overlaps_gpu_readonly, read_only_tiles, register,
+        title_memory_gpu_readonly,
+        title_memory_gpu_writable, unregister, writable_subranges,
     };
+
+    /// What decides whether a buffer's copy is the one `VICTORY_RO_BAR`
+    /// makes: all of it in one stretch of memory read-only to the card.
+    #[test]
+    fn a_range_is_read_only_to_the_card_only_whole() {
+        let base = 0x7d20_0000_0000u64;
+        title_memory_gpu_readonly(base as usize, 0x10_0000);
+        // (Adjoining: one stretch.)
+        title_memory_gpu_readonly(base as usize + 0x10_0000, 0x10_0000);
+        assert!(is_gpu_readonly(base, 0x20_0000));
+        assert!(is_gpu_readonly(base + 0x8_0000, 0x10_0000), "across where two regions touch");
+        assert!(is_gpu_readonly(base + 0x1f_ff00, 0x100), "its last bytes");
+        assert!(!is_gpu_readonly(base + 0x10_0000, 0x10_0001), "a byte past its end");
+        assert!(!is_gpu_readonly(base - 1, 0x1000), "a byte before its start");
+        assert!(!is_gpu_readonly(base, 0), "nothing is no range");
+        // What the census counts: the bytes of a range that lie in it.
+        assert_eq!(gpu_readonly_bytes(base - 0x1000, 0x3000), 0x2000);
+        assert_eq!(gpu_readonly_bytes(base + 0x1f_f000, 0x3000), 0x1000);
+        assert_eq!(gpu_readonly_bytes(base + 0x4_0000, 0x1234), 0x1234);
+        assert_eq!(gpu_readonly_bytes(base - 0x4000, 0x4000), 0);
+        // A page of it made writable to the card: what holds the page is not
+        // read-only whole, what lies beside it is.
+        title_memory_gpu_writable(base as usize + 0xf_0000, 0x1_0000);
+        assert!(!is_gpu_readonly(base, 0x20_0000));
+        assert!(!is_gpu_readonly(base + 0xe_0000, 0x2_0000));
+        assert!(is_gpu_readonly(base, 0xf_0000));
+        assert!(is_gpu_readonly(base + 0x10_0000, 0x10_0000));
+        gpu_readonly_freed(base as usize, 0x20_0000);
+        assert!(!is_gpu_readonly(base, 0x1000));
+    }
+
+    /// A copy made for memory read-only to the card has nothing to bring
+    /// shader writes back with: when the title makes any of its memory
+    /// writable to the card, or gives the memory up, it leaves the table,
+    /// and the next ask makes a copy anew. Other copies stay.
+    #[test]
+    fn a_copy_for_read_only_memory_goes_when_the_card_may_write_it() {
+        let base = 0x7d30_0000_0000u64;
+        const EACH: u64 = 0x10_0000;
+        let mut bytes = vec![0u8; 16];
+        let data = bytes.as_mut_ptr();
+        title_memory_gpu_readonly(base as usize, 3 * EACH as usize);
+        // Three buffers in it with such a copy, and one beside it with an
+        // ordinary one.
+        let buffers_of = [(0x51, base, true), (0x52, base + EACH, true), (0x53, base + 2 * EACH, true), (0x54, base + 3 * EACH, false)];
+        for &(resource, start, read_only) in &buffers_of {
+            register(resource, start, EACH);
+            let copy = if read_only { Shadow::unbacked_read_only(start, data, EACH) } else { Shadow::unbacked(start, data, EACH, false) };
+            assert_eq!(copy.read_only_to_the_card(), read_only);
+            buffers().get_mut(&(start, resource)).unwrap().shadow = Some(copy);
+        }
+        let there = |i: usize| buffers_read().get(&(buffers_of[i].1, buffers_of[i].0)).unwrap().shadow.is_some();
+        // Memory that was never read-only to the card: nothing goes.
+        title_memory_gpu_writable((base + 3 * EACH) as usize, EACH as usize);
+        assert!((0..4).all(there));
+        // A page of the second buffer: its copy goes, no other.
+        title_memory_gpu_writable((base + EACH + 0x3000) as usize, 0x1000);
+        assert_eq!([there(0), there(1), there(2), there(3)], [true, false, true, true]);
+        // The allocation given up (what the region began with): the first
+        // buffer's copy goes with the stretch that began there; the third's
+        // lies in the stretch after the page, which stays.
+        gpu_readonly_freed(base as usize, 0);
+        assert_eq!([there(0), there(1), there(2), there(3)], [false, false, true, true]);
+        // And that stretch, by its range.
+        gpu_readonly_freed((base + 2 * EACH) as usize, EACH as usize);
+        assert_eq!([there(0), there(1), there(2), there(3)], [false, false, false, true]);
+        for &(resource, start, _) in &buffers_of {
+            unregister(resource, start);
+        }
+        gpu_readonly_freed(base as usize, 4 * EACH as usize);
+    }
+
+    /// A region with more buffers in it than `lookup` looks back over (256)
+    /// is made writable to the card at once: every copy made for it as
+    /// read-only goes, the first as the last.
+    #[test]
+    fn every_copy_in_a_region_made_writable_goes_however_many() {
+        let base = 0x7d40_0000_0000u64;
+        const EACH: u64 = 0x1_0000;
+        const MANY: u64 = 600;
+        let mut bytes = vec![0u8; 16];
+        let data = bytes.as_mut_ptr();
+        title_memory_gpu_readonly(base as usize, (MANY * EACH) as usize);
+        for i in 0..MANY {
+            register(0x1000 + i as usize, base + i * EACH, EACH);
+            buffers().get_mut(&(base + i * EACH, 0x1000 + i as usize)).unwrap().shadow =
+                Some(Shadow::unbacked_read_only(base + i * EACH, data, EACH));
+        }
+        let left = || (0..MANY).filter(|&i| buffers_read().get(&(base + i * EACH, 0x1000 + i as usize)).unwrap().shadow.is_some()).count();
+        assert_eq!(left(), MANY as usize);
+        title_memory_gpu_writable(base as usize, (MANY * EACH) as usize);
+        assert_eq!(left(), 0);
+        for i in 0..MANY {
+            unregister(0x1000 + i as usize, base + i * EACH);
+        }
+    }
+
+    /// What `VICTORY_RO_TILES` puts in tiles the CPU maps: of a buffer, the
+    /// largest stretch of whole 64 KiB tiles of its copy that lies in memory
+    /// read-only to the card, if it is a megabyte.
+    #[test]
+    fn the_part_for_mapped_tiles_is_the_largest_stretch_of_whole_tiles() {
+        const T: u64 = 64 << 10;
+        const MIB: u64 = 1 << 20;
+        // A buffer whose length is no multiple of a tile.
+        let (start, len) = (0x1_0000_0000u64, 174 * MIB - 0x300);
+        let size = len.next_multiple_of(T);
+        let part = |regions: &[(u64, u64)]| read_only_tiles(regions, start, len, size);
+        // The ring at its start (as the title's heap has it), from before it.
+        assert_eq!(part(&[(start - 8 * MIB, start + 27 * MIB)]), Some((0, 27 * MIB)));
+        // Ends inside a tile: whole tiles only, inward.
+        assert_eq!(part(&[(start + 0x800, start + 27 * MIB + 0x1234)]), Some((T, 27 * MIB)));
+        // To the buffer's end, and past it: the copy's last tile with it.
+        assert_eq!(part(&[(start + 100 * MIB, start + len)]), Some((100 * MIB, size)));
+        assert_eq!(part(&[(start + 100 * MIB, start + len + 5 * MIB)]), Some((100 * MIB, size)));
+        // Short of the end by a byte: not the last tile.
+        assert_eq!(part(&[(start + 100 * MIB, start + len - 1)]), Some((100 * MIB, size - T)));
+        // Two stretches: the larger.
+        assert_eq!(part(&[(start, start + 2 * MIB), (start + 8 * MIB, start + 40 * MIB)]), Some((8 * MIB, 40 * MIB)));
+        // Under a megabyte of whole tiles, or none of it: nothing.
+        assert_eq!(part(&[(start + 0x800, start + MIB + 0x800)]), None);
+        assert_eq!(part(&[(start - 4 * MIB, start), (start + len, start + len + MIB)]), None);
+        assert_eq!(part(&[]), None);
+    }
 
     /// Simulates a single placed buffer spanning a GPU-read-only CPU constant
     /// ring followed by GPU-read-write pools: subtracting GPU-read-only pages

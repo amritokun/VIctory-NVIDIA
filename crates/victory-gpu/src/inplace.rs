@@ -137,6 +137,17 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
+    place_if_it_can_be(start, len, window)
+}
+
+/// [`place_for`] of a title buffer in memory the card cannot write, whatever
+/// [`level`] says (`crate::shadow`'s `ro_inplace`). What level 2 has to
+/// assume of shader writes, such memory has none of.
+pub(crate) fn place_read_only(start: u64, len: u64) -> Option<Placed> {
+    place_if_it_can_be(start, len, false)
+}
+
+fn place_if_it_can_be(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -197,6 +208,26 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    STATS[7].fetch_add(gone, Ordering::Relaxed);
+}
+
+/// The title is about to change the protection of `[at, at + len)`, or to
+/// commit there anew: what is in place there is let go first, as before a
+/// free ([`title_memory_freeing`]). The memory shows what it showed: nothing
+/// else is forgotten of it. One load where nothing is in place.
+///
+/// shortcut: letting go takes the buffer out of the tables; its heap closes
+/// when the last list that holds it is reset and what was retired is
+/// dropped, `VICTORY_BURY_LAG` submissions later (64, about two frames). A
+/// call of the title's within that time still fails with error 87, as it
+/// does after [`title_memory_freeing`]: `host::placement` shows it on the
+/// card ("refused" after the call, "taken" with `VICTORY_BURY_LAG=0`).
+/// Without this the heap would stay open for as long as the buffer is used.
+pub fn title_memory_protecting(at: usize, len: usize) {
+    if len == 0 || STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
