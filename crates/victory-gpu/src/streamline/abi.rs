@@ -674,6 +674,8 @@ pub const RESULT_OS_OUT_OF_DATE: i32 = 3;
 pub const RESULT_OS_DISABLED_HWS: i32 = 4;
 pub const RESULT_NO_SUPPORTED_ADAPTER_FOUND: i32 = 6;
 pub const RESULT_ADAPTER_NOT_SUPPORTED: i32 = 7;
+/// `eErrorDuplicatedConstants`: other constants for a frame and viewport that have some.
+pub const RESULT_DUPLICATED_CONSTANTS: i32 = 27;
 pub const RESULT_FEATURE_NOT_SUPPORTED: i32 = 32;
 pub const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
@@ -844,6 +846,7 @@ mod tests {
         assert_eq!(result_name(RESULT_NO_SUPPORTED_ADAPTER_FOUND), "no supported adapter found");
         assert_eq!(result_name(RESULT_ADAPTER_NOT_SUPPORTED), "adapter not supported");
         assert_eq!(result_name(26), "missing constants");
+        assert_eq!(result_name(RESULT_DUPLICATED_CONSTANTS), "duplicated constants");
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");

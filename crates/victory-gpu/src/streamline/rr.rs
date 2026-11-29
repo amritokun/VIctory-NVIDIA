@@ -719,22 +719,21 @@ pub(super) fn refused_by_ngx(text: &str) {
 /// What DLSS RR answered for a mode and output: its render range (`[optimal, min, max]`).
 static OPTIMAL: Mutex<Vec<(u32, [u32; 2], Option<[[u32; 2]; 3]>)>> = Mutex::new(Vec::new());
 
-/// Ray Reconstruction recorded into `list` in place of SR: the options for `mode` (the one SR
-/// picked for the render), then the evaluation of feature `kFeatureDLSS_RR` with SR's own tags
-/// (`base`, the viewport first) and the guides. `Ok(true)` when the card's memory was past its
-/// budget ([`super::evaluated`]).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn evaluate(
-    sl: &Sl,
-    token: *mut abi::FrameToken,
+/// Ray Reconstruction's options for an upscaling it is meant to take: those for `mode` (the one
+/// SR picked for the render) are set, and what it refuses without an evaluation is refused here
+/// (a render outside its range for the mode, options Streamline does not take).
+///
+/// Before the frame's constants are set, because they say whether the upscaler that takes the
+/// frame starts anew ([`switching`]), and Streamline takes constants once a frame: other ones for
+/// the same frame are answered "duplicated constants" (`super::constants_set_again`). A refusal
+/// known here leaves the frame to SR with constants set once, for SR.
+pub(super) fn prepare(
     viewport: &abi::ViewportHandle,
-    list: *mut c_void,
     mode: u32,
     camera: &plan::Camera,
     pre_exposure: f32,
-    base: &[*const abi::BaseStructure],
     guides: &Guides,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let functions = FUNCTIONS.get().ok_or("Ray Reconstruction is not ready")?;
     let normal_roughness =
         if guides.packed { abi::DLSSD_NORMAL_ROUGHNESS_PACKED } else { abi::DLSSD_NORMAL_ROUGHNESS_UNPACKED };
@@ -779,6 +778,23 @@ pub(super) fn evaluate(
     if code != 0 {
         return Err(format!("slDLSSDSetOptions: {} ({code})", abi::result_name(code)));
     }
+    Ok(())
+}
+
+/// Ray Reconstruction recorded into `list` in place of SR, after [`prepare`] set its options
+/// and the frame's constants are set: the evaluation of feature `kFeatureDLSS_RR` with SR's own
+/// tags (`base`, the viewport first) and the guides. `Ok(true)` when the card's memory was past
+/// its budget ([`super::evaluated`]).
+pub(super) fn evaluate(
+    sl: &Sl,
+    token: *mut abi::FrameToken,
+    list: *mut c_void,
+    mode: u32,
+    camera: &plan::Camera,
+    base: &[*const abi::BaseStructure],
+    guides: &Guides,
+) -> Result<bool, String> {
+    let render = camera.render;
     let mut resources: Vec<abi::Resource> =
         guides.textures.iter().map(|(t, state, _)| abi::Resource::texture(t.as_raw(), *state)).collect();
     let mut tags: Vec<abi::ResourceTag> = resources
