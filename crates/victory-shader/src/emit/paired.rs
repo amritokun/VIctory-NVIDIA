@@ -20,8 +20,7 @@ fn paired_rmw(name: &str) -> Option<Rmw> {
         "ds_max_u32" => Rmw::UMax,
         "ds_min_i32" => Rmw::Min,
         "ds_max_i32" => Rmw::Max,
-        "ds_add_u32" => Rmw::Add,
-        "ds_sub_u32" => Rmw::Sub,
+        "ds_add_u32" | "ds_sub_u32" => Rmw::Add,
         "ds_and_b32" => Rmw::And,
         "ds_or_b32" => Rmw::Or,
         "ds_xor_b32" => Rmw::Xor,
@@ -71,6 +70,12 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(self.cur, lds, index);
             if let Some(value) = value {
                 if let Some(op) = rmw {
+                    let value = if name == "ds_sub_u32" {
+                        let zero = self.s.m.i32(0);
+                        self.s.m.bin(self.cur, Bin::Sub, zero, value)
+                    } else {
+                        value
+                    };
                     self.s.m.atomic(self.cur, op, ptr, value);
                 } else {
                     self.s.m.store(self.cur, ptr, value);
@@ -80,7 +85,7 @@ impl<'a> Lower<'a> {
                 let result = self.s.m.load(self.cur, ptr);
                 let zero = self.s.m.i32(0);
                 let result = self.end_guarded(join, &[(result, zero)])[0];
-                self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u8), result, guard);
+                self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u16), result, guard);
             }
         }
         Ok(())
