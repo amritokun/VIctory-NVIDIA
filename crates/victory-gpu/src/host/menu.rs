@@ -930,7 +930,7 @@ fn bg_colour(lines: &[String], x: u32, y: u32, dots_w: u32, dots_h: u32, p: &Pal
     if y == footer_rule_y && x >= RIM && x < dots_w - RIM {
         return p.divider;
     }
-    if y == note_rule_y && x >= RIM && x < dots_w - RIM && x % 2 == 0 {
+    if y == note_rule_y && x >= RIM && x < dots_w - RIM && x.is_multiple_of(2) {
         return p.divider;
     }
     if y < header_rule_y {
@@ -945,7 +945,7 @@ fn bg_colour(lines: &[String], x: u32, y: u32, dots_w: u32, dots_h: u32, p: &Pal
     if y >= RIM + 3 * CELL.1 && y < RIM + (LINES - 6) * CELL.1 {
         let row = ((y - RIM) / CELL.1) as usize;
         if lines.get(row).is_some_and(|l| l.starts_with('>')) {
-            if x >= 2 && x <= 3 {
+            if (2..=3).contains(&x) {
                 return p.accent;
             }
             return p.selected_bg;

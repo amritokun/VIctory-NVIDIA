@@ -172,15 +172,13 @@ impl State {
         // time, never refused for that alone. Under the parallel commit floor
         // (4096 MB) with no compile running at all, one compile at a time is
         // also allowed so long as commit stays above the hard solo reserve.
-        if self.running.is_empty() {
-            if verdict == Verdict::Throttle {
-                verdict = Verdict::Allow;
-            } else if verdict == Verdict::Commit
-                && !just_failed
-                && figures.is_some_and(|f| f.free_commit >= floors.commit.min(SOLO_COMMIT_FLOOR))
-            {
-                verdict = Verdict::Allow;
-            }
+        if self.running.is_empty()
+            && (verdict == Verdict::Throttle
+                || (verdict == Verdict::Commit
+                    && !just_failed
+                    && figures.is_some_and(|f| f.free_commit >= floors.commit.min(SOLO_COMMIT_FLOOR))))
+        {
+            verdict = Verdict::Allow;
         }
         let id = self.next_id;
         if verdict == Verdict::Allow {

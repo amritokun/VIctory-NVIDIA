@@ -146,7 +146,7 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
         return false;
     }
     if within == GRAPH - 1 {
-        return x % 2 == 0;
+        return x.is_multiple_of(2);
     }
     let Some(samples) = graphs.get(i) else {
         return false;
@@ -259,6 +259,7 @@ fn panel_fg(lines: &[String], shape: Shape, x: u32, y: u32, p: &Palette) -> &'st
     p.text
 }
 
+#[allow(clippy::too_many_arguments)]
 fn panel_bg(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32, dots_w: u32, dots_h: u32, p: &Palette) -> &'static [u8] {
     if x > 0 && y > 0 && lit(lines, graphs, shape, x - 1, y - 1) {
         return p.shadow;
@@ -282,7 +283,7 @@ fn panel_bg(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32,
         if let Some(below) = y.checked_sub(RIM + shape.lines * CELL.1) {
             let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
             if i < shape.graphs as usize && within < GRAPH && x >= RIM && x < dots_w - RIM {
-                if x == RIM || (within == GRAPH / 2 && x % 4 == 0) {
+                if x == RIM || (within == GRAPH / 2 && x.is_multiple_of(4)) {
                     return p.divider;
                 }
                 return p.well_bg;
@@ -301,12 +302,12 @@ fn panel_bg(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32,
     let row = (y.saturating_sub(RIM) / CELL.1) as usize;
     if let Some(line) = lines.get(row) {
         if line.starts_with("LIMIT:") || line.starts_with("ALSO:") || line.starts_with("NOTE:") {
-            if x >= 2 && x <= 3 {
+            if (2..=3).contains(&x) {
                 return p.amber;
             }
             return p.selected_bg;
         }
-        if line.starts_with("  TRY:") && x >= 2 && x <= 3 {
+        if line.starts_with("  TRY:") && (2..=3).contains(&x) {
             return p.cyan;
         }
         if line.starts_with("SHOWN FOR 1 MINUTE") || line.starts_with("THE GAME IS DOING") {
