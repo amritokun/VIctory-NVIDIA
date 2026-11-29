@@ -124,6 +124,7 @@ mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+pub mod game_settings;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;

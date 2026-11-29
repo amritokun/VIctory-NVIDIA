@@ -22,6 +22,10 @@
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
 //!
+//! HILFE / HELP (`VICTORY_MENU_HELP=1`, live, saved as any setting) puts a short note in German
+//! and English under the line picked ([`help`]); GAME SETTINGS opens the game's own options from
+//! its `settings.xml` ([`game`], `crate::game_settings`).
+//!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
@@ -37,8 +41,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
+use super::font::{colours, glyph, letter};
 use super::{Host, HostList, transition};
+
+mod game;
+mod help;
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
@@ -175,6 +182,16 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
+/// HILFE / HELP: the bilingual note under the line picked ([`help`]). Off unless `1`, live.
+const HELP: &str = "VICTORY_MENU_HELP";
+/// The line that opens GAME SETTINGS ([`game`]): a setting of one value, never saved.
+const GAME: &str = "VICTORY_MENU_GAME_SETTINGS";
+
+/// Lines that open a page of their own: settings of one value, never saved nor in a profile.
+fn opens(var: &str) -> bool {
+    var == BINDS || var == GAME
+}
+
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
 const RIM: u32 = 4;
@@ -274,6 +291,11 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // Below the console's picture lines, as every newer line, so the first page stays as it was.
+    // Notes for those new to it, in German and English ([`help`]); off unless asked for.
+    Item { var: HELP, label: "HILFE / HELP", values: &[("", "AUS / OFF"), ("1", "AN / ON")], live: true },
+    // The game's own settings.xml ([`game`]).
+    Item { var: GAME, label: "GAME SETTINGS", values: &[("", "ENTER OPENS")], live: false },
     // Which way scripts\play-foxhound.ps1 starts the game: DLSS Super Resolution in the layer, or
     // the experimental DLSS 5 feeder (a ReShade host in experiment-feeder\runtime, not part of
     // this repository). Read by the launcher only, at the next start.
@@ -563,6 +585,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
             "",
         ],
+        HELP => [
+            "ON: A SHORT NOTE IN GERMAN AND ENGLISH UNDER THE LINE",
+            "PICKED: WHAT IT DOES, AND WHAT IT COSTS OR GIVES.",
+            "APPLIES AT ONCE.",
+        ],
+        GAME => [
+            "ENTER OPENS THE GAME'S OWN PICTURE AND SOUND OPTIONS",
+            "(SETTINGS.XML IN THIS START'S DATA FOLDER). SAVED THERE,",
+            "THEY APPLY AT THE NEXT START OF THE GAME.",
+        ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
@@ -648,10 +680,7 @@ fn get(var: &str) -> String {
 /// however the game was started (a script, another launcher), the one `victory play` reads at
 /// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
 fn settings_file() -> Option<std::path::PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    set("VICTORY_MENU_FILE")
-        .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
-        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
+    crate::game_settings::menu_file()
 }
 
 /// The first start of a new victory.exe: the seconds it plays before it starts
@@ -843,12 +872,13 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
-            let mut was = [false; WATCHED.len()];
+            // The menu's keys, and those GAME SETTINGS' input reads (digits, minus, point, comma).
+            let watched: Vec<u16> = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE].into_iter().chain(game::typing_keys()).collect();
+            let mut was = vec![false; watched.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let ours = focused();
-                for (i, &vk) in WATCHED.iter().enumerate() {
+                for (i, &vk) in watched.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
@@ -861,28 +891,48 @@ fn watch_keys() {
     });
 }
 
+/// `rows` lines of a list: the lines of `text` around the one at `at`, and under that one the
+/// lines of `notes` (HILFE / HELP), which take the room of lines of the list; blanks after.
+fn window(text: &[String], at: usize, notes: &[String], rows: usize) -> Vec<String> {
+    let room = rows.saturating_sub(notes.len()).max(1);
+    let first = at.saturating_sub(room / 2).min(text.len().saturating_sub(room));
+    let mut out: Vec<String> = Vec::with_capacity(rows);
+    for (i, line) in text.iter().enumerate().skip(first).take(room) {
+        out.push(line.chars().take(COLUMNS as usize).collect());
+        if i == at {
+            out.extend(notes.iter().cloned());
+        }
+    }
+    out.resize(rows, String::new());
+    out
+}
+
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
 }
 
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
+/// Whether the dot at `x`, `y` of the box is lit: `lines` by character (German letters too,
+/// `font::letter`), not by byte.
+fn lit(lines: &[Vec<char>], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
     if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.get((x / CELL.0) as usize)) else {
         return false;
     };
     // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
-    let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
+    let bitmap = if x < CELL.0 && c == '>' { SELECTION_MARKER } else { letter(c) };
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
+    let lines: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
+    let lines = &lines[..];
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -975,6 +1025,8 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    /// GAME SETTINGS, while it is shown.
+    game: Option<game::Page>,
 }
 
 impl Menu {
@@ -996,7 +1048,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None }
     }
 
     fn open() -> bool {
@@ -1040,10 +1092,13 @@ impl Menu {
         if let Some(b) = &self.binds {
             return self.bind_lines(b);
         }
+        if let Some(page) = &self.game {
+            let mut out = page.lines(self.help_on(), &self.note, ROWS);
+            out.push(REPO.to_owned());
+            return out;
+        }
         let rows = self.rows();
-        let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
         let (title, help) = match crate::settings_pad_mode() {
             crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
@@ -1051,7 +1106,8 @@ impl Menu {
             crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
         let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
-        for &row in &rows[first..(first + ROWS).min(total)] {
+        let mut text = Vec::with_capacity(rows.len());
+        for &row in &rows {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
@@ -1061,11 +1117,10 @@ impl Menu {
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            text.push(line);
         }
-        while out.len() < 3 + ROWS {
-            out.push(String::new());
-        }
+        let notes = if self.help_on() { self.help().map(help::lines).unwrap_or_default() } else { Vec::new() };
+        out.extend(window(&text, at, &notes, ROWS));
         out.push(String::new());
         let about = if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
@@ -1111,6 +1166,19 @@ impl Menu {
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
+    }
+
+    /// Whether HILFE / HELP is on.
+    fn help_on(&self) -> bool {
+        self.value(HELP) == "1"
+    }
+
+    /// The bilingual note of the main page's line picked ([`help`]).
+    fn help(&self) -> Option<[&'static str; 2]> {
+        match ITEMS.get(self.at) {
+            Some(item) => help::item(item.var),
+            None => Some(help::action(self.at - ITEMS.len())),
+        }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
@@ -1503,7 +1571,7 @@ impl Menu {
             std::fs::create_dir_all(dir)?;
         }
         let mut text = String::from("# Profile 1 of the F1 menu (SAVE PROFILE 1); LOAD PROFILE 1 reads it back.\r\n");
-        for (item, value) in ITEMS.iter().zip(&self.values).filter(|(item, _)| item.var != BINDS) {
+        for (item, value) in ITEMS.iter().zip(&self.values).filter(|(item, _)| !opens(item.var)) {
             text.push_str(&format!("{}={value}\r\n", item.var));
         }
         std::fs::write(path, text)
@@ -1516,7 +1584,7 @@ impl Menu {
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let (key, value) = (key.trim(), value.trim());
-            let Some(i) = ITEMS.iter().position(|item| item.var == key && item.var != BINDS) else { continue };
+            let Some(i) = ITEMS.iter().position(|item| item.var == key && !opens(item.var)) else { continue };
             if !ITEMS[i].values().iter().any(|(v, _)| *v == value) {
                 continue;
             }
@@ -1572,11 +1640,22 @@ impl Menu {
                 self.changed = true;
                 continue;
             }
+            // GAME SETTINGS takes every key but F1 (Esc ends an input there, or goes back).
+            if open && vk != VK_F1 && let Some(page) = self.game.as_mut() {
+                let done = page.key(vk);
+                if done.back {
+                    self.game = None;
+                }
+                self.note = done.note.unwrap_or_default();
+                self.changed = true;
+                continue;
+            }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
                 self.note.clear();
                 self.picking = false;
                 self.binds = None;
+                self.game = None;
                 if !open {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
@@ -1644,6 +1723,13 @@ impl Menu {
                         self.note.clear();
                     }
                     None => BINDS_OFF.clone_into(&mut self.note),
+                },
+                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == GAME) => match game::Page::open() {
+                    Ok(page) => {
+                        self.game = Some(page);
+                        self.note.clear();
+                    }
+                    Err(why) => why.clone_into(&mut self.note),
                 },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
@@ -1968,7 +2054,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -2055,7 +2141,7 @@ mod tests {
     fn profile_one_round_trips_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("victory-profile-1.txt");
-        let blank = || Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let blank = || Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
         let (fast, render, fps) = (row("VICTORY_FAST_INPUT"), row(super::RENDER_PATH), row("VICTORY_MENU_FPS"));
         let mut saved = blank();
@@ -2144,7 +2230,7 @@ mod tests {
 
     #[test]
     fn selection_marker_is_filled_without_changing_value_brackets() {
-        let lines = ["> >".to_owned(), "  >".to_owned()];
+        let lines = ["> >", "  >"].map(|l| l.chars().collect::<Vec<_>>());
         let center_y = RIM + GLYPH.1 / 2;
         for x in 0..GLYPH.0 {
             assert!(lit(&lines, RIM + x, center_y));
@@ -2162,7 +2248,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2190,7 +2276,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -2205,7 +2291,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2322,7 +2408,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2386,7 +2472,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), game: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2408,7 +2494,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2443,7 +2529,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, game: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -2476,6 +2562,131 @@ mod tests {
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == PICK_NONE));
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    fn blank() -> Menu {
+        let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, game: None }
+    }
+
+    /// A line as the box draws it: every character has a picture, and it fits.
+    fn drawn(line: &str) {
+        assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
+        for c in line.chars() {
+            assert!(c == ' ' || letter(c) != glyph(b'#'), "{c:?} in {line}");
+        }
+    }
+
+    /// The German letters have pictures of their own, in the font's raster, the same for both
+    /// cases; the box's dots follow characters, not bytes.
+    #[test]
+    fn german_letters_have_pictures_and_are_drawn_by_character() {
+        let all: Vec<[u8; 7]> = "AOUÄÖÜß".chars().map(letter).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert_ne!(*a, glyph(b'#'));
+            assert!(a.iter().all(|row| *row < 1 << GLYPH.0));
+            assert!(all[..i].iter().all(|b| b != a), "two letters alike");
+        }
+        for (small, big) in [('ä', 'Ä'), ('ö', 'Ö'), ('ü', 'Ü'), ('a', 'A'), ('ẞ', 'ß')] {
+            assert_eq!(letter(small), letter(big));
+        }
+        assert_eq!(letter('é'), glyph(b'#'));
+        // `Ü` is two bytes in UTF-8: the `X` after it is still in the third cell.
+        let lines = vec!["ÜbX".chars().collect::<Vec<_>>()];
+        let x = |cell: u32, dot: u32| RIM + cell * CELL.0 + dot;
+        assert!(lit(&lines, x(0, 1), RIM));
+        assert!(lit(&lines, x(2, 0), RIM));
+        assert!(!lit(&lines, x(2, 2), RIM));
+    }
+
+    /// With HILFE / HELP on, every line of the main page and of GAME SETTINGS has its note in
+    /// German and in English (each at most two lines) under it, and the box keeps its size.
+    #[test]
+    fn every_line_has_help_in_german_and_english() {
+        let mut menu = blank();
+        let help = ITEMS.iter().position(|i| i.var == HELP).unwrap();
+        assert_eq!(shown_value(&ITEMS[help], ""), "AUS / OFF");
+        assert!(live(&ITEMS[help]));
+        menu.values[help] = "1".to_owned();
+        for at in 0..ITEMS.len() + ACTIONS.len() {
+            menu.at = at;
+            let note = menu.help().unwrap_or_else(|| panic!("no help for {}", ITEMS[at].var));
+            for text in note {
+                assert!(!text.is_empty());
+                assert!(help::wrap(text, help::WIDTH).len() <= help::MOST, "too long: {text}");
+            }
+            if menu.hidden(at) {
+                continue;
+            }
+            let lines = menu.lines();
+            assert_eq!(lines.len(), LINES as usize);
+            let picked = lines.iter().position(|l| l.starts_with('>')).expect("picked");
+            let notes = help::lines(note);
+            assert_eq!(lines[picked + 1..picked + 1 + notes.len()], notes[..], "{at}");
+            assert!(lines[picked + 1].starts_with("  DE "));
+            assert!(notes.iter().any(|l| l.starts_with("  EN ")));
+            lines.iter().for_each(|l| drawn(l));
+        }
+        // Off: none, and the list as before.
+        menu.values[help].clear();
+        menu.at = 0;
+        assert!(menu.lines().iter().all(|l| !l.starts_with("  DE ")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.xml");
+        let mut full = String::from("<rage__fwSystemSettingsCollection>\r\n");
+        for spec in crate::game_settings::SPECS {
+            let (group, name) = spec.key.split_once('/').unwrap();
+            let value = match spec.kind {
+                crate::game_settings::Kind::Bool => "true".to_owned(),
+                kind => crate::game_settings::stepped(kind, "", 1),
+            };
+            full.push_str(&format!("  <{group}>\r\n    <{name} value=\"{value}\" />\r\n  </{group}>\r\n"));
+        }
+        full.push_str("</rage__fwSystemSettingsCollection>\r\n");
+        let page = game::Page::of(path, full, None).unwrap();
+        menu.values[help] = "1".to_owned();
+        menu.game = Some(page);
+        let rows = crate::game_settings::SPECS.len() + 3;
+        for at in 0..rows {
+            menu.game.as_mut().unwrap().at = at;
+            let note = menu.game.as_ref().unwrap().help();
+            for text in note {
+                assert!(help::wrap(text, help::WIDTH).len() <= help::MOST, "too long: {text}");
+            }
+            for note in ["", "HÖCHSTENS 6 NACHKOMMASTELLEN / AT MOST 6 DECIMALS"] {
+                menu.note = note.to_owned();
+                let lines = menu.lines();
+                assert_eq!(lines.len(), LINES as usize);
+                assert_eq!(lines[lines.len() - 1], REPO);
+                let picked = lines.iter().position(|l| l.starts_with('>')).expect("picked");
+                assert!(lines[picked + 1].starts_with("  DE "), "{at}");
+                lines.iter().for_each(|l| drawn(l));
+            }
+        }
+        drawn(game::TITLE);
+        drawn(game::KEYS);
+        drawn(game::NOTE);
+    }
+
+    /// GAME SETTINGS opens from its line and goes back with Esc; it is no setting of its own.
+    #[test]
+    fn game_settings_is_a_line_that_opens_a_page() {
+        let item = ITEMS.iter().find(|i| i.var == GAME).expect("in the menu");
+        assert_eq!(item.values, &[("", "ENTER OPENS")]);
+        assert!(opens(GAME) && opens(BINDS) && !opens(HELP));
+        let dir = tempfile::tempdir().unwrap();
+        let mut menu = blank();
+        menu.values[ITEMS.iter().position(|i| i.var == "VICTORY_FAST_INPUT").unwrap()] = "1".to_owned();
+        let profile = dir.path().join("p.txt");
+        menu.write_profile(&profile).unwrap();
+        let text = std::fs::read_to_string(&profile).unwrap();
+        assert!(!text.contains(GAME) && text.contains("VICTORY_MENU_HELP="), "{text}");
+        let page = game::Page::of(dir.path().join("settings.xml"), game::tests::FILE.to_owned(), None).unwrap();
+        menu.game = Some(page);
+        let lines = menu.lines();
+        assert_eq!(lines[0], game::TITLE);
+        assert!(lines.iter().any(|l| l.starts_with("> GAMMA (BRIGHTNESS)") && l.contains("[=====-----] 15")), "{lines:?}");
     }
 
     #[test]

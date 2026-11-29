@@ -56,6 +56,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// The game's own settings file (F1, GAME SETTINGS), and its kept values written at the start.
+pub use victory_gpu::game_settings;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use victory_gpu::start_notice;

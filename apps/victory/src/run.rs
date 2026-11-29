@@ -612,6 +612,13 @@ pub fn run(
     {
         println!("saves          {line}");
     }
+    // F1's GAME SETTINGS with PERSISTENT on: the kept values written into the game's own
+    // settings file, after the import above (which can replace `storage`), before the title reads it.
+    if let Some(data) = storage.parent()
+        && let Some(line) = victory_hle::game_settings::start(data)
+    {
+        println!("game settings  {line}");
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
