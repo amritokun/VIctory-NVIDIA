@@ -1170,6 +1170,14 @@ fn card_late_windows() -> usize {
     count
 }
 
+/// Whether local VRAM is at or above `percent`% of the adapter budget.
+/// Used to avoid demoting static bindless copies while VRAM still has ample headroom.
+fn vram_pressure_above(percent: u64) -> bool {
+    let Some(h) = host() else { return false };
+    let Some([budget, used, ..]) = h.video_memory() else { return false };
+    budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(percent)
+}
+
 /// Demotes cold VRAM loose windows (`card` or `mapped`) back to L0 (zero-copy
 /// `SEC_COMMIT` section view when available, else `shared_buffer`) so cold
 /// windows pinned by descriptor slots release their VRAM for hot gameplay
@@ -1177,6 +1185,13 @@ fn card_late_windows() -> usize {
 fn demote_idle_card_windows(idle_frames: u64) -> usize {
     let card_ms = card_windows_idle_ms();
     if card_ms == 0 {
+        return 0;
+    }
+    let mapped_cap = window_mapped_most();
+    let card_cap = window_card_most();
+    let near_window_cap = (mapped_cap > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >= mapped_cap * 7 / 8)
+        || (card_cap > 0 && WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= card_cap * 7 / 8);
+    if !near_window_cap && !vram_pressure_above(86) {
         return 0;
     }
     let mut cold: Vec<((u64, u64), Arc<Shadow>, u64)> = {
@@ -1262,6 +1277,12 @@ fn demote_idle_card_buffers(idle_frames: u64) -> usize {
     if idle_ms == 0 {
         return 0;
     }
+    let (_, most) = card_limits();
+    let near_buf_cap = most > 0 && CARD_BYTES[0].load(Ordering::Relaxed) >= most * 7 / 8;
+    if !near_buf_cap && !vram_pressure_above(88) {
+        return 0;
+    }
+    const MIN_DEMOTE_BUFFER_BYTES: u64 = 1 << 20;
     let mut cold: Vec<((u64, usize), Arc<Shadow>, u64)> = {
         let map = buffers_read();
         map.iter()
@@ -1269,6 +1290,7 @@ fn demote_idle_card_buffers(idle_frames: u64) -> usize {
                 let s = entry.shadow.as_ref()?;
                 let used = s.used.load(Ordering::Relaxed);
                 let eligible = !s.window
+                    && s.len >= MIN_DEMOTE_BUFFER_BYTES
                     && (s.card.is_some() || s.mapped)
                     && !s.written.load(Ordering::Relaxed)
                     && !s.has_pending.load(Ordering::Relaxed)
