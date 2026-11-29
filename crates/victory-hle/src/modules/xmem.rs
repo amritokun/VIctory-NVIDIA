@@ -644,11 +644,11 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// An explicitly configured directory for Wine's sparse physical-page
+/// An explicitly configured directory for sparse physical-page
 /// section files. Set before title code starts.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 
-/// Uses uniquely owned sparse files for physical-page sections under Wine.
+/// Uses uniquely owned sparse files for the requested physical-page sections.
 /// The caller has already applied the repository path policy and created
 /// `dir`. A repeated setup cannot change the backing of a running title.
 pub fn use_page_files(dir: PathBuf) {
@@ -1163,10 +1163,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // The configured directory applies only under Wine. Native Windows
-    // retains its existing pagefile sections even if it reads the same
-    // cross-platform configuration.
-    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    // On a host with a small pagefile the mapped title pools compete with the
+    // renderer for system commit. "large" moves those pools to disk and keeps
+    // small sections eligible for native GPU imports. A Wine config shared
+    // with Windows still needs this explicit opt-in on the native host.
+    static LARGE_ONLY: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_FILE_BACKED_PAGES").is_some_and(|v| v == "large")
+    });
+    let file_backed = if *LARGE_ONLY { size >= 256 * MIB } else { on_wine() };
+    let dir = PAGE_FILES.get().filter(|_| file_backed).map(PathBuf::as_path);
     let section = match Section::new(size, n, dir) {
         Ok(section) => Arc::new(section),
         Err(error) => {
@@ -1294,7 +1299,14 @@ impl View {
             len,
             owner: slice.section.clone(),
         };
-        if !slice.section.commit_view(at.Value as usize, len) {
+        // A writable file view consumes no pagefile commit, but its slices
+        // must no longer be considered fresh when arranging the low heap.
+        let ready = if slice.section.backing.is_some() {
+            slice.section.commit_shown(slice.index, at.Value as usize, len)
+        } else {
+            slice.section.commit_view(at.Value as usize, len)
+        };
+        if !ready {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -4138,6 +4150,7 @@ mod tests {
             index: 0,
         };
         let mut first = View::map(&slice, 2).unwrap();
+        assert_eq!(section.committed[0].load(Ordering::Acquire) & 3, 3);
         let mut alias = View::map(&slice, 2).unwrap();
         first.bytes()[PAGE + 19] = 0x5a;
         assert_eq!(alias.bytes()[PAGE + 19], 0x5a);
