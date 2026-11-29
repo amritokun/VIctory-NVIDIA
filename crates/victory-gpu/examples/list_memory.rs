@@ -37,6 +37,8 @@ struct PrivateRegions {
     wc_committed: u64,
     wc_present: u64,
     wc_regions: usize,
+    six_mib: [u64; 2],
+    wc_blocks: [u64; 2],
 }
 
 fn private_regions() -> PrivateRegions {
@@ -44,6 +46,9 @@ fn private_regions() -> PrivateRegions {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut regions = PrivateRegions::default();
+    // Match the release map's grouping by allocation span, including
+    // uncommitted regions, rather than matching individual region sizes.
+    let mut allocations = std::collections::HashMap::<usize, (u64, [u64; 2])>::new();
     let mut at = 0usize;
     loop {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -52,6 +57,13 @@ fn private_regions() -> PrivateRegions {
             break;
         }
         at = info.BaseAddress as usize + info.RegionSize;
+        if !info.AllocationBase.is_null() {
+            let (span, committed) = allocations.entry(info.AllocationBase as usize).or_default();
+            *span += info.RegionSize as u64;
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                committed[usize::from(info.Protect & PAGE_WRITECOMBINE != 0)] += info.RegionSize as u64;
+            }
+        }
         if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE {
             continue;
         }
@@ -65,6 +77,17 @@ fn private_regions() -> PrivateRegions {
             if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) } != 0 {
                 regions.wc_present += asked.iter().filter(|a| a[1] & 1 != 0).count() as u64 * (16 << 12);
             }
+        }
+    }
+    for (span, [regular, wc]) in allocations.into_values() {
+        match span {
+            n if n == 6 << 20 => {
+                regions.six_mib[0] += regular;
+                regions.six_mib[1] += wc;
+            }
+            n if n == 32 << 20 => regions.wc_blocks[0] += wc,
+            n if n == 64 << 20 => regions.wc_blocks[1] += wc,
+            _ => {}
         }
     }
     regions
@@ -85,7 +108,12 @@ fn say(step: &str) {
     let private = private_label(private_bytes(), regions.committed);
     let wc = regions.wc_committed as f64 / (1 << 20) as f64;
     let wc_in = regions.wc_present as f64 / (1 << 20) as f64;
-    println!("{step:52} {private}; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {} regions)", regions.wc_regions);
+    println!(
+        "{step:52} {private}; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {} regions); \
+         6 MiB allocations: {} MB regular, {} MB write-combined; 32/64 MiB write-combined blocks: {}/{} MB",
+        regions.wc_regions, regions.six_mib[0] >> 20, regions.six_mib[1] >> 20,
+        regions.wc_blocks[0] >> 20, regions.wc_blocks[1] >> 20
+    );
 }
 
 struct Workload {
@@ -206,6 +234,40 @@ fn main() -> windows::core::Result<()> {
             )?;
             Ok(r.unwrap())
         };
+        // Dedicated write-back windows use the same heap properties as
+        // Host::shared_buffer_own. Probe them in isolation from upload churn.
+        let windows = (0..4)
+            .map(|_| -> windows::core::Result<ID3D12Resource> {
+                let mut resource: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Width: 4 << 20,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..a.GetDesc()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut resource,
+                )?;
+                let resource = resource.ok_or_else(windows::core::Error::empty)?;
+                let mut data = std::ptr::null_mut();
+                resource.Map(0, None, Some(&mut data))?;
+                std::ptr::write_bytes(data.cast::<u8>(), 1, 4 << 20);
+                resource.Unmap(0, None);
+                Ok(resource)
+            })
+            .collect::<windows::core::Result<Vec<_>>>()?;
+        say("four 4 MiB write-back windows alive, written");
+        drop(windows);
+        say("write-back windows released");
+
         for (count, size) in uploads {
             let mut alive = Vec::with_capacity(count);
             for _ in 0..count {

@@ -310,6 +310,7 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    retained_bytes: Option<&'static AtomicU64>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -318,7 +319,12 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0, retained_bytes: None }
+    }
+
+    const fn with_ledger(mut self, retained_bytes: &'static AtomicU64) -> Self {
+        self.retained_bytes = Some(retained_bytes);
+        self
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -456,6 +462,9 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         self.free_bytes += BLOCK;
+        if let Some(bytes) = self.retained_bytes {
+            bytes.fetch_add(BLOCK, Ordering::Relaxed);
+        }
         i
     }
 
@@ -493,6 +502,9 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         self.free_bytes -= BLOCK;
+                        if let Some(bytes) = self.retained_bytes {
+                            bytes.fetch_sub(BLOCK, Ordering::Relaxed);
+                        }
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
@@ -501,7 +513,7 @@ impl<B: Clone> Pool<B> {
         }
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -575,10 +587,18 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+// Texture (both alignment pools), staging, upload and shared blocks.
+static RETAINED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Backing block bytes, including free space and blocks retained for reuse.
+pub(crate) fn retained_bytes() -> [u64; 4] {
+    RETAINED.each_ref().map(|bytes| bytes.load(Ordering::Relaxed))
+}
+
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).with_ledger(&RETAINED[0]));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).with_ledger(&RETAINED[0]));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -602,9 +622,12 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
     let small = apart && alignment < 64 << 10;
     (if small { &SMALL } else { &TEXTURES }, small)
 }
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
-static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+static STAGING: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES).with_ledger(&RETAINED[1]));
+static UPLOADS: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES).with_ledger(&RETAINED[2]));
+static SHARED: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES).with_ledger(&RETAINED[3]));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -724,10 +747,8 @@ pub(crate) fn texture_widest_free() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [
-        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
-    ]
+    let [textures, staging, ..] = retained_bytes();
+    [textures >> 20, staging >> 20]
 }
 
 /// Whether the texture blocks are counted in the log every five seconds

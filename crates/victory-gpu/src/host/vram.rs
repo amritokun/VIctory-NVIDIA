@@ -42,6 +42,9 @@ pub(crate) fn log(census: &procmem::Census) {
     let [working, commit, private] = procmem::process_totals();
     let [copy_cpu, snapshots, copy_card, window_card, twins] = shadow::ledger_bytes();
     let [window_retained, window_requested] = shadow::window_ledger();
+    // Pieces and their backing blocks overlap. Report both, but leave
+    // driver allocations out of private ownership until they can be matched.
+    let [texture_blocks, staging_blocks, upload_blocks, shared_blocks] = crate::pool::retained_bytes();
     let [send_cpu, send_card] = super::send::live_bytes();
     let [ahead_cpu, ahead_card] = ahead::stock_bytes();
     let (arena_card, arena_spilled, _) = shadow::arena_bytes();
@@ -77,6 +80,10 @@ pub(crate) fn log(census: &procmem::Census) {
         window_requested_mb = mb(window_requested),
         copy_cpu_mb = mb(copy_cpu),
         snapshot_retained_mb = mb(snapshots),
+        texture_blocks_mb = mb(texture_blocks),
+        staging_blocks_mb = mb(staging_blocks),
+        upload_blocks_mb = mb(upload_blocks),
+        shared_blocks_mb = mb(shared_blocks),
         staging_live_mb = mb(texture::live_staging_bytes()),
         scratch_mb = mb(super::ALIVE[2].load(Relaxed)),
         upload_mb = mb(super::ALIVE[7].load(Relaxed)),
