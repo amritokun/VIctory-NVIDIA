@@ -325,8 +325,11 @@ fn load_catalog(code: &str) -> Option<Catalog> {
 }
 
 fn load_catalog_from(dirs: &[PathBuf], code: &str) -> Option<Catalog> {
+    let code = normalize(code);
     for dir in dirs {
-        let path = dir.join(format!("{code}.toml"));
+        let Some(path) = catalog_file(dir, &code) else {
+            continue;
+        };
         if let Ok(text) = std::fs::read_to_string(&path)
             && let Ok(catalog) = parse_catalog(&text)
             && catalog.is_valid()
@@ -334,10 +337,28 @@ fn load_catalog_from(dirs: &[PathBuf], code: &str) -> Option<Catalog> {
             return Some(catalog);
         }
     }
-    if code == SIMPLIFIED_CHINESE {
+    if code == SIMPLIFIED_CHINESE || code == "zh-Hans" || code.starts_with("zh-Hans-") {
         return parse_catalog(BUILTIN_ZH_CN).ok().filter(Catalog::is_valid);
     }
     None
+}
+
+/// Finds a catalog by comparing normalized file stems, so `zh-tw.toml` is
+/// still found on case-sensitive filesystems after the menu stores `zh-TW`.
+fn catalog_file(dir: &std::path::Path, code: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"))
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| normalize(stem) == code)
+        })
 }
 
 fn parse_catalog(text: &str) -> Result<Catalog, toml::de::Error> {
@@ -384,22 +405,46 @@ fn catalog_dirs() -> Vec<PathBuf> {
 }
 
 fn normalize(code: &str) -> String {
-    let code = code.trim().replace('_', "-").to_ascii_lowercase();
-    if code == "zh" || code.starts_with("zh-") {
-        // The first built-in Chinese catalog is Simplified Chinese.  A later
-        // Traditional Chinese catalog can use zh-TW without changing this.
-        SIMPLIFIED_CHINESE.to_owned()
-    } else if let Some((lang, _)) = code.split_once('-') {
-        if lang == "en" {
-            ENGLISH.to_owned()
-        } else {
+    let source = code.trim().replace('_', "-");
+    let parts: Vec<&str> = source.split('-').collect();
+    if parts.is_empty()
+        || parts.len() > 8
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || part.len() > 8
+                || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    {
+        return ENGLISH.to_owned();
+    }
+
+    let language = parts[0].to_ascii_lowercase();
+    if language == ENGLISH {
+        return ENGLISH.to_owned();
+    }
+    let mut normalized = language;
+    for part in parts.iter().skip(1) {
+        let canonical = if part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             format!(
-                "{lang}-{}",
-                code.split_once('-').unwrap().1.to_ascii_uppercase()
+                "{}{}",
+                part.as_bytes()[0].to_ascii_uppercase() as char,
+                part[1..].to_ascii_lowercase()
             )
-        }
+        } else if (part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            part.to_ascii_uppercase()
+        } else {
+            // Variants and extension subtags are conventionally lowercase.
+            part.to_ascii_lowercase()
+        };
+        normalized.push('-');
+        normalized.push_str(&canonical);
+    }
+    if normalized == "zh" {
+        SIMPLIFIED_CHINESE.to_owned()
     } else {
-        code
+        normalized
     }
 }
 
@@ -469,6 +514,14 @@ mod tests {
     }
 
     #[test]
+    fn tags_preserve_scripts_and_reject_paths() {
+        assert_eq!(normalize("zh_TW"), "zh-TW");
+        assert_eq!(normalize("zh-Hant-hk"), "zh-Hant-HK");
+        assert_eq!(normalize("../../outside"), ENGLISH);
+        assert_eq!(normalize("C:\\outside"), ENGLISH);
+    }
+
+    #[test]
     fn user_catalogs_are_discovered_and_read() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = dir.path().join("fr-FR.toml");
@@ -496,6 +549,36 @@ mod tests {
         )
         .unwrap();
         assert!(load_catalog_from(&[dir.path().to_path_buf()], "fr-FR").is_none());
+    }
+
+    #[test]
+    fn traditional_chinese_catalog_is_not_replaced_by_the_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("zh-tw.toml");
+        std::fs::write(
+            &catalog,
+            "name = \"Traditional Chinese\"\n[messages]\n\"SETTINGS\" = \"TRADITIONAL SETTINGS\"\n",
+        )
+        .unwrap();
+        let found = installed_languages_from(&[dir.path().to_path_buf()]);
+        assert!(
+            found
+                .iter()
+                .any(|(code, name)| code == "zh-TW" && name == "Traditional Chinese"),
+            "{found:?}"
+        );
+        let loaded =
+            load_catalog_from(&[dir.path().to_path_buf()], "zh_TW").expect("Traditional catalog");
+        assert_eq!(
+            loaded.messages.get("SETTINGS").map(String::as_str),
+            Some("TRADITIONAL SETTINGS")
+        );
+    }
+
+    #[test]
+    fn simplified_script_tags_use_the_built_in_catalog_only() {
+        assert!(load_catalog_from(&[], "zh-Hans-CN").is_some());
+        assert!(load_catalog_from(&[], "zh-Hant-HK").is_none());
     }
 
     #[test]
