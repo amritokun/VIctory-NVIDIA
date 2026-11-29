@@ -14,9 +14,11 @@
 //!
 //! VIEW, at the top, before the file's options: our own settings for the title's view
 //! (`crate::view_fx`): FIELD OF VIEW (a factor: a slider, and Enter types one, as a decimal
-//! above) and LENS FLARES (on or off). They are not the file's: each change works at once, through
-//! hooks in the title's code (`victory_hle::viewhook`), and is saved at once into the settings
-//! file (`VICTORY_FOV`, `VICTORY_LENS_FLARE`), as the main page saves; SAVE and BACK do not touch
+//! above), LENS FLARES, VIGNETTE and DEPTH OF FIELD (on or off). They are not the file's: each
+//! change is saved at once into the settings file (`VICTORY_FOV`, `VICTORY_LENS_FLARE`,
+//! `VICTORY_VIGNETTE`, `VICTORY_DOF`), as the main page saves, and the first three work at once,
+//! through hooks in the title's code (`victory_hle::viewhook`); the depth of field, which the
+//! title decides once, at the next start (NEXT START until then). SAVE and BACK do not touch
 //! them. A line whose hook is not in says so (NOT ACTIVE, MISSING) instead of seeming to work.
 //! The settings.xml missing, the page still opens for them, and SAVE says why it cannot.
 
@@ -34,12 +36,39 @@ use crate::view_fx::{self as vfx, State};
 /// Our own lines at the top (VIEW), before the file's options.
 const FOV: usize = 0;
 const LENS: usize = 1;
-const OWN: usize = 2;
+const VIGNETTE: usize = 2;
+const DOF: usize = 3;
+pub(super) const OWN: usize = 4;
 const FOV_LABEL: &str = "FIELD OF VIEW (FOV)";
 const LENS_LABEL: &str = "LENS FLARES";
+const VIGNETTE_LABEL: &str = "VIGNETTE";
+const DOF_LABEL: &str = "DEPTH OF FIELD (DOF)";
 /// Said after each change of them.
 const OWN_SAVED: &str = "SAVED, APPLIES AT ONCE";
 const OWN_NOT_SAVED: &str = "APPLIES AT ONCE, BUT COULD NOT SAVE THE SETTINGS FILE";
+/// Said after a change of the depth of field, which the title decides at its start.
+const DOF_SAVED: &str = "SAVED, APPLIES AT THE NEXT START";
+const DOF_NOT_SAVED: &str = "COULD NOT SAVE: NOT FOR THE NEXT START";
+/// The depth of field's mark while what is asked waits for the next start.
+const NEXT_START: &str = " NEXT START";
+#[rustfmt::skip]
+const HELP_VIGNETTE: [&str; 2] = [
+    "Die Vignette dunkelt die Bildecken ab, wie ein altes Objektiv, das am Rand weniger Licht durchlässt. AUS: jede Vignette des Spiels hat jedes Bild die Stärke 0, egal woher: Wetter, Tageszeit, Effekte wie Drogen oder Nachtsicht, wohl auch Zielen und schnelles Fahren (nicht im Spiel geprüft). Die drei Spielregler mit Standard 5 (wohl Visuelle Effekte) ändern nur Effekt-Vignetten, bei AUS also nichts daran. Bleibt: der dunkle Verlauf oben und unten. Wirkt sofort.",
+    "The vignette darkens the corners, like an old lens that lets less light through at its edge. OFF: every vignette of the game has the strength 0 every frame, whatever asked for it: weather, time of day, effects such as drugs or night vision, likely aiming and fast driving too (not tried in the game). The game's three sliders of default 5 (likely Visual Effects) scale only effect vignettes: with OFF, nothing there. Kept: the dark gradient at top and bottom. Applies at once."];
+#[rustfmt::skip]
+const HELP_DOF: [&str; 2] = [
+    "Tiefenunschärfe zeichnet Nahes oder Fernes weich, wie eine Kamera, die nur auf eine Entfernung scharf stellt. AUS: das Spiel richtet sie beim Start als keine ein, so wie wenn ihr Aufbau scheitert: alles bleibt scharf, auch in Zwischensequenzen und im Zielfernrohr, soweit sie diese nutzen (nicht im Spiel geprüft), gewollte Unschärfe dort also auch. Kann etwas Grafikleistung sparen (nicht gemessen). Wirkt erst beim nächsten Start, bis dahin steht NÄCHSTER START dahinter.",
+    "Depth of field draws near or far things soft, like a camera that is sharp at one distance only. OFF: the game sets it up as none at its start, as when its setup fails: everything stays sharp, cutscenes and scopes too as far as they use it (not tried in the game), so the blur meant there is gone as well. May save a little graphics work (not measured). Applies at the next start only; until then the line says NEXT START."];
+pub(super) const ABOUT_VIGNETTE: [&str; 3] = [
+    "OFF: EVERY VIGNETTE (DARK CORNERS) OF THE GAME AT STRENGTH",
+    "0, EVERY FRAME, WHATEVER ASKED FOR IT. ON: AS THE GAME HAS",
+    "IT. APPLIES AT ONCE AND IS SAVED.",
+];
+pub(super) const ABOUT_DOF: [&str; 3] = [
+    "OFF: THE GAME SETS UP NO DEPTH OF FIELD, CUTSCENES AND",
+    "SCOPES TOO. ON: AS THE GAME HAS IT. SAVED AT ONCE, APPLIES",
+    "AT THE NEXT START.",
+];
 #[rustfmt::skip]
 const HELP_FOV: [&str; 2] = [
     "Wie weit die Kamera sieht, als Faktor: 1 ist das Spiel selbst, über 1 zeigt mehr Umgebung (wie ein Weitwinkelobjektiv), unter 1 weniger (wie ein leichtes Tele). 0.70 bis 1.50, mit Punkt tippen. Wirkt sofort auf jede Kamera mit der Bildform der Ausgabe, auch Ego-Sicht und Zwischensequenzen. Sehr weit: Ränder verzerren, entfernte Dinge können später nachladen (nicht gemessen).",
@@ -192,6 +221,9 @@ pub(super) struct Page {
     /// Our VIEW lines' values ([`vfx`]), as they work now.
     fov: f64,
     lens_off: bool,
+    vignette_off: bool,
+    /// The depth of field asked off (for the next start, if not as this run has it).
+    dof_off: bool,
     /// Why the game's file is not there (the page shows only the VIEW lines' work then).
     no_file: Option<&'static str>,
 }
@@ -276,6 +308,8 @@ impl Page {
             adv_read,
             fov: f64::from(vfx::fov_factor()),
             lens_off: vfx::lens_flare_off(),
+            vignette_off: vfx::vignette_off(),
+            dof_off: vfx::dof_off(),
             no_file: None,
         }
     }
@@ -301,6 +335,21 @@ impl Page {
         self.lens_off = !self.lens_off;
         vfx::set_lens_flare_off(self.lens_off);
         Done::say(self.saved(vfx::LENS_FLARE_VAR, if self.lens_off { "0" } else { "" }))
+    }
+
+    /// The vignette off or on from now on, and saved (`0`: off; unset: the game's).
+    fn toggle_vignette(&mut self) -> Done {
+        self.vignette_off = !self.vignette_off;
+        vfx::set_vignette_off(self.vignette_off);
+        Done::say(self.saved(vfx::VIGNETTE_VAR, if self.vignette_off { "0" } else { "" }))
+    }
+
+    /// The depth of field asked off or on, saved for the next start (`0`: off; unset: the game's).
+    fn toggle_dof(&mut self) -> Done {
+        self.dof_off = !self.dof_off;
+        vfx::set_dof_off(self.dof_off);
+        let saved = self.saved(vfx::DOF_VAR, if self.dof_off { "0" } else { "" }) == OWN_SAVED;
+        Done::say(if saved { DOF_SAVED } else { DOF_NOT_SAVED })
     }
 
     /// `var` set to `value` in this run's environment and in the settings file; the note.
@@ -434,6 +483,8 @@ impl Page {
                 return Done::say("TYPE A VALUE, ENTER SETS IT, ESC CANCELS");
             }
             VK_LEFT | VK_RIGHT | VK_RETURN if self.at == LENS => return self.toggle_lens(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == VIGNETTE => return self.toggle_vignette(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.at == DOF => return self.toggle_dof(),
             VK_RETURN | VK_LEFT | VK_RIGHT if self.no_file.is_some() && matches!(self.action(), Some(SAVE | PERSISTENT | RESET_ADVANCED)) => {
                 return Done::say(self.no_file.unwrap_or_default());
             }
@@ -564,6 +615,18 @@ impl Page {
             let mark = state_mark(vfx::lens_flare_state());
             return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, LENS_LABEL), tr(lang, if self.lens_off { "OFF" } else { "ON" }), tr(lang, mark));
         }
+        if row == VIGNETTE {
+            let mark = state_mark(vfx::vignette_state());
+            return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, VIGNETTE_LABEL), tr(lang, if self.vignette_off { "OFF" } else { "ON" }), tr(lang, mark));
+        }
+        if row == DOF {
+            let mark = match vfx::dof_state() {
+                State::Active | State::Missing if vfx::dof_pending() => NEXT_START,
+                State::Active | State::Missing => "",
+                s => state_mark(s),
+            };
+            return format!("{cursor} {:<LABEL$} < {} >{}", tr(lang, DOF_LABEL), tr(lang, if self.dof_off { "OFF" } else { "ON" }), tr(lang, mark));
+        }
         if row == self.header() {
             return format!("{cursor} {ADVANCED}");
         }
@@ -652,6 +715,8 @@ impl Page {
         let fixed = match self.action() {
             None if self.at == FOV => HELP_FOV,
             None if self.at == LENS => HELP_LENS,
+            None if self.at == VIGNETTE => HELP_VIGNETTE,
+            None if self.at == DOF => HELP_DOF,
             None if self.at == self.header() => HELP_ADVANCED,
             None => self.spec().map_or(HELP_BACK, |i| self.specs[i].help),
             Some(SAVE) => HELP_SAVE,
@@ -676,6 +741,8 @@ impl Page {
             Some(_) => fixed(ABOUT_BACK),
             None if self.at == FOV => own(vfx::fov_state(), ABOUT_FOV),
             None if self.at == LENS => own(vfx::lens_flare_state(), ABOUT_LENS),
+            None if self.at == VIGNETTE => own(vfx::vignette_state(), ABOUT_VIGNETTE),
+            None if self.at == DOF => own(vfx::dof_state(), ABOUT_DOF),
             None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let i = self.spec().unwrap_or_default();
@@ -718,6 +785,8 @@ impl Page {
                     Some(format!("DEFAULT: {}  NOW: {}", two(vfx::FOV_DEFAULT), two(self.fov)))
                 }
                 None if self.at == LENS => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.lens_off { "OFF" } else { "ON" })),
+                None if self.at == VIGNETTE => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.vignette_off { "OFF" } else { "ON" })),
+                None if self.at == DOF => Some(format!("DEFAULT: {}  NOW: {}", "ON", if self.dof_off { "OFF" } else { "ON" })),
                 None => self.spec().map(|i| (self.specs[i], i)).map(|(spec, i)| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[i]))),
             }
             .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
@@ -878,6 +947,53 @@ pub(super) mod tests {
         assert!(p.key(VK_ESCAPE).back);
         vfx::set_fov(1.0);
         vfx::set_lens_flare_off(false);
+    }
+
+    /// VIGNETTE switches live, as LENS FLARES; DEPTH OF FIELD is saved for the next start and says
+    /// NEXT START while what is asked is not what this run has; either says NOT ACTIVE without its
+    /// place in the game's code.
+    #[test]
+    fn the_vignette_is_live_and_the_depth_of_field_waits_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        vfx::set_vignette_off(false);
+        vfx::set_dof_off(false);
+        vfx::set_dof_off_now(false);
+        vfx::set_vignette_state(State::Active);
+        vfx::set_dof_state(State::Active);
+        p.vignette_off = false;
+        p.dof_off = false;
+        p.at = VIGNETTE;
+        assert!(p.row(Lang::En, VIGNETTE).starts_with("> VIGNETTE") && p.row(Lang::En, VIGNETTE).ends_with("< ON > LIVE"), "{}", p.row(Lang::En, VIGNETTE));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(OWN_SAVED));
+        assert!(p.vignette_off && vfx::vignette_off());
+        assert!(p.row(Lang::De, VIGNETTE).ends_with("< AUS > LIVE"), "{}", p.row(Lang::De, VIGNETTE));
+        p.key(VK_LEFT);
+        assert!(!p.vignette_off && !vfx::vignette_off());
+
+        p.at = DOF;
+        assert!(p.row(Lang::De, DOF).starts_with("> TIEFENUNSCHÄRFE (DOF)") && p.row(Lang::De, DOF).ends_with("< AN >"), "{}", p.row(Lang::De, DOF));
+        assert_eq!(p.key(VK_RIGHT).note.as_deref(), Some(DOF_SAVED));
+        assert!(p.dof_off && vfx::dof_off() && vfx::dof_pending());
+        assert!(p.row(Lang::En, DOF).ends_with("< OFF > NEXT START"), "{}", p.row(Lang::En, DOF));
+        assert!(p.row(Lang::De, DOF).ends_with("< AUS > NÄCHSTER START"), "{}", p.row(Lang::De, DOF));
+        assert!(p.lines(Lang::En, true, "", 20).iter().any(|l| l == "DEFAULT: ON  NOW: OFF"));
+        // As this run has it: no mark.
+        vfx::set_dof_off_now(true);
+        assert!(p.row(Lang::En, DOF).ends_with("< OFF >"), "{}", p.row(Lang::En, DOF));
+        p.key(VK_RETURN);
+        assert!(p.row(Lang::En, DOF).ends_with("< ON > NEXT START"), "{}", p.row(Lang::En, DOF));
+        // Without the place in the game's code.
+        vfx::set_dof_state(State::Refused);
+        vfx::set_vignette_state(State::Refused);
+        assert!(p.row(Lang::En, DOF).ends_with(" NOT ACTIVE") && p.row(Lang::En, VIGNETTE).ends_with(" NOT ACTIVE"));
+        assert!(p.lines(Lang::En, false, "", 20).iter().any(|l| l == ABOUT_NOT_ACTIVE[0]));
+        // Not the file's: nothing to save.
+        assert!(p.changes().is_empty());
+        vfx::set_dof_off(false);
+        vfx::set_dof_off_now(false);
+        vfx::set_vignette_state(State::NotInstalled);
+        vfx::set_dof_state(State::NotInstalled);
     }
 
     /// Without settings.xml the page opens for the VIEW lines; SAVE says why it cannot.
