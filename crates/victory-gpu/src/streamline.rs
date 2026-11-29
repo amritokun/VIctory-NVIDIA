@@ -2581,7 +2581,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
+    if on != calls.framegen_on || times != calls.framegen_times || raise {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -2730,6 +2731,10 @@ pub(crate) fn framegen_times() -> u32 {
 
 /// Frames shown for each one rendered, as last given to frame generation.
 static FG_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+/// Re-apply frame generation options once `slDLSSGGetState` reports a higher
+/// `num_frames_to_generate_max` than was reported before the first generated frame.
+/// Ported from `readmet3xt-lab/foxhound@4349ab5`.
+static FG_RAISE: AtomicBool = AtomicBool::new(false);
 
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
@@ -2842,6 +2847,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            let generating = FG_TIMES.load(Relaxed).saturating_sub(1);
+            let wanted_gen = framegen_wanted().saturating_sub(1);
+            if generating > 0 && generating < wanted_gen && state.num_frames_to_generate_max > generating {
+                FG_RAISE.store(true, Relaxed);
+            }
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
