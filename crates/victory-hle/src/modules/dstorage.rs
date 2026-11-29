@@ -173,7 +173,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -186,13 +186,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         0,
         std::ptr::null_mut(),
     );
+    let open_error = (handle as isize == -1).then(std::io::Error::last_os_error);
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
+    if let Some(error) = open_error {
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
@@ -202,8 +202,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), walls_key: 0 };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
+    // SAFETY: `file` was just created with `refs = 1` and is not shared yet.
+    unsafe { (*file.cast::<Instance<File>>()).state.walls_key = file as usize };
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -405,6 +407,19 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// Key in [`WALLS_FILES`], removed when this file object is dropped.
+    walls_key: usize,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.walls_key != 0 {
+            WALLS_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(addr, _)| *addr != self.walls_key);
+        }
+    }
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -3856,6 +3871,25 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn open_file_cleans_up_walls_files_on_release_and_rejects_null_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut out), S_OK);
+        assert!(!out.is_null());
+        let key = out as usize;
+        assert!(WALLS_FILES.lock().unwrap().iter().any(|(addr, _)| *addr == key));
+
+        assert_eq!(release(out.cast::<Instance<File>>()), 0);
+        assert!(!WALLS_FILES.lock().unwrap().iter().any(|(addr, _)| *addr == key));
     }
 }
 
