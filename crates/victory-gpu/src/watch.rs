@@ -2059,6 +2059,10 @@ fn placeholder(block: usize) -> bool {
     // waiting for it).
     const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
     static UNKNOWN_CLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // (Under Wine, a reservation that stands for one: [`VIEW_SPACE`].)
+    if in_view_space(block * BLOCK) {
+        return true;
+    }
     if UNKNOWN_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
         return reserved_placeholder(block);
     }
@@ -2861,6 +2865,48 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// Reservations of the title's in which memory comes to be only as its
+/// physical pages shown there, and which the host does not call views: under
+/// Wine the runtime shows those pages with the host kernel's `mmap` in plain
+/// reservations (`victory-hle`'s `wine_map`), and a query says "private" of
+/// them. Start and end, in order; none on Windows.
+static VIEW_SPACE: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static VIEW_SPACE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The runtime made (`there`) or gave up such a reservation, or part of one,
+/// at `[at, at + len)` ([`VIEW_SPACE`]).
+pub fn title_view_space(at: usize, len: usize, there: bool) {
+    let (start, end) = (at, at.saturating_add(len));
+    let mut spaces = VIEW_SPACE.write().unwrap_or_else(|e| e.into_inner());
+    // What was known of the range goes; what lies beside it stays.
+    let mut now: Vec<(usize, usize)> = Vec::with_capacity(spaces.len() + 2);
+    for &(a, b) in spaces.iter() {
+        if a < start.min(b) {
+            now.push((a, start.min(b)));
+        }
+        if end.max(a) < b {
+            now.push((end.max(a), b));
+        }
+    }
+    if there && start < end {
+        now.push((start, end));
+    }
+    now.sort_unstable();
+    *spaces = now;
+    VIEW_SPACE_ANY.store(!spaces.is_empty(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `at` lies in a reservation of [`VIEW_SPACE`]: what is committed
+/// there is a view of the title's pages, whatever the host calls it.
+pub(crate) fn in_view_space(at: usize) -> bool {
+    if !VIEW_SPACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let spaces = VIEW_SPACE.read().unwrap_or_else(|e| e.into_inner());
+    let n = spaces.partition_point(|s| s.0 <= at);
+    n > 0 && at < spaces[n - 1].1
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -2888,7 +2934,7 @@ fn is_view(start: usize, end: usize) -> bool {
         if n == 0 {
             return false;
         }
-        if info.Type == MEM_MAPPED {
+        if info.Type == MEM_MAPPED || (info.State == MEM_COMMIT && in_view_space(at)) {
             return true;
         }
         // Committed memory that is no view (the title's heaps, ours), or
@@ -3573,7 +3619,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        && (info.Type == MEM_MAPPED || in_view_space(at))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
