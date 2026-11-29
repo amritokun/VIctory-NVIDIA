@@ -45,12 +45,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    SPARES.store(limit, Ordering::Relaxed);
+    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -79,6 +80,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
             stats();
         }
+    }
+}
+
+/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
+fn spare_scale() -> bool {
+    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+}
+
+fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
+    match (memory, ripe_ahead) {
+        (Some([budget, ..]), Some(ripe_ahead)) => {
+            // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
+            // staging ceiling; the upload and shared buffer ceilings are lower still.
+            let scaled = (budget / 32 / BLOCK)
+                .max(ripe_ahead as u64)
+                .max(STAGING_KEPT as u64)
+                .min(SPARE_KEPT as u64);
+            limit.min(scaled as usize)
+        }
+        _ => limit,
     }
 }
 
@@ -112,6 +134,8 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+const DEFAULT_RIPE_BLOCKS: usize = 12;
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -126,7 +150,12 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_RIPE_BLOCKS)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -467,6 +496,31 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 
+#[cfg(feature = "diagnostics")]
+type Site = (&'static str, u32);
+#[cfg(feature = "diagnostics")]
+static SHARED_USERS: Mutex<std::collections::BTreeMap<Site, [u64; 3]>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_shared_census(label: &'static str, phase: &'static str) {
+    if !crate::allocation_census::enabled() {
+        return;
+    }
+    let c = lock(&SHARED).census();
+    let total = c.blocks * BLOCK;
+    let active = total - c.free - c.resting;
+    tracing::info!(target: "victory_gpu::copystat", label, phase, blocks = c.blocks,
+        capacity_kib = total >> 10, active_kib = active >> 10, resting_kib = c.resting >> 10,
+        free_kib = c.free >> 10, empty = c.empty, ranges = c.ranges, largest_free_kib = c.largest >> 10,
+        free_at_least_1mib_kib = c.wide >> 10, occupancy_quarters = ?c.full, "D3D12 shared pool occupancy");
+    let mut users: Vec<_> = lock(&SHARED_USERS).iter().map(|(&site, &totals)| (site, totals)).collect();
+    users.sort_unstable_by_key(|&(_, totals)| std::cmp::Reverse(totals[2]));
+    for ((file, line), [live, requested, placed]) in users.into_iter().take(8) {
+        tracing::info!(target: "victory_gpu::copystat", label, phase, file, line, live,
+            requested_kib = requested >> 10, placed_kib = placed >> 10, "D3D12 shared pool user");
+    }
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -714,6 +768,8 @@ struct Reclaim {
     small: u64,
     /// The pool the piece goes back to.
     to: &'static Mutex<Pool<ID3D12Heap>>,
+    #[cfg(feature = "diagnostics")]
+    shared_user: Option<(Site, u64)>,
 }
 
 struct Methods([*const (); 3]);
@@ -753,6 +809,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if std::ptr::eq(gone.to, &TEXTURES) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((site, requested)) = gone.shared_user {
+                let mut users = lock(&SHARED_USERS);
+                if let Some([live, widths, placed]) = users.get_mut(&site) {
+                    *live -= 1;
+                    *widths -= requested;
+                    *placed -= gone.piece.len;
+                    if *live == 0 {
+                        users.remove(&site);
+                    }
+                }
             }
             lock(gone.to).give(gone.piece, now());
         }
@@ -948,13 +1016,31 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
 /// Makes `texture` give `piece` back to [`TEXTURES`] when the last
 /// reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    give_back_to(texture, piece, small, &TEXTURES);
+    give_back_to(texture, piece, small, &TEXTURES, 0);
 }
 
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
-fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, to }));
+#[track_caller]
+fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>, _width: u64) {
+    #[cfg(feature = "diagnostics")]
+    let shared_user = if std::ptr::eq(to, &SHARED) && crate::allocation_census::enabled() {
+        let at = std::panic::Location::caller();
+        let site = (at.file(), at.line());
+        let mut users = lock(&SHARED_USERS);
+        let [live, requested, placed] = users.entry(site).or_default();
+        *live += 1;
+        *requested += _width;
+        *placed += piece.len;
+        Some((site, _width))
+    } else {
+        None
+    };
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, to,
+        #[cfg(feature = "diagnostics")]
+        shared_user,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1026,6 +1112,10 @@ pub(crate) unsafe fn texture(
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(h) = &heap {
+            crate::allocation_census::watch(h, "default texture pool heap", BLOCK);
         }
         heap
     })?;
@@ -1124,6 +1214,7 @@ pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 /// `Host::upload_buffer` or `Host::shared_buffer_now` would have made.
 /// `None`: not pooled (switched off, or larger than [`BUFFER_MOST`]) or the
 /// host refused; the caller makes an allocation of its own then.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !buffers_on() {
         return None;
@@ -1158,6 +1249,11 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             return None;
         }
         let heap = heap?;
+        #[cfg(feature = "diagnostics")]
+        crate::allocation_census::watch(&heap, match kind {
+            CpuBuffer::Upload => "upload pool heap",
+            CpuBuffer::Shared => "write-back L0 pool heap",
+        }, BLOCK);
         let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),
             CpuBuffer::Shared => crate::host::mapped(device),
@@ -1201,7 +1297,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         // SAFETY: the mapping holds `size` bytes, ours alone.
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
     }
-    give_back_to(&made, piece, 0, pool);
+    give_back_to(&made, piece, 0, pool, desc.Width);
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&made, || match kind {
@@ -1451,6 +1547,62 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn empty_texture_blocks_scale_only_when_opted_in() {
+        for (gib, without_ripe, with_ripe) in [
+            (1u64, 8, 12),
+            (8, 8, 12),
+            (12, 8, 12),
+            (16, 8, 12),
+            (24, 12, 12),
+            (32, 16, 16),
+            (256, SPARE_KEPT, SPARE_KEPT),
+        ] {
+            let budget = gib << 30;
+            for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+                let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
+                let limit = spares(memory, true);
+                for (ripe_ahead, expected) in [
+                    (None, legacy),
+                    (Some(0), legacy.min(without_ripe)),
+                    (Some(DEFAULT_RIPE_BLOCKS), legacy.min(with_ripe)),
+                    (Some(16), legacy.min(without_ripe.max(16))),
+                ] {
+                    let texture_limit = texture_spares(memory, limit, ripe_ahead);
+                    assert_eq!(texture_limit, expected, "{gib} GiB at {percent}%, ripe={ripe_ahead:?}");
+                    if let Some(ripe) = ripe_ahead {
+                        assert_eq!(ripe.min(texture_limit), ripe.min(limit));
+                    }
+                }
+                // room() selects SPARE under host pressure even when the card has room.
+                assert_eq!(texture_spares(memory, SPARE, Some(DEFAULT_RIPE_BLOCKS)), SPARE);
+            }
+        }
+        assert_eq!(texture_spares(None, SPARE, Some(DEFAULT_RIPE_BLOCKS)), SPARE);
+        assert_eq!(
+            texture_spares(Some([8 << 30, 1 << 30, 0, 0]), SPARE_KEPT, Some(SPARE_KEPT + 1)),
+            SPARE_KEPT
+        );
+    }
+
+    #[test]
+    fn texture_scaling_does_not_trim_more_staging_or_buffer_blocks() {
+        let memory = Some([8 << 30, 1 << 30, 0, 0]);
+        let limit = spares(memory, true);
+        let scaled = texture_spares(memory, limit, Some(0)); // Lowest cap with room.
+        for (most, expected) in [(SPARE_KEPT, scaled), (STAGING_KEPT, STAGING_KEPT), (BUFFERS_KEPT, BUFFERS_KEPT)] {
+            let mut pool = Pool::new(most);
+            for i in 0..SPARE_KEPT {
+                pool.add(i, 0);
+            }
+            pool.reclaim(0, limit, true);
+            assert_eq!(pool.blocks(), most);
+            // The per-allocation rested() path passes the shared limit to reclaim.
+            pool.reclaim(0, scaled, false);
+            assert_eq!(pool.blocks(), expected);
+        }
     }
 
     #[test]

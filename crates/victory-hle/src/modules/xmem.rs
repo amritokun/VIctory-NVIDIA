@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod telemetry;
+use telemetry::Counter;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -195,6 +198,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        telemetry::virtual_allocation(kind, size);
+    }
     at
 }
 
@@ -363,6 +369,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        telemetry::note(Counter::HeapAllocated, layout.size());
         user.cast()
     }
 }
@@ -376,7 +383,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                telemetry::virtual_free(MEM_RELEASE, 0);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -385,6 +394,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
         );
+        telemetry::note(Counter::HeapFreed, size);
     }
 }
 
@@ -795,6 +805,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    telemetry::note(Counter::SectionBytes, size);
     1
 }
 
@@ -2077,6 +2088,7 @@ fn commit(base: usize, len: usize) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        telemetry::note(Counter::SectionCommitRequests, len);
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
@@ -2805,7 +2817,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0 {
+        telemetry::virtual_free(kind, size);
+    }
+    freed
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone

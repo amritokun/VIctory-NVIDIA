@@ -415,9 +415,22 @@ pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped
+        // (a twin made later started from stale content: block artifacts).
+        return ensure_twin(this).is_some();
+    }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -2790,20 +2803,18 @@ pub(crate) fn let_go_idle() {
     // 8 GiB): a mapped, hot texture keeps the full cache.
     // (A flush also takes copies whose title memory is still mapped.)
     let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
-    let (idle_ms, most) = match host_idle {
-        Some(ms) => (ms, u64::MAX),
-        None => match memory {
-            // A flush takes every copy idle that long, whatever the line says.
-            _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
-            Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::host::vram_keep_below(budget, used, room_line(budget))
-            }
-            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-        },
+    let card_rule = match memory {
+        // A flush takes every copy idle that long, whatever the line says.
+        _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2830,7 +2841,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && host_idle.is_none()) {
+    } else if flush != 0 || whole || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -2854,7 +2865,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        if host_idle.is_some() {
+        if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
             // neither end committed this is two queries and no walk
@@ -2901,7 +2912,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            if host_idle.is_some() {
+            if unmapped_only {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
@@ -2968,7 +2979,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { idle_ms };
+    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
@@ -3003,6 +3014,19 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Keep normal VRAM eviction when the card is pressured. When only host
+/// memory is tight, sweep idle textures whose title memory is unmapped.
+#[cfg(any(windows, test))]
+fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64, bool) {
+    let (card_idle, card_most) = card_rule;
+    if card_most == u64::MAX && card_idle >= 60_000 {
+        if let Some(ms) = host_idle {
+            return (ms, u64::MAX, true);
+        }
+    }
+    (card_idle, card_most, false)
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -3747,6 +3771,10 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+    }
+    #[cfg(feature = "diagnostics")]
+    if !reserved && let Some(t) = &texture {
+        crate::allocation_census::texture(&host.device, t, "default committed host texture");
     }
     if !reserved
         && made.is_ok()
@@ -4545,6 +4573,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_sweep_preserves_vram_reclamation_under_host_pressure() {
+        use super::idle_sweep_policy;
+        let relaxed = (600_000, u64::MAX);
+        assert_eq!(idle_sweep_policy(None, relaxed), (600_000, u64::MAX, false));
+        assert_eq!(idle_sweep_policy(Some(1_000), relaxed), (1_000, u64::MAX, true));
+        assert_eq!(idle_sweep_policy(Some(1_000), (0, 256 << 20)), (0, 256 << 20, false));
+        assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
+    }
     use super::*;
     use crate::object::slot;
 

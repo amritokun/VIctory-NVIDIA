@@ -19,6 +19,8 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod allocation_census;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

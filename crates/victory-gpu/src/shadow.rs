@@ -778,7 +778,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).copies.values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3407,6 +3407,7 @@ pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         loose
+            .copies
             .values()
             .map(|s| {
                 let low = s.asked[0].load(Ordering::Relaxed);
@@ -3430,7 +3431,7 @@ pub(crate) fn windows() -> [u64; 3] {
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    for s in loose.values() {
+    for s in loose.copies.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -3472,11 +3473,12 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
+        if map.copies.is_empty() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
+            .copies
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
@@ -3485,7 +3487,7 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        map.remove(idle)
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3509,14 +3511,7 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        // Each copy once: a window may stand under several keys.
-        let mut seen = std::collections::HashSet::new();
-        let bytes: u64 = loose
-            .values()
-            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-            .map(|s| s.len)
-            .sum();
-        (seen.len() as u64, bytes)
+        (loose.copies.len() as u64, loose.copies.values().map(|s| s.len).sum())
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -5668,11 +5663,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
+            .copies
             .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        gone.extend(map.remove(keys));
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5696,7 +5692,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    spans.extend(loose.copies.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
 
@@ -6027,7 +6023,7 @@ fn fine() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    cover(loose.keys().copied())
+    cover(loose.copies.keys().copied())
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
@@ -6130,12 +6126,68 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+type WindowKey = (u64, u64);
+
+struct LooseWindows {
+    copies: BTreeMap<WindowKey, Arc<Shadow>>,
+    /// Stable homes for sized requests. Aliases add no strong references.
+    sized: BTreeMap<WindowKey, WindowKey>,
+}
+
+impl LooseWindows {
+    fn remove(&mut self, keys: Vec<WindowKey>) -> Vec<Arc<Shadow>> {
+        let removed: Vec<_> = keys.into_iter().filter_map(|key| self.copies.remove(&key)).collect();
+        if !removed.is_empty() {
+            self.sized.retain(|_, home| self.copies.contains_key(home));
+        }
+        removed
+    }
+}
+
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+static LOOSE: std::sync::RwLock<LooseWindows> =
+    std::sync::RwLock::new(LooseWindows { copies: BTreeMap::new(), sized: BTreeMap::new() });
+
+fn reuse_sized_windows() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE_SIZED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_window_aliases(label: &'static str) {
+    if !reuse_sized_windows() {
+        return;
+    }
+    let (aliases, span): (_, u64) = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        (map.sized.len(), map.sized.keys().map(|key| key.1).sum())
+    };
+    tracing::info!(target: "victory_gpu::copystat", label, aliases, aliased_kib = span >> 10, "sized window reuse");
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_window_spans(label: &'static str) {
+    use std::fmt::Write;
+    if !std::env::var_os("VICTORY_WINDOW_SPANS").is_some_and(|value| value == "1") {
+        return;
+    }
+    let mut spans = String::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(start, len), shadow) in &map.copies {
+            let ordinary = shadow.place.is_none() && !shadow.mapped && shadow.card.is_none();
+            let root = shadow.unsized_asks.load(Ordering::Relaxed) != 0;
+            let kind = u8::from(ordinary) | (u8::from(root) << 1);
+            let _ = write!(spans, "{start:x}:{len:x}:{kind},");
+        }
+    }
+    tracing::info!(target: "victory_gpu::copystat", label, "window spans {spans}");
+}
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
+    let share = !unsized_ask && !any && reuse_sized_windows();
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -6156,34 +6208,50 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let key = if share { map.sized.get(&named).unwrap_or(&named) } else { &named };
+        if let Some(shadow) = map.copies.get(key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        let there = map.copies.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
     } else if any && fine() && !unsized_ask {
         // The windows that begin in the ask's cell at or below the ask (one
         // that begins in a cell below and reaches this far is passed over:
         // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        let there = map.copies.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         holder(there, address, end).unwrap_or(named)
+    } else if share && let Some(&home) = map.sized.get(&named) {
+        home
     } else {
         named
     };
-    if let Some(shadow) = map.get(&(start, len)) {
+    if let Some(shadow) = map.copies.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    if share {
+        // Keep descriptor offsets identical, and cover the whole named span
+        // so that every request with this key can use the same copy.
+        let home = map.copies.range(named..=(start, u64::MAX)).find_map(|(&key, shadow)| {
+            (shadow.place.is_none() && !shadow.mapped && shadow.card.is_none())
+                .then(|| (key, shadow.clone()))
+        });
+        if let Some((key, shadow)) = home {
+            map.sized.insert(named, key);
+            note(&shadow);
+            return Some(shadow);
+        }
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        map.copies.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -6196,7 +6264,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        map.copies.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6236,7 +6304,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         carded(&shadow);
     }
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    map.copies.insert((start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -7188,6 +7256,7 @@ pub(crate) fn near(va: u64) -> String {
         LOOSE
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .copies
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
     );

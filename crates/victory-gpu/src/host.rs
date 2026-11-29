@@ -544,6 +544,12 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        static TRIM_IDLE: OnceLock<bool> = OnceLock::new();
+        if *TRIM_IDLE.get_or_init(|| {
+            std::env::var_os("VICTORY_IDLE_RECLAIM").is_some_and(|v| v == "1")
+        }) {
+            crate::list::trim_idle_under_pressure(now);
+        }
         trim_spare_uploads();
         trim_spare_chunks();
     }
@@ -10040,7 +10046,13 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(b) = &buffer {
+                    crate::allocation_census::buffer(b, "readback buffer", desc.Width);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -10101,6 +10113,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+            crate::allocation_census::buffer(b, "upload buffer", desc.Width);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10166,6 +10179,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a write-back upload buffer".into());
+            crate::allocation_census::buffer(b, "write-back L0 buffer", desc.Width);
         }
         match made {
             Ok(()) => {
@@ -11584,6 +11598,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -11595,6 +11610,7 @@ impl Host {
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
@@ -11652,6 +11668,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+            crate::allocation_census::buffer(b, "shared write-back L0 buffer", desc.Width);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -11737,7 +11754,12 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                #[cfg(feature = "diagnostics")]
+                crate::allocation_census::buffer(&buffer, "GPU upload buffer", desc.Width);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -11783,6 +11805,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+            crate::allocation_census::buffer(b, "default UAV buffer", desc.Width);
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| buffer_resident(&self.device, b))).and_then(|()| buffer_mapped(&self.device));
         match made {

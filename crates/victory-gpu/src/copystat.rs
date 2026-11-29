@@ -606,13 +606,15 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
-fn log_memory_map() {
+fn log_memory_map(label: &'static str, include_working_set: bool) {
+    crate::allocation_census::log(label);
+    crate::pool::log_shared_census(label, "start");
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
         VirtualQuery,
     };
     const KINDS: [&str; 10] = [
-        "the title's heaps (private, console addresses)",
+        "private allocations at console addresses",
         "views of the title's pages (mapped, console addresses)",
         "the title's page pool (mapped, 1 GB and more)",
         "process heap segments (private, 15.8 MB each)",
@@ -692,6 +694,9 @@ fn log_memory_map() {
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         committed[k] += r.2 as u64;
+        if !include_working_set {
+            continue;
+        }
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
@@ -707,10 +712,16 @@ fn log_memory_map() {
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
-        .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
+        .map(|k| {
+            if include_working_set {
+                format!("{} {} MiB ({} MiB resident)", KINDS[k], committed[k] >> 20, present[k] >> 20)
+            } else {
+                format!("{} {} MiB committed", KINDS[k], committed[k] >> 20)
+            }
+        })
         .collect();
     tracing::info!(
-        "memory map ({} regions, {} ms): {}",
+        "memory map {label} ({} regions, {} ms): {}",
         regions.len(),
         started.elapsed().as_millis(),
         text.join("; ")
@@ -723,7 +734,7 @@ fn log_memory_map() {
     let mut by_allocation: HashMap<usize, (usize, u64)> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
-        if k == 5 || k == 6 {
+        if matches!(k, 0 | 5 | 6) {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
@@ -742,17 +753,80 @@ fn log_memory_map() {
             format!(
                 "{n} of {:.2} MB{}: {} MB",
                 size as f64 / (1 << 20) as f64,
-                if k == 5 { " write-combined" } else { "" },
+                match k {
+                    0 => " at console addresses",
+                    5 => " write-combined",
+                    _ => "",
+                },
                 bytes >> 20
             )
         })
         .collect();
     tracing::info!(
-        "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
+        "memory map {label}, private allocations by size, the {} biggest groups of {} (committed): {}",
         biggest.len(),
         groups.len(),
         biggest.join("; ")
     );
+    crate::pool::log_shared_census(label, "end");
+    crate::shadow::log_window_aliases(label);
+    if label == "near-pressure" {
+        crate::shadow::log_window_spans(label);
+    }
+}
+
+fn start_memory_map(label: &'static str, include_working_set: bool) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static WALKING: AtomicBool = AtomicBool::new(false);
+    if WALKING.swap(true, Relaxed) {
+        return false;
+    }
+    let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(move || {
+        log_memory_map(label, include_working_set);
+        WALKING.store(false, Relaxed);
+    });
+    if walk.is_err() {
+        WALKING.store(false, Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Opt-in, commit-only maps during startup and the approach to memory
+/// pressure. Called after the existing system memory sample, off the hot path.
+pub(crate) fn trace_memory_transition(commit_free: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_COMMIT_CENSUS").is_some_and(|value| value == "1")
+    }) {
+        return;
+    }
+    static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let stage = STAGE.load(Relaxed);
+    if stage >= 3 {
+        return;
+    }
+    let (_, private) = process_memory();
+    const GIB: u64 = 1 << 30;
+    let (target, label) = if private >= 20 * GIB || commit_free <= 4 * GIB {
+        (3, "near-pressure")
+    } else if private >= 14 * GIB || commit_free <= 10 * GIB {
+        (2, "rising")
+    } else if private >= 8 * GIB {
+        (1, "baseline")
+    } else {
+        return;
+    };
+    if target > stage
+        && STAGE.compare_exchange(stage, target, Relaxed, Relaxed).is_ok()
+    {
+        if start_memory_map(label, false) {
+            tracing::info!(label, private_mib = private >> 20, commit_free_mib = commit_free >> 20, "commit census requested");
+        } else {
+            let _ = STAGE.compare_exchange(target, stage, Relaxed, Relaxed);
+        }
+    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -781,15 +855,8 @@ fn log_memory() {
     // What else holds memory: the map, on a thread of its own, with every
     // sixth line; and what the shader table and the pipeline library keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
-    static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
-            log_memory_map();
-            WALKING.store(false, Relaxed);
-        });
-        if walk.is_err() {
-            WALKING.store(false, Relaxed);
-        }
+    if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 {
+        start_memory_map("periodic", true);
     }
     let kept = crate::pipeline::kept();
     tracing::info!(

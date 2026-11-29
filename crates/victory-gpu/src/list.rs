@@ -353,6 +353,31 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
     pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
+/// Retire excess completed lists during host memory pressure. Keep recent
+/// entries and a warm reserve to avoid immediately allocating them again.
+#[cfg(windows)]
+pub(crate) fn trim_idle_under_pressure(now: u64) {
+    const WARM: usize = 16;
+    const REST_MS: u64 = 2_000;
+    let (retired, scratch_bytes) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let count = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
+            .min(idle.0.len().saturating_sub(WARM));
+        if count == 0 {
+            return;
+        }
+        let retired: Vec<Idle> = idle.0.drain(..count).collect();
+        let scratch_bytes = retired.iter().map(|entry| entry.1).sum::<u64>();
+        idle.1 -= scratch_bytes;
+        (retired, scratch_bytes)
+    };
+    let count = retired.len() as u64;
+    // Dropping a list can return scratch to other pools.
+    drop(retired);
+    TRIMMED_LISTS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(count, scratch_bytes, "pressure trim retired idle host lists");
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
