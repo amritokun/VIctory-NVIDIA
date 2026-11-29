@@ -560,9 +560,10 @@ fn dump_one(
             d.Width, d.Height, d.Format.0
         );
         // `VICTORY_DUMP_RAW=1`: the rows as read back too (`<name>-pitch<p>.raw`), for the values the
-        // PNG's normalization hides; targets up to 1500 texels wide.
-        if f.Width <= 1500
-            && std::env::var_os("VICTORY_DUMP_RAW").is_some_and(|v| v == "1")
+        // PNG's normalization hides; targets up to 1500 texels wide. `2`: of any width (a G-buffer
+        // at the render size, 1706 texels wide in the run of 2026-11-29, is more than 1500).
+        let raw = std::env::var("VICTORY_DUMP_RAW").unwrap_or_default();
+        if (raw == "2" || (raw == "1" && f.Width <= 1500))
             && let Some(folder) = folder()
         {
             let _ = std::fs::write(folder.join(format!("{name}-pitch{pitch}.raw")), rows);
@@ -572,7 +573,186 @@ fn dump_one(
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }
+        channels_out(&name, f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows);
         buffer.Unmap(0, None);
+    }
+}
+
+/// Every channel of a texel of `format` as the shader reading it sees it (UNORM as 0..1,
+/// SNORM as -1..1, floats as they are, integers as numbers), and how many channels the format
+/// has. `None` for formats not handled. For [`channels_out`]: the PNG of a target holds RGB only
+/// and scales floats to their largest value, which hid the alpha channels of the G-buffer (where
+/// a title keeps roughness or flags) and the true ranges of its float targets.
+fn texel_channels(format: u32, b: &[u8]) -> Option<(usize, [f32; 4])> {
+    let u16_at = |i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]));
+    let unorm8 = |v: u8| f32::from(v) / 255.0;
+    let snorm8 = |v: u8| (f32::from(v as i8) / 127.0).max(-1.0);
+    Some(match format {
+        27..=30 => (4, [0, 1, 2, 3].map(|i| unorm8(b[i]))),
+        31 => (4, [0, 1, 2, 3].map(|i| snorm8(b[i]))),
+        32 => (4, [0, 1, 2, 3].map(|i| f32::from(b[i] as i8))),
+        87 | 90 | 91 => (4, [unorm8(b[2]), unorm8(b[1]), unorm8(b[0]), unorm8(b[3])]),
+        88 | 92 | 93 => (3, [unorm8(b[2]), unorm8(b[1]), unorm8(b[0]), 1.0]),
+        23..=25 => {
+            let v = u32_at(0);
+            (4, [(v & 0x3ff) as f32 / 1023.0, (v >> 10 & 0x3ff) as f32 / 1023.0, (v >> 20 & 0x3ff) as f32 / 1023.0, (v >> 30) as f32 / 3.0])
+        }
+        26 => {
+            let v = u32_at(0);
+            (3, [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5), 1.0])
+        }
+        9 | 10 => (4, [0, 1, 2, 3].map(|i| half(u16_at(i)))),
+        11 => (4, [0, 1, 2, 3].map(|i| f32::from(u16_at(i)) / 65535.0)),
+        1 | 2 => (4, [0, 1, 2, 3].map(|i| f32::from_bits(u32_at(i)))),
+        33 | 34 => (2, [half(u16_at(0)), half(u16_at(1)), 0.0, 1.0]),
+        15 | 16 => (2, [f32::from_bits(u32_at(0)), f32::from_bits(u32_at(1)), 0.0, 1.0]),
+        35 => (2, [f32::from(u16_at(0)) / 65535.0, f32::from(u16_at(1)) / 65535.0, 0.0, 1.0]),
+        48 | 49 => (2, [unorm8(b[0]), unorm8(b[1]), 0.0, 1.0]),
+        41 => (1, [f32::from_bits(u32_at(0)), 0.0, 0.0, 1.0]),
+        54 => (1, [half(u16_at(0)), 0.0, 0.0, 1.0]),
+        56 => (1, [f32::from(u16_at(0)) / 65535.0, 0.0, 0.0, 1.0]),
+        61 => (1, [unorm8(b[0]), 0.0, 0.0, 1.0]),
+        _ => return None,
+    })
+}
+
+/// Bytes a texel of `format` takes, for the formats [`texel_channels`] handles.
+fn texel_bytes(format: u32) -> usize {
+    match format {
+        1 | 2 => 16,
+        9..=11 | 15 | 16 => 8,
+        48 | 49 | 54 | 56 => 2,
+        61 => 1,
+        _ => 4,
+    }
+}
+
+/// One channel's numbers over a target: lowest, highest, mean, standard deviation, the share
+/// of texels at exactly 0, and for 8-bit channels the most common values.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct ChannelStats {
+    low: f32,
+    high: f32,
+    mean: f64,
+    deviation: f64,
+    zero_percent: f64,
+    /// (value as 0..255, texels), the most common first; 8-bit UNORM channels only.
+    common: Vec<(u32, u64)>,
+}
+
+/// [`ChannelStats`] of each channel of `width * height` texels of `format`; `None` for formats
+/// [`texel_channels`] does not handle.
+fn channel_stats(format: u32, width: usize, height: usize, pitch: usize, rows: &[u8]) -> Option<(usize, Vec<ChannelStats>)> {
+    let n = texel_bytes(format);
+    let (channels, _) = texel_channels(format, rows.get(..n)?)?;
+    let eight_bit = matches!(format, 27..=30 | 87..=93 | 48 | 49 | 61);
+    let mut low = [f32::MAX; 4];
+    let mut high = [f32::MIN; 4];
+    let (mut sum, mut squares, mut zero) = ([0f64; 4], [0f64; 4], [0u64; 4]);
+    let mut counts = vec![[0u64; 256]; if eight_bit { 4 } else { 0 }];
+    let mut finite = [0u64; 4];
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * pitch + x * n;
+            let Some((_, t)) = rows.get(at..at + n).and_then(|b| texel_channels(format, b)) else { continue };
+            for c in 0..channels {
+                let v = t[c];
+                if !v.is_finite() {
+                    continue;
+                }
+                finite[c] += 1;
+                low[c] = low[c].min(v);
+                high[c] = high[c].max(v);
+                sum[c] += f64::from(v);
+                squares[c] += f64::from(v) * f64::from(v);
+                zero[c] += u64::from(v == 0.0);
+                if eight_bit {
+                    counts[c][(v * 255.0).round().clamp(0.0, 255.0) as usize] += 1;
+                }
+            }
+        }
+    }
+    let stats = (0..channels)
+        .map(|c| {
+            let k = finite[c].max(1) as f64;
+            let mean = sum[c] / k;
+            let mut common: Vec<(u32, u64)> = if eight_bit {
+                counts[c].iter().enumerate().filter(|e| *e.1 > 0).map(|(v, &t)| (v as u32, t)).collect()
+            } else {
+                Vec::new()
+            };
+            common.sort_by_key(|e| std::cmp::Reverse(e.1));
+            common.truncate(8);
+            ChannelStats {
+                low: if finite[c] == 0 { 0.0 } else { low[c] },
+                high: if finite[c] == 0 { 0.0 } else { high[c] },
+                mean,
+                deviation: (squares[c] / k - mean * mean).max(0.0).sqrt(),
+                zero_percent: zero[c] as f64 * 100.0 / k,
+                common,
+            }
+        })
+        .collect();
+    Some((channels, stats))
+}
+
+/// One channel of every texel as a grey picture, scaled from `low` (black) to `high` (white).
+fn channel_grey(format: u32, width: usize, height: usize, pitch: usize, rows: &[u8], channel: usize, (low, high): (f32, f32)) -> Vec<u8> {
+    let n = texel_bytes(format);
+    let range = (high - low).max(1e-20);
+    let mut out = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * pitch + x * n;
+            let v = rows.get(at..at + n).and_then(|b| texel_channels(format, b)).map_or(0.0, |(_, t)| t[channel]);
+            let g = if v.is_finite() { ((v - low) / range).clamp(0.0, 1.0) * 255.0 } else { 0.0 } as u8;
+            out.extend([g, g, g, 255]);
+        }
+    }
+    out
+}
+
+/// With the target pictures: each channel's true numbers (`<name>.txt` beside the picture,
+/// and the log), the alpha channel of a four-channel target as a grey picture of its own
+/// (`<name>-alpha.png`; 8-bit and 10:10:10:2 alpha as stored, float alpha from its lowest to its
+/// highest value) and each channel of a two-channel target alone (`<name>-r.png`, `-g.png`,
+/// each from its own lowest to highest: the picture of both scales them together and clips
+/// what is negative). `VICTORY_DUMP_CHANNELS=0` leaves them out.
+fn channels_out(name: &str, format: u32, width: usize, height: usize, pitch: usize, rows: &[u8]) {
+    if std::env::var_os("VICTORY_DUMP_CHANNELS").is_some_and(|v| v == "0") {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let Some((channels, stats)) = channel_stats(format, width, height, pitch, rows) else { return };
+    let mut text = format!("{name}\nformat {format}, {width}x{height}, {channels} channels (UNORM as 0..1, SNORM as -1..1, floats as stored)\n");
+    for (c, s) in stats.iter().enumerate() {
+        let letter = ["r", "g", "b", "a"][c];
+        text.push_str(&format!(
+            "{letter}: low {:.6} high {:.6} mean {:.6} deviation {:.6} zero {:.2}%{}\n",
+            s.low,
+            s.high,
+            s.mean,
+            s.deviation,
+            s.zero_percent,
+            if s.common.is_empty() { String::new() } else { format!(" most common (of 255, texels) {:?}", s.common) }
+        ));
+        tracing::info!(target_name = name, channel = letter, low = s.low, high = s.high, mean = s.mean, deviation = s.deviation, zero_percent = s.zero_percent, "target channel values");
+    }
+    let path = folder.join(format!("{name}.txt"));
+    if let Err(e) = std::fs::write(&path, text) {
+        tracing::warn!(error = %e, path = %path.display(), "target channel values not saved");
+    }
+    let unorm_alpha = matches!(format, 23..=25 | 27..=30 | 87 | 90 | 91);
+    let alone: Vec<(usize, &str)> = match channels {
+        4 => vec![(3, "alpha")],
+        2 => vec![(0, "r"), (1, "g")],
+        _ => Vec::new(),
+    };
+    for (c, suffix) in alone {
+        let (low, high) = if c == 3 && unorm_alpha { (0.0, 1.0) } else { (stats[c].low, stats[c].high) };
+        let grey = channel_grey(format, width, height, pitch, rows, c, (low, high));
+        save_as(&format!("{name}-{suffix}"), width as u32, height as u32, width * 4, false, &grey);
     }
 }
 
@@ -966,6 +1146,43 @@ mod tests {
         assert!(requests.contains(45));
         assert!(!requests.contains(43));
         assert!(!requests.contains(46));
+    }
+
+    /// The numbers the PNG hides: an 8-bit target's alpha and most common values, and a float
+    /// target's true range with negative values.
+    #[test]
+    fn channel_numbers_include_alpha_and_true_float_ranges() {
+        // Two RGBA8 texels: alpha 255 and 51.
+        let rgba8 = [10u8, 20, 30, 255, 10, 40, 30, 51];
+        let (channels, stats) = super::channel_stats(28, 2, 1, 8, &rgba8).unwrap();
+        assert_eq!(channels, 4);
+        assert_eq!((stats[3].low, stats[3].high), (0.2, 1.0));
+        assert_eq!(stats[0].common, vec![(10, 2)]);
+        assert!((stats[1].mean - 30.0 / 255.0).abs() < 1e-6);
+        // RG16F: -0.5 and 2.0 in red, 0 and 0.25 in green.
+        let h = |v: f32| -> [u8; 2] {
+            let bits: u16 = match v {
+                -0.5 => 0xb800,
+                2.0 => 0x4000,
+                0.25 => 0x3400,
+                _ => 0,
+            };
+            bits.to_le_bytes()
+        };
+        let mut rg = Vec::new();
+        for (r, g) in [(-0.5, 0.0), (2.0, 0.25)] {
+            rg.extend(h(r));
+            rg.extend(h(g));
+        }
+        let (channels, stats) = super::channel_stats(34, 2, 1, 8, &rg).unwrap();
+        assert_eq!(channels, 2);
+        assert_eq!((stats[0].low, stats[0].high), (-0.5, 2.0));
+        assert_eq!(stats[1].zero_percent, 50.0);
+        assert!(stats[0].common.is_empty());
+        // The alpha alone, as stored.
+        let grey = super::channel_grey(28, 2, 1, 8, &rgba8, 3, (0.0, 1.0));
+        assert_eq!(grey, vec![255, 255, 255, 255, 51, 51, 51, 255]);
+        assert!(super::channel_stats(70, 1, 1, 4, &[0; 4]).is_none(), "a format not handled");
     }
 
     #[test]

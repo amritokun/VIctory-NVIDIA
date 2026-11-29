@@ -2005,7 +2005,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let guides = rr::gather(host, &camera);
     let recorded = match record_guided(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None, guides.as_ref()) {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(why) => {
+            // The pass that made the guides set its own pipeline and heap in the list: the
+            // title's are set again all the same (`crate::list::external`).
+            let pass_recorded = guides.as_ref().is_some_and(rr::Guides::recorded_work);
+            return fail(&why) || pass_recorded;
+        }
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
@@ -2092,6 +2097,18 @@ fn evaluated(code: i32) -> Option<bool> {
         OUT_OF_VRAM => Some(true),
         _ => None,
     }
+}
+
+/// Whether constants set a second time for one frame and viewport are the ones Streamline now
+/// has: on ok (they were the same as the first), and on "duplicated constants" (27), which
+/// sl.common answers for other ones after it has put them in place of the first
+/// (`ViewportIdFrameData::set`, `commonInterface.h` of 2.14.16; its log then says "Setting
+/// different 'common' constants multiple times within the same frame is NOT allowed!"). Taken
+/// as a failure, a frame Ray Reconstruction refused was left without an upscaler: the second
+/// `slSetConstants` (another `reset` for SR) answered 27, the recording returned, and DLSS SR
+/// never took the frame ([`record_guided`]).
+fn constants_set_again(code: i32) -> bool {
+    matches!(code, abi::RESULT_OK | abi::RESULT_DUPLICATED_CONSTANTS)
 }
 
 /// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
@@ -2234,7 +2251,22 @@ fn record_guided(
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // Ray Reconstruction's options, and what it refuses without an evaluation (a render outside
+    // its range), before the constants: they are set once a frame, for the upscaler that takes it.
+    let guides = guides.filter(|g| match rr::prepare(&viewport, mode, camera, options.pre_exposure, g) {
+        Ok(()) => true,
+        Err(why) => {
+            rr::failed(&why);
+            false
+        }
+    });
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // Ray Reconstruction and SR keep histories of their own: the one that takes over from the
+    // other starts from what it last saw, frames or minutes ago, unless told to start anew.
+    let by_rr_planned = guides.is_some();
+    if rr::switching(by_rr_planned) {
+        constants.reset = abi::TRUE;
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -2261,7 +2293,7 @@ fn record_guided(
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // Ray Reconstruction overrides SR completely (NVIDIA's guide): one or the other per frame.
-    let by_rr = guides.and_then(|g| match rr::evaluate(sl, token, &viewport, list, mode, camera, options.pre_exposure, &inputs, g) {
+    let by_rr = guides.and_then(|g| match rr::evaluate(sl, token, list, mode, camera, &inputs, g) {
         Ok(over_budget) => Some(over_budget),
         Err(why) => {
             rr::failed(&why);
@@ -2269,8 +2301,31 @@ fn record_guided(
         }
     });
     let over_budget = match by_rr {
-        Some(over_budget) => over_budget,
+        Some(over_budget) => {
+            rr::took(true);
+            over_budget
+        }
         None => {
+            // Streamline refused Ray Reconstruction's evaluation after the constants said
+            // whether to start anew for it: SR needs its own answer (anew after Ray
+            // Reconstruction's frames, not after its own). Only where the two differ are the
+            // constants set a second time, and SR takes the frame whatever Streamline says of
+            // that ([`constants_set_again`]): returning here left the frame to neither upscaler,
+            // 30 times in a row before Ray Reconstruction is given up.
+            let anew = abi::boolean(camera.reset || rr::switching(false));
+            if by_rr_planned && anew != constants.reset {
+                constants.reset = anew;
+                // SAFETY: constants for this frame and viewport, set again before the evaluation.
+                let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+                if !constants_set_again(code) {
+                    once!(
+                        warn,
+                        "DLSS: slSetConstants a second time for a frame Ray Reconstruction refused: {} ({code}); DLSS SR takes the frame with the constants as they were set for Ray Reconstruction",
+                        abi::result_name(code)
+                    );
+                }
+            }
+            rr::took(false);
             // SAFETY: an open command list; inputs that live through the call.
             let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
             let Some(over_budget) = evaluated(code) else {
@@ -3536,6 +3591,18 @@ mod tests {
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
         *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A frame Ray Reconstruction refused goes to SR with SR's own `reset`: Streamline answers
+    /// those other constants with "duplicated constants" and has taken them all the same; that
+    /// answer must not leave the frame without an upscaler.
+    #[test]
+    fn other_constants_for_a_frame_count_as_set_on_streamlines_duplicate_answer() {
+        assert_eq!(abi::RESULT_DUPLICATED_CONSTANTS, 27, "sl::Result::eErrorDuplicatedConstants of 2.14.16");
+        assert!(constants_set_again(abi::RESULT_OK));
+        assert!(constants_set_again(abi::RESULT_DUPLICATED_CONSTANTS));
+        assert!(!constants_set_again(26), "missing constants");
+        assert!(!constants_set_again(abi::RESULT_WARN_OUT_OF_VRAM));
     }
 
     /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is
