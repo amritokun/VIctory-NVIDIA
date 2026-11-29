@@ -10,9 +10,11 @@
 //! PlayStation look-alike one was checked on a DragonRise "PC Controller",
 //! 0079:0126, the others follow those pads' usual numbering), and
 //! `VICTORY_PAD_BUTTONS` sets one of its own; `victory pads` shows the
-//! numbers a pad sends. These pads do not rumble (they have no common way
-//! to). A scan thread looks for new pads every [`SCAN`]; each pad has a
-//! reader thread that keeps its latest state until the pad goes away.
+//! numbers a pad sends. These pads have no common way to rumble; the ones
+//! Linux runs with drivers of their own (`hid-pl`, `hid-dr` and the like)
+//! take the output reports those drivers send ([`super::generic_rumble`]). A
+//! scan thread looks for new pads every [`SCAN`]; each pad has a reader
+//! thread that keeps its latest state until the pad goes away.
 //!
 //! After FrancescoGelosoEterea/VIscosity, commit d8db7a0
 //! (`gameinput/hid.rs`), GPL-3.0 like this crate: the axes' assignment and
@@ -392,7 +394,7 @@ fn line(shape: &Shape, raw: &Raw, pad: &PadState) -> String {
 }
 
 #[cfg(windows)]
-pub(super) use host::{monitor, pads};
+pub(super) use host::{Handle, Parser, connection, monitor, pads};
 
 #[cfg(windows)]
 mod host {
@@ -473,8 +475,13 @@ mod host {
             .collect()
     }
 
+    /// The connection id of the pad open at `path`, `None` when none is.
+    pub(in super::super) fn connection(path: &[u16]) -> Option<u64> {
+        lock().iter().find(|pad| pad.path == path).map(|pad| pad.id)
+    }
+
     /// A device handle, closed when dropped.
-    struct Handle(HANDLE);
+    pub(in super::super) struct Handle(pub(in super::super) HANDLE);
 
     // SAFETY: a file handle any thread may use.
     unsafe impl Send for Handle {}
@@ -488,8 +495,8 @@ mod host {
 
     impl Handle {
         /// The device at `path` (no terminator), with `access` (0 to ask it
-        /// about itself only).
-        fn open(path: &[u16], access: u32) -> Option<Handle> {
+        /// about itself only) and `flags` (`FILE_FLAG_OVERLAPPED`, say).
+        pub(in super::super) fn open(path: &[u16], access: u32, flags: u32) -> Option<Handle> {
             let mut name = path.to_vec();
             name.push(0);
             // SAFETY: a terminated path; no security attributes or template.
@@ -500,7 +507,7 @@ mod host {
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    flags,
                     std::ptr::null_mut(),
                 )
             };
@@ -509,7 +516,7 @@ mod host {
     }
 
     /// A device's parser data, freed when dropped.
-    struct Parser(PHIDP_PREPARSED_DATA);
+    pub(in super::super) struct Parser(pub(in super::super) PHIDP_PREPARSED_DATA);
 
     // SAFETY: read-only data the HID parser reads from any thread.
     unsafe impl Send for Parser {}
@@ -522,7 +529,7 @@ mod host {
     }
 
     impl Parser {
-        fn of(handle: &Handle) -> Option<Parser> {
+        pub(in super::super) fn of(handle: &Handle) -> Option<Parser> {
             let mut data = 0;
             // SAFETY: an open device; the output is writable.
             unsafe { HidD_GetPreparsedData(handle.0, &mut data) }.then_some(Parser(data))
@@ -644,7 +651,7 @@ mod host {
     fn look(path: &[u16]) -> Found {
         // Asked about itself first, without read access, which keyboards and
         // mice (that Windows keeps to itself) refuse.
-        let Some(query) = Handle::open(path, 0) else {
+        let Some(query) = Handle::open(path, 0, 0) else {
             return Found::Unknown;
         };
         let mut attributes = HIDD_ATTRIBUTES {
@@ -689,7 +696,7 @@ mod host {
             String::new()
         };
         let shape = parser.shape(&caps);
-        let Some(handle) = Handle::open(path, GENERIC_READ) else {
+        let Some(handle) = Handle::open(path, GENERIC_READ, 0) else {
             return Found::Unknown;
         };
         Found::Pad {

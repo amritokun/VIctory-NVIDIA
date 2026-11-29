@@ -253,7 +253,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, rumble, stop_rumble, write};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -504,7 +504,7 @@ mod host {
     /// Writes one output report, waiting at most [`WRITE_MS`] for it;
     /// `false` when it did not go out (the reader then notices a pad that
     /// went away on its own).
-    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+    pub(in super::super) fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
