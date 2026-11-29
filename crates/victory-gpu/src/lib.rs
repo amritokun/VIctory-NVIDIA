@@ -140,6 +140,8 @@ mod pairmiss;
 #[cfg(windows)]
 mod shadow;
 mod steal;
+#[cfg(test)]
+mod steal_bench;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

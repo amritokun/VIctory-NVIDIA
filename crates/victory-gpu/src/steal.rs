@@ -13,8 +13,24 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+/// Tests and benchmarks: 0 off, 1 on, 2 as the environment says.
+#[cfg(test)]
+static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Tests and benchmarks: [`on`] (`None`: as the environment says).
+#[cfg(test)]
+pub(crate) fn set_on(forced: Option<bool>) {
+    FORCED.store(forced.map_or(2, u8::from), Ordering::Relaxed);
+}
+
 /// Whether the shares are used (`VICTORY_WIDE_STEAL=1`).
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    match FORCED.load(Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_WIDE_STEAL").is_ok_and(|v| v.trim() == "1"))
 }
