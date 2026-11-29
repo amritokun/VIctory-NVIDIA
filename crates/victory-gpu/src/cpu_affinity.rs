@@ -67,6 +67,7 @@ pub const MODELS: &[Model] = &[
     Model { id: "5700x3d", name: "RYZEN 7 5700X3D", cores: 8, ccds: 1, vcache_cores: 8, l3_mb: 96, both: false, mobile: false },
     Model { id: "5800x3d", name: "RYZEN 7 5800X3D", cores: 8, ccds: 1, vcache_cores: 8, l3_mb: 96, both: false, mobile: false },
     // AM5, Zen 4.
+    Model { id: "7500x3d", name: "RYZEN 5 7500X3D", cores: 6, ccds: 1, vcache_cores: 6, l3_mb: 96, both: false, mobile: false },
     Model { id: "7600x3d", name: "RYZEN 5 7600X3D", cores: 6, ccds: 1, vcache_cores: 6, l3_mb: 96, both: false, mobile: false },
     Model { id: "7800x3d", name: "RYZEN 7 7800X3D", cores: 8, ccds: 1, vcache_cores: 8, l3_mb: 96, both: false, mobile: false },
     Model { id: "7900x3d", name: "RYZEN 9 7900X3D", cores: 12, ccds: 2, vcache_cores: 6, l3_mb: 128, both: false, mobile: false },
@@ -479,7 +480,7 @@ mod tests {
             assert!(m.vcache_cores <= m.cores && (m.ccds == 1) == (m.vcache_cores == m.cores) || m.both);
             assert_eq!(model_of_brand(&format!("AMD Ryzen 9 {} 16-Core Processor", m.name.rsplit(' ').next().unwrap())), Some(m));
         }
-        for id in ["5800x3d", "5700x3d", "5600x3d", "5500x3d", "7800x3d", "7900x3d", "7950x3d", "9800x3d", "9900x3d", "9950x3d", "7945hx3d", "9955hx3d"] {
+        for id in ["5800x3d", "5700x3d", "5600x3d", "5500x3d", "7500x3d", "7600x3d", "7800x3d", "7900x3d", "7950x3d", "9800x3d", "9900x3d", "9950x3d", "7945hx3d", "9955hx3d"] {
             assert!(model(id).is_some(), "{id}");
         }
         assert_eq!(model_of_brand("AMD Ryzen 9 9950X3D2 16-Core Processor").map(|m| m.id), Some("9950x3d2"));
