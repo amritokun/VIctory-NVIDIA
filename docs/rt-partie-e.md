@@ -88,3 +88,32 @@ Corrigeable ? Pas sans risque :
 Pour 146 draws par image pendant une minute sur 75, je ne propose pas de correctif. Un réglage
 `VICTORY_DYNAMIC_SLOTS` valable aussi sur NVIDIA (par exemple 280 000) serait un essai simple,
 dans `descriptor/host.rs` : à décider.
+
+## 4. Ce que change la release v2026.11.29.01 (829188e9)
+
+Écrit au report sur `port/pipeline` (base 3e9a35f2).
+
+- **Le builder peut maintenant tourner sur NVIDIA.** Avant `b4e8a757`, trois de ses programmes
+  (wave64) ne se traduisaient pas sur des vagues de 32. Le builder restait donc coupé
+  (« missing=3 ») même avec `VICTORY_BVH_BUILDER=1`, et les mesures RTX 5080 de
+  `docs/findings.md` datent d'avant ce correctif. Le README de main le résume : les draws
+  abandonnés pour lui passent de milliers par image à un.
+- **Le chevauchement des structures dynamiques**, qui rendait l'image pire avec le builder, est
+  traité par `801070ae` (#689). Les tailles compactées sont répondues à l'appel du builder
+  (`VICTORY_BVH_SIZE_ANSWER`, actif dès que le builder l'est).
+- **Il reste optionnel** : `VICTORY_BVH_BUILDER=1`, éteint par défaut.
+
+Ce qui change dans mes conclusions :
+- L'argument « l'image est pire avec le builder » n'est plus établi. Il date d'avant ces deux
+  correctifs.
+- Le coût sur ce PC reste à mesurer. L'estimation du point 2 (thread d'envoi +15 à 20 ms,
+  ~1,5 Go de mémoire du titre par adresse sur une carte de 8 Go) n'a pas été remesurée sur
+  main.
+- Verdict révisé : **une partie de test vaut la peine**, sur un trajet court, avec
+  `--set VICTORY_BVH_BUILDER=1`. À surveiller : out-of-VRAM, « submit thread ms/frame », et la
+  ligne des abandons par cause (« ray-tracing builder off » doit tomber vers 0). Si la VRAM
+  tient, l'image gagne les ombres tracées, la lumière indirecte et les reflets du titre, et la
+  doublure `VICTORY_AMBIENT` s'efface d'elle-même.
+- Les zones dynamiques des tas de vues sont aussi revues sur main (`dynamic_slots_for`,
+  `unparked_room` dans `draw.rs`). La proposition du point 3 est donc caduque : il faut une
+  nouvelle partie pour voir s'il reste des « binding failed ».
