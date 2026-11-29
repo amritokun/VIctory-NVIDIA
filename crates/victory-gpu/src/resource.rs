@@ -1341,6 +1341,15 @@ pub(crate) fn held_only() -> bool {
     })
 }
 
+/// The levels the cap (`VICTORY_TEXTURE_MAX`, `crate::tiles::cap`) leaves
+/// out of a placed 2D texture's host copy, made from that level on
+/// ([`base_level`]); 0: none. Needs [`held_only`] (`VICTORY_LEVELS_ON_DEMAND=0`).
+#[cfg(windows)]
+fn cap_first(desc: &ResourceDesc) -> u32 {
+    let width = u32::try_from(desc.width).unwrap_or(u32::MAX);
+    crate::tiles::skip_levels(width, desc.height, u32::from(desc.mip_levels), crate::tiles::cap())
+}
+
 /// The first level a placed texture's view shows: of views of one 2D
 /// texture (the others show whole textures). After victory-amd 4436f8f1.
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
@@ -1445,6 +1454,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    // Never more than the cap holds (`VICTORY_TEXTURE_MAX`): a view of a
+    // larger level shows the cap's (`from_base` clamps it).
+    let first = first.max(cap_first(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1833,9 +1845,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
+            let capped = cap_first(&r.desc);
+            let mut first = wanted.min(viewed);
+            // The cap (`VICTORY_TEXTURE_MAX`): no view makes it hold more.
+            if capped > 0 {
+                first = if first == u32::MAX { capped } else { first.max(capped) };
+            }
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
+            }
+            if capped > 0 && base > 0 {
+                let whole = footprint(&r.desc).map_or(0, |f| f.size);
+                let held = footprint(&r.desc.levels_from(base)).map_or(whole, |f| f.size);
+                crate::tiles::note_capped(base, whole.saturating_sub(held));
             }
         }
         let texture = match texture {
@@ -2679,21 +2701,8 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
-    // Without one, while textures are kept for minutes, a part of them at
+    let began = std::time::Instant::now();
+    // Without a limit, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
     const PART: usize = 8192;
@@ -2707,24 +2716,14 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
-    let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+    let evict_one = |at: usize, went: &mut u64, bytes: &mut u64, first: &mut Option<usize>| -> Option<std::sync::Arc<HostTexture>> {
         // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
+        // lock held by the caller (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            continue;
+            return None;
         }
         if host_idle.is_some() {
             // All of the placed texture's range, not just its first page:
@@ -2738,7 +2737,7 @@ pub(crate) fn let_go_idle() {
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
-                continue;
+                return None;
             }
         }
         let gone = {
@@ -2768,23 +2767,146 @@ pub(crate) fn let_go_idle() {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
+            *went += 1;
+            *bytes += host.bytes;
             if first.is_none() {
-                first = Some(at);
+                *first = Some(at);
             }
             if host_idle.is_some() {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
-            crate::host::retire(host);
+            Some(host)
+        } else {
+            None
         }
+    };
+    if crate::host::sweep_async() {
+        // Chunked scan & eviction: hold `TEXTURES` only for short batches so
+        // texture creation and destruction on the title and submit threads do
+        // not stall behind a 100k-entry sweep (`VICTORY_SWEEP_ASYNC`).
+        const SCAN_CHUNK: usize = 2048;
+        const EVICT_CHUNK: usize = 64;
+        if most != u64::MAX {
+            let mut by_age: Vec<(u64, usize)> = Vec::new();
+            let mut cursor = 0usize;
+            loop {
+                let mut count = 0usize;
+                let mut last = cursor;
+                {
+                    let all = textures();
+                    for &at in all.range(cursor..).take(SCAN_CHUNK) {
+                        count += 1;
+                        last = at;
+                        // SAFETY: table lock `all` is held for this chunk.
+                        let r = unsafe { &*(at as *const Resource) };
+                        let used = r.host.used.load(Relaxed);
+                        if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                            by_age.push((used & 0xffff_ffff, at));
+                        }
+                    }
+                }
+                if count < SCAN_CHUNK {
+                    break;
+                }
+                cursor = last.saturating_add(1);
+                std::thread::yield_now();
+            }
+            by_age.sort_unstable();
+            let mut to_retire = Vec::new();
+            for chunk in by_age.chunks(EVICT_CHUNK) {
+                if bytes >= most {
+                    break;
+                }
+                {
+                    let all = textures();
+                    for &(_, at) in chunk {
+                        if bytes >= most {
+                            break;
+                        }
+                        if !all.contains(&at) {
+                            continue;
+                        }
+                        if let Some(host) = evict_one(at, &mut went, &mut bytes, &mut first) {
+                            to_retire.push(host);
+                        }
+                    }
+                }
+                for host in to_retire.drain(..) {
+                    crate::host::retire(host);
+                }
+                std::thread::yield_now();
+            }
+        } else {
+            let mut cursor = if part == PART { FROM.load(Relaxed) } else { 0 };
+            let mut left = part;
+            let mut to_retire = Vec::new();
+            while left > 0 {
+                let take = left.min(SCAN_CHUNK);
+                let mut count = 0usize;
+                let mut last = cursor;
+                {
+                    let all = textures();
+                    for &at in all.range(cursor..).take(take) {
+                        count += 1;
+                        last = at;
+                        if let Some(host) = evict_one(at, &mut went, &mut bytes, &mut first) {
+                            to_retire.push(host);
+                        }
+                    }
+                }
+                for host in to_retire.drain(..) {
+                    crate::host::retire(host);
+                }
+                left = left.saturating_sub(count);
+                if count < take {
+                    if part == PART {
+                        FROM.store(0, Relaxed);
+                    }
+                    break;
+                }
+                cursor = last.saturating_add(1);
+                if part == PART && left == 0 {
+                    FROM.store(cursor, Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        }
+    } else {
+        let all = textures();
+        // With a limit, the longest idle first.
+        let mut by_age: Vec<(u64, usize)> = Vec::new();
+        if most != u64::MAX {
+            for &at in all.iter() {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            }
+            by_age.sort_unstable();
+        }
+        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+        let mut looked = 0;
+        for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+            if bytes >= most {
+                break;
+            }
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
+            if let Some(host) = evict_one(at, &mut went, &mut bytes, &mut first) {
+                crate::host::retire(host);
+            }
+        }
+        // The table of textures is let go first: `slot_evict` takes it itself,
+        // and a lock taken twice by one thread waits for ever (upstream's patch
+        // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
+        // card passed its line).
+        drop(all);
     }
-    // The table of textures is let go first: `slot_evict` takes it itself,
-    // and a lock taken twice by one thread waits for ever (upstream's patch
-    // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
-    // card passed its line).
-    drop(all);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);

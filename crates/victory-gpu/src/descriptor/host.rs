@@ -257,8 +257,7 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// 113). What is done is the same: forgetting a slot that is not there does
 /// nothing.
 fn spans_quick() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
+    if let Some(on) = crate::ab_pick!("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -359,8 +358,7 @@ pub(crate) fn show_after() -> bool {
 /// it showed (or the neutral texture) and flips it when every submission
 /// begun before the texture was made has finished.
 pub(crate) fn show_new_later() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
+    if let Some(on) = crate::ab_pick!("VICTORY_SHOW_NEW_LATER") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -521,8 +519,14 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    STOOD_IN.fetch_add(1, Ordering::Relaxed);
     Some(texture.clone())
 }
+
+/// Since the start: texture slots given the neutral texture by
+/// [`neutral_for`] (they would have read zeros: black, or green where the
+/// title decodes YCoCg or a two-channel map).
+pub(crate) static STOOD_IN: AtomicU64 = AtomicU64::new(0);
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
@@ -5801,17 +5805,69 @@ fn make_twinned(
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
 fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+    fn shift(first: &mut u32, levels: &mut u32, clamp: &mut f32, base: u32) {
+        let lost = base.saturating_sub(*first);
+        *first = first.saturating_sub(base);
+        if *levels != u32::MAX {
+            *levels = levels.saturating_sub(lost).max(1);
+        }
+        *clamp = (*clamp - base as f32).max(0.0);
+    }
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+        }
+        // A one-slice texture (the only kind with a base, `base_level`)
+        // viewed as an array: its levels count from the base too, or the
+        // view names levels the host copy has not (`VICTORY_BASE_ARRAYS=0`:
+        // left as the title wrote it, as before). From fix/gfx 595671e.
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY if base_arrays() => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+        }
+        _ => {}
+    }
+}
+
+/// Whether [`from_base`] shifts array views too (`VICTORY_BASE_ARRAYS=0`: not).
+fn base_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BASE_ARRAYS").is_none_or(|v| v != "0"))
+}
+
+/// With the frame line, per frame since the last: texture slots made stale
+/// by a newer view near them, slots given the neutral texture
+/// ([`neutral_for`]), slots that went on showing another texture of their
+/// kind (moved, sized, other) until the new one came, and under
+/// `VICTORY_KEEP_SHOWN=checked` the moved ones whose bytes differed (shown
+/// neutral instead). What the picture's glitches (black, green, a texture
+/// flickering to another) come from, counted. From fix/gfx 12cc6cb.
+pub(crate) fn glitch_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+    let now = [
+        STALE[0].load(Relaxed),
+        STOOD_IN.load(Relaxed),
+        REWRITTEN[0].load(Relaxed),
+        REWRITTEN[1].load(Relaxed),
+        REWRITTEN[2].load(Relaxed),
+        REWRITTEN[4].load(Relaxed),
+        CHECKED[1].load(Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let d: Vec<f64> = now.iter().zip(last.iter()).map(|(n, l)| n.saturating_sub(*l) as f64 / frames.max(1.0)).collect();
+    *last = now;
+    drop(last);
+    if d.iter().all(|&x| x == 0.0) {
         return;
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+    tracing::info!(
+        "texture slots per frame: {:.1} made stale by a newer view near them, {:.1} given the neutral texture, rewritten with another texture {:.1} moved / {:.1} sized / {:.1} other, {:.1} of them kept the old one meanwhile (VICTORY_KEEP_SHOWN), {:.1} moved with other bytes shown neutral (=checked)",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6]
+    );
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -5896,8 +5952,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// description placed elsewhere ([`Kin::Moved`]) is kept only when both
 /// memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
+    if let Some(on) = crate::ab_pick!("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();

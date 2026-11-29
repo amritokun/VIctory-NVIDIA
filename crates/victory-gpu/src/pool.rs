@@ -758,8 +758,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
 /// small texture).
 fn small_placement() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
+    if let Some(on) = crate::ab_pick!("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -85,6 +85,9 @@ pub(crate) struct Staging {
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
     detiled: std::sync::atomic::AtomicU32,
+    /// Whether the cap (`VICTORY_TEXTURE_MAX`) took levels from it, and
+    /// was counted for it.
+    capped: std::sync::atomic::AtomicBool,
     judged: [std::sync::atomic::AtomicU64; 2],
     /// For such a texture: when an upload last left a held level without
     /// tiles (`crate::host::moment`, never 0; 0: none did). The upload is
@@ -504,6 +507,9 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
     let out = f();
     REFRESH_WAITS[slot].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    if slot == 2 {
+        crate::longframe::since(crate::longframe::at::REFRESH_STILL, started);
+    }
     out
 }
 
@@ -608,8 +614,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -618,19 +624,31 @@ pub(crate) fn let_go_idle() {
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running.
+    // running. Retire outside the table lock so GPU-safe deferred drops work
+    // even while flights are in the air (`VICTORY_SWEEP_ASYNC`).
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
+    let mut gone = Vec::new();
+    let keys: Vec<usize> = map
+        .iter()
+        .filter_map(|(&k, s)| {
+            let idle = Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            idle.then_some(k)
+        })
+        .collect();
+    for k in keys {
+        if let Some(s) = map.remove(&k) {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            gone.push(s);
         }
-        keep
-    });
+    }
+    drop(guard);
+    for s in gone {
+        crate::host::retire(s);
+    }
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
@@ -1514,6 +1532,27 @@ impl Staging {
                 }
             }
         }
+        // The cap (`crate::tiles`): the largest levels are not the card's.
+        let skip = crate::tiles::skip_levels(
+            self.layout.desc.width,
+            self.layout.desc.height,
+            mips.len() as u32,
+            crate::tiles::cap(),
+        );
+        if skip > 0 {
+            let kept = held & !((1u32 << skip) - 1);
+            if kept != 0 {
+                let dropped = held & !kept;
+                if !self.capped.swap(true, std::sync::atomic::Ordering::Relaxed) && dropped != 0 {
+                    let bytes: u64 = (0..skip as usize)
+                        .filter(|&l| dropped & (1 << l) != 0)
+                        .map(|l| if l == 0 { self.layout.slice_size } else { mips[l - 1].offset } - mips[l].offset)
+                        .sum();
+                    crate::tiles::note_capped(dropped.count_ones(), bytes);
+                }
+                return kept;
+            }
+        }
         held
     }
 
@@ -1613,6 +1652,7 @@ impl Staging {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::longframe::since(crate::longframe::at::REFRESH, whole);
         read
     }
 
@@ -1927,19 +1967,38 @@ impl Staging {
 
     /// On the card's way: records in `list` (the prelude of a list of
     /// submission `submission`) the detiling of the staging buffer, unless
-    /// a prelude of the same submission already did. False if nothing was
-    /// recorded.
-    pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
+    /// Claims GPU detiling of this staging buffer for `submission` once per
+    /// submission so serial prelude planning preserves GPU command-list order
+    /// even when preludes record in parallel (`VICTORY_PARALLEL_PRELUDE`).
+    pub(crate) fn claim_detile(&self, submission: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
+        let Some(gpu) = &self.gpu else {
             return false;
         };
-        if gpu.recorded.swap(submission, Relaxed) == submission {
+        if crate::gpudetile::detiler().is_none() {
             return false;
         }
+        gpu.recorded.swap(submission, Relaxed) != submission
+    }
+
+    /// Records the GPU detile previously claimed by [`Self::claim_detile`].
+    pub(crate) fn record_detile_claimed(&self, list: &ID3D12GraphicsCommandList) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
+            return;
+        };
         crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
+    }
+
+    /// a prelude of the same submission already did. False if nothing was
+    /// recorded.
+    pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
+        if !self.claim_detile(submission) {
+            return false;
+        }
+        self.record_detile_claimed(list);
         true
     }
 
@@ -2515,6 +2574,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
         detiled: std::sync::atomic::AtomicU32::new(0),
+        capped: std::sync::atomic::AtomicBool::new(false),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),

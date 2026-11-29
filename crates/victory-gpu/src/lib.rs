@@ -62,6 +62,7 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+pub mod longframe;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -100,7 +101,7 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod ab;
 #[cfg(windows)]
 mod tdr;
@@ -126,7 +127,7 @@ pub use upload::reserve_space as reserve_upload_space;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }

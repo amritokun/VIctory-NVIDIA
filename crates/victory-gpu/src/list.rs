@@ -2376,7 +2376,7 @@ fn group_waits(writes: GroupWrites) -> bool {
     {
         static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_GROUP_WAITS")) {
-            return crate::ab::on(bit) || writes == GroupWrites::Ended;
+            return crate::ab::on(bit).unwrap_or(group_waits_set() == 0) || writes == GroupWrites::Ended;
         }
     }
     match group_waits_set() {

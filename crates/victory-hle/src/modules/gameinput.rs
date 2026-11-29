@@ -1513,6 +1513,8 @@ mod host {
                 };
                 Some((from, to, vk))
             });
+            // The scripted teleports (`VICTORY_TELEPORT`) count from here too.
+            victory_loader::teleport::input_started();
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;

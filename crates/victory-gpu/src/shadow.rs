@@ -800,8 +800,11 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy: Vec<(usize, usize)> = if !shadow.has_pending.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect()
+        };
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -1900,6 +1903,50 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+/// Like [`wide_each`], but borrows a scoped `Fn(usize) + Sync` closure instead
+/// of requiring `'static`, avoiding `Arc`/clone allocations when workers share
+/// read-only slices on the caller's stack.
+///
+/// SAFETY: `wide(jobs)` blocks until every worker job has finished before
+/// returning, so the borrowed closure reference stays valid for the entire
+/// duration of every worker invocation.
+pub(crate) fn wide_each_scoped<F: Fn(usize) + Sync>(n: usize, work: &F) {
+    if n == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(n);
+    if threads < 2 {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
+    #[derive(Clone, Copy)]
+    struct Work(*const ());
+    // SAFETY: `F: Sync`, and `wide` joins all jobs before this function returns.
+    unsafe impl Send for Work {}
+    unsafe impl Sync for Work {}
+    fn call<F: Fn(usize) + Sync>(w: Work, i: usize) {
+        // SAFETY: pointer to `work: &F` on the caller's stack, valid until `wide` returns.
+        unsafe { (&*(w.0 as *const F))(i) };
+    }
+    let raw = Work(std::ptr::from_ref(work).cast());
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = (0..threads)
+        .map(|_| {
+            let next = next.clone();
+            Box::new(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                call::<F>(raw, i);
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -2036,6 +2083,10 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_chunk(copies, WIDE_JOB)
+}
+
+fn copy_jobs_chunk(copies: Vec<(usize, usize, usize)>, chunk: usize) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -2054,11 +2105,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (chunk - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= chunk {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -3745,6 +3796,11 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy's memory is tracked by write guards (`GUARDED` view memory).
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -4213,11 +4269,18 @@ impl Shadow {
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
-        let was = title.clone();
-        if !merge_piece(now, held, title) {
-            return 0;
+        thread_local! {
+            static MERGE_WAS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        put_changed(start + at, &was, title)
+        MERGE_WAS.with(|cell| {
+            let mut was = cell.borrow_mut();
+            was.clear();
+            was.extend_from_slice(title);
+            if !merge_piece(now, held, title) {
+                return 0;
+            }
+            put_changed(start + at, &was, title)
+        })
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -4418,6 +4481,9 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
+            return false;
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self

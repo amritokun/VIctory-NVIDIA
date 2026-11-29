@@ -176,6 +176,10 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
+    // The least light on screen in nights and shadows (crate::ambient::tuning reads it every second).
+    Item { var: "VICTORY_AMBIENT_FLOOR", label: "LIGHT FLOOR (NIGHTS)", values: &[("", "OFF"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.3", "0.3")], live: true },
+    // Daytime shadows: a share of the bright surfaces' light, and sunlit surfaces counted in full (crate::ambient::Day).
+    Item { var: "VICTORY_AMBIENT_DAY", label: "LIGHT FLOOR (DAYS)", values: &[("", "OFF"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3"), ("0.4", "0.4")], live: true },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).

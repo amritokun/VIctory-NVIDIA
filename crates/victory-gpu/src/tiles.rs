@@ -43,6 +43,19 @@
 //!   keeps its tiles; it is hidden by the views and written with zeros at
 //!   the next upload. Its tiles go back when the host copy does.
 //!
+//! A cap on the texture's size (`VICTORY_TEXTURE_MAX=<px>`; 0 or unset:
+//! off): a texture whose largest level is above it on either side holds
+//! only the levels at or below it, as if the title did not hold the
+//! others ([`skip_levels`], `texture.rs` `held_levels`). Those levels
+//! are zeros in the staging buffer, get no tiles, and their bytes are
+//! not in the room's count; the views start at the first level with
+//! tiles (`show_from`: `MostDetailedMip` moved up, `MipLevels` fewer,
+//! `ResourceMinLODClamp` lowered by the shift), so a shader samples the
+//! cap level, sharper than nothing and not black. A shader `Load()` or
+//! an explicit-mip fetch counts mips from the view's first one: it sees
+//! the cap level as its level 0 (as with every level the title does not
+//! hold).
+//!
 //! Only for a texture the title places in memory and fills, two-dimensional,
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
@@ -103,6 +116,47 @@ pub(crate) fn wanted() -> bool {
         );
         on
     })
+}
+
+/// Since the start: textures the cap took levels from; levels skipped;
+/// bytes of the card (tiles of 64 KiB, as given) those levels would take.
+pub(crate) static CAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The cap, in texels of a texture's larger side (`VICTORY_TEXTURE_MAX`;
+/// 0: none).
+pub(crate) fn cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_cap(std::env::var("VICTORY_TEXTURE_MAX").ok().as_deref());
+        if cap > 0 {
+            tracing::info!(cap, "textures above the cap keep only the levels at or below it on the card (VICTORY_TEXTURE_MAX)");
+        }
+        cap
+    })
+}
+
+fn parse_cap(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// How many of the largest levels of a texture of `width` by `height`
+/// texels and `levels` levels the cap `cap` leaves out: the levels whose
+/// larger side is above `cap`. None for a cap of 0; the last level is
+/// always kept.
+pub(crate) fn skip_levels(width: u32, height: u32, levels: u32, cap: u32) -> u32 {
+    if cap == 0 || levels == 0 {
+        return 0;
+    }
+    let side = width.max(height);
+    (0..levels - 1).take_while(|&l| (side >> l).max(1) > cap).count() as u32
+}
+
+/// Counts a texture the cap took `levels` levels of `bytes` bytes from
+/// (once a texture).
+pub(crate) fn note_capped(levels: u32, bytes: u64) {
+    CAPPED[0].fetch_add(1, Ordering::Relaxed);
+    CAPPED[1].fetch_add(u64::from(levels), Ordering::Relaxed);
+    CAPPED[2].fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn parse_floor(value: Option<&str>) -> u64 {
@@ -683,6 +737,15 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 /// For the log, with the texture queue's line: what this saves, and what
 /// the mapping calls cost since the line before.
 pub(crate) fn status() {
+    if cap() > 0 {
+        tracing::info!(
+            "texture cap {} px: {} textures held below their size, {} levels left out, {} MB the card was not asked for",
+            cap(),
+            CAPPED[0].load(Ordering::Relaxed),
+            CAPPED[1].load(Ordering::Relaxed),
+            CAPPED[2].load(Ordering::Relaxed) >> 20,
+        );
+    }
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {
@@ -1469,6 +1532,50 @@ void look() {
             s[3] >> 20,
             s[8]
         );
+    }
+
+    #[test]
+    fn the_cap_skips_the_levels_above_it() {
+        assert_eq!(skip_levels(4096, 4096, 13, 2048), 1);
+        assert_eq!(skip_levels(4096, 1024, 13, 2048), 1);
+        assert_eq!(skip_levels(1024, 4096, 13, 1024), 2);
+        assert_eq!(skip_levels(2048, 2048, 12, 2048), 0);
+        assert_eq!(skip_levels(4096, 4096, 13, 0), 0);
+        assert_eq!(skip_levels(4096, 4096, 13, 1), 12);
+        // The last level stays.
+        assert_eq!(skip_levels(4096, 4096, 3, 1), 2);
+        assert_eq!(skip_levels(512, 512, 10, 1024), 0);
+        assert_eq!(parse_cap(Some(" 2048 ")), 2048);
+        assert_eq!(parse_cap(Some("x")), 0);
+        assert_eq!(parse_cap(None), 0);
+    }
+
+    #[test]
+    fn a_capped_view_starts_at_the_cap_level() {
+        let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        srv.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+            MostDetailedMip: 0,
+            MipLevels: u32::MAX,
+            PlaneSlice: 0,
+            ResourceMinLODClamp: 1.5,
+        };
+        let skip = skip_levels(4096, 4096, 13, 1024);
+        assert_eq!(skip, 2);
+        show_from(&mut srv, skip, 13);
+        // SAFETY: `ViewDimension` selects `Texture2D`.
+        let v = unsafe { srv.Anonymous.Texture2D };
+        assert_eq!((v.MostDetailedMip, v.MipLevels), (2, u32::MAX));
+        // (Ours keeps the title's clamp: `show_from_preserves_resource_min_lod_for_2d_and_2d_array`.)
+        assert_eq!(v.ResourceMinLODClamp, 1.5);
+        // A view of only the skipped levels shows the cap level.
+        srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 2, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+        show_from(&mut srv, skip, 13);
+        // SAFETY: as above.
+        let v = unsafe { srv.Anonymous.Texture2D };
+        assert_eq!((v.MostDetailedMip, v.MipLevels), (2, 1));
     }
 
     #[test]

@@ -4234,7 +4234,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, EXPOSURE, LIGHT, LUX, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4490,6 +4490,8 @@ impl State {
                     size: [of.Width as u32, of.Height],
                     slices: 1,
                     depth_size: [of.Width as u32, of.Height],
+                    exposure: None,
+                    lux: None,
                 })
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
@@ -4580,12 +4582,66 @@ impl State {
             };
             crate::list::ensure_state(list, resource as This, state);
         }
+        // For the floor: the title's exposure (a small float texture) and the
+        // host address of its lux factor (16 bytes in the copy the program's
+        // view of them reads), where the radiance program reads them.
+        let (exposure, lux) = if role == Role::Radiance && crate::ambient::exposure_wanted() {
+            let float_view = |(slot, offset): (u8, u32), own: &D3D12_RESOURCE_DESC| {
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return false;
+                };
+                let view = crate::descriptor::view(table + u64::from(offset) * 4)
+                    .map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+                let format = match view {
+                    Some(View::Shader(_, Some(d))) => crate::resource::pc_format(d[0]),
+                    Some(View::Shader(_, None)) => own.Format.0 as u32,
+                    _ => return false,
+                };
+                // R32G32B32A32, R16G16B16A16, R32G32, R11G11B10, R16G16, R32, R16 floats.
+                matches!(format, 2 | 10 | 16 | 26 | 34 | 41 | 54)
+            };
+            let exposure = entry(ResourceType::Srv, EXPOSURE)
+                .filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width <= 4
+                        && d.Height <= 4
+                        && float_view(EXPOSURE, d)
+                })
+                .map(|(_, handle)| handle);
+            let lux = t
+                .used
+                .iter()
+                .any(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == LUX)
+                .then(|| match self.roots_ref(true).get(usize::from(LUX.0)) {
+                    Some(Root::Table(table)) => crate::descriptor::view(table + u64::from(LUX.1) * 4),
+                    _ => None,
+                })
+                .flatten()
+                .and_then(|view| crate::descriptor::host::buffer_copy(&view))
+                .filter(|(_, _, len)| *len >= 4)
+                .map(|(shadow, address, _)| {
+                    list.keep(&shadow.buffer);
+                    shadow.gpu(address)
+                })
+                .filter(|gpu| gpu % 4 == 0);
+            if exposure.is_none() {
+                once!("indirect light's floor: no float texture of at most 4x4 at the radiance program's exposure place");
+            }
+            if exposure.is_some() && lux.is_none() {
+                once!("indirect light's floor: no lux factor at the radiance program's place; taken as 1");
+            }
+            (exposure, lux)
+        } else {
+            (None, None)
+        };
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            exposure,
+            lux,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
