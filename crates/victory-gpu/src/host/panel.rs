@@ -205,7 +205,7 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            crate::draw::dropped_all(),
             recording,
             crate::draw::drawn(),
         ])
@@ -1057,6 +1057,30 @@ mod tests {
         (a.0[1], b.0[1]) = (50, 20);
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
+    }
+
+    #[test]
+    fn skipped_work_is_counted_across_a_frame_meter_reset() {
+        use crate::draw::{record_test_drops, take_dropped};
+
+        // Use a fresh process so the shared counters cannot affect other tests.
+        const CHILD: &str = "VICTORY_TEST_PANEL_METER_RESET";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::panel::tests::skipped_work_is_counted_across_a_frame_meter_reset"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+
+        record_test_drops(8);
+        let before = Counters::now();
+        record_test_drops(12);
+        assert_eq!(take_dropped(), 20);
+        record_test_drops(8);
+        assert_eq!(Counters::now().since(before, 10.0)[8], 2.0);
     }
 
     #[test]
