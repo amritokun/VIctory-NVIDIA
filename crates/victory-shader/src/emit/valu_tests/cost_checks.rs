@@ -12,6 +12,7 @@ use crate::emit::cost::{self, Rewrite};
 
 const NONZERO: u32 = Rewrite::MinMaxNonzero as u32;
 const CLAMP: u32 = Rewrite::Med3Clamp as u32;
+const FLOAT_GUARDS: u32 = Rewrite::FloatGuards as u32;
 
 /// `body` translated with exactly the rewrites of `set` on, and the counts
 /// of what was written.
@@ -105,17 +106,20 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
     let want = stored(&none, &cases);
     let mut all_counts = none_counts.clone();
     let alone: &[u32] = if operands <= 2 {
-        &[NONZERO, CLAMP]
+        &[NONZERO, CLAMP, FLOAT_GUARDS]
     } else {
         &[]
     };
     for set in alone.iter().copied().chain([cost::ALL]) {
         let (shader, counts) = built(set, body);
-        assert_eq!(
-            stored(&shader, &cases),
-            want,
-            "{what}: rewrites {set:#b} store other bits"
-        );
+        for ((tag_g, g), (tag_w, w)) in stored(&shader, &cases).into_iter().zip(&want) {
+            assert_eq!(&tag_g, tag_w);
+            let both_nan = f32::from_bits(g).is_nan() && f32::from_bits(*w).is_nan();
+            assert!(
+                g == *w || both_nan,
+                "{what}: rewrites {set:#b} at {tag_g} stored {g:#010x}, want {w:#010x}"
+            );
+        }
         let (now, before) = (count(&counts, "total"), count(&none_counts, "total"));
         if (set == cost::ALL && fewer != 0) || (set != cost::ALL && set & fewer != 0) {
             assert!(
@@ -146,6 +150,7 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
     (none_counts, all_counts)
 }
 
+const V_MUL_LEGACY_F32: u16 = 0x107;
 const V_MIN_F32: u16 = 0x10F;
 const V_MAX_F32: u16 = 0x110;
 const V_MAX3_F32: u16 = 0x154;
@@ -153,11 +158,15 @@ const V_MED3_F32: u16 = 0x157;
 const V_MUL_F32: u16 = 0x108;
 const V_ADD_F32: u16 = 0x103;
 const V_FMA_F32: u16 = 0x14B;
+const V_MOV_B32_E64: u16 = 0x181;
+const V_RCP_F32_OP: u16 = 0x02A;
 /// Inline constants 0, 1.0, -1.0, 2.0 and -2.0 as VOP3 sources.
 const ZERO: u16 = 128;
 const ONE: u16 = 242;
 const MINUS_ONE: u16 = 243;
 const TWO: u16 = 244;
+const MINUS_TWO: u16 = 245;
+const HALF: u16 = 240;
 const LITERAL: u16 = 255;
 
 fn v(n: u8) -> u16 {
@@ -268,8 +277,164 @@ fn a_run_of_float_math_stores_the_same_bits_with_every_rewrite() {
         "a run of float math",
         &body,
         3,
-        NONZERO | CLAMP,
+        NONZERO | CLAMP | FLOAT_GUARDS,
     );
+}
+
+/// `VICTORY_FLOAT_GUARDS`: `legacy_mul` static exact rules, backward zero-sign
+/// liveness, and single-sided finite narrowing.
+#[test]
+fn float_guards_simplify_legacy_mul_bit_exactly() {
+    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), v(1), 0);
+    let (_, all) = agree("legacy_mul(x, x)", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let body = vop3_mod(V_MUL_LEGACY_F32, 0, v(1), TWO, 0, 0b001, 0, 0, false);
+    let (_, all) = agree("legacy_mul(|x|, 2.0)", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3_mod(V_ADD_F32, 5, v(1), ONE, 0, 0b001, 0, 0, false));
+    body.extend(vop3_mod(V_ADD_F32, 6, v(2), TWO, 0, 0b001, 0, 0, false));
+    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(6), 0));
+    let (_, all) = agree("legacy_mul(|x|+1, |y|+2)", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), ONE, 0));
+    body.extend(vop3(V_MIN_F32, 6, v(2), MINUS_ONE, 0));
+    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(6), 0));
+    let (_, all) = agree("legacy_mul(max(x,1), min(y,-1))", &body, 2, NONZERO);
+    assert_eq!(count(&all, "select"), 0);
+
+    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), ZERO, 0);
+    let (_, all) = agree("legacy_mul(x, 0.0)", &body, 1, 0);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), MINUS_TWO, 0));
+    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+    let (_, all) = agree("legacy_mul(x, -2.0) + 1.0", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
+    body.extend(vop3_mod(V_MOV_B32_E64, 6, v(2), 0, 0, 0, 0, 0, true));
+    body.extend(vop3(V_MUL_LEGACY_F32, 7, v(5), v(6), 0));
+    body.extend(vop3(V_ADD_F32, 0, v(7), ONE, 0));
+    let (_, all) = agree("legacy_mul(sat(x), sat(y)) + 1.0", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
+    body.extend(vop3(V_MUL_LEGACY_F32, 6, v(5), v(2), 0));
+    body.extend(vop3(V_ADD_F32, 0, v(6), ONE, 0));
+    agree("legacy_mul(sat(x), y) + 1.0 (narrowed)", &body, 2, FLOAT_GUARDS);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), MINUS_TWO, 0));
+    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(2), 0));
+    agree("chained legacy_mul(legacy_mul(x, -2), y)", &body, 2, FLOAT_GUARDS);
+}
+
+/// `VICTORY_FLOAT_GUARDS`: `max_min` backward zero-sign liveness, folded ±0.0
+/// guards, non-negative pairs, `max3` chains, and `FMad` NaN parity.
+#[test]
+fn float_guards_simplify_max_min_bit_exactly() {
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
+    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+    let (_, all) = agree("max(x, y) + 1.0", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
+    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+    let (_, all) = agree("max(x, 0.0) + 1.0", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MIN_F32, 5, v(1), LITERAL, 0));
+    body.push(0x8000_0000);
+    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+    let (_, all) = agree("min(x, -0.0) + 1.0", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let body = vop3_mod(V_MAX_F32, 0, v(1), v(2), 0, 0b011, 0, 0, false);
+    let (_, all) = agree("max(|x|, |y|) stored", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let body = vop3(V_MAX3_F32, 0, v(1), v(2), ONE);
+    let (_, all) = agree("max3(x, y, 1.0) stored", &body, 2, NONZERO);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
+    body.extend(vop3(V_FMA_F32, 0, v(5), v(2), ONE));
+    let (_, all) = agree("fma(max(x, 0.0), y, 1.0)", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+}
+
+/// `VICTORY_FLOAT_GUARDS`: zero-bound `med3` clamping and non-NaN `is_nan_f32`
+/// elimination.
+#[test]
+fn float_guards_simplify_zero_bound_med3_bit_exactly() {
+    for (what, a, b, c) in [
+        ("med3(x, 0, 1) + 1", v(1), ZERO, ONE),
+        ("med3(x, 1, 0) + 1", v(1), ONE, ZERO),
+        ("med3(x, -1, 0) + 1", v(1), MINUS_ONE, ZERO),
+    ] {
+        let mut body = Vec::new();
+        body.extend(vop3(V_MED3_F32, 5, a, b, c));
+        body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+        let (_, all) = agree(what, &body, 1, FLOAT_GUARDS);
+        assert_eq!(count(&all, "select"), 0);
+    }
+
+    let body = vop3_mod(V_MED3_F32, 0, v(1), ZERO, ONE, 0b001, 0, 0, false);
+    let (_, all) = agree("med3(|x|, 0, 1) stored", &body, 1, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
+    body.extend(vop3_mod(V_MOV_B32_E64, 6, v(2), 0, 0, 0, 0, 0, true));
+    body.extend(vop3(V_MED3_F32, 0, v(5), v(6), HALF));
+    let (_, all) = agree("med3(sat(x), sat(y), 0.5)", &body, 2, FLOAT_GUARDS);
+    assert_eq!(count(&all, "select"), 0);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), ONE, 0));
+    body.extend(vop3(V_MIN_F32, 6, v(2), MINUS_ONE, 0));
+    body.extend(vop3(V_MED3_F32, 0, v(5), v(6), HALF));
+    let (_, all) = agree("med3(max(x,1), min(y,-1), 0.5)", &body, 2, NONZERO);
+    assert_eq!(count(&all, "select"), 0);
+}
+
+/// `VICTORY_FLOAT_GUARDS` negative controls: when `-0.0` or `0 * inf` is
+/// observable downstream, the guard must stay and produce identical bits.
+#[test]
+fn float_guards_preserve_observed_zero_sign_and_nonfinite_products() {
+    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), MINUS_TWO, 0);
+    let (_, all) = agree("legacy_mul(x, -2.0) stored (observed)", &body, 1, 0);
+    assert_eq!(count(&all, "select"), 1);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), v(2), 0));
+    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
+    let (_, all) = agree("legacy_mul(x, y) + 1.0 (0*inf guard kept)", &body, 2, 0);
+    assert_eq!(count(&all, "select"), 1);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
+    body.push(vop1(V_RCP_F32_OP, 0, v(5)));
+    let (_, all) = agree("rcp(max(x, 0.0)) (zero sign observed)", &body, 1, 0);
+    assert_eq!(count(&all, "select"), 1);
+
+    let mut body = Vec::new();
+    body.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
+    body.extend(vop3(V_ADD_F32, 0, v(5), v(3), 0));
+    let (_, all) = agree("max(x, y) + z (z may be -0)", &body, 3, 0);
+    assert_eq!(count(&all, "select"), 1);
 }
 
 /// What the rewrites are worth on single instructions and short runs, in

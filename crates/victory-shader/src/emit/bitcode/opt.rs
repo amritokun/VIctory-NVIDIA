@@ -389,7 +389,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -463,6 +463,11 @@ impl Module {
                 let mut changed = false;
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
+                }
+                if passes & FOLD != 0
+                    && crate::emit::cost::on(crate::emit::cost::Rewrite::FloatGuards)
+                {
+                    changed |= self.simplify_float_guards();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
