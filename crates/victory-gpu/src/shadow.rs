@@ -156,16 +156,23 @@ impl CardCpu {
     /// MiB of mirrors were in the process's own memory instead, the most
     /// came to 6,151 MB in an 11-minute run with no crash, and the frame rate
     /// was what it was without it (10.8 fps against 11.3, 2026-11-29).
+    ///
+    /// Set, or named by `VICTORY_AB` in a diagnostics or `ab` build, the
+    /// switch is read through `asked_for!` at each call, as before, so an A/B
+    /// run still flips it (for the mirrors made from then on).
     fn asked() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
+        static BY_HOST: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let by_host = *BY_HOST.get_or_init(|| {
             let set = std::env::var_os("VICTORY_CARD_CPU_HEAP").is_some();
-            let on = cpu_heap_default(set.then(|| crate::asked_for!("VICTORY_CARD_CPU_HEAP")), crate::residency::small_host_ram());
-            if on && !set {
+            #[cfg(any(feature = "diagnostics", feature = "ab"))]
+            let set = set || crate::ab::bit("VICTORY_CARD_CPU_HEAP").is_some();
+            let on = (!set).then(|| cpu_heap_default(None, crate::residency::small_host_ram()));
+            if on == Some(true) {
                 tracing::info!("CPU mirrors of copies on the card go to the process's own memory on a host of under 24 GiB of RAM (VICTORY_CARD_CPU_HEAP=0: in the memory the card may use, as on bigger hosts)");
             }
             on
-        })
+        });
+        by_host.unwrap_or_else(|| crate::asked_for!("VICTORY_CARD_CPU_HEAP"))
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
