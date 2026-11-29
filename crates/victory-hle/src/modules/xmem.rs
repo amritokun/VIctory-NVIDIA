@@ -36,7 +36,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
@@ -264,7 +264,112 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// A call of the title's that asks for at least this much is said of as it
+/// starts ([`Said`]): one that never returns would leave nothing in the log,
+/// as what is said of the title's memory is said once its call has returned.
+const BIG_CALL: usize = 64 * MIB;
+
+/// A call of any size that took longer than this is said of when it returns.
+const SLOW_CALL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a call asking for `size` bytes is said of as it starts.
+fn big_call(size: usize) -> bool {
+    size >= BIG_CALL
+}
+
+/// Whether a call is said of as it returns: it was said of as it started
+/// (`big`), or it took longer than [`SLOW_CALL`].
+fn said_at_return(big: bool, elapsed: std::time::Duration) -> bool {
+    big || elapsed > SLOW_CALL
+}
+
+/// The log's line for a call of the title's as it starts: its name, its
+/// size in MB, what else it asks for (`detail`) and the thread asking.
+fn started_line(what: &str, size: usize, detail: std::fmt::Arguments, thread: u32) -> String {
+    format!("{what} started: {} MB, {detail}, thread {thread}", size >> 20)
+}
+
+/// The log's line for a call of the title's as it returns: its name, its
+/// `result`, how long it took in ms, its size in MB and the thread.
+fn returned_line(
+    what: &str,
+    size: usize,
+    result: std::fmt::Arguments,
+    elapsed: std::time::Duration,
+    thread: u32,
+) -> String {
+    format!(
+        "{what} returned {result} after {:.1} ms: {} MB, thread {thread}",
+        elapsed.as_secs_f64() * 1e3,
+        size >> 20
+    )
+}
+
+/// The calling thread, as the host numbers threads (and names them in dumps).
+fn thread_id() -> u32 {
+    // SAFETY: asks for no resource.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// A call of the title's that makes memory, while it runs: said of as it
+/// starts when it asks for [`BIG_CALL`] or more, and as it returns when it
+/// did, or when it took longer than [`SLOW_CALL`] whatever its size. Every
+/// other call costs a look at the clock as it starts and one as it returns:
+/// nothing is formatted and no lock is taken.
+struct Said {
+    what: &'static str,
+    size: usize,
+    started: std::time::Instant,
+    /// Said of as it started ([`big_call`]).
+    big: bool,
+}
+
+impl Said {
+    /// Before the call; `detail` completes its line, if it has one.
+    fn start(what: &'static str, size: usize, detail: std::fmt::Arguments) -> Said {
+        let big = big_call(size);
+        if big {
+            tracing::info!("{}", started_line(what, size, detail, thread_id()));
+        }
+        Said { what, size, started: std::time::Instant::now(), big }
+    }
+
+    /// After the call; `result` is in its line, if it has one ([`said_at_return`]).
+    fn returned(self, result: std::fmt::Arguments) {
+        let elapsed = self.started.elapsed();
+        if said_at_return(self.big, elapsed) {
+            tracing::info!(
+                "{}",
+                returned_line(self.what, self.size, result, elapsed, thread_id())
+            );
+        }
+    }
+}
+
+/// The title's `XMemVirtualAlloc`, said of as it starts and returns when it
+/// is big or slow ([`Said`]).
 pub extern "system" fn XMemVirtualAlloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    let said = Said::start(
+        "XMemVirtualAlloc",
+        size,
+        format_args!(
+            "kind {kind:#x}, protection {protect:#x}, flags {flags:#x}, base {:#x}",
+            base as usize
+        ),
+    );
+    let at = alloc_virtual(base, size, kind, flags, protect);
+    said.returned(format_args!("{:#x}", at as usize));
+    at
+}
+
+/// [`XMemVirtualAlloc`]'s work, apart from the saying of it ([`Said`]).
+fn alloc_virtual(
     base: *mut c_void,
     size: usize,
     kind: u32,
@@ -1267,12 +1372,29 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `count` is in and out (pages wanted, pages given); all or nothing here.
+/// The title's `XMemAllocatePhysicalPages`, said of as it starts and
+/// returns when it is big or slow ([`Said`]).
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    // The pages wanted, for the size of the call; the call reads them again.
+    // SAFETY: the title passes room for one number, or null.
+    let wanted = if count.is_null() { 0 } else { unsafe { *count } };
+    let said = Said::start(
+        "XMemAllocatePhysicalPages",
+        wanted.saturating_mul(PAGE),
+        format_args!("flags {flags:#x}"),
+    );
+    let given = allocate_physical_pages(flags, count, pages);
+    said.returned(format_args!("{given}"));
+    given
+}
+
+/// `count` is in and out (pages wanted, pages given); all or nothing here.
+/// [`XMemAllocatePhysicalPages`]'s work, apart from the saying of it.
+fn allocate_physical_pages(flags: u64, count: *mut usize, pages: *mut usize) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1901,12 +2023,24 @@ impl Physical {
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// Said of as it starts and returns when it is big or slow ([`Said`]).
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
+    let said = Said::start(
+        "XMemMapPhysicalPages",
+        n.saturating_mul(PAGE),
+        format_args!(
+            "at {:#x}{unmapping}",
+            address as usize,
+            unmapping = if pages.is_null() { ", unmapping" } else { "" }
+        ),
+    );
+    let at = map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0);
+    said.returned(format_args!("{:#x}", at as usize));
+    at
 }
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
@@ -5561,6 +5695,44 @@ mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    #[test]
+    fn big_and_slow_calls_are_said_of() {
+        assert!(!big_call(64 * MIB - 1) && big_call(64 * MIB));
+        let ms = std::time::Duration::from_millis;
+        // A second is not longer than a second.
+        assert!(!said_at_return(false, ms(999)) && !said_at_return(false, ms(1000)));
+        assert!(said_at_return(false, ms(1001)));
+        // A big call, however fast.
+        assert!(said_at_return(true, ms(0)));
+        assert_eq!(
+            started_line(
+                "XMemVirtualAlloc",
+                3824812032,
+                format_args!(
+                    "kind {:#x}, protection {:#x}, flags {:#x}, base {:#x}",
+                    0x42000, 0x2404, 0x23, 0
+                ),
+                5216
+            ),
+            "XMemVirtualAlloc started: 3647 MB, kind 0x42000, protection 0x2404, flags 0x23, base 0x0, thread 5216"
+        );
+        assert_eq!(
+            returned_line(
+                "XMemVirtualAlloc",
+                3824812032,
+                format_args!("{:#x}", 0x1e85c00000usize),
+                std::time::Duration::from_micros(812300),
+                5216
+            ),
+            "XMemVirtualAlloc returned 0x1e85c00000 after 812.3 ms: 3647 MB, thread 5216"
+        );
+        // A small one that was slow.
+        assert_eq!(
+            returned_line("XMemMapPhysicalPages", PAGE, format_args!("{:#x}", 0), ms(2500), 7),
+            "XMemMapPhysicalPages returned 0x0 after 2500.0 ms: 0 MB, thread 7"
+        );
     }
 
     #[test]
