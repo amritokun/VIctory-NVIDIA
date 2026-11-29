@@ -1292,6 +1292,44 @@ written before each submission, preparing and sending take 0.89 ms for a
 mapped copy against 2.42 with two sides, and the card's run 0.18 ms
 against 1.17.
 
+**Before those three, a rule that needs none of them: placement by what
+the card may do (`VICTORY_RO_BAR=1`, written, off).** The other layers guess
+which memory comes back from the card, by fault or by history. This title
+says it: memory it asks for with read-only GPU page protection is memory the
+console's card cannot write (`title_memory_gpu_readonly`), and
+`VICTORY_GPU_RO_SKIP` already takes such pages out of what shaders are
+declared to write. A buffer that lies whole in such memory therefore never
+has a shader write to find, fetch or merge, and its CPU side has no use
+left: it is a second `L` in the PC's memory, a second copy of each changed
+byte, and a `CopyBufferRegion` for each run. With the switch such a buffer,
+where it would have had two sides, has one copy in card memory the CPU
+maps (the third row of 11.6's table). `VICTORY_WC_BAR` makes the same copy
+for write-combined memory, on a guess about the title's CPU that has cost
+stale exposure before (`shadow.rs`, `wc_no_back_min`); this rests on the
+title's own declaration and has no such case. If the title makes any of the
+memory writable to the card, the copy leaves the table and the next ask
+makes an ordinary one.
+
+`host::placement`, a buffer of 64 MiB that no shader writes, two clean runs
+of each:
+
+| The title writes before each submission | Read-only to the card, two sides | The same, one mapped copy |
+|---|---|---|
+| 1 MiB: a submission | 0.76, 0.80 ms | 0.53, 0.54 ms |
+| 16 MiB: a submission | 3.17, 3.14 ms | 1.24, 1.20 ms |
+| of it prepared and sent | 2.35, 2.28 ms | 0.87, 0.85 ms |
+| of it the card's run | 0.62, 0.63 ms | 0.18, 0.17 ms |
+
+The card's run is shorter too: it no longer does 2,754 copies before the
+pass. In every round the title's last written page was read back from the
+card and was there. What it is worth in the title depends on how many of
+its buffers lie whole in such memory, which is not known here; every run
+now says so in its log, with or without the switch ("title buffers that
+lie whole in memory read-only to the card"). A buffer that spans read-only
+and writable memory, as the 174 MiB heap does with its 27 MiB ring, is not
+reached by this: it wants the two kinds of memory under one buffer, which
+is what 11.3 shows a sparse buffer can have.
+
 ### 11.5 What was not found
 
 No layer has a cheaper way to notice writes than this tree's on Windows;

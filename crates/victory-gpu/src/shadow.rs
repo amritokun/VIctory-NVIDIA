@@ -110,6 +110,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Its title memory is read-only to the card ([`ro_bar`]): one copy, in
+    /// card memory the CPU maps (`mapped`), and nothing to come back.
+    ro: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3713,10 +3716,12 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
     let mut next = Vec::with_capacity(all.len() + 1);
+    let mut cut = false;
     for &(a, b) in all.iter() {
         if b <= start || a >= end {
             next.push((a, b));
         } else {
+            cut = true;
             if a < start {
                 next.push((a, start));
             }
@@ -3727,6 +3732,12 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     *all = next;
     update_gpu_ro_bounds(&all);
+    drop(all);
+    // (With the regions' lock given back: `lookup` asks for it under the
+    // buffers'.)
+    if cut {
+        ro_let_go(start, end);
+    }
 }
 
 /// Lock-free check whether any GPU-read-only interval extends past `at`.
@@ -3747,10 +3758,124 @@ pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
         return;
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
-    let before = all.len();
+    let gone = all.iter().find(|&&(a, _)| a == start).copied();
     all.retain(|&(a, _)| a != start);
-    if all.len() != before {
+    if gone.is_some() {
         update_gpu_ro_bounds(&all);
+    }
+    drop(all);
+    if let Some((a, b)) = gone {
+        ro_let_go(a, b);
+    }
+}
+
+/// Whether all of `[start, start + len)` lies in title memory that is
+/// read-only to the card: in one stretch of it (regions that touch are kept
+/// as one).
+fn is_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) < end
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) > start
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, b)| a <= start && end <= b)
+}
+
+/// Whether a title buffer that lies whole in memory the title made read-only
+/// to the card ([`title_memory_gpu_readonly`]) gets one copy, in card memory
+/// the CPU maps, where it would have had two sides (`VICTORY_RO_BAR=1`; off
+/// by default: no run of the title has had it).
+///
+/// A copy has a CPU's side for two things: what shaders wrote is found
+/// against it and merged into title memory with it, and what the title
+/// changed is found against it where the card's side may hold shader writes
+/// that did not come back yet. Neither is ever asked of memory the card
+/// cannot write: the console's own page protection refuses its stores there,
+/// and 320 compare passes a frame found none in such memory through boot,
+/// menu, cutscenes and gameplay (`VICTORY_GPU_RO_CHECK`, `docs/findings.md`).
+/// What is left of the CPU's side there is a second copy of every byte in the
+/// PC's memory, a second copy of every changed byte on its way up, and one
+/// `CopyBufferRegion` recorded for each run of them.
+///
+/// With it a refresh writes the title's pages into the mapping, as it writes
+/// a CPU's side, and that is all: `host::placement` has 16 MiB written
+/// before a submission prepared and sent in 0.9 ms so, against 2.4 ms with
+/// two sides. Unlike [`wc_bar`], which reasons from how the title's CPU
+/// treats the memory and so may leave on the card what the title reads, this
+/// rests on what the card may do, which the title declared.
+///
+/// The card's memory is what a card's side would take, counted with those
+/// ([`wc_mapped_for`]); where the host has no such memory, or no room, the
+/// copy is made as before. A copy made so is let go when the title makes any
+/// of its memory writable to the card ([`ro_let_go`]). A copy on the card
+/// into such memory (`Shadow::gpu_writes`), which the console would refuse,
+/// stays on the card and is said.
+fn ro_bar() -> bool {
+    crate::asked_for!("VICTORY_RO_BAR")
+}
+
+/// Since the start, of title buffers that lie whole in memory read-only to
+/// the card and are of a size for the card's memory: those whose copy got two
+/// sides, and their bytes; those [`ro_bar`] gave one mapped copy, and their
+/// bytes; and those it would have, where the host had no such memory or no
+/// room.
+static RO_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// With the frame-rate line, when [`RO_STATS`] changed: what `VICTORY_RO_BAR`
+/// does in this run, or would. A run without the switch says so how much
+/// there is for it.
+pub(crate) fn ro_line() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n: [u64; 5] = std::array::from_fn(|i| RO_STATS[i].load(Ordering::Relaxed));
+    let all = n[0] + n[2] + n[4];
+    if all == 0 || SAID.swap(all, Ordering::Relaxed) == all {
+        return;
+    }
+    tracing::info!(
+        "title buffers that lie whole in memory read-only to the card, since the start: {} of {:.1} MB have a copy with two sides \
+         (VICTORY_RO_BAR=1 gives such a buffer one copy, in card memory the CPU maps: no CPU's side, nothing sent up); {} of {:.1} MB \
+         have that one copy; {} were turned down for it (no such memory on this host, or no room)",
+        n[0],
+        n[1] as f64 / 1e6,
+        n[2],
+        n[3] as f64 / 1e6,
+        n[4],
+    );
+}
+
+/// Whether a copy was ever made by [`ro_bar`]: until then [`ro_let_go`] has
+/// nothing to look for.
+static RO_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Title memory `[at, end)` is no longer read-only to the card: the copies
+/// [`ro_bar`] made of title buffers in it are taken out of the table, so
+/// that the next ask makes a copy with what shaders' writes need, and go when
+/// no list holds them any more. (As [`in_place_let_go`], of its copies.)
+fn ro_let_go(at: u64, end: u64) {
+    if !RO_COPIES.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        // As `lookup` finds a buffer: among the 256 that start below.
+        let mut map = buffers();
+        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.ro) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    for shadow in gone {
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "title memory is no longer read-only to the card: its copy in card memory the CPU maps is let go (VICTORY_RO_BAR)"
+        );
+        crate::host::retire(shadow);
     }
 }
 
@@ -5297,6 +5422,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            ro: false,
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -5334,6 +5460,14 @@ impl Shadow {
             list.note_batch_write(address, len);
             return;
         }
+        // Memory read-only to the card with one mapped copy ([`ro_bar`]): the
+        // console would refuse the write. Here it lands on the card, and
+        // there is no CPU's side to bring it back with.
+        if self.ro {
+            self.written.store(true, Ordering::Relaxed);
+            self.say_written_read_only(address, len);
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -5358,6 +5492,13 @@ impl Shadow {
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
+            return;
+        }
+        // All of it is read-only to the card ([`ro_bar`]): what a view over
+        // it declares is what `VICTORY_GPU_RO_SKIP` clips, with or without
+        // that switch.
+        if self.ro {
+            GPU_RO_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
@@ -5405,6 +5546,28 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// A list copies on the card into a copy [`ro_bar`] made: said, for the
+    /// first sixteen and then every 4,096th, with where.
+    fn say_written_read_only(&self, address: u64, len: u64) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if said <= 16 || said.is_multiple_of(4096) {
+            tracing::warn!(
+                said,
+                copy_start = format_args!("{:#x}", self.start),
+                copy_bytes = self.len,
+                written = format_args!("{address:#x}+{len:#x}"),
+                "the card is told to write title memory that is read-only to it: what it writes stays on the card (VICTORY_RO_BAR)"
+            );
+        }
+    }
+
+    /// Whether the copy is the one [`ro_bar`] makes.
+    #[cfg(test)]
+    pub(crate) fn read_only_to_the_card(&self) -> bool {
+        self.ro
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -7242,6 +7405,20 @@ impl Shadow {
         shadow
     }
 
+    /// A copy as [`ro_bar`] makes one, at `data`, of title memory
+    /// `[start, start + len)`. Never let go, as [`Shadow::unbacked`]'s.
+    fn unbacked_read_only(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, data, 0, start, len);
+        shadow.mapped = true;
+        shadow.ro = true;
+        RO_COPIES.store(true, Ordering::Relaxed);
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
@@ -7916,6 +8093,37 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        // Memory the title made read-only to the card, with `VICTORY_RO_BAR`:
+        // where the copy would have had two sides, the same one buffer the
+        // CPU maps, and nothing ever comes back ([`ro_bar`]). (Asked under
+        // the buffers' lock, which [`ro_let_go`] takes after the regions
+        // changed: a copy made of memory just made writable is found by it.)
+        let read_only = big && is_gpu_readonly(key.0, len);
+        let mapped = if read_only && ro_bar() { wc_mapped_for(size) } else { None };
+        if read_only && ro_bar() && mapped.is_none() {
+            // (No such memory on this host, or no room in it: as before.)
+            RO_STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((buffer, data)) = mapped {
+            RO_STATS[2].fetch_add(1, Ordering::Relaxed);
+            RO_STATS[3].fetch_add(len, Ordering::Relaxed);
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x} mapped on the card, read-only to it", key.0)
+            });
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "the host copy of a buffer in memory read-only to the card is in card memory the CPU maps (VICTORY_RO_BAR)"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            shadow.ro = true;
+            RO_COPIES.store(true, Ordering::Relaxed);
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
         let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -7956,6 +8164,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
+            if read_only {
+                // What `VICTORY_RO_BAR` would have given one copy.
+                RO_STATS[0].fetch_add(1, Ordering::Relaxed);
+                RO_STATS[1].fetch_add(len, Ordering::Relaxed);
+            }
         }
         entry.shadow = Some(shadow);
     }
@@ -9111,9 +9324,75 @@ mod write_combined_tests {
 #[cfg(test)]
 mod gpu_readonly_tests {
     use super::{
-        gpu_readonly_freed, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable,
-        writable_subranges,
+        Shadow, buffers, buffers_read, gpu_readonly_freed, is_gpu_readonly, overlaps_gpu_readonly, register, title_memory_gpu_readonly,
+        title_memory_gpu_writable, unregister, writable_subranges,
     };
+
+    /// What decides whether a buffer's copy is the one `VICTORY_RO_BAR`
+    /// makes: all of it in one stretch of memory read-only to the card.
+    #[test]
+    fn a_range_is_read_only_to_the_card_only_whole() {
+        let base = 0x7d20_0000_0000u64;
+        title_memory_gpu_readonly(base as usize, 0x10_0000);
+        // (Adjoining: one stretch.)
+        title_memory_gpu_readonly(base as usize + 0x10_0000, 0x10_0000);
+        assert!(is_gpu_readonly(base, 0x20_0000));
+        assert!(is_gpu_readonly(base + 0x8_0000, 0x10_0000), "across where two regions touch");
+        assert!(is_gpu_readonly(base + 0x1f_ff00, 0x100), "its last bytes");
+        assert!(!is_gpu_readonly(base + 0x10_0000, 0x10_0001), "a byte past its end");
+        assert!(!is_gpu_readonly(base - 1, 0x1000), "a byte before its start");
+        assert!(!is_gpu_readonly(base, 0), "nothing is no range");
+        // A page of it made writable to the card: what holds the page is not
+        // read-only whole, what lies beside it is.
+        title_memory_gpu_writable(base as usize + 0xf_0000, 0x1_0000);
+        assert!(!is_gpu_readonly(base, 0x20_0000));
+        assert!(!is_gpu_readonly(base + 0xe_0000, 0x2_0000));
+        assert!(is_gpu_readonly(base, 0xf_0000));
+        assert!(is_gpu_readonly(base + 0x10_0000, 0x10_0000));
+        gpu_readonly_freed(base as usize, 0x20_0000);
+        assert!(!is_gpu_readonly(base, 0x1000));
+    }
+
+    /// A copy made for memory read-only to the card has nothing to bring
+    /// shader writes back with: when the title makes any of its memory
+    /// writable to the card, or gives the memory up, it leaves the table,
+    /// and the next ask makes a copy anew. Other copies stay.
+    #[test]
+    fn a_copy_for_read_only_memory_goes_when_the_card_may_write_it() {
+        let base = 0x7d30_0000_0000u64;
+        const EACH: u64 = 0x10_0000;
+        let mut bytes = vec![0u8; 16];
+        let data = bytes.as_mut_ptr();
+        title_memory_gpu_readonly(base as usize, 3 * EACH as usize);
+        // Three buffers in it with such a copy, and one beside it with an
+        // ordinary one.
+        let buffers_of = [(0x51, base, true), (0x52, base + EACH, true), (0x53, base + 2 * EACH, true), (0x54, base + 3 * EACH, false)];
+        for &(resource, start, read_only) in &buffers_of {
+            register(resource, start, EACH);
+            let copy = if read_only { Shadow::unbacked_read_only(start, data, EACH) } else { Shadow::unbacked(start, data, EACH, false) };
+            assert_eq!(copy.read_only_to_the_card(), read_only);
+            buffers().get_mut(&(start, resource)).unwrap().shadow = Some(copy);
+        }
+        let there = |i: usize| buffers_read().get(&(buffers_of[i].1, buffers_of[i].0)).unwrap().shadow.is_some();
+        // Memory that was never read-only to the card: nothing goes.
+        title_memory_gpu_writable((base + 3 * EACH) as usize, EACH as usize);
+        assert!((0..4).all(there));
+        // A page of the second buffer: its copy goes, no other.
+        title_memory_gpu_writable((base + EACH + 0x3000) as usize, 0x1000);
+        assert_eq!([there(0), there(1), there(2), there(3)], [true, false, true, true]);
+        // The allocation given up (what the region began with): the first
+        // buffer's copy goes with the stretch that began there; the third's
+        // lies in the stretch after the page, which stays.
+        gpu_readonly_freed(base as usize, 0);
+        assert_eq!([there(0), there(1), there(2), there(3)], [false, false, true, true]);
+        // And that stretch, by its range.
+        gpu_readonly_freed((base + 2 * EACH) as usize, EACH as usize);
+        assert_eq!([there(0), there(1), there(2), there(3)], [false, false, false, true]);
+        for &(resource, start, _) in &buffers_of {
+            unregister(resource, start);
+        }
+        gpu_readonly_freed(base as usize, 4 * EACH as usize);
+    }
 
     /// Simulates a single placed buffer spanning a GPU-read-only CPU constant
     /// ring followed by GPU-read-write pools: subtracting GPU-read-only pages

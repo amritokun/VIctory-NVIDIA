@@ -14,7 +14,9 @@
 //!
 //! The frame it stands for: a buffer of 64 MiB that the title's CPU writes
 //! pages of before each submission (a few, then many), that a pass reads
-//! whole, and of which shaders write the first 4 MiB.
+//! whole, and of which shaders write the first 4 MiB. And the same buffer
+//! with no shader writing it, in memory as the title has it and in memory it
+//! made read-only to the card (`VICTORY_RO_BAR`).
 
 use super::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -41,21 +43,25 @@ const BASE: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
 ];
 
-/// A placement: its name, whether the title memory is write-combined, and
-/// the settings that make it.
-const PLACEMENTS: &[(&str, bool, &[(&str, &str)])] = &[
-    ("the PC's memory, one side", false, &[("VICTORY_CARD_BUFFERS", "0")]),
-    ("the card's memory, two sides", false, &[]),
+/// A placement: its name, what the title memory is (`plain`; `wc`,
+/// write-combined; `quiet`, plain, and no shader writes it; `ro`, read-only
+/// to the card, which no shader writes), and the settings that make it.
+const PLACEMENTS: &[(&str, &str, &[(&str, &str)])] = &[
+    ("the PC's memory, one side", "plain", &[("VICTORY_CARD_BUFFERS", "0")]),
+    ("the card's memory, two sides", "plain", &[]),
     (
         "two sides, write-combined: writes left on the card",
-        true,
+        "wc",
         &[("VICTORY_WC_NO_BACK", "1"), ("VICTORY_WC_NO_BACK_MIN_KB", "1024")],
     ),
     (
         "card memory the CPU maps, one side (write-combined)",
-        true,
+        "wc",
         &[("VICTORY_WC_NO_BACK", "1"), ("VICTORY_WC_NO_BACK_MIN_KB", "1024"), ("VICTORY_WC_BAR", "1")],
     ),
+    ("no shader writes it: two sides", "quiet", &[]),
+    ("read-only to the card: two sides", "ro", &[]),
+    ("read-only to the card: card memory the CPU maps, one side", "ro", &[("VICTORY_RO_BAR", "1")]),
 ];
 
 const CHILD: &str = "VICTORY_PLACEMENT_CHILD";
@@ -157,9 +163,12 @@ impl Look {
     }
 }
 
-/// One placement, in this process, the title writing `pages` pages before
-/// each submission: prints its line for [`placements`].
-fn child(write_combined: bool, pages: usize) {
+/// One placement, in this process, of title memory of `kind`
+/// ([`PLACEMENTS`]), the title writing `pages` pages before each submission:
+/// prints its line for [`placements`].
+fn child(kind: &str, pages: usize) {
+    // Whether shaders write the first `WRITTEN` bytes.
+    let written = matches!(kind, "plain" | "wc");
     let Some(host) = host() else {
         println!("placement-result: no host GPU");
         return;
@@ -169,8 +178,10 @@ fn child(write_combined: bool, pages: usize) {
     for (i, b) in title.iter_mut().enumerate() {
         *b = i as u8;
     }
-    if write_combined {
-        crate::shadow::title_memory_write_combined(start, LEN);
+    match kind {
+        "wc" => crate::shadow::title_memory_write_combined(start, LEN),
+        "ro" => crate::shadow::title_memory_gpu_readonly(start, LEN),
+        _ => {}
     }
     crate::shadow::register(0x9a9a, start as u64, LEN as u64);
     let shadow = crate::shadow::find(start as u64, 64).expect("a copy");
@@ -213,7 +224,9 @@ fn child(write_combined: bool, pages: usize) {
         let began = std::time::Instant::now();
         let list = host.new_list().unwrap();
         shadow.refresh(&list, start as u64, LEN as u64);
-        shadow.gpu_writes(&list, start as u64, WRITTEN as u64);
+        if written {
+            shadow.gpu_writes(&list, start as u64, WRITTEN as u64);
+        }
         // SAFETY: an open list; live buffers of the sizes the passes reach
         // (`WRITTEN` bytes stored, `LEN` read, 64 KiB of the small one).
         unsafe {
@@ -221,16 +234,18 @@ fn child(write_combined: bool, pages: usize) {
             l.SetComputeRootSignature(&root);
             l.SetPipelineState(&pipeline);
             // Shaders write the declared part.
-            l.SetComputeRootShaderResourceView(0, small.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
-            let constants = [256 * 64, 1, seed];
-            l.SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
-            l.Dispatch(256, (WRITTEN >> 20) as u32, 1);
-            l.ResourceBarrier(&[transition(
-                &shadow.buffer,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
+            if written {
+                l.SetComputeRootShaderResourceView(0, small.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                let constants = [256 * 64, 1, seed];
+                l.SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
+                l.Dispatch(256, (WRITTEN >> 20) as u32, 1);
+                l.ResourceBarrier(&[transition(
+                    &shadow.buffer,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
             // A pass reads all of it.
             l.SetComputeRootShaderResourceView(0, shadow.buffer.GetGPUVirtualAddress());
             l.SetComputeRootUnorderedAccessView(1, small.GetGPUVirtualAddress());
@@ -262,8 +277,10 @@ fn child(write_combined: bool, pages: usize) {
             // What shaders wrote: in title memory, or left on the card.
             let thread = (WRITTEN / 64 - 1) as u32;
             let wrote = stored(thread, seed).to_le_bytes();
-            landed += usize::from(title[WRITTEN - 64..WRITTEN - 60] == wrote);
-            assert_eq!(look.at(&shadow.buffer, WRITTEN - 64)[..4], wrote, "the card holds what its shaders wrote");
+            if written {
+                landed += usize::from(title[WRITTEN - 64..WRITTEN - 60] == wrote);
+                assert_eq!(look.at(&shadow.buffer, WRITTEN - 64)[..4], wrote, "the card holds what its shaders wrote");
+            }
             // What the title wrote: on the card.
             sent_up += usize::from(look.at(&shadow.buffer, last) == [round as u8 ^ 0x5a; 16]);
         }
@@ -279,11 +296,12 @@ fn child(write_combined: bool, pages: usize) {
     let took = send::STATS.each_ref().map(|n| n.load(Ordering::Relaxed) as f64 / ROUNDS as f64);
     println!(
         "placement-result: {:>5.2} ms = recorded {r:.2} + prepared and sent {p:.2} + run and landed {s:.2}; shader writes in title memory \
-         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}\n\
+         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}; the one copy `VICTORY_RO_BAR` makes: {}\n\
          placement-split: of the preparing, us: asking the write watch {:.0}, refreshes {:.0}, snapshots {:.0}, for the card's side {:.0} \
          (taking {:.2} MiB in {:.0} runs out of the CPU's side {:.0}), sending the lists {:.0}",
         r + p + s,
         shadow.carded(),
+        shadow.read_only_to_the_card(),
         split(0),
         split(6),
         split(3),
@@ -300,7 +318,7 @@ fn child(write_combined: bool, pages: usize) {
 fn placements() {
     if let Ok(which) = std::env::var(CHILD) {
         let (kind, pages) = which.split_once(',').expect("kind,pages");
-        child(kind == "wc", pages.parse().expect("pages"));
+        child(kind, pages.parse().expect("pages"));
         return;
     }
     eprintln!(
@@ -310,19 +328,18 @@ fn placements() {
     );
     for pages in PAGES {
         eprintln!("the title writes {pages} pages ({} MiB) before each submission:", (pages * 4096) >> 20);
-        for (name, write_combined, settings) in PLACEMENTS {
+        for (name, kind, settings) in PLACEMENTS {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["host::placement::placements", "--exact", "--ignored", "--nocapture", "--test-threads=1"]);
             for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("VICTORY_")) {
                 cmd.env_remove(key);
             }
-            let kind = if *write_combined { "wc" } else { "plain" };
             cmd.envs(BASE.iter().copied()).envs(settings.iter().copied()).env(CHILD, format!("{kind},{pages}"));
             let output = cmd.output().unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
             let split = text.lines().find_map(|line| line.split_once("placement-split: ")).map_or("", |s| s.1);
             match text.lines().find_map(|line| line.split_once("placement-result: ")) {
-                Some((_, result)) => eprintln!("  {name:<52} {result}\n      {split}"),
+                Some((_, result)) => eprintln!("  {name:<58} {result}\n      {split}"),
                 None => eprintln!("  {name}: no result ({})\n{}", output.status, String::from_utf8_lossy(&output.stderr)),
             }
         }
