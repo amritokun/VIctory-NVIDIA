@@ -221,6 +221,12 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
     **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
     `bindings.ini`.
+  - For **MOUSE CAPTURE** with mouse motion mapped to the right stick,
+    open **F1 > MOUSE STICK SENSITIVITY**. Left/Right adjusts the value live
+    in steps of 0.005 and saves it locally. Enter clears the saved stick
+    value and restores the launch value (`VICTORY_MOUSE_SENS` or 0.060).
+    Use `--set VICTORY_MOUSE_STICK_SENS=0.075` to override the saved stick
+    value for a launch.
 
 **Building it yourself instead**
 

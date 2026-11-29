@@ -247,6 +247,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: crate::mouse_stick::SETTING, label: "MOUSE STICK SENSITIVITY", values: &[("", "0.060")], live: true },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
@@ -353,6 +354,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
             "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
             "",
+        ],
+        crate::mouse_stick::SETTING => [
+            "RIGHT STICK FROM MOUSE CAPTURE. LEFT/RIGHT CHANGES SPEED.",
+            "ENTER RESTORES THE LAUNCH SENSITIVITY (0.060 BY DEFAULT).",
+            "SAVES LOCALLY. NATIVE AIMING AND KEY BINDINGS ARE SEPARATE.",
         ],
         "VICTORY_MNK" => [
             "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
@@ -719,6 +725,9 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// and a value the launcher did not set (a start without play.ps1) as
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
+    if item.var == crate::mouse_stick::SETTING {
+        return format!("{:.3}", crate::mouse_stick::sensitivity());
+    }
     match index_of(item, value) {
         Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
@@ -1118,6 +1127,16 @@ impl Menu {
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
+        if item.var == crate::mouse_stick::SETTING {
+            self.values[i] = if step == 0 {
+                String::new()
+            } else {
+                crate::mouse_stick::step(crate::mouse_stick::sensitivity(), step)
+            };
+            self.apply_live(i);
+            self.note.clear();
+            return;
+        }
         let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
@@ -1163,9 +1182,13 @@ impl Menu {
         }
     }
 
-    /// A setting the build reads at each use: changed in this run's environment at once.
+    /// Updates the running setting at once.
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
+        if var == crate::mouse_stick::SETTING {
+            crate::mouse_stick::set(value);
+            return;
+        }
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.
@@ -1515,7 +1538,10 @@ impl Menu {
                     }
                     None => BINDS_OFF.clone_into(&mut self.note),
                 },
-                VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+                VK_RETURN if self.at < ITEMS.len() => {
+                    let step = isize::from(ITEMS[self.at].var != crate::mouse_stick::SETTING);
+                    self.change_and_save(self.at, step);
+                }
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
                         if self.save() {

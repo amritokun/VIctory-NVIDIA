@@ -473,7 +473,6 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
 /// 0.25); `VICTORY_MOUSE_INVERT_Y=1` inverts up and down.
 struct LookConfig {
     on: bool,
-    sens: f32,
     floor: f32,
     invert_y: bool,
 }
@@ -484,7 +483,6 @@ static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
     };
     LookConfig {
         on: std::env::var_os("VICTORY_MOUSE_STICK").is_none_or(|v| v != "0"),
-        sens: num("VICTORY_MOUSE_SENS", 0.06).max(0.0),
         floor: num("VICTORY_MOUSE_FLOOR", 0.25).clamp(0.0, 0.95),
         invert_y: std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
     }
@@ -498,7 +496,7 @@ struct MouseLook {
 }
 
 impl MouseLook {
-    fn pad(&mut self, mouse: Option<MouseState>, config: &LookConfig) -> PadState {
+    fn pad(&mut self, mouse: Option<MouseState>, config: &LookConfig, sensitivity: f32) -> PadState {
         let Some(m) = mouse.filter(|_| config.on) else {
             *self = Self::default();
             return PadState::default();
@@ -510,8 +508,8 @@ impl MouseLook {
         // drop the stick to the middle.
         let ease = |held: f32, wanted: f32| held * 0.6 + wanted * 0.4;
         let up = if config.invert_y { 1.0 } else { -1.0 };
-        self.x = ease(self.x, dx as f32 * config.sens);
-        self.y = ease(self.y, dy as f32 * config.sens * up);
+        self.x = ease(self.x, dx as f32 * sensitivity);
+        self.y = ease(self.y, dy as f32 * sensitivity * up);
         let shape = |v: f32| {
             if v.abs() < 0.01 { 0.0 } else { v.signum() * (config.floor + (1.0 - config.floor) * v.abs().min(1.0)) }
         };
@@ -946,7 +944,7 @@ impl State {
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
         let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
+        let look = self.look.pad(mouse, &LOOK, victory_gpu::mouse_stick::sensitivity());
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
@@ -3499,25 +3497,25 @@ mod tests {
 
     #[test]
     fn mouse_motion_turns_the_right_stick() {
-        let config = LookConfig { on: true, sens: 0.1, floor: 0.25, invert_y: false };
+        let config = LookConfig { on: true, floor: 0.25, invert_y: false };
         let mut look = MouseLook::default();
         let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
         // The first sample only sets the reference.
-        assert_eq!(look.pad(at(100, 100, 0), &config), PadState::default());
+        assert_eq!(look.pad(at(100, 100, 0), &config, 0.1), PadState::default());
         // Right and up: stick right and up, past the floor; left button: right trigger.
-        let p = look.pad(at(120, 90, 0b01), &config);
+        let p = look.pad(at(120, 90, 0b01), &config, 0.1);
         assert!(p.right_x > 0.25 && p.right_y > 0.25, "{p:?}");
         assert_eq!((p.right_trigger, p.left_trigger), (1.0, 0.0));
         // The mouse at rest: the stick eases back to the middle.
-        for _ in 0..20 { look.pad(at(120, 90, 0), &config); }
-        let p = look.pad(at(120, 90, 0b10), &config);
+        for _ in 0..20 { look.pad(at(120, 90, 0), &config, 0.1); }
+        let p = look.pad(at(120, 90, 0b10), &config, 0.1);
         assert_eq!((p.right_x, p.right_y, p.left_trigger), (0.0, 0.0, 1.0));
         // No mouse (window not focused): nothing, and no jump when it comes back.
-        assert_eq!(look.pad(None, &config), PadState::default());
-        assert_eq!(look.pad(at(500, 500, 0), &config), PadState::default());
+        assert_eq!(look.pad(None, &config, 0.1), PadState::default());
+        assert_eq!(look.pad(at(500, 500, 0), &config, 0.1), PadState::default());
         // Switched off.
         let off = LookConfig { on: false, ..config };
-        assert_eq!(MouseLook::default().pad(at(0, 0, 1), &off), PadState::default());
+        assert_eq!(MouseLook::default().pad(at(0, 0, 1), &off, 0.1), PadState::default());
     }
 
     #[test]
