@@ -143,7 +143,7 @@ pub fn language_name(code: &str) -> String {
 /// codes.
 pub fn languages() -> Vec<(String, String)> {
     let mut out = vec![
-        ("auto".to_owned(), tr("AUTO").into_owned()),
+        ("auto".to_owned(), "AUTO".to_owned()),
         (ENGLISH.to_owned(), language_name(ENGLISH)),
     ];
     for (code, name) in installed_languages() {

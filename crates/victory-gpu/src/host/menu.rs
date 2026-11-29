@@ -187,19 +187,14 @@ impl Item {
 
 /// AUTO, English, then every built-in or user-installed catalog.
 fn ui_languages() -> &'static [(&'static str, &'static str)] {
-    static ALL: Mutex<Option<(String, &'static [(&'static str, &'static str)])>> = Mutex::new(None);
-    let code = i18n::language();
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached, values)) = &*all && cached == &code {
-        return values;
-    }
-    let values: Vec<(&'static str, &'static str)> = i18n::languages()
-        .into_iter()
-        .map(|(code, name)| (Box::leak(code.into_boxed_str()) as &'static str, Box::leak(name.into_boxed_str()) as &'static str))
-        .collect();
-    let values: &'static [(&'static str, &'static str)] = Box::leak(values.into_boxed_slice());
-    all.replace((code, values));
-    values
+    static ALL: OnceLock<&'static [(&'static str, &'static str)]> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let values: Vec<(&'static str, &'static str)> = i18n::languages()
+            .into_iter()
+            .map(|(code, name)| (Box::leak(code.into_boxed_str()) as &'static str, Box::leak(name.into_boxed_str()) as &'static str))
+            .collect();
+        Box::leak(values.into_boxed_slice())
+    })
 }
 
 /// The card the game runs on (`VICTORY_ADAPTER`, a part of its name; empty: the one the monitor
