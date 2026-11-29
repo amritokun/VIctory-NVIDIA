@@ -128,6 +128,13 @@ $settings = @{
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # The title's write faults open guarded blocks without the guards' lock: fewer waits for it on our threads
+    # (release, RTX 5060 Ti + Ryzen 7 7700X: 38.9 -> 37.5-37.8 ms a frame with the faster card compare; docs/findings.md)
+    VICTORY_FAULT_UNLOCKED = '1'
+    # The skinning passes' writes through the whole 174 MB heap declared as the pieces found written, not
+    # all of it (diagnostics A/B, RTX 5060 Ti: heavy city stretches 83.4 -> 76.0 ms a frame, the submitting
+    # thread 1.6 ms shorter at the save point; docs/findings.md)
+    VICTORY_WIDE_PIECES = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
@@ -195,6 +202,10 @@ if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
         elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        # Reflex (which frame generation needs) sleeps 3-6 ms a frame in our present call when the app calls no
+        # slReflexSleep: on the thread every submission is prepared on. Called on a thread of its own instead
+        # (diagnostics A/B at the save point, RTX 5060 Ti: median frame 46.8 -> 42.2 ms; docs/findings.md).
+        $settings.VICTORY_REFLEX_ASIDE = '1'
         # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.

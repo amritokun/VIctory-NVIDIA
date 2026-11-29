@@ -32,6 +32,117 @@ fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     sets
 }
 
+/// The system's processor sets of group 0 as [`cpu_sets`], with the core
+/// each one is a processor of: (id, efficiency class, core).
+fn cpu_sets_by_core() -> Vec<(u32, u8, u8)> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+        }
+        at += info.Size as usize;
+    }
+    sets
+}
+
+/// The core given to the submitting thread ([`keep_own_core`]): the set it
+/// runs on, and every other set (those of the other cores), or nothing with
+/// fewer than four cores.
+fn own_core_of(sets: &[(u32, u8, u8)]) -> Option<(u32, Vec<u32>)> {
+    let best = sets.iter().map(|s| s.1).max()?;
+    // The last core of the fastest class: beyond the processors a console's
+    // title asks for by number (its seven cores, 0 to 13 with two each).
+    let core = sets.iter().filter(|s| s.1 == best).map(|s| s.2).max()?;
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.2).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 4 {
+        return None;
+    }
+    let mine = sets.iter().filter(|s| s.2 == core).map(|s| s.0).min()?;
+    let others: Vec<u32> = sets.iter().filter(|s| s.2 != core).map(|s| s.0).collect();
+    Some((mine, others))
+}
+
+/// Whether the submitting thread has a core of its own
+/// (`VICTORY_SUBMIT_CORE=1`; off unless asked for, or flipped while the title
+/// runs by `VICTORY_AB`): it runs on the first processor of the last core, and
+/// the process's other threads are kept off both processors of that core (the
+/// process's default sets leave it out; the title's threads keep the masks
+/// they set, which name the processors of a console's seven cores).
+///
+/// On an eight-core Ryzen 7 7700X (16 threads) in the world, the submitting
+/// thread was the frame's wall (the card idle 8 ms a frame behind it, 74 % of
+/// the time running), above normal priority but below the title's workers
+/// (`HIGHEST`, held to processors 0 to 13), and on the last core beside the
+/// threads that translate lists, which ran there too: two threads on one core
+/// each get much less than the core.
+fn own_core_asked() -> bool {
+    crate::asked_for!("VICTORY_SUBMIT_CORE")
+}
+
+std::thread_local! {
+    /// [`keep_own_core`]: what was asked of the system for this thread.
+    static OWN_CORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called by the submitting thread before each piece of work: asks the
+/// system for a core of its own ([`own_core_asked`]) only when the switch
+/// has changed.
+pub(crate) fn keep_own_core() {
+    let on = own_core_asked();
+    if OWN_CORE.get() == Some(on) {
+        return;
+    }
+    OWN_CORE.set(Some(on));
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
+    };
+    static CORE: std::sync::OnceLock<Option<(u32, Vec<u32>)>> = std::sync::OnceLock::new();
+    let Some((mine, others)) = CORE.get_or_init(|| own_core_of(&cpu_sets_by_core())) else {
+        return;
+    };
+    // SAFETY: our own process and thread, and lists of the system's set ids
+    // (or none: back to every processor).
+    let (process, thread) = unsafe {
+        if on {
+            (
+                SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32),
+                SetThreadSelectedCpuSets(GetCurrentThread(), mine, 1),
+            )
+        } else {
+            (
+                SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0),
+                SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0),
+            )
+        }
+    };
+    tracing::info!(
+        on,
+        set = mine,
+        others = others.len(),
+        process = process != 0,
+        thread = thread != 0,
+        "the submitting thread's own core (VICTORY_SUBMIT_CORE)"
+    );
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
@@ -681,6 +792,23 @@ pub(crate) mod log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_own_core_is_the_last_fast_one_and_the_others_are_the_rest() {
+        // Four cores of two processors each, the last of the fastest class.
+        let sets: Vec<(u32, u8, u8)> = (0..8u32).map(|i| (256 + i, 1, (i / 2) as u8)).collect();
+        let (mine, others) = own_core_of(&sets).unwrap();
+        assert_eq!(mine, 262);
+        assert_eq!(others, [256, 257, 258, 259, 260, 261]);
+        // Slower cores after the fast ones: the last fast one.
+        let mut hybrid = sets.clone();
+        hybrid.extend((8..12u32).map(|i| (256 + i, 0, i as u8)));
+        assert_eq!(own_core_of(&hybrid).unwrap().0, 262);
+        // Too few cores: none.
+        assert!(own_core_of(&sets[..4]).is_none());
+        assert!(own_core_of(&[]).is_none());
+        assert!(!cpu_sets_by_core().is_empty());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

@@ -270,6 +270,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -1258,6 +1259,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -1289,7 +1291,7 @@ fn set_reflex(functions: &Functions, on: bool) {
     let Some(reflex) = functions.reflex_set_options else { return };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+        mode: if on { reflex_mode() } else { abi::REFLEX_OFF },
         frame_limit_us: 0,
         use_markers_to_optimize: false,
         virtual_key: 0,
@@ -1297,7 +1299,14 @@ fn set_reflex(functions: &Functions, on: bool) {
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
-    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
+    tracing::info!(
+        on,
+        mode = options.mode,
+        sleep_aside = on && reflex_aside_on() && functions.reflex_sleep.is_some(),
+        code,
+        result = abi::result_name(code),
+        "Streamline: Reflex low latency (needed by frame generation, only while it is on; VICTORY_REFLEX_MODE,          VICTORY_REFLEX_ASIDE: slReflexSleep on a thread of its own)"
+    );
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -2428,6 +2437,89 @@ pub(crate) struct Presenting {
     frame: u32,
 }
 
+/// `VICTORY_REFLEX_MODE`: Reflex's mode beside frame generation: 0 off, 1
+/// low latency (the default), 2 low latency with boost.
+fn reflex_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_REFLEX_MODE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|m| *m <= abi::REFLEX_LOW_LATENCY_WITH_BOOST)
+            .unwrap_or(abi::REFLEX_LOW_LATENCY)
+    })
+}
+
+/// `VICTORY_REFLEX_ASIDE=1`: `slReflexSleep` called every frame on a thread
+/// of ours that nothing waits for ([`sleep_aside`]).
+fn reflex_aside_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFLEX_ASIDE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFLEX_ASIDE").is_some_and(|v| v == "1"))
+}
+
+/// The frame token the thread of [`sleep_aside`] is to sleep for, and whether
+/// it is asleep in a call; frames whose call it was still in.
+struct Aside {
+    token: Option<usize>,
+    asleep: bool,
+    started: bool,
+}
+static ASIDE: Mutex<Aside> = Mutex::new(Aside { token: None, asleep: false, started: false });
+static ASIDE_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static ASIDE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `slReflexSleep(next)` on a thread of ours, so that the presenting
+/// thread does not sleep (`VICTORY_REFLEX_ASIDE=1`). With Reflex's low
+/// latency on and no sleep of the app's, the driver sleeps in the present
+/// call instead, 3-6 ms a frame at the save point on an RTX 5060 Ti: there
+/// that is the thread every submission is prepared on (`crate::queue::behind`),
+/// the one the frame waits for. Low latency off frees it too (diagnostics
+/// A/B, 8 phases a side: median frame 43.5 -> 40.0 ms), but frame
+/// generation's status then says Reflex is not active, at every present. A
+/// sleep that holds back the thread that starts the title's frames would be
+/// Reflex's own use; the title's frames start on its threads, which we do not
+/// pace, so here the sleep only keeps Reflex active. While the thread is
+/// still in the call for a frame before, the frame's call is left out.
+fn sleep_aside(next: *mut abi::FrameToken) {
+    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if aside.asleep || aside.token.is_some() {
+        ASIDE_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    if !aside.started {
+        let spawned = std::thread::Builder::new().name("victory-reflex".into()).spawn(|| loop {
+            let token = {
+                let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(token) = aside.token.take() {
+                        aside.asleep = true;
+                        break token;
+                    }
+                    aside = ASIDE_WAKE.wait(aside).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if let Some(sleep) = FUNCTIONS.get().and_then(|f| f.reflex_sleep) {
+                let slept = std::time::Instant::now();
+                // SAFETY: a frame token of ours, before that frame's simulation marker or beside it.
+                unsafe { sleep(token as *mut abi::FrameToken) };
+                spent(T_SLEEP, slept);
+            }
+            ASIDE.lock().unwrap_or_else(|e| e.into_inner()).asleep = false;
+        });
+        if spawned.is_err() {
+            return;
+        }
+        aside.started = true;
+        tracing::info!("slReflexSleep is called on a thread of its own (VICTORY_REFLEX_ASIDE=1)");
+    }
+    aside.token = Some(next as usize);
+    ASIDE_WAKE.notify_one();
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
@@ -2662,7 +2754,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
 // (and the longest), after it (of them asking frame generation's state); on
 // the threads that record upscalings, recording one (of them waiting for our
 // lock); recording the copy of the colour without the interface.
-static TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static TIMES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const T_BEFORE: usize = 0;
 const T_MARKERS: usize = 1;
 const T_PRESENT: usize = 2;
@@ -2672,6 +2764,8 @@ const T_STATE: usize = 5;
 const T_UPSCALE: usize = 6;
 const T_UPSCALE_LOCK: usize = 7;
 const T_COPY: usize = 8;
+/// In `slReflexSleep`, on the thread of [`sleep_aside`].
+const T_SLEEP: usize = 9;
 
 fn spent(slot: usize, since: std::time::Instant) {
     TIMES[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
@@ -2810,6 +2904,10 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        // (Handed to the thread: nothing sleeps here.)
+        if calls.reflex_on && functions.reflex_sleep.is_some() && reflex_aside_on() {
+            sleep_aside(next);
+        }
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
@@ -3365,12 +3463,14 @@ pub(crate) fn line(frames: f64) {
         if on + off > 0 {
             let ms = |slot: usize| t[slot] as f64 / 1000.0 / frames;
             tracing::info!(
-                "DLSS Frame Generation, time per frame: the presenting thread {:.2} ms before the present call, {:.2} ms in it (the longest {:.1} ms), {:.2} ms after it; of those {:.2} ms in the latency markers and {:.2} ms asking frame generation's state; an upscaling recorded in {:.2} ms ({:.2} ms of it waiting for the lock it shares with the present); the copy of the colour without the interface recorded in {:.3} ms",
+                "DLSS Frame Generation, time per frame: the presenting thread {:.2} ms before the present call, {:.2} ms in it (the longest {:.1} ms), {:.2} ms after it; of those {:.2} ms in the latency markers, {:.2} ms in slReflexSleep ({} calls left out beside), {:.2} ms asking frame generation's state; an upscaling recorded in {:.2} ms ({:.2} ms of it waiting for the lock it shares with the present); the copy of the colour without the interface recorded in {:.3} ms",
                 ms(T_BEFORE),
                 ms(T_PRESENT),
                 t[T_PRESENT_LONGEST] as f64 / 1000.0,
                 ms(T_AFTER),
                 ms(T_MARKERS),
+                ms(T_SLEEP),
+                ASIDE_SKIPPED.swap(0, Relaxed),
                 ms(T_STATE),
                 ms(T_UPSCALE),
                 ms(T_UPSCALE_LOCK),

@@ -1034,6 +1034,129 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.ahead = ahead;
 }
 
+/// Whether a submission's one asking ([`once`]) also guards the view memory
+/// that its copies refresh, before any of them is refreshed
+/// (`VICTORY_GUARD_AHEAD=1`; off unless asked for, or flipped while the title
+/// runs by `VICTORY_AB`).
+///
+/// The kernel cannot be asked about view memory, so each refresh of it guarded
+/// its own range ([`writes`], [`guard`]), behind [`ASKING`] and under the
+/// guards' lock, with the protections it changed (the blocks the title wrote,
+/// made read-only again) under that lock too: on the six threads a
+/// submission's refreshes are spread over and on the submitting one. In the
+/// heaviest stretches of the diagnostics A/B of 2026-11-28 (RTX 5060 Ti, the
+/// city at 11,600-12,500 draws a frame: some 500 view ranges a frame guarded
+/// one by one, 1,600 blocks made read-only) those threads waited 77 to 121 ms
+/// a frame for the guards' lock, all of them together.
+///
+/// With the switch the submitting thread guards them once for the submission,
+/// those that overlap or touch as one range, as [`writes`] guards a range, and
+/// notes the blocks found written in the journal; the ranges then stand as the
+/// submission's asking does for write-watched memory ([`ask_once`]): [`writes`]
+/// and [`nothing_new`] answer inside them from the journal, with no lock but
+/// the journal's, until [`ask_once_end`]. What the title writes there after
+/// the guarding faults as before, and is seen by the next submission's asking,
+/// as a write to write-watched memory after the submission's asking is (what a
+/// submission's lists read was written before they were submitted). Our own
+/// writes into title memory meanwhile are told to the journal ([`wrote`]) or
+/// end the asking ([`ask_once_end`]), as for write-watched memory.
+pub(crate) fn guard_ahead_on() -> bool {
+    #[cfg(test)]
+    if GUARD_AHEAD_IN_TEST.get() {
+        return once() && light();
+    }
+    once() && light() && crate::asked_for!("VICTORY_GUARD_AHEAD")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_ahead_on`], for this thread's submissions.
+    static GUARD_AHEAD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With [`guard_ahead_on`], after [`ask_once`]: guards `ranges` (title
+/// addresses: what a submission refreshes of its copies of view memory), those
+/// that overlap or touch as one, notes the blocks found written in the
+/// journal, and lets the ranges stand until [`ask_once_end`]. A range that
+/// turns out not to be view memory is left to [`writes`].
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    if !guard_ahead_on() {
+        return;
+    }
+    // (Those known by their bits are answered without any lock already.)
+    let runs: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if runs.is_empty() {
+        return;
+    }
+    let runs = merged(runs);
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let mut stood: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (first, last) in runs.iter().copied() {
+        // As [`writes`] does for one range: a lazy view is none to Windows
+        // yet; the range held while it is asked about and the answer noted.
+        if soft().is_none() {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+        let _range = Asking::hold(first, last);
+        let Some(blocks) = guard(first * PAGE, last * PAGE) else {
+            continue;
+        };
+        if !blocks.is_empty() {
+            let mut j = journal_mut();
+            // Its own number, and the one the asking stands under from now on
+            // (as [`wrote`] does): an answer's number is never below a page's
+            // note, or the copy that took it would take it again and again.
+            let now = next_asking();
+            for &block in &blocks {
+                j.note(block, WHOLE, now);
+            }
+            j.ahead_asked = now;
+            drop(j);
+            // Noted: what the guards made clean of it is known by its bits
+            // from now on (as in [`writes`]).
+            publish(&blocks);
+        }
+        stood.push((first, last));
+    }
+    GUARDED_AHEAD[0].fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    GUARDED_AHEAD[1].fetch_add(stood.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if !stood.is_empty() {
+        // From here the ranges stand: nothing of this submission was
+        // refreshed yet, and the numbers noted are all at or under the one
+        // the asking stands under.
+        let mut j = journal_mut();
+        stood.extend(std::mem::take(&mut j.ahead));
+        j.ahead = merged(stood);
+        j.kept = true;
+        KEPT.store(true, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(feature = "diagnostics")]
+    GUARDED_AHEAD[2].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last frame line, of [`guard_ahead`]: runs of view memory asked
+/// about, those that stood (view memory), and microseconds (diagnostics).
+static GUARDED_AHEAD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`GUARDED_AHEAD`], taken, for the log: per frame, `None` while the switch
+/// is off and nothing was guarded ahead.
+pub(crate) fn guarded_ahead(frames: f64) -> Option<String> {
+    let [runs, stood, us] = [0, 1, 2].map(|i| GUARDED_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    (runs != 0 || guard_ahead_on()).then(|| {
+        format!(
+            "view memory guarded ahead per frame (VICTORY_GUARD_AHEAD=1): {:.0} runs, {:.0} of them view memory, {:.2} ms",
+            runs as f64 / frames,
+            stood as f64 / frames,
+            us as f64 / 1000.0 / frames
+        )
+    })
+}
+
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
@@ -4342,6 +4465,60 @@ mod tests {
                 },
             )
         };
+    }
+
+    /// With a submission's view memory guarded ahead ([`guard_ahead`]) the
+    /// journal answers for it: every block written since it was last guarded
+    /// is noted, at or under the number the asking stands under, and a write
+    /// after the guarding is seen by the next asking.
+    #[test]
+    fn view_memory_guarded_ahead_is_answered_from_the_journal() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        GUARD_AHEAD_IN_TEST.set(true);
+        // SAFETY: a pagefile section of four blocks, mapped read-write.
+        let view = unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (4 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let (first, last) = (view / PAGE, view / PAGE + 4);
+        let range = [(view + 100, view + 4 * BLOCK - 100)];
+        // The submission's asking, as it stands for the range. (Again if a
+        // submission of another test ended it meanwhile.)
+        let ask = || {
+            for _ in 0..100 {
+                ask_once_end();
+                guard_ahead(&range);
+                if let Some(answer) = asked(view, view + 4 * BLOCK) {
+                    return answer;
+                }
+            }
+            panic!("the range never stood");
+        };
+        let ours = |pages: &[(usize, u64)]| pages.iter().copied().filter(|p| (first..last).contains(&p.0)).collect::<Vec<_>>();
+        // Never guarded: all four count as written.
+        let (now, pages) = ask();
+        let noted = ours(&pages);
+        assert_eq!(noted.iter().map(|p| p.0).collect::<Vec<_>>(), (first..last).collect::<Vec<_>>());
+        assert!(noted.iter().all(|p| p.1 <= now), "{noted:?} {now}");
+        // Guarded now: a write faults, opens its block, and is seen next time.
+        // SAFETY: our view; the handler gives the write access back.
+        unsafe { ((view + 2 * BLOCK + 8) as *mut u8).write_volatile(5) };
+        let (later, pages) = ask();
+        assert!(later > now);
+        let again = ours(&pages);
+        assert!(again.iter().all(|p| p.1 <= later), "{again:?} {later}");
+        let newer: Vec<usize> = again.iter().filter(|p| p.1 > now).map(|p| p.0).collect();
+        assert_eq!(newer, [first + 2]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((view + 2 * BLOCK + 8) as *const u8).read_volatile() }, 5);
+        ask_once_end();
+        GUARD_AHEAD_IN_TEST.set(false);
+        title_memory_unmapping(view, 4 * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     }
 
     /// A placeholder of `blocks` blocks, each its own.

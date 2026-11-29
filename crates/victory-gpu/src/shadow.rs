@@ -5157,6 +5157,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy is of view memory, which is guarded: what a submission
+    /// refreshes of it is guarded ahead (`crate::watch::guard_ahead`).
+    pub(crate) fn guarded_ahead(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -5338,6 +5344,18 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // A range so big that nearly all of it is never written: only the
+        // pieces found written are declared (`crate::wide`).
+        if self.card.is_some()
+            && len as usize >= crate::wide::least()
+            && crate::wide::on()
+            && let Some(runs) = crate::wide::narrow(self, address as usize, len as usize)
+        {
+            for (at, end) in runs {
+                list.defer_gpu_write(self, at, end - at);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -5360,6 +5378,22 @@ impl Shadow {
         }
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        // A range so big that nearly all of it is never written: only the
+        // pieces found written are declared (`crate::wide`, as in
+        // [`Shadow::gpu_writes`]).
+        if self.card.is_some()
+            && len as usize >= crate::wide::least()
+            && crate::wide::on()
+            && let Some(runs) = crate::wide::narrow(self, address as usize, len as usize)
+        {
+            self.written.store(true, Ordering::Relaxed);
+            for (at, end) in runs {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wide_write(at as u64, (end - at) as u64, pipeline);
+                list.defer_gpu_write(self, at, end - at);
+            }
             return;
         }
         if gpu_ro_skip()

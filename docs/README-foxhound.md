@@ -140,6 +140,12 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
+| `VICTORY_FAULT_UNLOCKED` | on | the title's write faults open guarded blocks without the guards' lock (fewer waits on the submitting thread) |
+| `VICTORY_WIDE_PIECES` | on | shader writes through the title's whole heap declared as the 64 KiB pieces found written (less to compare on the card, fewer card steps) |
+| `VICTORY_GUARD_AHEAD` | off | experimental: a submission's view memory guarded once, up front (far fewer waits for the guards' lock; no faster frame standing or moving) |
+| `VICTORY_REFLEX_ASIDE` | on (with DLSS) | `slReflexSleep` on a thread of its own: Reflex, which frame generation needs, no longer sleeps in our present, on the thread that prepares the submissions |
+| `VICTORY_REFLEX_MODE` | `1` | Reflex's mode beside frame generation: 0 off (Streamline then reports Reflex not active at every present), 1 low latency, 2 with boost |
+| `VICTORY_SUBMIT_CORE` | off | experimental: the submitting thread on the last core alone, the process's other threads kept off it |
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
