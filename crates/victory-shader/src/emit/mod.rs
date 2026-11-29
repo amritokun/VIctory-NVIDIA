@@ -529,6 +529,24 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Constant buffers of descriptor tables read through root SRVs
+    /// (`VICTORY_CBV_ROOT`): the table no longer holds them for the shader.
+    pub promoted_cbvs: Vec<PromotedCbv>,
+}
+
+/// A constant buffer the program reads from a descriptor table, read instead
+/// through the root SRV `t<root_slot>` in [`ROOT_CBV_SPACE`] (a raw buffer):
+/// the host binds the bytes the table's descriptor names there at each draw.
+/// A table whose constant buffers are all `exclusive` holds none for the
+/// shader, so it is the same for draws that differ only in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotedCbv {
+    pub root_slot: u8,
+    /// The table's root parameter and the descriptor's dword in it.
+    pub table_slot: u8,
+    pub table_offset_dwords: u32,
+    /// Every read of it goes through the root SRV (none through the table).
+    pub exclusive: bool,
 }
 
 impl HostShader {
@@ -1835,6 +1853,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        promoted_cbvs: Vec::new(),
     };
     Ok((shader, wave_size))
 }
@@ -2738,6 +2757,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2750,6 +2770,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3495,6 +3516,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3636,6 +3658,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -4084,6 +4107,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4528,6 +4552,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
