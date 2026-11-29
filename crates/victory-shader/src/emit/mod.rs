@@ -3842,6 +3842,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -4001,6 +4002,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let out = host

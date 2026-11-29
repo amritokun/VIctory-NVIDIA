@@ -905,6 +905,7 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views,
+            promoted_cbvs: Vec::new(),
         }
     };
 
