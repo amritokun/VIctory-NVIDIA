@@ -38,6 +38,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use crate::settings_profiles::{NameEntry, Store as ProfileStore};
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -77,6 +78,14 @@ const RESET: usize = 4;
 /// of them while they are picked.
 const EXPORT: usize = 5;
 const IMPORT: usize = 6;
+const PROFILES: usize = 7;
+const CONFIRM_PROFILE_LOAD: &str = "ENTER AGAIN: LOAD PROFILE; RESTART FOR NON-LIVE SETTINGS";
+const CONFIRM_PROFILE_RESTORE: &str = "ENTER AGAIN: RESTORE THE SETTINGS FROM BEFORE THE LOAD";
+const ABOUT_PROFILES: [&str; 3] = [
+    "SAVE YOUR F1 SETTINGS UNDER A NAME, OR LOAD A PROFILE.",
+    "LOADING KEEPS A COPY OF THE PREVIOUS F1 SETTINGS.",
+    "NON-LIVE SETTINGS NEED A RESTART. GAME SAVES ARE KEPT.",
+];
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
     "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
@@ -534,7 +543,7 @@ const ABOUT_CLOSE: [&str; 3] = [
     "",
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 9] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
@@ -542,6 +551,7 @@ const ACTIONS: [&str; 8] = [
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
+    "SETTINGS PROFILES (SAVE, LOAD, RESTORE)",
     "CLOSE",
 ];
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
@@ -894,6 +904,14 @@ impl Buffers {
     }
 }
 
+/// A separate picker: profile names never occupy or change setting indices.
+struct Profiles {
+    store: ProfileStore,
+    names: Vec<String>,
+    at: usize,
+    naming: Option<NameEntry>,
+}
+
 /// The menu of a presenter.
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
@@ -915,6 +933,7 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    profiles: Option<Profiles>,
 }
 
 impl Menu {
@@ -936,7 +955,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None }
     }
 
     fn open() -> bool {
@@ -974,6 +993,9 @@ impl Menu {
     }
 
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
+        if let Some(p) = &self.profiles {
+            return self.profile_lines(p);
+        }
         if self.picking {
             return self.pick_lines();
         }
@@ -1015,6 +1037,8 @@ impl Menu {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
             ABOUT_IMPORT
+        } else if self.at == ITEMS.len() + PROFILES {
+            ABOUT_PROFILES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -1047,6 +1071,166 @@ impl Menu {
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
+    }
+
+    fn profile_values(&self) -> Vec<(String, String)> {
+        ITEMS.iter().zip(&self.values).filter(|(item, _)| item.var != BINDS)
+            .map(|(item, value)| (item.var.to_owned(), value.clone())).collect()
+    }
+
+    fn open_profiles(&mut self) {
+        let result = settings_file().ok_or_else(|| std::io::Error::other("no settings folder"))
+            .and_then(ProfileStore::new)
+            .and_then(|store| store.names().map(|names| Profiles { store, names, at: 0, naming: None }));
+        match result {
+            Ok(profiles) => {
+                self.profiles = Some(profiles);
+                self.note.clear();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "settings profiles: cannot open");
+                self.note = "COULD NOT OPEN THE SETTINGS PROFILES".to_owned();
+            }
+        }
+    }
+
+    fn profile_lines(&self, p: &Profiles) -> Vec<String> {
+        let naming = p.naming.is_some();
+        let mut out = vec![
+            if naming { "SAVE NEW SETTINGS PROFILE" } else { "SETTINGS PROFILES" }.to_owned(),
+            if naming { "TYPE A NAME  BACKSPACE ERASES  ENTER SAVES  ESC CANCELS" }
+                else { "UP/DOWN PICK  ENTER SELECTS  ESC GOES BACK" }.to_owned(),
+            String::new(),
+        ];
+        if let Some(entry) = &p.naming {
+            out.push(format!("> NAME: {}_", entry.text));
+            out.push(format!("  {} / {} CHARACTERS", entry.text.len(), crate::settings_profiles::NAME_LIMIT));
+            out.push("  LETTERS, NUMBERS, SPACES, HYPHENS AND UNDERSCORES".to_owned());
+            out.push("  EXISTING NAMES ARE NEVER OVERWRITTEN".to_owned());
+        } else {
+            let total = p.names.len() + 3;
+            let first = p.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+            for row in first..(first + ROWS).min(total) {
+                let label = match row {
+                    0 => "SAVE CURRENT AS A NEW PROFILE".to_owned(),
+                    1 => "RESTORE SETTINGS FROM BEFORE THE LAST LOAD".to_owned(),
+                    _ => p.names.get(row - 2).map_or_else(|| "BACK TO THE SETTINGS".to_owned(), |name| format!("LOAD: {name}")),
+                };
+                let cursor = if row == p.at { '>' } else { ' ' };
+                out.push(format!("{cursor} {label}"));
+            }
+        }
+        while out.len() < 3 + ROWS {
+            out.push(String::new());
+        }
+        out.push(String::new());
+        out.extend(ABOUT_PROFILES.iter().map(|line| (*line).to_owned()));
+        out.push(self.note.clone());
+        out.push(REPO.to_owned());
+        out
+    }
+
+    fn save_profile(&mut self) {
+        let values = self.profile_values();
+        let Some(p) = self.profiles.as_mut() else { return };
+        let Some(entry) = &p.naming else { return };
+        let name = entry.text.clone();
+        match p.store.save_new(&name, &values) {
+            Ok(()) => {
+                p.naming = None;
+                match p.store.names() {
+                    Ok(names) => {
+                        p.at = names.iter().position(|n| *n == name).map_or(0, |i| i + 2);
+                        p.names = names;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "settings profiles: saved but cannot refresh list"),
+                }
+                self.note = format!("SAVED PROFILE: {name}");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "settings profiles: not saved");
+                self.note = match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => "NAME EXISTS. CHOOSE ANOTHER NAME",
+                    std::io::ErrorKind::InvalidData => "INVALID NAME: USE 1-32 LETTERS, NUMBERS, SPACES, - OR _",
+                    _ => "COULD NOT SAVE THE PROFILE. CURRENT SETTINGS ARE KEPT",
+                }.to_owned();
+            }
+        }
+    }
+
+    fn load_profile(&mut self, restore: bool) {
+        let current = self.profile_values();
+        let Some(p) = self.profiles.as_ref() else { return };
+        let result = if restore {
+            p.store.restore(&current)
+        } else if let Some(name) = p.at.checked_sub(2).and_then(|i| p.names.get(i)) {
+            p.store.load(name, &current)
+        } else {
+            return;
+        };
+        match result {
+            Ok(next) => {
+                let old = self.values.clone();
+                for (key, value) in next {
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == key) {
+                        self.values[i] = value;
+                    }
+                }
+                // The file is safely replaced before changing any live setting.
+                // Other settings are left to the launcher at the next start.
+                for (i, value) in old.iter().enumerate() {
+                    if self.values[i] != *value && live(&ITEMS[i]) {
+                        self.apply_live(i);
+                    }
+                }
+                self.started = self.values.clone();
+                if self.hidden(self.at) {
+                    self.at = self.step(1);
+                }
+                self.note = if restore { "RESTORED. RESTART FOR NON-LIVE SETTINGS" }
+                    else { "LOADED. RESTART FOR NON-LIVE SETTINGS" }.to_owned();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, restore, "settings profiles: not loaded");
+                self.note = if restore && e.kind() == std::io::ErrorKind::NotFound {
+                    "NO PREVIOUS SETTINGS TO RESTORE"
+                } else {
+                    "COULD NOT LOAD SETTINGS. CURRENT SETTINGS ARE KEPT"
+                }.to_owned();
+            }
+        }
+    }
+
+    fn profile_key(&mut self, vk: u16, confirmed: bool) {
+        let Some(p) = self.profiles.as_mut() else { return };
+        if p.naming.is_some() {
+            if vk == VK_RETURN {
+                self.save_profile();
+            }
+            return;
+        }
+        let total = p.names.len() + 3;
+        match vk {
+            VK_UP => p.at = (p.at + total - 1) % total,
+            VK_DOWN => p.at = (p.at + 1) % total,
+            VK_RETURN if p.at == 0 => p.naming = Some(NameEntry::new(binds::held())),
+            VK_RETURN if p.at == total - 1 => self.profiles = None,
+            VK_RETURN if !confirmed => self.note = if p.at == 1 { CONFIRM_PROFILE_RESTORE } else { CONFIRM_PROFILE_LOAD }.to_owned(),
+            VK_RETURN => {
+                let restore = p.at == 1;
+                self.load_profile(restore);
+            }
+            _ => {}
+        }
+    }
+
+    fn hear_profile_name(&mut self) {
+        if let Some(entry) = self.profiles.as_mut().and_then(|p| p.naming.as_mut())
+            && focused() && entry.capture(binds::held())
+        {
+            self.note.clear();
+            self.changed = true;
+        }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
@@ -1415,6 +1599,7 @@ impl Menu {
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
         };
         if pressed.is_empty() {
+            self.hear_profile_name();
             self.hear_binding();
             return;
         }
@@ -1426,6 +1611,15 @@ impl Menu {
                 MenuKey::Pad(_) => continue,
             };
             let open = Self::open();
+            // Esc cancels name editing before leaving the profile picker.
+            if open && vk == VK_ESCAPE && let Some(p) = self.profiles.as_mut() {
+                if p.naming.take().is_none() {
+                    self.profiles = None;
+                }
+                self.note.clear();
+                self.changed = true;
+                continue;
+            }
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.waiting.take().is_none() {
@@ -1447,6 +1641,7 @@ impl Menu {
                 self.note.clear();
                 self.picking = false;
                 self.binds = None;
+                self.profiles = None;
                 if !open {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
@@ -1461,9 +1656,14 @@ impl Menu {
             }
             // Only an Enter right after the first one starts a preload, a clearing or an import
             // (any other key clears the note, so the line picked is the one the note is about).
-            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT, CONFIRM_PROFILE_LOAD, CONFIRM_PROFILE_RESTORE].contains(&self.note.as_str());
             if confirmed {
                 self.note.clear();
+            }
+            if self.profiles.is_some() {
+                self.profile_key(vk, confirmed);
+                self.changed = true;
+                continue;
             }
             if self.picking {
                 let (n, back) = (self.imports.len() + 1, self.import_at >= self.imports.len());
@@ -1537,6 +1737,7 @@ impl Menu {
                             self.restart(Then::ClearShaders);
                         }
                     }
+                    PROFILES => self.open_profiles(),
                     RESET => self.reset(),
                     EXPORT => self.export_save(),
                     IMPORT => {
@@ -1553,6 +1754,7 @@ impl Menu {
         if toggles != 0 {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
+        self.hear_profile_name();
         self.hear_binding();
     }
 
@@ -1718,7 +1920,7 @@ mod binds {
         }
     }
 
-    fn held() -> [bool; 256] {
+    pub(super) fn held() -> [bool; 256] {
         let mut down = [false; 256];
         for (vk, d) in down.iter_mut().enumerate().skip(1).take(254) {
             // SAFETY: a plain query.
@@ -1787,6 +1989,84 @@ mod binds {
 mod tests {
     use super::*;
 
+    fn profile_menu(settings: std::path::PathBuf) -> Menu {
+        let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None,
+            profiles: Some(Profiles { store: ProfileStore::new(settings).unwrap(), names: Vec::new(), at: 0, naming: None }) }
+    }
+
+    #[test]
+    fn profiles_require_confirmation_and_keep_a_recoverable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.txt");
+        let mut menu = profile_menu(settings.clone());
+        let dlss = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
+        menu.values[dlss] = "quality".to_owned();
+        let mut next = menu.profile_values();
+        next.iter_mut().find(|(key, _)| key == DLSS).unwrap().1 = "performance".to_owned();
+        let p = menu.profiles.as_mut().unwrap();
+        p.store.save_new("test", &next).unwrap();
+        p.names = p.store.names().unwrap();
+        p.at = 2;
+        menu.profile_key(VK_RETURN, false);
+        assert_eq!(menu.note, CONFIRM_PROFILE_LOAD);
+        assert!(!settings.exists());
+        assert_eq!(menu.values[dlss], "quality");
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(menu.values[dlss], "performance");
+        assert_eq!(menu.started, menu.values);
+        assert!(menu.note.contains("RESTART"));
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("VICTORY_MENU_DLSS=performance"));
+        menu.profiles.as_mut().unwrap().at = 1;
+        menu.profile_key(VK_RETURN, false);
+        assert_eq!(menu.note, CONFIRM_PROFILE_RESTORE);
+        assert_eq!(menu.values[dlss], "performance");
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(menu.values[dlss], "quality");
+    }
+
+    #[test]
+    fn profiles_save_the_current_values_and_do_not_replace_duplicate_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut menu = profile_menu(dir.path().join("settings.txt"));
+        let mut entry = NameEntry::new([false; 256]);
+        entry.text = "DAILY".to_owned();
+        menu.profiles.as_mut().unwrap().naming = Some(entry);
+        menu.save_profile();
+        let p = menu.profiles.as_ref().unwrap();
+        assert_eq!(p.names, ["DAILY"]);
+        assert_eq!(p.at, 2);
+        assert!(p.naming.is_none());
+        let mut entry = NameEntry::new([false; 256]);
+        entry.text = "DAILY".to_owned();
+        menu.profiles.as_mut().unwrap().naming = Some(entry);
+        menu.save_profile();
+        assert!(menu.note.contains("NAME EXISTS"));
+        assert!(menu.profiles.as_ref().unwrap().naming.is_some());
+        assert!(menu.profile_values().iter().all(|(key, _)| key != BINDS));
+        let lines = menu.profile_lines(menu.profiles.as_ref().unwrap());
+        assert_eq!(lines.len(), LINES as usize);
+        assert!(lines.iter().all(|line| line.len() <= COLUMNS as usize));
+    }
+
+    #[test]
+    fn a_failed_profile_load_leaves_menu_values_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut menu = profile_menu(dir.path().join("settings.txt"));
+        let before = menu.values.clone();
+        let p = menu.profiles.as_mut().unwrap();
+        p.names = vec!["MISSING".to_owned()];
+        p.at = 2;
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(menu.values, before);
+        assert_eq!(menu.started, before);
+        assert!(menu.note.contains("CURRENT SETTINGS ARE KEPT"));
+        menu.profiles.as_mut().unwrap().at = 1;
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(menu.note, "NO PREVIOUS SETTINGS TO RESTORE");
+    }
+
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1836,7 +2116,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -1948,7 +2228,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1976,7 +2256,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1991,7 +2271,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2012,6 +2292,8 @@ mod tests {
                     assert_eq!(about, ABOUT_EXPORT);
                 } else if at == ITEMS.len() + IMPORT {
                     assert_eq!(about, ABOUT_IMPORT);
+                } else if at == ITEMS.len() + PROFILES {
+                    assert_eq!(about, ABOUT_PROFILES);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
@@ -2091,7 +2373,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2155,7 +2437,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), profiles: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2177,7 +2459,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, profiles: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2212,7 +2494,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, profiles: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
