@@ -6326,12 +6326,18 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 #[cfg(feature = "diagnostics")]
-                let t_ecl = std::time::Instant::now();
+                let ft_frame = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
-                if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::ECL); }
+                let ft_on = crate::diagframe::frame_trace_on();
+                #[cfg(feature = "diagnostics")]
+                let t_ecl = std::time::Instant::now();
                 self.queue.ExecuteCommandLists(group);
                 #[cfg(feature = "diagnostics")]
-                crate::submit_split::add_ns(crate::submit_split::K::Ecl, t_ecl.elapsed().as_nanos() as u64);
+                {
+                    let ecl_us = t_ecl.elapsed().as_micros() as u64;
+                    crate::submit_split::add_ns(crate::submit_split::K::Ecl, t_ecl.elapsed().as_nanos() as u64);
+                    if ft_on { crate::diagframe::frame_ecl(ft_frame, ecl_us); }
+                }
                 self.card_sent();
                 #[cfg(feature = "diagnostics")]
                 let t_sig = std::time::Instant::now();
@@ -6340,9 +6346,11 @@ impl Host {
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
-                crate::submit_split::add_ns(crate::submit_split::K::Signal, t_sig.elapsed().as_nanos() as u64);
-                #[cfg(feature = "diagnostics")]
-                if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_SIGNAL); }
+                {
+                    let sig_us = t_sig.elapsed().as_micros() as u64;
+                    crate::submit_split::add_ns(crate::submit_split::K::Signal, t_sig.elapsed().as_nanos() as u64);
+                    if ft_on { crate::diagframe::frame_signal(ft_frame, sig_us); }
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -6355,13 +6363,13 @@ impl Host {
                             let c = self.fence.GetCompletedValue();
                             (std::time::Instant::now(), c)
                         };
-                        #[cfg(feature = "diagnostics")]
-                        if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_WAIT_BEGIN); }
                         WaitForSingleObject(self.event, INFINITE);
                         #[cfg(feature = "diagnostics")]
-                        if crate::diagframe::frame_trace_on() { crate::diagframe::trace(crate::frame::current(), crate::diagframe::ev::FENCE_WAIT_END); }
-                        #[cfg(feature = "diagnostics")]
-                        crate::submit_split::note_wait(t_wait.elapsed().as_nanos() as u64, *submitted, completed_before);
+                        {
+                            let wait_us = t_wait.elapsed().as_micros() as u64;
+                            if ft_on { crate::diagframe::frame_wait(ft_frame, wait_us); }
+                            crate::submit_split::note_wait(t_wait.elapsed().as_nanos() as u64, *submitted, completed_before);
+                        }
                         stood(started);
                         working(true);
                     }
@@ -10322,12 +10330,12 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         #[cfg(all(windows, feature = "diagnostics"))]
-        {
-            if crate::diagframe::frame_trace_on() {
-                crate::diagframe::trace(frame, crate::diagframe::ev::FRAME_BEGIN);
-                crate::diagframe::trace(frame, crate::diagframe::ev::PRESENT_BEGIN);
-            }
-        }
+        let _ft = if crate::diagframe::frame_trace_on() {
+            crate::diagframe::frame_present_begin(frame);
+            Some(crate::diagframe::PresentEnd { frame })
+        } else {
+            None
+        };
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

@@ -422,7 +422,10 @@ fn main() -> Result<()> {
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+            let r = run::run(&ready.exe, Unimplemented::Trap, false, true, console);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            victory_hle::diag_dump_frame_trace_if_set();
+            r
         });
         if let Err(e) = &done
             && bare

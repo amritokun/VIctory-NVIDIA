@@ -16,6 +16,8 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::diag_dump_frame_trace_if_set;
 
 pub mod modules;
 mod registry;

@@ -123,6 +123,19 @@ pub use upload::reserve_space as reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod diagframe;
 
+/// On orderly shutdown: if `VICTORY_DIAG_FRAME_TRACE_DUMP=<file>` is set, write
+/// the R53 per-frame trace CSV. No-op otherwise. Called by the app after the
+/// title run returns (never from the render thread).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn diag_dump_frame_trace_if_set() {
+    if let Some(path) = diagframe::dump_path() {
+        match diagframe::frame_trace_dump(&path) {
+            Ok(n) => eprintln!("frame trace: wrote {n} frames to {}", path.display()),
+            Err(e) => eprintln!("frame trace: could not write {}: {e}", path.display()),
+        }
+    }
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
