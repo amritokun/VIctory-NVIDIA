@@ -37,7 +37,9 @@ pub(crate) struct DynamicSlots {
 /// see-through patches while moving), so the plain scan is the default.
 fn plain() -> bool {
     if cfg!(test) {
-        return false;
+        // Preserve the bitmap-specific unit tests by default. Host integration
+        // tests may explicitly exercise the production plain allocator.
+        return std::env::var_os("VICTORY_TEST_PLAIN_SLOTS").is_some_and(|v| v == "1");
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOTS_BITMAP").is_none_or(|v| v != "1"))
@@ -47,35 +49,24 @@ impl DynamicSlots {
     /// The pre-#704 next-fit scan over one flag per slot.
     fn plain_alloc(&mut self, n: u32) -> Option<u32> {
         let taken = self.plain.as_mut()?;
-        let end = taken.len();
-        let enough = n > 0 && self.free >= n && n < self.too_long;
-        let n = n as usize;
-        let cursor = self.cursor as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
+        if n == 0 || self.free < n || n >= self.too_long {
+            return None;
         }
+        let end = taken.len();
+        let cursor = self.cursor as usize;
+        let count = n as usize;
+        let second_end = cursor.saturating_add(count - 1).min(end);
+        let found = plain_find_run(&taken[cursor..], count)
+            .map(|first| cursor + first)
+            .or_else(|| plain_find_run(&taken[..second_end], count));
         let Some(first) = found else {
-            if enough {
-                self.too_long = self.too_long.min(n as u32);
-            }
+            self.too_long = self.too_long.min(n);
             return None;
         };
-        taken[first..first + n].fill(true);
-        self.free -= n as u32;
-        self.cursor = ((first + n) % end) as u32;
+        taken[first..first + count].fill(true);
+        self.free -= n;
+        let next = first + count;
+        self.cursor = if next == end { 0 } else { next as u32 };
         Some(first as u32)
     }
 
@@ -518,6 +509,27 @@ impl DynamicSlots {
 
         given
     }
+}
+
+/// Find the first contiguous free run within one physical slice. Each pass
+/// starts afresh, so no allocation can wrap across the physical end.
+#[inline]
+fn plain_find_run(taken: &[bool], n: usize) -> Option<usize> {
+    debug_assert!(n > 0);
+    if n > taken.len() {
+        return None;
+    }
+    if n == 1 {
+        return taken.iter().position(|&used| !used);
+    }
+    let mut run = 0;
+    for (at, &used) in taken.iter().enumerate() {
+        run = if used { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
 }
 
 /// Returns the lowest bit index `b` such that bits `b..b + n` of `word` are
@@ -1070,6 +1082,158 @@ mod tests {
                     "cap={cap:>7} ({}) {CYCLES} alloc+release: Vec<bool>+per-range = {old_us:>7} us | DynamicSlots+batch = {new_us:>5} us | speedup = {speedup:>6.1}x",
                     regime.label()
                 );
+            }
+        }
+    }
+
+    // Keep the previous production selector as an oracle, including its
+    // failure watermark behavior. Both paths use the same plain release.
+    fn previous_plain_alloc(slots: &mut DynamicSlots, n: u32) -> Option<u32> {
+        let taken = slots.plain.as_mut()?;
+        let end = taken.len();
+        let enough = n > 0 && slots.free >= n && n < slots.too_long;
+        let n = n as usize;
+        let cursor = slots.cursor as usize;
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+        let starts = (cursor..end).chain(0..second_end);
+        let mut run = 0;
+        let mut found = None;
+        let mut last = usize::MAX;
+        for at in starts.take(if enough { usize::MAX } else { 0 }) {
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                found = Some(at + 1 - n);
+                break;
+            }
+        }
+        let Some(first) = found else {
+            if enough {
+                slots.too_long = slots.too_long.min(n as u32);
+            }
+            return None;
+        };
+        taken[first..first + n].fill(true);
+        slots.free -= n as u32;
+        slots.cursor = ((first + n) % end) as u32;
+        Some(first as u32)
+    }
+
+    fn plain_slots(cap: u32) -> DynamicSlots {
+        let mut slots = DynamicSlots::new(cap);
+        slots.plain = Some(vec![false; cap as usize]);
+        slots
+    }
+
+    #[test]
+    fn plain_test_mode_selects_requested_allocator() {
+        let expected = std::env::var_os("VICTORY_TEST_PLAIN_SLOTS").is_some_and(|v| v == "1");
+        let mut slots = DynamicSlots::new(64);
+        assert_eq!(slots.plain.is_some(), expected);
+        assert_eq!(slots.alloc(3), Some(0));
+        assert_eq!(slots.release(0, 3), 3);
+        eprintln!("descriptor test allocator: {}", if expected { "plain" } else { "bitmap" });
+    }
+
+    #[test]
+    fn plain_next_fit_matches_previous_allocator() {
+        let mut rng = Rng::new(0xA138_BC12_5917_2F03);
+        for cap in [0u32, 1, 2, 7, 63, 64, 65, 127, 128, 4097, 262144] {
+            let mut old = plain_slots(cap);
+            let mut new = plain_slots(cap);
+            let mut live = Vec::new();
+            for step in 0..20_000 {
+                if rng.range(100) < 65 {
+                    let n = match rng.range(10) {
+                        0 => 0,
+                        1 => cap,
+                        2 => cap + 1,
+                        3 => 1,
+                        _ => 1 + rng.range(128),
+                    };
+                    let expected = previous_plain_alloc(&mut old, n);
+                    let got = new.alloc(n);
+                    assert_eq!(got, expected, "cap={cap} step={step} n={n}");
+                    if let Some(at) = got {
+                        live.push((at, n));
+                    }
+                } else {
+                    let (at, n) = if !live.is_empty() && rng.range(4) != 0 {
+                        let index = rng.range(live.len() as u32) as usize;
+                        live.swap_remove(index)
+                    } else {
+                        (rng.range(cap + 3), rng.range(128))
+                    };
+                    assert_eq!(new.release(at, n), old.release(at, n));
+                }
+                assert_eq!((new.cursor, new.free, new.too_long), (old.cursor, old.free, old.too_long));
+                if step % 256 == 0 {
+                    assert_eq!(new.plain, old.plain);
+                }
+            }
+            assert_eq!(new.plain, old.plain);
+        }
+    }
+
+    #[test]
+    #[ignore = "hardware-independent timing benchmark; run in release"]
+    fn bench_plain_next_fit_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const OPS: usize = 30_000;
+        const BATCH: usize = 500;
+        for cap in [262_144u32, 1_048_576] {
+            for regime in 0..3 {
+                let mut rng = Rng::new(0xC817_2AF3_108B_0D11 ^ u64::from(cap));
+                let requests: Vec<u32> = (0..OPS).map(|i| {
+                    if i % 16 == 0 { 1 } else if i % 64 == 1 { 64 + rng.range(65) } else { 1 + rng.range(24) }
+                }).collect();
+                let run = |alloc: fn(&mut DynamicSlots, u32) -> Option<u32>| {
+                    let mut slots = plain_slots(cap);
+                    if regime != 0 {
+                        assert_eq!(previous_plain_alloc(&mut slots, cap), Some(0));
+                        if regime == 1 {
+                            for at in (0..cap).step_by(16) {
+                                slots.release(at, if at % 4096 == 0 { 128 } else { 2 });
+                            }
+                        } else {
+                            for at in (0..cap).step_by((cap / 4) as usize) {
+                                slots.release(at, cap / 16);
+                            }
+                        }
+                    }
+                    let mut batch = Vec::with_capacity(BATCH);
+                    let mut checksum = 0u64;
+                    let mut successes = 0usize;
+                    let start = Instant::now();
+                    for &n in &requests {
+                        if let Some(at) = alloc(&mut slots, black_box(n)) {
+                            checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(at));
+                            successes += 1;
+                            batch.push((at, n));
+                        }
+                        if batch.len() == BATCH {
+                            slots.release_batch(batch.drain(..));
+                        }
+                    }
+                    slots.release_batch(batch.drain(..));
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    black_box((checksum, successes, slots.free, slots.cursor, slots.too_long));
+                    (elapsed, checksum, successes, slots.free, slots.cursor, slots.too_long)
+                };
+                for round in 0..7 {
+                    let (old, new) = if round % 2 == 0 {
+                        (run(previous_plain_alloc), run(DynamicSlots::plain_alloc))
+                    } else {
+                        let new = run(DynamicSlots::plain_alloc);
+                        (run(previous_plain_alloc), new)
+                    };
+                    assert_eq!((old.1, old.2, old.3, old.4, old.5), (new.1, new.2, new.3, new.4, new.5));
+                    eprintln!("plain next-fit cap={cap} regime={regime} round={round} old_ms={:.6} new_ms={:.6} successes={}", old.0, new.0, old.2);
+                }
             }
         }
     }
