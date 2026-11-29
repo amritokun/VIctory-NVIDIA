@@ -60,7 +60,7 @@ fn layout(d: &ID3D12Device, t: &ID3D12Resource) -> (D3D12_PLACED_SUBRESOURCE_FOO
 pub(super) fn transition(l: &ID3D12GraphicsCommandList, t: &ID3D12Resource, before: u32, after: u32) {
     // SAFETY: borrowed resource remains alive; union is a transition; no COM reference is consumed.
     unsafe {
-        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(l, &[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -131,7 +131,7 @@ pub(super) fn upload(
         }
         b.Unmap(0, None);
         let (to, from) = locations(t, &b, f);
-        l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        crate::checked::copy_texture(l, &to, 0, 0, 0, &from, None);
     }
     transition(l, t, COPY_DEST, state);
     Ok(b)
@@ -178,7 +178,7 @@ pub(super) fn readback_from(
     let (from, to) = locations(t, &b, f);
     // SAFETY: initialized source texture, suitable readback buffer, open list.
     unsafe {
-        l.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        crate::checked::copy_texture(&l.list, &to, 0, 0, 0, &from, None);
     }
     transition(
         &l.list,

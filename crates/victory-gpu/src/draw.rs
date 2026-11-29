@@ -8409,7 +8409,7 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
             }
 
             // Copy bottom-right pixel (1705, 959) to verify rasterization reached the target edge.
-            list.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&list, &[crate::host::transition(
                 &target,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -8436,7 +8436,7 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
                 },
             };
             let box_ = D3D12_BOX { left: 1705, top: 959, front: 0, right: 1706, bottom: 960, back: 1 };
-            list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&box_));
+            crate::checked::copy_texture(&list, &dst, 0, 0, 0, &src, Some(&box_));
             list.Close().unwrap();
 
             let cmd: ID3D12CommandList = list.cast().unwrap();

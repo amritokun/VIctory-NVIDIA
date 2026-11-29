@@ -188,7 +188,7 @@ pub(crate) fn record(
         list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         // What reads the output next sees all of it.
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -287,19 +287,19 @@ mod tests {
         let cmds = &list.list;
         // SAFETY: an open list and textures of ours.
         unsafe {
-            cmds.ResourceBarrier(&[crate::host::transition(&source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            crate::barstat::rb(cmds, &[crate::host::transition(&source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             let rtv = host.rtv(Some(&source), None);
             let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
             for (i, color) in colors.iter().enumerate() {
                 let rect = windows::Win32::Foundation::RECT { left: i as i32, right: i as i32 + 1, top: 0, bottom: 1 };
                 cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
             }
-            cmds.ResourceBarrier(&[
+            crate::barstat::rb(cmds, &[
                 crate::host::transition(&source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
             assert!(record(host, cmds, &source, [2, 1], &output, [4, 1]));
-            cmds.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            crate::barstat::rb(cmds, &[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
             list.close();
             host.execute(&[&list]);

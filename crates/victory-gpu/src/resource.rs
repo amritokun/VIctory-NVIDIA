@@ -681,6 +681,284 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether D3D12 allows a direct texture-to-texture `CopyTextureRegion`
+/// (or `CopyResource`) between `a` and `b` without an intermediate buffer.
+pub(crate) fn copy_compatible(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return true;
+    }
+    let pair = |p: fn(u32) -> bool, q: fn(u32) -> bool| (p(fa) && q(fb)) || (q(fa) && p(fb));
+    // BC1 (70) / BC4 (79) <-> R16G16B16A16 (9) / R32G32 (15)
+    let bc64 = |f| matches!(f, 70 | 79);
+    let raw64 = |f| matches!(f, 9 | 15);
+    // BC2 (73) / BC3 (76) / BC5 (82) / BC6H (94) / BC7 (97) <-> R32G32B32A32 (1)
+    let bc128 = |f| matches!(f, 73 | 76 | 82 | 94 | 97);
+    let raw128 = |f| f == 1;
+    // R9G9B9E5_SHAREDEXP (67) <-> R32 (39, excluding D32_FLOAT = 40)
+    let shared_exp = |f| f == 67;
+    let r32 = |f| f == 39;
+    let depth32 = a == 40 || b == 40;
+    pair(bc64, raw64) || pair(bc128, raw128) || (!depth32 && pair(shared_exp, r32))
+}
+
+/// Computes the intermediate buffer footprint `(width, height, depth, row_pitch, total_bytes)`
+/// for bouncing a cross-format texture copy of `copy_w x copy_h x copy_d` texels
+/// between `src_fmt` and `dst_fmt`, when both share the same element/block geometry.
+pub(crate) fn copy_bounce_layout(
+    src_fmt: u32,
+    dst_fmt: u32,
+    copy_w: u64,
+    copy_h: u64,
+    copy_d: u64,
+) -> Option<(u32, u32, u32, u32, u64)> {
+    let (elem, block) = element(src_fmt)?;
+    if element(dst_fmt) != Some((elem, block)) || copy_w == 0 || copy_h == 0 || copy_d == 0 {
+        return None;
+    }
+    let fp_w = copy_w.next_multiple_of(block);
+    let fp_h = copy_h.next_multiple_of(block);
+    let blocks_x = fp_w / block;
+    let blocks_y = fp_h / block;
+    let row_bytes = blocks_x * elem;
+    let row_pitch = row_bytes.max(1).next_multiple_of(256);
+    let total_bytes = row_pitch.checked_mul(blocks_y)?.checked_mul(copy_d)?;
+    Some((
+        u32::try_from(fp_w).ok()?,
+        u32::try_from(fp_h).ok()?,
+        u32::try_from(copy_d).ok()?,
+        u32::try_from(row_pitch).ok()?,
+        total_bytes,
+    ))
+}
+
+/// Why D3D12 refuses the geometry of a `CopyTextureRegion` ([`copy_geometry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyGeometry {
+    /// An empty or inverted box, or a side without size: nothing to copy.
+    /// (D3D12 records such a copy and does nothing; no caller needs it.)
+    Empty,
+    /// The source box reaches outside the source.
+    BoxOutside,
+    /// A box edge of a block-compressed source, or the corner in a
+    /// block-compressed destination, off the block grid.
+    BlockGrid,
+    /// Two block-compressed formats of different block sizes.
+    Blocks,
+    /// The region does not fit the destination at its corner.
+    Overflow,
+}
+
+/// Whether `src_box` (or the whole `src_size`) fits within both `src_size` and
+/// `dst_size` at `dst_pos` under D3D12 `CopyTextureRegion` rules, including
+/// block-compressed alignment and raw <-> BC block-span scaling.
+pub(crate) fn copy_geometry_fits(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> bool {
+    copy_geometry(src_fmt, dst_fmt, src_size, src_box, dst_pos, dst_size).is_ok()
+}
+
+/// [`copy_geometry_fits`] with the reason. The one statement of these rules:
+/// the close guard judges with it too (`crate::checked::judge`), and that
+/// module's tests hold it against the D3D12 runtime case by case.
+///
+/// Every edge of a box in a block-compressed source lies on the block grid,
+/// the far ones too: a 2x2 mip is copied with the box 0..4, and 0..2 makes
+/// `Close` fail (measured 2026-11-29 on an RTX 5070 Ti and on WARP; the
+/// first port of upstream 097b5070 let a far edge at the mip's own size
+/// pass). [`copy_box_repaired`] rounds such a box.
+pub(crate) fn copy_geometry(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> Result<(), CopyGeometry> {
+    let (Some((_, src_block)), Some((_, dst_block))) = (element(src_fmt), element(dst_fmt)) else {
+        return Ok(());
+    };
+    let (src_w, src_h, src_d) = src_size;
+    let (dst_w, dst_h, dst_d) = dst_size;
+    if src_w == 0 || src_h == 0 || src_d == 0 || dst_w == 0 || dst_h == 0 || dst_d == 0 {
+        return Err(CopyGeometry::Empty);
+    }
+
+    let (copy_w, copy_h, copy_d) = match src_box {
+        Some([left, top, front, right, bottom, back]) => {
+            if right <= left || bottom <= top || back <= front {
+                return Err(CopyGeometry::Empty);
+            }
+            let (left, top, front) = (u64::from(left), u64::from(top), u64::from(front));
+            let (right, bottom, back) = (u64::from(right), u64::from(bottom), u64::from(back));
+            if right > src_w.next_multiple_of(src_block)
+                || bottom > src_h.next_multiple_of(src_block)
+                || back > src_d
+            {
+                return Err(CopyGeometry::BoxOutside);
+            }
+            if [left, top, right, bottom].iter().any(|edge| !edge.is_multiple_of(src_block)) {
+                return Err(CopyGeometry::BlockGrid);
+            }
+            (right - left, bottom - top, back - front)
+        }
+        // All of the source, in whole blocks.
+        None => (src_w.next_multiple_of(src_block), src_h.next_multiple_of(src_block), src_d),
+    };
+
+    let (dst_x, dst_y, dst_z) = (u64::from(dst_pos.0), u64::from(dst_pos.1), u64::from(dst_pos.2));
+    if !dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block) {
+        return Err(CopyGeometry::BlockGrid);
+    }
+
+    let (need_w, need_h) = if src_block == dst_block {
+        (copy_w, copy_h)
+    } else if src_block == 1 {
+        let (Some(w), Some(h)) = (copy_w.checked_mul(dst_block), copy_h.checked_mul(dst_block)) else {
+            return Err(CopyGeometry::Overflow);
+        };
+        (w, h)
+    } else if dst_block == 1 {
+        (copy_w.div_ceil(src_block), copy_h.div_ceil(src_block))
+    } else {
+        return Err(CopyGeometry::Blocks);
+    };
+
+    let (Some(end_x), Some(end_y), Some(end_z)) = (
+        dst_x.checked_add(need_w),
+        dst_y.checked_add(need_h),
+        dst_z.checked_add(copy_d),
+    ) else {
+        return Err(CopyGeometry::Overflow);
+    };
+    if end_x <= dst_w.next_multiple_of(dst_block) && end_y <= dst_h.next_multiple_of(dst_block) && end_z <= dst_d {
+        Ok(())
+    } else {
+        Err(CopyGeometry::Overflow)
+    }
+}
+
+/// What [`copy_box_repaired`] did to a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoxRepair {
+    /// The far edges of a box in a block-compressed source were rounded up
+    /// to whole blocks.
+    Rounded,
+    /// A box given in the texels of a block-compressed destination was
+    /// brought to the texels of its raw source (a block is one texel there).
+    Blocks,
+}
+
+/// The source box D3D12 takes for a copy the title asked with `src_box`, if
+/// that one is refused ([`copy_geometry`]) and one of two readings of it is
+/// not; `None` leaves the box as it is (legal, or beyond repair).
+///
+/// - A box in a block-compressed source whose far edges are off the block
+///   grid (the 2x2 mip copied with 0..2): they are rounded up to whole
+///   blocks, which is what the copy moves anyway. D3D12 wants 0..4.
+/// - A box in a raw source for a block-compressed destination (`BC3` from
+///   `R32G32B32A32`, a block a texel) that is given in the destination's
+///   texels, four times too large each way (upstream #2914's second case:
+///   "requires the destination subresource to have 1024 width ... only has
+///   128"): if a quarter of it is a legal copy, that is the copy.
+pub(crate) fn copy_box_repaired(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: [u32; 6],
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> Option<([u32; 6], BoxRepair)> {
+    let fits = |b: [u32; 6]| copy_geometry(src_fmt, dst_fmt, src_size, Some(b), dst_pos, dst_size);
+    let refused = fits(src_box).err()?;
+    let (src_block, dst_block) = (element(src_fmt)?.1 as u32, element(dst_fmt)?.1 as u32);
+    let [left, top, front, right, bottom, back] = src_box;
+    let tried = match refused {
+        CopyGeometry::BlockGrid if src_block > 1 => (
+            [left, top, front, right.checked_next_multiple_of(src_block)?, bottom.checked_next_multiple_of(src_block)?, back],
+            BoxRepair::Rounded,
+        ),
+        CopyGeometry::BoxOutside | CopyGeometry::Overflow
+            if src_block == 1 && dst_block > 1 && [left, top, right, bottom].iter().all(|e| e.is_multiple_of(dst_block)) =>
+        {
+            ([left / dst_block, top / dst_block, front, right / dst_block, bottom / dst_block, back], BoxRepair::Blocks)
+        }
+        _ => return None,
+    };
+    fits(tried.0).is_ok().then_some(tried)
+}
+
+/// The footprint format and the source box D3D12 takes for a read back of a
+/// subresource of `size` texels, plane `plane`, of a host texture in
+/// `host_fmt` into the title's `footprint` at its corner, or why there is
+/// none. D3D12 refuses (measured, `crate::checked`): a footprint in a format
+/// the texture does not copy into (the console's own numbers 116 and up
+/// among them), a depth-stencil format in a footprint (a plane reads as
+/// `R32_TYPELESS` or `R8_TYPELESS`), a source larger than the footprint, and
+/// a box off the block grid.
+///
+/// - The console's 16-bit depth with stencil is the PC's 24-bit one
+///   ([`pc_format`]), and a depth plane of either is read as `R32_TYPELESS`
+///   when the title's format has texels of that size.
+/// - A format of the same texel size that does not copy (a typed view's
+///   format, say) reads the bytes in the texture's own format: a read back
+///   converts nothing.
+/// - Without a box, a source larger than the footprint is read up to the
+///   footprint's size; a box off the block grid is rounded
+///   ([`copy_box_repaired`]).
+pub(crate) fn read_back_repaired(
+    host_fmt: u32,
+    plane: u32,
+    size: (u64, u64, u64),
+    footprint: &PlacedFootprint,
+    src_box: Option<[u32; 6]>,
+) -> Result<(u32, Option<[u32; 6]>), &'static str> {
+    let asked = pc_format(footprint.format);
+    let texel = element(asked).filter(|_| asked < 116).ok_or("an unknown footprint format")?;
+    if element(footprint.format) != Some(texel) {
+        return Err("a console format with texels of another size than the host's");
+    }
+    let planar = |f: u32| matches!(family(f), 19 | 44);
+    let format = if planar(host_fmt) {
+        let plane_fmt = if plane == 0 { 39 } else { 60 };
+        if element(plane_fmt) != Some(texel) {
+            return Err("a depth-stencil plane into a footprint with texels of another size");
+        }
+        plane_fmt
+    } else if !planar(asked) && (copy_compatible(host_fmt, asked) || (asked == 67 && family(host_fmt) == 39) || (host_fmt == 67 && family(asked) == 39)) {
+        asked
+    } else if element(host_fmt) == Some(texel) {
+        host_fmt
+    } else {
+        return Err("a footprint format the texture does not copy into");
+    };
+    let block = texel.1;
+    let room = (
+        u64::from(footprint.width).next_multiple_of(block),
+        u64::from(footprint.height).next_multiple_of(block),
+        u64::from(footprint.depth),
+    );
+    let fits = |b: Option<[u32; 6]>| copy_geometry(format, format, size, b, (0, 0, 0), room);
+    let src_box = match src_box {
+        None if fits(None).is_err() => {
+            let clip = |have: u64, room: u64| u32::try_from(have.next_multiple_of(block).min(room)).ok();
+            let clipped = [0, 0, 0, clip(size.0, room.0).ok_or("a source too large")?, clip(size.1, room.1).ok_or("a source too large")?, size.2.min(room.2) as u32];
+            Some(clipped)
+        }
+        Some(b) if fits(Some(b)).is_err() => Some(
+            copy_box_repaired(format, format, size, b, (0, 0, 0), room).ok_or("a region that does not fit the footprint")?.0,
+        ),
+        as_asked => as_asked,
+    };
+    fits(src_box).map_err(|_| "a region that does not fit the footprint")?;
+    Ok((format, src_box))
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -804,10 +1082,10 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
     row_pitch: u32,
 }
 
@@ -835,6 +1113,24 @@ impl PlacedFootprint {
             ..*self
         };
         Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// A footprint at the start of a buffer, for tests.
+    #[cfg(test)]
+    pub(crate) const fn sized(format: u32, width: u32, height: u32, depth: u32, row_pitch: u32) -> Self {
+        Self { offset: 0, format, width, height, depth, row_pitch }
+    }
+
+    /// A placeholder footprint carrying only a subresource index in `offset`.
+    pub(crate) const fn subresource_index(index: u32) -> Self {
+        Self {
+            offset: index as u64,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            row_pitch: 0,
+        }
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -4231,6 +4527,10 @@ fn host_texture_as(
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
+    if reserved && let Some(t) = &texture {
+        // Not a committed resource: aliasing barriers may name it.
+        crate::checked::mark_placed(t);
+    }
     if let Some(t) = &texture {
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
@@ -5835,7 +6135,7 @@ mod tests {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            back.list.CopyTextureRegion(
+            crate::checked::copy_texture(&back.list,
                 (&raw const out_to).cast(),
                 0,
                 0,
@@ -5999,17 +6299,17 @@ mod tests {
             let l = &list.list;
             // The pattern into the twin, the twin into the depth texture.
             crate::barstat::rb(l, &[moved(twin, written, dest), moved(host_depth, tested, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
+            crate::checked::copy_texture(l, &whole(twin), 0, 0, 0, &rows(&upload, 0), None);
             crate::barstat::rb(l, &[moved(twin, dest, source)]);
             l.CopyResource(host_depth, twin);
             // Zeros over the twin, then the depth texture back into it.
             crate::barstat::rb(l, &[moved(twin, source, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
+            crate::checked::copy_texture(l, &whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
             crate::barstat::rb(l, &[moved(host_depth, dest, source)]);
             l.CopyResource(twin, host_depth);
             // The twin read back; both textures to the states they had.
             crate::barstat::rb(l, &[moved(twin, dest, source)]);
-            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(twin), None);
+            crate::checked::copy_texture(l, &rows(&readback, 0), 0, 0, 0, &whole(twin), None);
             crate::barstat::rb(l, &[
                 moved(twin, source, written),
                 moved(host_depth, source, tested),
@@ -6175,7 +6475,7 @@ mod tests {
         unsafe {
             let l = &fill.list;
             crate::barstat::rb(l, &[moved(twin, written, dest)]);
-            l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            crate::checked::copy_texture(l, &whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
             crate::barstat::rb(l, &[moved(twin, dest, written)]);
         }
         fill.close();
@@ -6198,7 +6498,7 @@ mod tests {
             let l = &back.list;
             crate::barstat::rb(l, &[moved(host_depth, state, source)]);
             let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            crate::checked::copy_texture(l, &to, 0, 0, 0, &from, None);
             crate::barstat::rb(l, &[moved(host_depth, source, state)]);
         }
         back.close();
@@ -6419,7 +6719,7 @@ mod tests {
                 layer.Anonymous.SubresourceIndex = slice;
                 let mut footprint = rows_of(53);
                 footprint.Offset = if slice == 0 { 0 } else { 1024 };
-                l.CopyTextureRegion(&layer, 0, 0, 0, &rows(&upload, footprint), None);
+                crate::checked::copy_texture(l, &layer, 0, 0, 0, &rows(&upload, footprint), None);
             }
             crate::barstat::rb(l, &[moved(plane, dest, written)]);
         }
@@ -6540,7 +6840,7 @@ float4 lit() : SV_Target { return 1.0; }
             }
             crate::barstat::rb(l, &[moved(&target, drawn, source)]);
             let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            crate::checked::copy_texture(l, &to, 0, 0, 0, &from, None);
         }
         back.close();
         host.execute(&[&back]);

@@ -28,6 +28,9 @@ mod mirror;
 mod capture;
 #[cfg(windows)]
 mod cardmeter;
+/// `VICTORY_CLOSE_GUARD`: commands D3D12 would refuse are left out.
+#[cfg(windows)]
+mod checked;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]

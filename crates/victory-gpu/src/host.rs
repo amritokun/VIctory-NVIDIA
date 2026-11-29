@@ -375,7 +375,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
+            crate::checked::copy_buffer(&list, &to, 0, &from, 0, 16);
             list.Close()?;
             *aside = Some(Aside {
                 queue,
@@ -454,7 +454,7 @@ pub(crate) fn with_copy_queue_sync(
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
+            crate::checked::copy_buffer(&list, &to, 0, &from, 0, 16);
             list.Close()?;
             *aside = Some(Aside {
                 queue,
@@ -1820,12 +1820,47 @@ const BATCH_SPARES_KEPT: usize = 512;
 const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
+/// A host list's D3D12 command list. It is read as the list it holds
+/// everywhere; only [`HostList::close`] puts another in its place, when
+/// `Close` failed and the list object is dead (`HostList::survive`).
+pub(crate) struct ListCell(std::cell::UnsafeCell<ID3D12GraphicsCommandList>);
+
+impl ListCell {
+    fn new(list: ID3D12GraphicsCommandList) -> Self {
+        Self(std::cell::UnsafeCell::new(list))
+    }
+
+    /// Puts `list` in the place of the one held, which is returned.
+    ///
+    /// # Safety
+    /// Nobody else uses the host list meanwhile, and no reference to the
+    /// list held is alive: as while the one thread that records a host
+    /// list closes it.
+    unsafe fn replace(&self, list: ID3D12GraphicsCommandList) -> ID3D12GraphicsCommandList {
+        // SAFETY: the caller's.
+        unsafe { std::mem::replace(&mut *self.0.get(), list) }
+    }
+}
+
+impl std::ops::Deref for ListCell {
+    type Target = ID3D12GraphicsCommandList;
+
+    #[inline]
+    fn deref(&self) -> &ID3D12GraphicsCommandList {
+        // SAFETY: written only in `replace`, whose caller has the list to itself.
+        unsafe { &*self.0.get() }
+    }
+}
+
 pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: ListCell,
+    /// Where this recording's commands begin in the rings of
+    /// `crate::checked::ring`: set when the list is made and when it is reset.
+    ring_since: std::sync::atomic::AtomicU64,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -2508,12 +2543,12 @@ fn record_twin_copy(
         crate::barstat::rb(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            crate::checked::copy_texture(list, &placed(row), 0, 0, 0, &subresource(from, index), None);
         }
         crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            crate::checked::copy_texture(list, &subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
@@ -6771,7 +6806,8 @@ impl Host {
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
-                list,
+                list: ListCell::new(list),
+                ring_since: std::sync::atomic::AtomicU64::new(crate::checked::ring::now()),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -7093,7 +7129,7 @@ impl Host {
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
-                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                    crate::checked::copy_buffer(list, &shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
                                 let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
@@ -7484,7 +7520,7 @@ impl Host {
             // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
             unsafe {
                 std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
-                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                crate::checked::copy_buffer(list, destination, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;
         }
@@ -7815,7 +7851,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    crate::checked::copy_buffer(&list, &buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -8196,7 +8232,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        crate::checked::copy_buffer(list, fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     before_send(&self.queue);
@@ -9825,10 +9861,118 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            self.did_not_close(&e);
         }
+    }
+
+    /// `Close` failed: a command recorded into the list was invalid, and
+    /// D3D12 does not say which. The ring of `crate::checked` holds the
+    /// list's copies, resolves and barriers, and each is asked of the
+    /// runtime alone (`crate::checked::replay`, for the first failures and
+    /// every 64th after: a replay makes resources). Then the run goes on
+    /// without the list's commands ([`HostList::survive`]) or ends as it
+    /// always did, with `VICTORY_CLOSE_SURVIVE=0`.
+    #[cold]
+    fn did_not_close(&self, error: &windows::core::Error) {
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        let named = (failed <= 4 || failed.is_multiple_of(64)).then(|| {
+            tracing::error!(
+                failed,
+                error = %error,
+                epoch = self.epoch(),
+                title_calls = self.title_calls(),
+                "close failure: a host command list did not close: a command recorded into it was invalid"
+            );
+            host().map(|host| {
+                crate::checked::replay::name(
+                    &host.device,
+                    windows::core::Interface::as_raw(&*self.list) as usize,
+                    self.ring_since.load(Ordering::Relaxed),
+                )
+            })
+        });
+        if crate::toggled!("VICTORY_CLOSE_SURVIVE") {
+            match self.survive() {
+                Ok(transitions) => {
+                    if failed <= 16 || failed.is_multiple_of(64) {
+                        tracing::error!(
+                            failed,
+                            transitions,
+                            named = ?named.flatten().map(|n| n.culprits.len()),
+                            "close survive: the list that did not close was replaced by an empty one: \
+                             its draws, copies and read backs are lost, the run goes on"
+                        );
+                    }
+                    return;
+                }
+                Err(e) => tracing::error!(error = %e, "close survive: no list to put in its place"),
+            }
+        }
+        fail(format_args!(
+            "a host command list did not close ({error}): a command recorded into it was invalid"
+        ));
+    }
+
+    /// Puts a new list in the place of the one whose `Close` failed, closed
+    /// and holding only the state changes the failed recording made: how
+    /// many of those. A list whose `Close` failed is dead (measured: `Reset`
+    /// fails on its old allocator, on that allocator reset, and on a new
+    /// one), so without this the list's reset would end the run; a new list
+    /// works, and so does the device.
+    ///
+    /// What the recording did is lost: its draws and copies for this
+    /// submission (a frame's worth of one list), and what it was to read
+    /// back, which is left unread rather than taken from buffers nothing
+    /// wrote. Everything around the commands stays as recorded: the
+    /// submission runs the list's prelude and its deferred work, later lists
+    /// find every texture in the state this one was to leave it in (the new
+    /// list makes those transitions and nothing else), and the title's
+    /// waits on the list are served as ever.
+    fn survive(&self) -> windows::core::Result<usize> {
+        let host = host().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        // SAFETY: plain object creation.
+        let (allocator, list) = unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            (allocator, list)
+        };
+        // From the state each texture has when the list starts (its prelude
+        // brings it there) to the one the list was to leave.
+        let changes: Vec<D3D12_RESOURCE_BARRIER> = {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            states
+                .values()
+                .filter(|(first, last, _)| first != last)
+                .map(|(first, last, copy)| {
+                    transition(&copy.texture, D3D12_RESOURCE_STATES(*first as i32), D3D12_RESOURCE_STATES(*last as i32))
+                })
+                .collect()
+        };
+        // SAFETY: an open list of ours and textures the list's states keep
+        // alive; one barrier a call, so that the guard drops only a bad one.
+        unsafe {
+            for change in &changes {
+                crate::barstat::rb(&list, std::slice::from_ref(change));
+            }
+            list.Close()?;
+        }
+        // Nothing wrote the buffers the list was to read back from.
+        self.recycle_read_backs();
+        // The upscaling it recorded never runs (as `reset` forgets one).
+        self.upscale.store(0, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
+        self.meter.store(u32::MAX, Ordering::Relaxed);
+        let mut held = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list is being closed by the one thread that records
+        // it: nobody else uses it, and no reference to its D3D12 list is
+        // held across this call.
+        let dead = unsafe { self.list.replace(list) };
+        // The dead list first, then the allocator it recorded into.
+        drop(dead);
+        *held = (allocator, now_ms());
+        Ok(changes.len())
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -9963,6 +10107,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.ring_since.store(crate::checked::ring::now(), Ordering::Relaxed);
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
@@ -10216,7 +10361,7 @@ impl HostList {
         {
             let barrier = crate::alias_rt::aliasing_barrier(texture);
             // SAFETY: open command list and live aliased reserved texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { crate::barstat::rb(&self.list, &[barrier]) };
         }
         out
     }
@@ -11194,7 +11339,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+            crate::checked::copy_buffer(&self.list, mapped, offset + 4, card, 4, 16);
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -11272,7 +11417,7 @@ impl HostList {
             .collect();
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { self.list.ResourceBarrier(&barriers) };
+        unsafe { crate::barstat::rb(&self.list, &barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 
@@ -14714,7 +14859,7 @@ impl Host {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                list.ResourceBarrier(&pre);
+                crate::barstat::rb(list, &pre);
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -14733,7 +14878,7 @@ impl Host {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                 }
                 post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
-                list.ResourceBarrier(&post);
+                crate::barstat::rb(list, &post);
                 true
             } else {
                 false
@@ -14757,13 +14902,13 @@ impl Host {
             let capture = read_now
                 .then(|| {
                     if composed {
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14778,13 +14923,13 @@ impl Host {
             // copied into it whole.
             let shot = shot.and_then(|path| {
                 let read = if composed {
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(list, &[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                     let read = crate::screenshot::read_back(&self.device, list, &back, 0);
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(list, &[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -15222,8 +15367,8 @@ mod present_seen {
                 .ok()
                 .and(buffer)
                 .map(|buffer| {
-                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.CopyTextureRegion(
+                    crate::barstat::rb(list, &[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::checked::copy_texture(list,
                         &D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&buffer),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -15239,7 +15384,7 @@ mod present_seen {
                         },
                         None,
                     );
-                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    crate::barstat::rb(list, &[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     (buffer, footprint)
                 })
         };
@@ -15334,7 +15479,7 @@ mod packed_present_tests {
                     )
                     .unwrap();
                 let texture = texture.unwrap();
-                list.list.CopyTextureRegion(
+                crate::checked::copy_texture(&list.list,
                     &D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -15490,6 +15635,79 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
         .fold(state, |s, &(_, _, bits)| s & !bits)
+}
+
+#[cfg(test)]
+mod survive_tests {
+    use super::*;
+
+    /// A host list whose `Close` fails is not the end: the command is
+    /// named, an empty list takes the dead one's place, and the host list
+    /// is reset, recorded into and closed again like any other.
+    #[test]
+    fn a_list_that_does_not_close_is_replaced_and_used_again() {
+        let Some(host) = host() else {
+            return;
+        };
+        let texture = {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a committed texture.
+            unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let list = host.new_list().unwrap();
+        let dead = Interface::as_raw(&*list.list) as usize;
+        // A transition that changes nothing, recorded past the guard: D3D12
+        // refuses it at `Close`. Noted in the ring as the guard would have.
+        let bad = transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an open list and a live texture.
+        unsafe {
+            list.list.ResourceBarrier(std::slice::from_ref(&bad));
+            crate::checked::ring::note(&list.list, &crate::checked::describe_barrier(&bad), None, true);
+        }
+        let named = crate::checked::replay::name(&host.device, dead, list.ring_since.load(Ordering::Relaxed));
+        assert_eq!(named.culprits.len(), 1, "{named:?}");
+        // This ended the run before.
+        list.close();
+        assert_ne!(Interface::as_raw(&*list.list) as usize, dead, "the dead list is still in place");
+        println!("the dead list was replaced; {} culprit named", named.culprits.len());
+        // The host list is as good as new: twice round.
+        for _ in 0..2 {
+            list.reset();
+            // SAFETY: an open list and a live texture.
+            unsafe {
+                crate::barstat::rb(&list.list, &[transition(&texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barstat::rb(&list.list, &[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();
+        }
+        // And it runs on the queue.
+        // SAFETY: a closed list of ours, and a fence of the test's own to
+        // know it has run before it is reset.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+            host.queue.Signal(&fence, 1).unwrap();
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed().as_secs() < 30, "the list never ran");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        list.reset();
+    }
 }
 
 impl Host {
@@ -16077,7 +16295,7 @@ pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u6
     if !counter.armed {
         // SAFETY: the list is open and records this before the dispatch that adds.
         unsafe {
-            list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, 16);
+            crate::checked::copy_buffer(list, &counter.gpu, 0, &counter.upload, 0, 16);
             crate::barstat::rb(list, &[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -16149,7 +16367,7 @@ impl Host {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16);
+            crate::checked::copy_buffer(&list, &counter.readback, 0, &counter.gpu, 0, 16);
             list.Close().ok()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;

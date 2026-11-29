@@ -143,7 +143,7 @@ pub(super) unsafe fn send(
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
-            slot.list.CopyBufferRegion(bounce, 0, source, 0, total);
+            crate::checked::copy_buffer(&slot.list, bounce, 0, source, 0, total);
             slot.list.Close()?;
             let list = slot.list.cast()?;
             q.queue.ExecuteCommandLists(&[Some(list)]);
@@ -270,8 +270,8 @@ mod tests {
             let (alloc, list) = host.make_prelude().unwrap();
             alloc.Reset().unwrap();
             list.Reset(&alloc, None).unwrap();
-            list.CopyBufferRegion(&back, 0, bounce, 0, 16);
-            list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
+            crate::checked::copy_buffer(&list, &back, 0, bounce, 0, 16);
+            crate::checked::copy_buffer(&list, &back, 16, bounce, (SIZE - 16) as u64, 16);
             list.Close().unwrap();
             host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -311,10 +311,10 @@ mod tests {
                 let slot = send(host, &host.queue, &source, 1024).expect("copy queue must upload");
                 let bounce = slot.bounce().unwrap();
                 for (dst, src, len) in [(0, 3, 13), (300, 311, 257), (600, 3, 13)] {
-                    list.CopyBufferRegion(&card, dst, bounce, src, len);
+                    crate::checked::copy_buffer(&list, &card, dst, bounce, src, len);
                 }
                 crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
+                crate::checked::copy_buffer(&list, &readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 host.queue.Signal(&fence, round).unwrap();

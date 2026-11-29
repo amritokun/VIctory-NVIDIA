@@ -452,7 +452,7 @@ mod tests {
                         },
                     );
                 }
-                crate::barstat::rb(&l, &[
+                crate::barstat::rb(l, &[
                     crate::host::transition(
                         &base,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -493,7 +493,7 @@ mod tests {
                     bottom: 1,
                 }]);
                 l.DrawInstanced(3, 1, 0, 0);
-                crate::barstat::rb(&l, &[crate::host::transition(
+                crate::barstat::rb(l, &[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -521,7 +521,7 @@ mod tests {
                         SubresourceIndex: 0,
                     },
                 };
-                l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                crate::checked::copy_texture(l, &destination, 0, 0, 0, &source, None);
                 gpu.submit_and_wait();
                 let actual = std::slice::from_raw_parts(mapped, 24);
                 // Render-target clears quantize the input before composition.
@@ -650,7 +650,7 @@ mod tests {
                 };
                 cmds.ClearRenderTargetView(overlay_rtv, color, Some(&[rect]));
             }
-            crate::barstat::rb(&cmds, &[
+            crate::barstat::rb(cmds, &[
                 crate::host::transition(&base, target, read),
                 crate::host::transition(&overlay, target, read),
             ]);
@@ -665,7 +665,7 @@ mod tests {
                     (3, 1),
                 )
                 .unwrap();
-            crate::barstat::rb(&cmds, &[crate::host::transition(
+            crate::barstat::rb(cmds, &[crate::host::transition(
                 &output,
                 target,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -746,9 +746,9 @@ mod tests {
                     let rect = windows::Win32::Foundation::RECT { left: i as i32, right: i as i32 + 1, top: 0, bottom: 1 };
                     cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
                 }
-                cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
+                crate::barstat::rb(cmds, &[crate::host::transition(&base, target, read)]);
                 composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
-                cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(cmds, &[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
                 list.close();
                 host.execute(&[&list]);

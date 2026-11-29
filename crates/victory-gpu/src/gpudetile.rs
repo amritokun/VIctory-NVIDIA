@@ -558,7 +558,7 @@ mod tests {
             record(list, d, &upload, &linear, &jobs);
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
-            unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };
+            unsafe { crate::checked::copy_buffer(list, &back, 0, &linear, 0, total) };
         });
         let read = map(&back);
         // SAFETY: the read-back buffer holds `total` bytes the list wrote.

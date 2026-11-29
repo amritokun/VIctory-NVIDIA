@@ -1707,7 +1707,7 @@ mod dump {
                 // has not used the arena yet.
                 unsafe {
                     crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    crate::checked::copy_buffer(&list.list, &to, 0, buffer, 0, ARENA);
                     crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);

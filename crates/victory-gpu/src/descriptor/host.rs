@@ -509,7 +509,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                crate::checked::copy_texture(&list, &to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 crate::host::before_send(&queue);
@@ -10043,7 +10043,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     ptr: cpu0.ptr + i * step,
                 };
 
-                harness.list.CopyBufferRegion(&src_buf, 0, &upload_src, 0, 100);
+                crate::checked::copy_buffer(&harness.list, &src_buf, 0, &upload_src, 0, 100);
                 crate::barstat::rb(&harness.list, &[transition(
                     &src_buf,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -10180,7 +10180,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         }
                     }
 
-                    harness.list.CopyBufferRegion(&dst_buf, 0, &upload_dst, 0, 100);
+                    crate::checked::copy_buffer(&harness.list, &dst_buf, 0, &upload_dst, 0, 100);
                     crate::barstat::rb(&harness.list, &[transition(
                         &dst_buf,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -10208,8 +10208,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         ),
                     ]);
-                    harness.list.CopyBufferRegion(&readback, 0, &out_buf, 0, 16);
-                    harness.list.CopyBufferRegion(&readback, 16, &dst_buf, 0, 100);
+                    crate::checked::copy_buffer(&harness.list, &readback, 0, &out_buf, 0, 16);
+                    crate::checked::copy_buffer(&harness.list, &readback, 16, &dst_buf, 0, 100);
                     crate::barstat::rb(&harness.list, &[
                         transition(
                             &out_buf,

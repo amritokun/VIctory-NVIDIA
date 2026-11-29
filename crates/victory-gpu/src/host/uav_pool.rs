@@ -382,7 +382,7 @@ mod tests {
             assert_eq!(batch_state, D3D12_RESOURCE_STATE_COMMON);
             assert_eq!(unsafe { batch_buf.GetDesc() }.Width, 64 << 10);
             unsafe {
-                list.list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&list.list, &[transition(
                     &batch_buf,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
@@ -392,13 +392,13 @@ mod tests {
             let bet4m = list.between(host, (2 << 20) + 4096).expect("between 4 MiB");
             assert_eq!(unsafe { bet4m.GetDesc() }.Width, 4 << 20);
             unsafe {
-                list.list.CopyBufferRegion(&bet4m, 0, &src, 0, 4096);
-                list.list.ResourceBarrier(&[transition(
+                crate::checked::copy_buffer(&list.list, &bet4m, 0, &src, 0, 4096);
+                crate::barstat::rb(&list.list, &[transition(
                     &bet4m,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.list.CopyBufferRegion(&dst, 0, &bet4m, 0, 4096);
+                crate::checked::copy_buffer(&list.list, &dst, 0, &bet4m, 0, 4096);
             }
 
             list.close();
@@ -453,7 +453,7 @@ mod tests {
             let (batch2, _, _) = list2.batch_place().expect("batch_place 2");
             assert_eq!(unsafe { batch2.GetDesc() }.Width, 64 << 10);
             unsafe {
-                list2.list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&list2.list, &[transition(
                     &batch2,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
@@ -464,13 +464,13 @@ mod tests {
             assert_eq!(unsafe { bet2.GetDesc() }.Width, 4 << 20);
             assert_eq!(bet2.as_raw() as usize, bet4m_raw);
             unsafe {
-                list2.list.CopyBufferRegion(&bet2, 0, &src, 0, 4096);
-                list2.list.ResourceBarrier(&[transition(
+                crate::checked::copy_buffer(&list2.list, &bet2, 0, &src, 0, 4096);
+                crate::barstat::rb(&list2.list, &[transition(
                     &bet2,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list2.list.CopyBufferRegion(&dst, 0, &bet2, 0, 4096);
+                crate::checked::copy_buffer(&list2.list, &dst, 0, &bet2, 0, 4096);
             }
 
             list2.close();
@@ -516,7 +516,7 @@ mod tests {
                 let _ = l.budget();
                 if let Some((batch, _, state)) = l.batch_place() {
                     unsafe {
-                        l.list.ResourceBarrier(&[transition(
+                        crate::barstat::rb(&l.list, &[transition(
                             &batch,
                             state,
                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
@@ -525,7 +525,7 @@ mod tests {
                 }
                 if let Some(bet) = l.between(host, 4096) {
                     unsafe {
-                        l.list.ResourceBarrier(&[transition(
+                        crate::barstat::rb(&l.list, &[transition(
                             &bet,
                             D3D12_RESOURCE_STATE_COMMON,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -557,7 +557,7 @@ mod tests {
                     l.reset();
                     if let Some(bet) = l.between(host, 4096) {
                         unsafe {
-                            l.list.ResourceBarrier(&[transition(
+                            crate::barstat::rb(&l.list, &[transition(
                                 &bet,
                                 D3D12_RESOURCE_STATE_COMMON,
                                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -601,7 +601,7 @@ mod tests {
                     for _ in 0..4 {
                         if let Some(bet) = l.between(host, 4096) {
                             unsafe {
-                                l.list.ResourceBarrier(&[transition(
+                                crate::barstat::rb(&l.list, &[transition(
                                     &bet,
                                     D3D12_RESOURCE_STATE_COMMON,
                                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -625,7 +625,7 @@ mod tests {
                     for _ in 0..4 {
                         if let Some(bet) = l.between(host, 4096) {
                             unsafe {
-                                l.list.ResourceBarrier(&[transition(
+                                crate::barstat::rb(&l.list, &[transition(
                                     &bet,
                                     D3D12_RESOURCE_STATE_COMMON,
                                     D3D12_RESOURCE_STATE_COPY_SOURCE,

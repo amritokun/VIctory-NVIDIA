@@ -509,7 +509,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { crate::checked::copy_buffer(list, &shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -674,11 +674,11 @@ mod tests {
                 pair.write((index * 4) as u32);
                 pair.add(1).write(value);
             }
-            commands.list.ResourceBarrier(&[transition(
+            crate::barstat::rb(&commands.list, &[transition(
                 &output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            commands.list.CopyBufferRegion(&output, 0, &upload, 0, 256);
-            commands.list.ResourceBarrier(&[transition(
+            crate::checked::copy_buffer(&commands.list, &output, 0, &upload, 0, 256);
+            crate::barstat::rb(&commands.list, &[transition(
                 &output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
             commands.list.SetComputeRootSignature(&pass.root);
@@ -688,10 +688,10 @@ mod tests {
             commands.list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress() + 256);
             commands.list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
             commands.list.Dispatch(1, 1, 1);
-            commands.list.ResourceBarrier(&[transition(
+            crate::barstat::rb(&commands.list, &[transition(
                 &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            commands.list.CopyBufferRegion(&readback, 0, &output, 0, 256);
+            crate::checked::copy_buffer(&commands.list, &readback, 0, &output, 0, 256);
             commands.list.Close().expect("close scatter list");
             host.execute_sync_internal(&commands);
             let mut mapped = std::ptr::null_mut();

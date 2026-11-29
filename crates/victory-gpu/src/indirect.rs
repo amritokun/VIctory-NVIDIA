@@ -1431,7 +1431,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                gpu.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                crate::checked::copy_texture(&gpu.list, &dst, 0, 0, 0, &src, None);
                 crate::barstat::rb(&gpu.list, &[crate::host::transition(
                     texture,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1683,7 +1683,7 @@ void main(uint3 t : SV_DispatchThreadID) {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                gpu.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                crate::checked::copy_texture(&gpu.list, &dst, 0, 0, 0, &src, None);
                 crate::barstat::rb(&gpu.list, &[crate::host::transition(
                     &texture,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -2354,8 +2354,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            warp.list
-                .CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, u64::from(STRIDE * 5));
+            crate::checked::copy_buffer(&warp.list, &readback_buf, 0, &dst_buf, 0, u64::from(STRIDE * 5));
             crate::barstat::rb(&warp.list, &[transition(
                 &dst_buf,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2495,7 +2494,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+                crate::checked::copy_buffer(&warp.list, &readback_buf, 0, &dst_buf, 0, total as u64);
             }
             warp.submit_and_wait();
             // SAFETY: the work is done; mapped buffers.
@@ -2580,8 +2579,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            warp.list
-                .CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total_bytes as u64);
+            crate::checked::copy_buffer(&warp.list, &readback_buf, 0, &dst_buf, 0, total_bytes as u64);
         }
         warp.submit_and_wait();
 
@@ -2789,7 +2787,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+            crate::checked::copy_buffer(&warp.list, &readback_buf, 0, &dst_buf, 0, total as u64);
         }
         warp.submit_and_wait();
         // SAFETY: the work is done; mapped buffers.
@@ -3166,7 +3164,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     gpu.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
                     crate::barstat::rb(&gpu.list, &[uav_barrier()]);
                     crate::barstat::rb(&gpu.list, &[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
+                    crate::checked::copy_buffer(&gpu.list, &back, 0, &seen, 0, size);
                 }
                 gpu.submit_and_wait();
                 // SAFETY: the list has run; mapped words.
@@ -3283,7 +3281,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: an open list; the records are readable as arguments.
                 unsafe {
                     crate::barstat::rb(&warp.list, &[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
+                    crate::checked::copy_buffer(&warp.list, &back, 0, &dst, 0, u64::from(stride));
                     crate::barstat::rb(&warp.list, &[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 warp.submit_and_wait();
@@ -3330,7 +3328,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
                 }
             }
-            unsafe { warp.list.ResourceBarrier(&[transition(&_budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]); }
+            unsafe { crate::barstat::rb(&warp.list, &[transition(&_budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]); }
             batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
@@ -3338,8 +3336,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(&_budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 ]);
-                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
-                warp.list.CopyBufferRegion(&back, 512, &_budget, 0, 4);
+                crate::checked::copy_buffer(&warp.list, &back, 0, &dst, 0, 256);
+                crate::checked::copy_buffer(&warp.list, &back, 512, &_budget, 0, 4);
             }
             warp.submit_and_wait();
             // SAFETY: the list has run; mapped words.
@@ -3403,16 +3401,16 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
                 }
             }
-            unsafe { warp.list.ResourceBarrier(&[transition(&_budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]); }
+            unsafe { crate::barstat::rb(&warp.list, &[transition(&_budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]); }
             batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
-                warp.list.ResourceBarrier(&[
+                crate::barstat::rb(&warp.list, &[
                     transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(&_budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 ]);
-                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
-                warp.list.CopyBufferRegion(&back, 512, &_budget, 0, 4);
+                crate::checked::copy_buffer(&warp.list, &back, 0, &dst, 0, 256);
+                crate::checked::copy_buffer(&warp.list, &back, 512, &_budget, 0, 4);
             }
             warp.submit_and_wait();
             // SAFETY: the list has run; mapped words.

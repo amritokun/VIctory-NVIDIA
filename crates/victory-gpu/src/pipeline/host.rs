@@ -1780,7 +1780,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                crate::checked::copy_texture(&list.list, &dst, 0, 0, 0, &src, None);
                 crate::barstat::rb(&list.list, &[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2721,7 +2721,7 @@ mod tests {
         // Copy the 4x1 R32_UINT target to readback.
         // SAFETY: open command list and live resources.
         unsafe {
-            list.list.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&list.list, &[crate::host::transition(
                 &rt,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2747,7 +2747,7 @@ mod tests {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            crate::checked::copy_texture(&list.list, &dst, 0, 0, 0, &src, None);
         }
 
         list.close();

@@ -604,7 +604,7 @@ fn look(host: &Host) -> Option<u64> {
     run(host, |list| {
         for (i, d) in shown.iter().enumerate() {
             // SAFETY: an open list; live buffers, the ranges in them.
-            unsafe { list.CopyBufferRegion(&held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
+            unsafe { crate::checked::copy_buffer(list, &held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
         }
     })?;
     let mut by: BTreeMap<(u64, u64), (u64, usize, Vec<String>)> = BTreeMap::new();
@@ -769,7 +769,7 @@ mod tests {
             // SAFETY: an open list; live buffers.
             unsafe {
                 for _ in 0..times {
-                    list.list.CopyBufferRegion(&self.1, 0, &self.0, 0, 64 << 20);
+                    crate::checked::copy_buffer(&list.list, &self.1, 0, &self.0, 0, 64 << 20);
                     crate::barstat::rb(&list.list, &[
                         transition(&self.1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
                     ]);
@@ -784,7 +784,7 @@ mod tests {
         // SAFETY: the mapping; an open list and live buffers.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-            list.list.CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
+            crate::checked::copy_buffer(&list.list, &shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
             crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
         list.keep(&upload);
@@ -794,7 +794,7 @@ mod tests {
     fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
         let (held, data) = host.shared_buffer(LEN as u64).unwrap();
         // SAFETY: an open list; live buffers.
-        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
+        run(host, |list| unsafe { crate::checked::copy_buffer(list, &held, 0, &shadow.buffer, 0, LEN as u64); }).unwrap();
         // SAFETY: the mapping; the copy has run.
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
@@ -968,7 +968,7 @@ mod tests {
                 shadow.refresh(&list, (start + AT) as u64, 256);
                 // SAFETY: an open list; live buffers.
                 unsafe {
-                    list.list.CopyBufferRegion(&out, (v * 256) as u64, &shadow.buffer, AT as u64, 256);
+                    crate::checked::copy_buffer(&list.list, &out, (v * 256) as u64, &shadow.buffer, AT as u64, 256);
                 }
                 list.close();
                 host.execute_own(&list);
@@ -1011,7 +1011,7 @@ mod tests {
         shadow.refresh(list, shadow.span().0 + at as u64, n as u64);
         // SAFETY: an open list; live buffers.
         unsafe {
-            list.list.CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
+            crate::checked::copy_buffer(&list.list, out.0, out.1, &shadow.buffer, at as u64, n as u64);
             crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
     }
@@ -1215,7 +1215,7 @@ mod tests {
         shadow.gpu_writes(&list, (start + S) as u64, 64);
         write(host, &list, &shadow, S, &[9; 64]);
         // SAFETY: an open list; live buffers.
-        unsafe { list.list.CopyBufferRegion(&out, 256, &between, 0, 64) };
+        unsafe { crate::checked::copy_buffer(&list.list, &out, 256, &between, 0, 64) };
         assert!(list.place_source(start + (1 << 20), 64).is_some(), "the buffer is written");
         // And zero for the next frame.
         assert!(list.place_copy(start + D + 128, start + 128, 64));
