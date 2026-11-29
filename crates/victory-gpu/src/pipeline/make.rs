@@ -2027,6 +2027,8 @@ mod tests {
                 #[cfg(windows)]
                 mirror: None,
                 #[cfg(windows)]
+                blur: false,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -2414,6 +2416,7 @@ mod tests {
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
+                blur: false,
                 translated: OnceLock::from(None),
                 masked: false,
                 masked_twin: OnceLock::new(),

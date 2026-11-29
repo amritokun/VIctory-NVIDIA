@@ -1922,6 +1922,7 @@ mod tests {
             masked: false,
             masked_twin: std::sync::OnceLock::new(),
             mirror: None,
+            blur: false,
         })
     }
 
