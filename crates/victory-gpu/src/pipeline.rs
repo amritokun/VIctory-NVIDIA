@@ -383,6 +383,14 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is left out on purpose
+/// (`VICTORY_LEAVE_OUT`, the water light, ray-tracing passes without the
+/// structure builder): its draws are skipped by choice.
+#[cfg(windows)]
+pub(crate) fn left_out(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.is_left_out()
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]

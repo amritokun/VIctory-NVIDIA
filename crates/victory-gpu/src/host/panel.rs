@@ -186,7 +186,7 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
@@ -208,6 +208,7 @@ impl Counters {
             crate::draw::dropped_now(),
             recording,
             crate::draw::drawn(),
+            crate::draw::dropped_not_on_purpose(),
         ])
     }
 
@@ -723,7 +724,8 @@ struct Sample {
     ms: f64,
     gpu_ms: f64,
     wait_ms: f64,
-    /// Pipelines being made, and draws a frame skipped for want of one.
+    /// Pipelines being made, and draws a frame skipped for want of one (not
+    /// those left out on purpose).
     making: u64,
     dropped: f64,
     /// Video memory in use and the budget, in GB.
@@ -876,7 +878,7 @@ impl Advisor {
             gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
             making: crate::pipeline::making(),
-            dropped: c[8],
+            dropped: c[11],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),

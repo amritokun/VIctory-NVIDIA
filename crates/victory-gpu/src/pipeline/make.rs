@@ -439,6 +439,12 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    /// Whether it is left out on purpose ([`left_out`]): never made, so its
+    /// draws are skipped by choice, not for want of a translation.
+    pub(crate) fn is_left_out(&self) -> bool {
+        self.left_out.is_some()
+    }
+
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
@@ -2437,7 +2443,7 @@ mod tests {
             None,
             skip_dead_only,
         );
-        assert!(rt_skin.left_out.is_some());
+        assert!(rt_skin.left_out.is_some() && rt_skin.is_left_out());
 
         let non_compute = Pending::new_with(
             vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
