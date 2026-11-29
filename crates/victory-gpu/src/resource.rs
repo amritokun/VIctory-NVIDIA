@@ -3290,7 +3290,9 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// `VICTORY_CARD_SWEEP_WINS=1` (off by default): when [`idle_sweep_policy`]
+/// `VICTORY_CARD_SWEEP_WINS`: `1` on, another value off; unset, on with
+/// under 24 GiB of RAM ([`crate::residency::small_host_ram`], issue #1520)
+/// and off otherwise, as before. When [`idle_sweep_policy`]
 /// lets the card's eviction win over host memory pressure, [`let_go_idle`]
 /// takes mapped idle copies too. Without it the take still asked, under any
 /// host pressure, for title memory wholly unmapped (0efd23e3, from before
@@ -3302,11 +3304,37 @@ pub(crate) fn let_go_idle() {
 /// Taking every copy idle the card's rule's 1.5 s there doubled the texture
 /// uploads in a run (48 GB in 11 minutes against 27 GB in 10) and cost ~3 fps
 /// of 14: the copies went and were made again. So a mapped one goes only
-/// once idle [`card_sweep_idle_ms`]. Read through `asked_for!`: `VICTORY_AB`
-/// naming it turns it on and off while the title runs.
+/// once idle [`card_sweep_idle_ms`]. With that rule, on the same PC (8-minute
+/// play run, 2026-11-29 20:26, against the 1.5 s rule at 15:06): 11.8 fps
+/// against 11.0, the longest wait for new memory 270 ms against 1,005, the
+/// card's memory at most 5,558 MB (6,281 MB in a run without the switch),
+/// and in an A/B run 8 % fewer textures waiting for 13 % more uploads. The
+/// player saw textures come in sooner and less flicker. Hence on by default
+/// on small hosts, as the shared guard and the CPU mirrors.
+///
+/// Set, or named by `VICTORY_AB` in a diagnostics or `ab` build, the switch
+/// is read through `asked_for!` at each call, so an A/B run still flips it.
 #[cfg(windows)]
 fn card_sweep_wins() -> bool {
-    crate::asked_for!("VICTORY_CARD_SWEEP_WINS")
+    static BY_HOST: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let by_host = *BY_HOST.get_or_init(|| {
+        let set = std::env::var_os("VICTORY_CARD_SWEEP_WINS").is_some();
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let set = set || crate::ab::bit("VICTORY_CARD_SWEEP_WINS").is_some();
+        let on = sweep_wins_by_host(set, crate::residency::small_host_ram());
+        if on == Some(true) {
+            tracing::info!("the card's sweep takes idle copies of mapped title memory too, on a host of under 24 GiB of RAM (VICTORY_CARD_SWEEP_WINS=0: only wholly unmapped ones under host memory pressure, as on bigger hosts)");
+        }
+        on
+    });
+    by_host.unwrap_or_else(|| crate::asked_for!("VICTORY_CARD_SWEEP_WINS"))
+}
+
+/// [`card_sweep_wins`] decided by the host (`None`: by the switch, which is
+/// `set`): on with small RAM, off otherwise.
+#[cfg(any(windows, test))]
+fn sweep_wins_by_host(set: bool, small_ram: bool) -> Option<bool> {
+    (!set).then_some(small_ram)
 }
 
 /// How long a copy whose title memory is mapped must have been idle for
@@ -7288,6 +7316,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(sweep_idle_from(Some(" 30000 ")), 30_000);
         assert_eq!(sweep_idle_from(Some("100")), 1_500);
         assert_eq!(sweep_idle_from(Some("99999999")), 600_000);
+    }
+
+    #[test]
+    fn the_card_sweep_takes_mapped_copies_by_itself_on_a_small_host_only() {
+        assert_eq!(sweep_wins_by_host(false, true), Some(true));
+        assert_eq!(sweep_wins_by_host(false, false), Some(false));
+        // Set: the switch decides, on a host of any size.
+        assert_eq!(sweep_wins_by_host(true, true), None);
+        assert_eq!(sweep_wins_by_host(true, false), None);
     }
 
     #[test]
