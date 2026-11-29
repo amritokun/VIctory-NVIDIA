@@ -105,9 +105,15 @@ impl Kinds {
 
 /// The pass; the `#define`s of [`Kinds`] go in front. `EnvBRDFApprox2` is NVIDIA's (guide 4.2.1,
 /// after Ray Tracing Gems, chapter 32), unchanged.
+///
+/// The constants are not named `Pass`: to the system's compiler that is a word of its own in
+/// any case of letters (the effect files' `pass`), "error X3000: syntax error: unexpected token
+/// 'Pass'", and the pass was made only where DXC was found to compile it instead
+/// (`crate::hlsl`: where `VICTORY_DXC` says, or beside the Windows SDK's `dxil.dll`), so not on
+/// a PC without that SDK: Ray Reconstruction then never had its guides.
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=3))"
-cbuffer Pass : register(b0) {
+cbuffer Constants : register(b0) {
     uint width;
     uint height;
     float nov;
@@ -534,6 +540,26 @@ mod tests {
         );
         let packed = Kinds::of(&Map::parse("pass:29/10,albedo:0,specular:0f0,normals:1,roughness:1a").unwrap());
         assert_eq!(packed, Kinds { oct24: false, rough_channel: 3, gloss: false, specular: 1 });
+    }
+
+    /// The system's compiler takes the pass for every reading of the inputs a map can ask for.
+    /// It refused all of them while the constants were named `Pass`, and the test on the
+    /// software adapter did not see it: there DXC compiled the pass, from the Windows SDK.
+    #[test]
+    fn the_systems_compiler_takes_the_pass_for_every_kind() {
+        for oct24 in [false, true] {
+            for (rough_channel, gloss) in [(0, false), (0, true), (3, false)] {
+                for specular in 0..3 {
+                    let kinds = Kinds { oct24, rough_channel, gloss, specular };
+                    let source = format!("{}{SOURCE}", kinds.defines());
+                    // (Wine's builtin compiler leaves the root signature out, which `hlsl`
+                    // refuses in its own words; an "error X" is the system's compiler's.)
+                    if let Err((e, messages)) = crate::hlsl::system_compile("Ray Reconstruction guides", &source) {
+                        assert!(!messages.contains("error X"), "{kinds:?}: {e}: {messages}");
+                    }
+                }
+            }
+        }
     }
 
     /// The sky is what all three slots left at zero: black geometry has its normal and gloss
