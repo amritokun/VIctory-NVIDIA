@@ -732,6 +732,84 @@ pub(crate) fn copy_bounce_layout(
     ))
 }
 
+/// Whether `src_box` (or the whole `src_size`) fits within both `src_size` and
+/// `dst_size` at `dst_pos` under D3D12 `CopyTextureRegion` rules, including
+/// block-compressed alignment and raw <-> BC block-span scaling.
+pub(crate) fn copy_geometry_fits(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> bool {
+    let (Some((_, src_block)), Some((_, dst_block))) = (element(src_fmt), element(dst_fmt)) else {
+        return true;
+    };
+    let (src_w, src_h, src_d) = src_size;
+    let (dst_w, dst_h, dst_d) = dst_size;
+    if src_w == 0 || src_h == 0 || src_d == 0 || dst_w == 0 || dst_h == 0 || dst_d == 0 {
+        return false;
+    }
+
+    let (copy_w, copy_h, copy_d) = match src_box {
+        Some([left, top, front, right, bottom, back]) => {
+            if right <= left || bottom <= top || back <= front {
+                return false;
+            }
+            let (left, top, front) = (u64::from(left), u64::from(top), u64::from(front));
+            let (right, bottom, back) = (u64::from(right), u64::from(bottom), u64::from(back));
+            if right > src_w.next_multiple_of(src_block)
+                || bottom > src_h.next_multiple_of(src_block)
+                || back > src_d
+            {
+                return false;
+            }
+            if src_block > 1 {
+                let aligned_end = |end: u64, extent: u64| end.is_multiple_of(src_block) || end == extent;
+                if !left.is_multiple_of(src_block)
+                    || !top.is_multiple_of(src_block)
+                    || !aligned_end(right, src_w)
+                    || !aligned_end(bottom, src_h)
+                {
+                    return false;
+                }
+            }
+            (right - left, bottom - top, back - front)
+        }
+        None => (src_w, src_h, src_d),
+    };
+
+    let (dst_x, dst_y, dst_z) = (u64::from(dst_pos.0), u64::from(dst_pos.1), u64::from(dst_pos.2));
+    if dst_block > 1 && (!dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block)) {
+        return false;
+    }
+
+    let (need_w, need_h) = if src_block == dst_block {
+        (copy_w, copy_h)
+    } else if src_block == 1 && dst_block > 1 {
+        let (Some(w), Some(h)) = (copy_w.checked_mul(dst_block), copy_h.checked_mul(dst_block)) else {
+            return false;
+        };
+        (w, h)
+    } else if src_block > 1 && dst_block == 1 {
+        (copy_w.div_ceil(src_block), copy_h.div_ceil(src_block))
+    } else {
+        return false;
+    };
+
+    let (Some(end_x), Some(end_y), Some(end_z)) = (
+        dst_x.checked_add(need_w),
+        dst_y.checked_add(need_h),
+        dst_z.checked_add(copy_d),
+    ) else {
+        return false;
+    };
+    end_x <= dst_w.next_multiple_of(dst_block)
+        && end_y <= dst_h.next_multiple_of(dst_block)
+        && end_z <= dst_d
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -856,9 +934,9 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
     pub(crate) format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
     row_pitch: u32,
 }
 
