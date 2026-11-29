@@ -1,8 +1,11 @@
-//! The settings menu in Spanish (`VICTORY_MENU_LANG=es`): its lines are
+//! The settings menu in Spanish (`VICTORY_LANG=es`): its lines are
 //! written in English everywhere else in `menu.rs`, and put into Spanish
 //! here as they are shown. Off unless the variable says `es`: the English
 //! menu is as it was. The dot letters have no accents; `@` is shown as the
 //! letter N with a tilde (`font.rs`).
+//!
+//! Not `VICTORY_MENU_...`: `victory play` keeps those names to itself and
+//! does not pass them on from the settings file.
 //!
 //! Not translated: the stats panel, the advisor's line and the frame rate
 //! line (`panel.rs`), and names the PC gives (cards, keys, save files).
@@ -12,7 +15,7 @@ use std::borrow::Cow;
 /// Whether the menu is shown in Spanish.
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MENU_LANG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("es")))
+    *ON.get_or_init(|| std::env::var("VICTORY_LANG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("es")))
 }
 
 fn found<'a>(table: &'static [(&'static str, &'static str)], text: &'a str) -> Option<&'a str> {
