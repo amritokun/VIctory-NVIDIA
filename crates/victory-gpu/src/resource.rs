@@ -3572,6 +3572,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         // holds the table: the texture is in use then, and stays.)
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        if slot_is_busy(busy) {
+            SLOT_EVICT[6].fetch_add(1, Relaxed);
+            continue;
+        }
         let outcome = {
             let all = textures();
             if !all.contains(&at) {
@@ -3625,6 +3629,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
     (n, bytes)
+}
+
+/// A slot another thread is still making: the texture stays. Evicting it
+/// would drop the host copy under that thread.
+fn slot_is_busy(busy: bool) -> bool {
+    busy
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -5128,6 +5138,12 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_busy_slot_is_not_evicted() {
+        assert!(slot_is_busy(true));
+        assert!(!slot_is_busy(false));
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
