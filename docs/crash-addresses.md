@@ -74,11 +74,15 @@ that.
   Marvisak/VIctory#3492, three files had the right sizes but zero-filled blocks,
   written by a download that was paused and resumed. One of them was
   `pack\story000_restofworld\story000_restofworld.rpf`, with its first 16 MiB
-  zeroed. Replacing them ended the stop.
+  zeroed. Replacing them ended the stop. In #1250 an archive was cut short
+  instead: `pack\story000\story000.rpf`, shorter than the 20,022,508,672 bytes
+  of a complete copy. Such a file still starts with `9FPR`. The play log shows
+  it right after the file opens, as `dstorage: request failed: reading the
+  source … hr=0x80070026` (the end of the file).
 - **What to do:** check the files themselves, including the `pack` folder.
   Every `.rpf` should start with the bytes `9FPR`. #1217 checks that before the
-  start. Blocks zeroed further into a file only show by comparing whole-file
-  hashes with a copy known to be good.
+  start. A file cut short only shows by its size, and blocks zeroed further into
+  a file only by comparing whole-file hashes, both with a copy known to be good.
 - **Reports:** #1250.
 
 ## `+0x2215c35` or `+0x23cf683`: the game's hang watchdog
@@ -114,7 +118,14 @@ that.
   the game's audio set-up. The stack is `+0x5b97b29`, `+0x63e78`, `+0x4eaa05a`,
   `+0x221c29c`, `+0x2215eca`. The registers read `rdx = 0x…00000001` and
   `r8 = r9 = 0xffffffff00000000`.
-- **What it is:** a check of the game's own; the cause is not known. It has been
-  seen on quite different PCs (AMD and Intel processors, 16 and 32 GB, Series X
-  and Series S).
+- **What it is:** a check of the game's own. In #790 it came twice from an
+  incomplete package, with the same address, stack and registers. One copy had
+  nine files missing under `pack\` (archives and `.ttpf` databases, such as
+  `story000_bvh4.rpf` and `core_licenses_data.rpf`) and a DLL of the wrong size;
+  the other was a damaged set of files. With the files complete, both went past
+  Game Init. It has been seen on quite different PCs (AMD and Intel processors,
+  16 and 32 GB, Series X and Series S).
+- **What to do:** compare the package's files and sizes with a complete copy,
+  `pack\` and its subfolders included. The check before the start knows only
+  some of these files, so it can pass with others missing.
 - **Reports:** #790, #1100.
