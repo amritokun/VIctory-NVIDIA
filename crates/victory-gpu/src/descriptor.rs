@@ -163,6 +163,13 @@ impl Heap {
             .as_ref()
     }
 
+    /// The host heap if it is made already; never makes it (what looks
+    /// ahead of the title's use, `crate::draw::start_early_heap_passes`).
+    #[cfg(windows)]
+    pub(crate) fn host_made(&self) -> Option<&host::HostHeap> {
+        self.host.get().and_then(Option::as_ref)
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -1063,6 +1070,23 @@ pub(crate) fn lent_heap() -> Option<usize> {
         .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
         .max_by_key(|(_, heap)| heap.desc.count)
         .map(|(h, _)| h)
+}
+
+/// The shader-visible view heaps alive now whose host heap is made, by
+/// address (for [`with_heap`]): what the early passes over buffer views
+/// look at (`crate::draw::start_early_heap_passes`).
+#[cfg(windows)]
+pub(crate) fn made_view_heaps() -> Vec<usize> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .map(|&(_, _, h)| h)
+        .filter(|&h| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(h as *const Heap) };
+            !heap.samplers() && matches!(heap.host.get(), Some(Some(_)))
+        })
+        .collect()
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
@@ -2594,6 +2618,8 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        drop(heaps);
+        crate::draw::start_early_heap_passes();
     }
     #[cfg(not(windows))]
     let _ = visible;

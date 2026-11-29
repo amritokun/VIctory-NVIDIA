@@ -1352,6 +1352,22 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
         .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
 }
 
+/// For each of `pages`: the title addresses that show it now (none for a
+/// page the title does not own, or has mapped nowhere). DirectStorage
+/// checks with it that a destination's page numbers are the ones the title
+/// has mapped where their list entries stand for (`VICTORY_DSTORAGE_SETTLE`).
+pub(crate) fn places_of(pages: &[usize]) -> Vec<Vec<usize>> {
+    let slices: Vec<Option<Slice>> = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    slices
+        .iter()
+        .map(|slice| slice.as_ref().map_or_else(Vec::new, |slice| shown.at(slice).into_iter().map(|(at, _)| at).collect()))
+        .collect()
+}
+
 /// Where the title sees the pages under bytes `[offset, offset + len)` now,
 /// in order (for the streaming trace: whether that changed while a request
 /// wrote them).

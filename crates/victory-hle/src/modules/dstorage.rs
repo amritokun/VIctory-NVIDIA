@@ -2617,7 +2617,7 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut pages = read_list(list, offset, len);
     if super::xmem::pages_known(&pages, offset, len) {
-        return pages;
+        return settled(list, pages, offset, len);
     }
     // Timed from here: what took long before was the lock on the page table
     // (which the title's mapping calls hold), not the list.
@@ -2633,6 +2633,148 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         known,
         "dstorage: a destination's page list was not filled in yet"
     );
+    if !known {
+        return pages;
+    }
+    settled(list, pages, offset, len)
+}
+
+/// Whether a destination's page numbers are taken only once the title has
+/// mapped each page at the address its entry stands for
+/// (`VICTORY_DSTORAGE_SETTLE=0`: taken as read, as before).
+///
+/// A list is a part of the title's own table of the pages behind its
+/// streaming pool (Grand Theft Auto VI: the entry for each 64 KiB of the
+/// pool, `table + 8 * k` for `pool + 64 KiB * k`), written by its batch of
+/// page commits, which then maps the same page at that address. A request
+/// that runs before the batch reads the number left from the address's
+/// last use, a page the title owns (so [`page_list`] takes it): its bytes
+/// go to a page that is another resource's by then, and the page the
+/// address gets never has them. Requests start at the title's submit,
+/// after its batch ([`half_submits`]), but a queue whose options leave
+/// auto-submit on still submits itself at half, and a full queue always
+/// does. In the Duckey fork (whose queues all submitted at half) 13 such
+/// writes in one run, once reads were fast, ended in the title stopping in
+/// a resource fixup (image +0x4da6315); with this: 16 waits, 23 ms in all,
+/// and no stop. The address an entry stands for is `entry address * 8192 +
+/// shift`, the shift the same for the run, learned by vote from where the
+/// pages are mapped (256 of 256 agreed there).
+fn settle_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_SETTLE").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: destinations wait until their pages are mapped where their lists name them (VICTORY_DSTORAGE_SETTLE)");
+        on
+    })
+}
+
+/// The learned shift of [`settle_pages`] (0: not yet; `u64::MAX`: the
+/// lists are not of that kind), and the votes for it.
+static POOL_SHIFT: AtomicU64 = AtomicU64::new(0);
+static SHIFT_VOTES: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+/// Pages looked at while voting (for the votes' line), and those of them
+/// mapped somewhere (each votes).
+static SAID_PAGES: AtomicU64 = AtomicU64::new(0);
+static VOTING_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether each of `pages`, read from `list`, is mapped where its entry
+/// stands for; before the shift is known, a vote for it, and true.
+fn mapped_as_named(list: *const usize, pages: &[usize]) -> bool {
+    let places = super::xmem::places_of(pages);
+    let at = |i: usize| (list as u64).wrapping_add(8 * i as u64).wrapping_mul(8192);
+    let shift = POOL_SHIFT.load(Ordering::Relaxed);
+    if shift != 0 {
+        return places
+            .iter()
+            .enumerate()
+            .all(|(i, places)| places.contains(&(at(i).wrapping_add(shift) as usize)));
+    }
+    let mut votes = SHIFT_VOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let votes = votes.get_or_insert_with(HashMap::new);
+    // Every address a page is mapped at votes (the pool's, and an alias
+    // the title maps it at as well): the pool's comes back for every page.
+    for (i, places) in places.iter().enumerate() {
+        for &place in places {
+            *votes.entry((place as u64).wrapping_sub(at(i))).or_default() += 1;
+        }
+        if !places.is_empty() {
+            VOTING_PAGES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let total = VOTING_PAGES.load(Ordering::Relaxed).min(u64::from(u32::MAX)) as u32;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let said = SAID.load(Ordering::Relaxed);
+    let pages_seen = SAID_PAGES.fetch_add(pages.len() as u64, Ordering::Relaxed) + pages.len() as u64;
+    if pages_seen >= said.max(64) * 4 {
+        SAID.store(pages_seen, Ordering::Relaxed);
+        let mut top: Vec<(u64, u32)> = votes.iter().map(|(&s, &n)| (s, n)).collect();
+        top.sort_by_key(|t| std::cmp::Reverse(t.1));
+        let counts: Vec<usize> = places.iter().map(Vec::len).collect();
+        tracing::info!(
+            pages_seen,
+            total,
+            candidates = votes.len(),
+            top = format!("{:x?}", &top[..top.len().min(3)]),
+            list = format_args!("{:#x}", list as usize),
+            last_places = format!("{counts:?}"),
+            "dstorage: votes for the page lists' shift"
+        );
+    }
+    if let Some((&shift, &n)) = votes.iter().max_by_key(|(_, n)| **n)
+        && n >= 256
+        && u64::from(n) * 10 >= u64::from(total) * 9
+        && shift != 0
+        && shift != u64::MAX
+        && POOL_SHIFT.compare_exchange(0, shift, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            shift = format_args!("{shift:#x}"),
+            votes = n,
+            of = total,
+            "dstorage: the title's page lists name its pool's pages by address; destinations wait until those pages are mapped there"
+        );
+    } else if total >= 65536 && POOL_SHIFT.load(Ordering::Relaxed) == 0 {
+        tracing::info!(total, "dstorage: the page lists name pages at no one shift; taken as read");
+        POOL_SHIFT.store(u64::MAX, Ordering::Relaxed);
+    }
+    true
+}
+
+/// `pages`, read from `list`, once they are mapped as their entries name
+/// them ([`mapped_as_named`]): read again every millisecond for at most a
+/// fifth of a second, then taken as they are.
+fn settled(list: *const usize, mut pages: Vec<usize>, offset: usize, len: usize) -> Vec<usize> {
+    if !settle_pages() || POOL_SHIFT.load(Ordering::Relaxed) == u64::MAX || mapped_as_named(list, &pages) {
+        return pages;
+    }
+    static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let began = std::time::Instant::now();
+    let mut ok = false;
+    while began.elapsed() < std::time::Duration::from_millis(200) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = read_list(list, offset, len);
+        if !super::xmem::pages_known(&now, offset, len) {
+            continue;
+        }
+        pages = now;
+        if mapped_as_named(list, &pages) {
+            ok = true;
+            break;
+        }
+    }
+    let n = WAITED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    WAITED[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !ok {
+        WAITED[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            requests = n,
+            ms_in_all = WAITED[1].load(Ordering::Relaxed) / 1000,
+            not_settled = WAITED[2].load(Ordering::Relaxed),
+            "dstorage: destinations waited until the title mapped the pages their lists name"
+        );
+    }
     pages
 }
 

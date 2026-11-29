@@ -1693,6 +1693,28 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    // Block compressed through texels of a block's size: a 2D BC texture
+    // placed in the memory of one the host writes with 8- or 16-byte texels
+    // (R32G32 / R16G16B16A16 or R32G32B32A32 formats), a quarter as wide and
+    // as high, as shaders that compress on the GPU write it (one texel per
+    // 4x4 block). Its bytes are the blocks; the host copy filled from title
+    // memory, which nothing writes, showed what the pages last held as
+    // coloured 4x4 block noise. `crate::texture::alias` copies the two part
+    // for part: their footprints differ in width and height alone.
+    const TEXTURE_2D: u32 = 3;
+    let blocks = !same
+        && alias_blocks()
+        && one(&o.desc)
+        && r.desc.dimension == TEXTURE_2D
+        && o.desc.dimension == TEXTURE_2D
+        && o.desc.width == r.desc.width.div_ceil(4)
+        && o.desc.height == r.desc.height.div_ceil(4)
+        && o.desc.mip_levels == r.desc.mip_levels
+        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
+        && o.desc.flags & DEPTH == 0
+        && target_format(o.desc.format) == o.desc.format
+        && matches!((element(o.desc.format), element(r.desc.format)), (Some((texel, 1)), Some((block, 4))) if texel == block);
+    let same = same || blocks;
     if !same && r.desc.sample_count <= 1 {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
@@ -1719,6 +1741,14 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     }
     // (Still under `targets`: a texture leaves the table before it is freed.)
     same.then(|| found(other))
+}
+
+/// Whether [`alias_of`] pairs a BC texture with the texture of a block's
+/// texels the host writes in its memory (`VICTORY_ALIAS_BLOCKS=0`: not, as
+/// before).
+#[cfg(windows)]
+pub(crate) fn alias_blocks() -> bool {
+    crate::toggled!("VICTORY_ALIAS_BLOCKS")
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the

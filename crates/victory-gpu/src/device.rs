@@ -167,6 +167,11 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
+    // The CPU detiler's micro-tile copy (victory-formats reads no switch of
+    // its own), before the title's first texture: `VICTORY_DETILE_SIMD=0`
+    // walks the layouts alone.
+    #[cfg(windows)]
+    victory_formats::texture::set_simd_detile(crate::toggled!("VICTORY_DETILE_SIMD"));
     let build = RUNTIME_BUILD.load(std::sync::atomic::Ordering::Relaxed);
     let newer = layout_is_newer(iid, build);
     tracing::info!(

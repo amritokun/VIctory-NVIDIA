@@ -188,12 +188,23 @@ pub(crate) fn holds_any() -> bool {
     STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0 || crate::port::holds_any()
 }
 
+/// Counts [`title_memory_freeing`] calls: a copy in place made between two
+/// reads of the same count saw no memory let go meanwhile.
+static FREEING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn freeing_generation() -> u64 {
+    FREEING.load(Ordering::Acquire)
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
 /// slot that hold it do). Called for memory the runtime maps anew, and
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    // Before anything else: a placement made meanwhile without the buffer
+    // table's lock is not put in (`crate::shadow`'s `place_unlocked`).
+    FREEING.fetch_add(1, Ordering::AcqRel);
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {

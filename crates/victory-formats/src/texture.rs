@@ -70,7 +70,7 @@ impl Swizzle {
         matches!(self.0, 1 | 5 | 9 | 17 | 21 | 25)
     }
 
-    fn display(self) -> bool {
+    pub(crate) fn display(self) -> bool {
         matches!(self.0, 2 | 6 | 10 | 18 | 22 | 26)
     }
 
@@ -202,7 +202,7 @@ pub struct Layout {
     pub mips: Vec<Mip>,
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
-    pattern: &'static SwizzlePattern,
+    pub(crate) pattern: &'static SwizzlePattern,
     /// The XOR mode's address bits, set by [`Layout::configure_xor`].
     xor: Option<&'static XorPattern>,
 }
@@ -464,7 +464,7 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
         .sum()
 }
 
-type SwizzlePattern = [Vec<u32>; 3];
+pub(crate) type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
@@ -557,9 +557,27 @@ const MAX_MIPS: u32 = 16;
 const MAX_EXTENT: u32 = 1 << 14;
 
 /// 256-byte micro tile dimensions by log2 element size, 2D and 3D.
-const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
+pub(crate) const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
 const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4], [2, 2, 4]];
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
+
+/// Whether [`Layout::detile`] and [`Layout::tile`] take the micro-tile copy
+/// of TaynanGT/Vice-Tay#191 first (`crate::detile`: 256-byte micro tiles
+/// read once, AVX2/SSE2 transposes, subresources from 2 MiB on split over a
+/// pool of threads). On unless [`set_simd_detile`] turns it off.
+static SIMD_DETILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns the micro-tile copy of [`Layout::detile`] and [`Layout::tile`] on
+/// or off for the process; off, they walk the layout alone, as before it.
+/// victory-gpu passes `VICTORY_DETILE_SIMD` (`0`: off) when the title
+/// creates its device; this crate reads no environment.
+pub fn set_simd_detile(on: bool) {
+    SIMD_DETILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn simd_detile() -> bool {
+    SIMD_DETILE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
@@ -848,7 +866,7 @@ impl Layout {
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
-    fn split(&self, z: u32) -> (u32, u32) {
+    pub(crate) fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
             (z / self.block[2], z % self.block[2])
         } else {
@@ -903,7 +921,8 @@ impl Layout {
 
     /// The part of an address that depends on the row (and depth in a
     /// thick block).
-    fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
+    #[inline]
+    pub(crate) fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
         let [bw, bh, _] = self.block;
         let log2 = self.alignment.trailing_zeros();
         // In the tail the pattern of the shifted position gives the mip's
@@ -914,7 +933,8 @@ impl Layout {
     }
 
     /// The part of an address that depends on the column.
-    fn column(&self, m: &Mip, x: u32) -> u64 {
+    #[inline]
+    pub(crate) fn column(&self, m: &Mip, x: u32) -> u64 {
         let bw = self.block[0];
         let x = x + m.tail.map_or(0, |t| t.x);
         (u64::from(x / bw) << self.alignment.trailing_zeros())
@@ -1086,6 +1106,9 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        if self.simd_layout() && crate::detile::detile(self, tiled, mip, slice, linear, row_pitch, depth_pitch).is_ok() {
+            return Ok(());
+        }
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
@@ -1099,7 +1122,26 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        if self.simd_layout() && crate::detile::tile(self, tiled, mip, slice, linear, row_pitch, depth_pitch).is_ok() {
+            return Ok(());
+        }
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// Whether the micro-tile copy (`crate::detile`, [`set_simd_detile`])
+    /// is tried for this layout: one whose offsets come of its swizzle
+    /// pattern alone. Not the XOR modes (their addresses are
+    /// `Layout::xor_address` and their pattern is empty), not linear
+    /// layouts, not multisampled ones. The copy refuses on its own layouts
+    /// of no rows, columns or slices, elements of other than 1, 2, 4, 8 or
+    /// 16 bytes and 2D subresources of more than one slice, and the walk
+    /// then runs as it does without it.
+    fn simd_layout(&self) -> bool {
+        simd_detile()
+            && self.xor.is_none()
+            && self.desc.swizzle != Swizzle::LINEAR
+            && self.desc.samples == 1
+            && !self.pattern[0].is_empty()
     }
 
     /// Copies contiguous runs in one direction between the two layouts.

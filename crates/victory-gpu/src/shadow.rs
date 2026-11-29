@@ -7742,13 +7742,72 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
     out
 }
 
+/// Whether a title buffer's copy in place is made without the lock of the
+/// table of title buffers (`VICTORY_PLACE_UNLOCKED=0`: under it, as before).
+/// Placing one opens a heap on its memory (`crate::inplace::place_for`, a
+/// heap per buffer) or a region of renderer port 1 (`crate::port`),
+/// milliseconds each; every thread that looked up any title buffer waited
+/// for each. In the Duckey fork the world's first frame of the prison
+/// opening placed some 3,700 that way: a still picture for seconds while
+/// the world streamed in. Only does anything with `VICTORY_INPLACE=2` or
+/// `VICTORY_PORT_CONSTANTS=1`.
+fn place_unlocked() -> bool {
+    crate::toggled!("VICTORY_PLACE_UNLOCKED")
+}
+
+/// [`place_unlocked`]: the copy in place of the title buffer `key` ending
+/// at `end`, which had none, placed without the table's lock and put in
+/// unless the entry changed or in-place memory was let go meanwhile
+/// (`crate::inplace::freeing_generation`); then the copy the entry holds.
+/// The flag: placing was asked and refused (the caller does not ask again
+/// of the same entry).
+fn place_unlocked_for(key: (u64, usize), end: u64) -> (Option<Arc<Shadow>>, bool) {
+    let len = end - key.0;
+    let wanted = crate::port::wanted(key.0, len) || crate::inplace::level() >= 2;
+    if !wanted || !place_unlocked() {
+        return (None, false);
+    }
+    let size = len.next_multiple_of(1 << 16);
+    let big = cards() && (size >= card_limits().0 || card_all());
+    let freeing = crate::inplace::freeing_generation();
+    // As under the lock: port 1 first, big or not, then in place.
+    let placed = crate::port::place_for(key.0, len, false).or_else(|| if big { None } else { crate::inplace::place_for(key.0, len, false) });
+    let Some(placed) = placed else {
+        return (None, true);
+    };
+    let made = Arc::new(Shadow::placed(placed, key.0, len, false));
+    let mut spare = None;
+    let found = {
+        let mut map = buffers();
+        match map.get_mut(&key) {
+            Some(entry) if entry.end == end && crate::inplace::freeing_generation() == freeing => {
+                if entry.shadow.is_some() {
+                    // Another thread made one meanwhile.
+                    spare = Some(made);
+                } else {
+                    entry.shadow = Some(made);
+                }
+                entry.shadow.clone()
+            }
+            _ => {
+                spare = Some(made);
+                None
+            }
+        }
+    };
+    // Let go outside the lock: nothing ever held it.
+    drop(spare);
+    // The entry changed: the caller makes its copy under the lock, as before.
+    (found, false)
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
+    let unmade = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -7759,13 +7818,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some(_) => {}
+            Some((key, entry)) => (*key, entry.end),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
         }
+    };
+    // In place: placed without the table's lock, and put in unless the
+    // entry changed or in-place memory was let go meanwhile
+    // ([`place_unlocked`]). What could not be placed is not asked again
+    // below.
+    let (made, refused) = place_unlocked_for(unmade.0, unmade.1);
+    if let Some(shadow) = made {
+        return Some(shadow);
     }
+    let tried_in_place = refused.then_some(unmade);
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -7788,13 +7856,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // Asked already, without the lock, of this very entry.
+        let tried = tried_in_place == Some((key, entry.end));
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        if !tried && let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !big && !tried && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }

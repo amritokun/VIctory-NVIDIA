@@ -1671,6 +1671,77 @@ const OTHERS: usize = 1;
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+    heap_buffer_pass_as(heap, host, frame, false)
+}
+
+/// Whether the buffer views the title writes into a heap while it loads,
+/// before any frame's pass, are made by passes of their own on a thread
+/// ([`start_early_heap_passes`]; `VICTORY_HEAP_PASS_EARLY=0`: all at the
+/// first frame's pass, as before). In the Duckey fork the prison opening
+/// wrote some 200,000 slots during its loading screen and the world's first
+/// pass made them all at once: one 7-9 s pass, a still picture while the
+/// world streamed in. With the early passes (and the patches before them
+/// there) the first world frame went from 687 to 97 ms, launch to world
+/// from 61.7 to 53.4 s. The first frame's pass here still looks at every
+/// slot (`passes == 0`), but finds the slots made already.
+fn heap_pass_early() -> bool {
+    crate::toggled!("VICTORY_HEAP_PASS_EARLY")
+}
+
+/// Starts, once, the thread of [`heap_pass_early`]: every quarter of a
+/// second, until the first pass of a frame has run, the slots written
+/// since its last look are made in each view heap that has a table of
+/// strides (the heaps shaders pick buffers from by index) and whose host
+/// heap is made already (made late on purpose, `Heap::host`: this never
+/// makes one). It brings nothing up to date: the frames' own passes do,
+/// from the ranges it leaves.
+pub(crate) fn start_early_heap_passes() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !heap_pass_early() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-early-heap".into()).spawn(|| {
+            tracing::info!("buffer views of the heaps made while the title loads (VICTORY_HEAP_PASS_EARLY)");
+            let (mut spent, mut passes) = (std::time::Duration::ZERO, 0u64);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if HEAP_BUFFER_PASSES.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
+                let started = std::time::Instant::now();
+                for at in crate::descriptor::made_view_heaps() {
+                    crate::descriptor::with_heap(at, |heap| {
+                        if let Some(host) = heap.host_made().filter(|h| h.strides_gpu().is_some()) {
+                            heap_buffer_pass_as(heap, host, crate::frame::current(), true);
+                            passes += 1;
+                        }
+                    });
+                }
+                spent += started.elapsed();
+            }
+            tracing::info!(
+                ms = spent.as_millis() as u64,
+                passes,
+                "the early passes over buffer views of the heaps stopped: a frame's own pass ran"
+            );
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the early passes over the heaps' buffer views");
+        }
+    });
+}
+
+/// [`heap_buffer_pass`]; `early`: a pass of [`start_early_heap_passes`],
+/// which makes only the slots written since the last pass, leaves the
+/// frames' passes as they were (their count, their round), and returns
+/// nothing to bring up to date.
+fn heap_buffer_pass_as(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    early: bool,
+) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
@@ -1681,8 +1752,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let mut slots = if all {
+    let all = !early && (*passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread()));
+    let mut slots = if early {
+        let mut slots = changed;
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    } else if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -1695,7 +1771,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
-    *passes += 1;
+    if !early {
+        *passes += 1;
+    }
     #[cfg(feature = "diagnostics")]
     if crate::shadow::grow() {
         HEAP_LOOKS[1].fetch_add(1, Ordering::Relaxed);
@@ -1705,7 +1783,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // `look` makes them again on the longer one (`crate::shadow::grow`).
     // Meanwhile what shaders write through the one is not in the other
     // before the copy back and a refresh, a frame late.
-    if !all && crate::shadow::grow() && crate::shadow::any_taken_over() {
+    if !all && !early && crate::shadow::grow() && crate::shadow::any_taken_over() {
         slots.extend(ranges.slots_where(|copy| copy.is_taken_over()));
         slots.sort_unstable();
         slots.dedup();
@@ -1808,6 +1886,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             range
         });
         ranges.set(index, range);
+    }
+    if early {
+        // (What is picked to be written is told by the first frame's pass,
+        // which looks at every slot.)
+        return Vec::new();
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);

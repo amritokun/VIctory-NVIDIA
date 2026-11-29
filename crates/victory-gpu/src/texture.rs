@@ -395,9 +395,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 }
                 let mut rows = [(); 2]
                     .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                // Rows of blocks or texels, and their bytes: the same for a
+                // BC texture and the texture of a block's texels it is read
+                // from (`crate::resource::alias_of`, `VICTORY_ALIAS_BLOCKS`),
+                // whose footprints differ in width and height alone.
+                let mut counts = [(); 2].map(|()| vec![0u32; parts as usize]);
+                let mut sizes = [(); 2].map(|()| vec![0u64; parts as usize]);
                 let mut bytes = [0u64; 2];
                 // SAFETY: plain queries; the out pointers are ours and
-                // hold `parts` layouts each.
+                // hold `parts` layouts, row counts and row sizes each.
                 unsafe {
                     host.device.GetCopyableFootprints(
                         &of_from,
@@ -405,8 +411,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         parts,
                         0,
                         Some(rows[0].as_mut_ptr()),
-                        None,
-                        None,
+                        Some(counts[0].as_mut_ptr()),
+                        Some(sizes[0].as_mut_ptr()),
                         Some(&mut bytes[0]),
                     );
                     host.device.GetCopyableFootprints(
@@ -415,16 +421,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         parts,
                         0,
                         Some(rows[1].as_mut_ptr()),
-                        None,
-                        None,
+                        Some(counts[1].as_mut_ptr()),
+                        Some(sizes[1].as_mut_ptr()),
                         Some(&mut bytes[1]),
                     );
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let blocks = crate::resource::alias_blocks();
+                let alike = rows[0].iter().zip(&rows[1]).enumerate().all(|(i, (a, b))| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
-                        && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                            == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+                        && (fa.Depth, fa.RowPitch) == (fb.Depth, fb.RowPitch)
+                        && ((fa.Width, fa.Height) == (fb.Width, fb.Height)
+                            || (blocks && counts[0][i] == counts[1][i] && sizes[0][i] == sizes[1][i]))
                 });
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
