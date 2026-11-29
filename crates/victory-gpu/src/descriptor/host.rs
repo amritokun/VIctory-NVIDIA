@@ -211,7 +211,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: super::kept::KeptSlots<ID3D12Resource>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3097,7 +3097,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             gone_slots: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: super::kept::KeptSlots::new((count + extra) as usize),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -4216,25 +4216,15 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let title = i < self.count && !self.sampler;
-                    let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
-                    // The fifth: a title slot shaders pick by index (no
-                    // table showed it lately).
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.kept.for_each_matching_locked(raws, |i, raw| {
+            let title = i < self.count && !self.sampler;
+            let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
+            // The fifth: a title slot shaders pick by index (no
+            // table showed it lately).
+            out.push((i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok));
+        });
+        out
     }
 
     /// Title slot `index`, picked by index, was put back to null by slot
@@ -4824,8 +4814,7 @@ impl HostHeap {
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
-                && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(resource) = self.kept.keep(self.count + slot, None)
             {
                 retired.push(resource);
             }
@@ -4992,21 +4981,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
         // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        // this slot; retire strictly outside the slot lock.
+        if let Some(old) = self.kept.keep(index, resource) {
             crate::host::retire_resource(old);
         }
     }
@@ -5014,28 +4991,16 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.cloned())
-        };
         // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        // this slot; retire strictly outside the slot lock.
+        if let Some(old) = self.kept.keep_ref(index, resource) {
             crate::host::retire_resource(old);
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -5567,8 +5532,7 @@ impl HostHeap {
     /// heap makes it again when it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         use windows::core::Interface;
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        Some(kept.as_ref()?.as_raw() == buffer.as_raw())
+        Some(self.kept.raw_at(index)? == buffer.as_raw() as usize)
     }
 
     /// What slot `index` views (diagnostics).
