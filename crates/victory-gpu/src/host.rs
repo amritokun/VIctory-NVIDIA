@@ -6302,6 +6302,8 @@ mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
+#[cfg(test)]
+mod placement;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
