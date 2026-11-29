@@ -648,7 +648,7 @@ pub fn emit(
         && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
         && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
     {
-        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        if wave_why() {
             eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
         }
         return Ok(shader);
@@ -689,7 +689,7 @@ fn emit_with_loop_retry(
     LOOPS_OFF.with(|off| off.set(false));
     match again {
         Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if wave_why() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
             }
             Ok(shader)
@@ -756,6 +756,11 @@ fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
 /// their gather, the shadow and decal classification, the TAA and reflection resolves, the
 /// particles; 2026-11-28). Unlike `VICTORY_WAVE_WIDE=1`, the programs that translate without it
 /// are left as they are (that switch lost the card on two of those).
+fn wave_why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WHY").is_some())
+}
+
 fn wide_fallback_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
@@ -786,7 +791,7 @@ fn emit_strict(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = wave_why();
         if why {
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
@@ -1115,7 +1120,7 @@ fn emit_strict(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
+            let again = widen(c, native, p, wave_why(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1724,7 +1729,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = wave_why();
     match again {
         Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             if why {

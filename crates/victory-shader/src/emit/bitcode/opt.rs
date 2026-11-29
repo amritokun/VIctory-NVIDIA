@@ -43,7 +43,7 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use crate::structure::FxMap as HashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -1372,7 +1372,7 @@ impl Module {
     /// path (or [`PtrPath::Dynamic`] for any dynamic, out-of-bounds, negative,
     /// aggregate, or non-canonical pointer).
     fn trace_ptr(&self, mut v: V, escaped: &[bool]) -> (PtrRoot, PtrPath) {
-        let mut hops: Vec<(Ty, Ty, Vec<V>)> = Vec::new();
+        let mut hops: Vec<(Ty, Ty, &[V])> = Vec::new();
         for _ in 0..=self.insts.len() {
             match v {
                 V::Global(g) => {
@@ -1396,17 +1396,13 @@ impl Module {
                         if gep_ty != cur_ty || idx.is_empty() {
                             return (root, PtrPath::Dynamic);
                         }
-                        let mut consts = Vec::with_capacity(idx.len());
-                        for ix in idx {
-                            let Some((bits, k)) = self.int_k(ix) else {
-                                return (root, PtrPath::Dynamic);
-                            };
-                            if bits == 0 {
-                                return (root, PtrPath::Dynamic);
-                            }
-                            consts.push(signed(bits, k));
+                        let Some((bits0, k0)) = self.int_k(idx[0]) else {
+                            return (root, PtrPath::Dynamic);
+                        };
+                        if bits0 == 0 {
+                            return (root, PtrPath::Dynamic);
                         }
-                        let s0 = consts[0];
+                        let s0 = signed(bits0, k0);
                         if s0 != 0 {
                             let (Some(len), Some(last)) = (parent_array_len, path.last_mut())
                             else {
@@ -1418,7 +1414,14 @@ impl Module {
                             }
                             *last = next as u64;
                         }
-                        for &s in &consts[1..] {
+                        for &ix in &idx[1..] {
+                            let Some((bits, k)) = self.int_k(ix) else {
+                                return (root, PtrPath::Dynamic);
+                            };
+                            if bits == 0 {
+                                return (root, PtrPath::Dynamic);
+                            }
+                            let s = signed(bits, k);
                             if s < 0 {
                                 return (root, PtrPath::Dynamic);
                             }
@@ -1453,7 +1456,7 @@ impl Module {
                     let Op::Gep(gep_ty, base, idx) = &inst.op else {
                         return (PtrRoot::Unknown, PtrPath::Dynamic);
                     };
-                    hops.push((*gep_ty, inst.ty, idx.clone()));
+                    hops.push((*gep_ty, inst.ty, idx.as_slice()));
                     v = *base;
                 }
                 _ => return (PtrRoot::Unknown, PtrPath::Dynamic),
@@ -1636,19 +1639,19 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
+        let mut read_mem: HashMap<Key, V> = HashMap::default();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        let mut read_lanes: HashMap<Key, V> = HashMap::default();
         // Per-block shared memory (LDS, space 3) tracked values.
-        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
-        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
+        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::default();
+        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::default();
         // Per-block escaped/unknown pointer loads.
-        let mut unknown_loads: HashMap<V, V> = HashMap::new();
+        let mut unknown_loads: HashMap<V, V> = HashMap::default();
         // Per-block un-observed local/shared stores eligible for overwritten DSE.
-        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
-        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
+        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::default();
+        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::default();
         // Exit state of non-escaping thread-private globals for single-pred children.
         let mut exit_private: Vec<Option<PrivateVals>> = vec![None; self.blocks.len()];
         let mut facts = Facts::default();
@@ -1709,7 +1712,7 @@ impl Module {
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1782,11 +1785,11 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                match self.insts[i as usize].op.clone() {
+                match &self.insts[i as usize].op {
                     Op::Load(_) if class == Effect::Pure => {
                         barriers.on_load(PtrRoot::ConstGlobal(0));
                     }
-                    Op::Load(ptr) => {
+                    &Op::Load(ptr) => {
                         if passes & (LOADS | BARRIERS) != 0 {
                             let val_ty = self.insts[i as usize].ty;
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -1874,7 +1877,7 @@ impl Module {
                             barriers.reset();
                         }
                     }
-                    Op::Store(ptr, val) => {
+                    &Op::Store(ptr, val) => {
                         if passes & LOADS != 0 {
                             let val_ty = self.type_of(val);
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -1976,7 +1979,7 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                    &Op::AtomicRmw(_, ptr, _) | &Op::CmpXchg(ptr, _, _) => {
                         if passes & LOADS != 0 {
                             let (root, _) = self.trace_ptr(ptr, &escaped);
                             match root {
@@ -1999,7 +2002,9 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::Call(f, args) => match class {
+                    Op::Call(f, args) => {
+                        let f = *f;
+                        match class {
                         Effect::Reads => {
                             if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
@@ -2171,7 +2176,8 @@ impl Module {
                                 barriers.reset();
                             }
                         }
-                    },
+                    }
+                    }
                     Op::Phi(_) => barriers.reset(),
                     _ => {}
                 }
@@ -2387,7 +2393,7 @@ impl Module {
         let effects = self.effects();
         let mut tree = self.dominator_tree();
         // Group all backedges `(latch -> header)` by header.
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {
