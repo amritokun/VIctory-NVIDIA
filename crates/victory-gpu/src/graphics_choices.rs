@@ -305,8 +305,8 @@ mod tests {
     use crate::launcher_settings;
     use victory_core::settings::{joaat, stock_labels};
 
-    /// The launcher rows' tables (`pc_rows.rs`: `FRAMEGEN_VALUES`,
-    /// `FG_TYPE_VALUES`, `MODEL_VALUES`), as they are.
+    /// What the launcher's rows show (`pc_rows.rs`, through the typed
+    /// choices): the tables the rows had before them, as they were.
     const FRAMEGEN_VALUES: [(&str, &str); 6] = [
         ("0", "Off"),
         ("2", "2X"),

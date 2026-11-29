@@ -1,9 +1,9 @@
 //! The host half of the Resolution, Refresh Rate, Window Mode, VSync, Triple
 //! Buffering, DLSS Frame Generation, Frame Generation Type and DLSS Model
 //! rows of the game's Settings > DISPLAY page — the last three the
-//! launcher's own choices, on the members the console build leaves unused
-//! (outputIndex, frameRateLimit, uiOverlay). The widgets are the
-//! title's u32 steppers with VIctory's vtables
+//! launcher's own choices ([`graphics_choices`]), on the members the
+//! console build leaves unused (outputIndex, frameRateLimit, uiOverlay).
+//! The widgets are the title's u32 steppers with VIctory's vtables
 //! (`apps/victory/src/pc_settings.rs`, cave C2): the count, get and set
 //! slots are stubs in VIctory's near page that call the four functions here
 //! by address, on the title's UI thread.
@@ -45,8 +45,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, Once};
 
 use crate::display_settings::{self, WINDOW_MODE_NAMES};
+use crate::graphics_choices::{self, DlssModel, FrameGenProvider, FrameGeneration};
 use crate::launcher_settings;
 use crate::pc_text;
+use victory_core::settings::Choice;
 
 /// resolutionFullscreen's name hash: the Resolution row.
 pub const RESOLUTION: u32 = 0xd556_d2ea;
@@ -133,13 +135,41 @@ static SAVED: LazyLock<AtomicU64> = LazyLock::new(|| {
 /// ([`follow_output_live`]).
 static LIVE: AtomicBool = AtomicBool::new(false);
 
-/// The launcher rows' values, as the launcher takes them
-/// (`victory-settings.txt`, [`launcher_settings`]): the value the F1 menu
-/// saves for the same setting, and the name the row shows for it.
-const FRAMEGEN_VALUES: [(&str, &str); 6] =
-    [("0", "Off"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X")];
-const FG_TYPE_VALUES: [(&str, &str); 4] = [("auto", "Auto"), ("dlss", "DLSS"), ("fsr", "FSR 3"), ("fsr4", "FSR 4 (Experimental)")];
-const MODEL_VALUES: [(&str, &str); 6] = [("", "Default"), ("auto", "Auto"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")];
+/// A launcher row's values: the choices of its typed choice in
+/// [`graphics_choices`], in menu order — the value the launcher takes for
+/// it (`victory-settings.txt`, [`launcher_settings`]), the same one the F1
+/// menu saves, and the name the row shows for it.
+#[derive(Clone, Copy)]
+struct Values {
+    /// How many values there are ([`graphics_choices::option_count`]).
+    len: usize,
+    /// The value at an index ([`choice`]); None past the values.
+    at: fn(usize) -> Option<(&'static str, &'static str)>,
+}
+
+impl Values {
+    /// `C`'s choices, as [`graphics_choices::values`] lists them.
+    const fn of<C: Choice>() -> Values {
+        Values { len: graphics_choices::option_count::<C>(), at: choice::<C> }
+    }
+
+    /// The value at `index`: how the launcher stores it, and the row's
+    /// name for it. None past the values.
+    fn get(self, index: usize) -> Option<(&'static str, &'static str)> {
+        (self.at)(index)
+    }
+
+    /// The values in menu order.
+    fn iter(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        (0..self.len).filter_map(move |index| self.get(index))
+    }
+}
+
+/// `C`'s choice at `index`, as [`graphics_choices::values`] lists its
+/// choices: how it is stored, and its label. None past them.
+fn choice<C: Choice>(index: usize) -> Option<(&'static str, &'static str)> {
+    graphics_choices::values::<C>().nth(index)
+}
 
 /// The launcher rows, in the order [`PENDING`] holds their choices.
 const LAUNCHER_ROWS: [Row; 3] = [Row::FrameGen, Row::FgType, Row::DlssModel];
@@ -186,12 +216,12 @@ impl Row {
     const ALL: [Row; 8] = [Row::Resolution, Row::RefreshRate, Row::WindowMode, Row::VSync, Row::TripleBuffering, Row::FrameGen, Row::FgType, Row::DlssModel];
 
     /// The launcher setting this row is, with the values it takes and the
-    /// names the row shows for them; None for the game's own rows.
-    fn launcher(self) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+    /// names the row shows for them ([`Values`]); None for the game's own rows.
+    fn launcher(self) -> Option<(&'static str, Values)> {
         match self {
-            Row::FrameGen => Some((launcher_settings::FRAMEGEN, &FRAMEGEN_VALUES)),
-            Row::FgType => Some((launcher_settings::FG_TYPE, &FG_TYPE_VALUES)),
-            Row::DlssModel => Some((launcher_settings::DLSS_PRESET, &MODEL_VALUES)),
+            Row::FrameGen => Some((FrameGeneration::KEY, Values::of::<FrameGeneration>())),
+            Row::FgType => Some((FrameGenProvider::KEY, Values::of::<FrameGenProvider>())),
+            Row::DlssModel => Some((DlssModel::KEY, Values::of::<DlssModel>())),
             _ => None,
         }
     }
@@ -203,8 +233,9 @@ impl Row {
 
     /// How many values it steps through: the offered sizes and rates
     /// ([`display_settings::modes`], [`display_settings::refresh_rates`]),
-    /// the three window modes, the three vSyncs, two buffer counts — no
-    /// more than a row's keys leave room for ([`pc_text::ROW_VALUES`]).
+    /// the three window modes, the three vSyncs, two buffer counts, the
+    /// launcher rows' choices ([`Values`]) — no more than a row's keys
+    /// leave room for ([`pc_text::ROW_VALUES`]).
     fn count(self) -> usize {
         let count = match self {
             Row::Resolution => display_settings::modes().len(),
@@ -212,7 +243,7 @@ impl Row {
             Row::WindowMode => WINDOW_MODE_NAMES.len(),
             Row::VSync => VSYNC_NAMES.len(),
             Row::TripleBuffering => TRIPLE_NAMES.len(),
-            row => row.launcher().map_or(1, |(_, values)| values.len()),
+            row => row.launcher().map_or(1, |(_, values)| values.len),
         };
         count.min(pc_text::ROW_VALUES as usize)
     }
@@ -307,7 +338,7 @@ impl Row {
             Row::FrameGen | Row::FgType | Row::DlssModel => {
                 let (var, values) = self.launcher().expect("a launcher row");
                 let value = pending(self).unwrap_or_else(|| launcher_settings::value(var));
-                values.iter().position(|(v, _)| *v == value.as_str()).unwrap_or(0)
+                values.iter().position(|(v, _)| v == value.as_str()).unwrap_or(0)
             }
         }
     }
@@ -403,7 +434,7 @@ pub unsafe extern "win64" fn victory_row_set(name_hash: u32, widget: *mut u8, in
         // came with are the game's own (an output index, a frame-rate
         // limit, a UI flag) and are never written.
         Row::FrameGen | Row::FgType | Row::DlssModel => {
-            if let Some(value) = row.launcher().and_then(|(_, values)| values.get(index).map(|(v, _)| *v)) {
+            if let Some(value) = row.launcher().and_then(|(_, values)| values.get(index).map(|(v, _)| v)) {
                 choose(row, value);
             }
         }
@@ -1226,8 +1257,13 @@ mod tests {
         let (w, h) = display_settings::modes()[0];
         assert_eq!(name(RESOLUTION, 0), format!("{w} x {h}"));
         assert_eq!(name(REFRESH_RATE, 0), format!("{} Hz", display_settings::refresh_rates()[0]));
-        let rows: [(u32, &[(&str, &str)]); 3] = [(FRAMEGEN, &FRAMEGEN_VALUES), (FG_TYPE, &FG_TYPE_VALUES), (DLSS_MODEL, &MODEL_VALUES)];
+        let rows = [
+            (FRAMEGEN, graphics_choices::values::<FrameGeneration>().collect::<Vec<_>>()),
+            (FG_TYPE, graphics_choices::values::<FrameGenProvider>().collect::<Vec<_>>()),
+            (DLSS_MODEL, graphics_choices::values::<DlssModel>().collect::<Vec<_>>()),
+        ];
         for (row, values) in rows {
+            assert_eq!(victory_row_count(row) as usize, values.len(), "{row:#x}");
             for (index, (_, expected)) in values.iter().enumerate() {
                 assert_eq!(name(row, index as u32), *expected);
             }
