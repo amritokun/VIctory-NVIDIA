@@ -318,11 +318,11 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
-    // A reservation can be watched at a title-chosen address too. Keep
-    // placeholder operations and explicit requests for write watching as asked.
-    let watch_placement = !constrained
-        && kind & MEM_RESERVE != 0
-        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH) == 0;
+    // A reservation can be watched at a title-chosen address too, but only
+    // when asked for (`VICTORY_WATCH_PLACED_XMEM=1`, off by default: #3023).
+    // Placeholder operations and explicit requests for write watching stay
+    // as the title asked them.
+    let watch_placement = can_watch_placement(constrained, kind, watch_placed());
     if constrained {
         kind |= MEM_RESERVE;
     }
@@ -534,6 +534,29 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 fn watch_large() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_WATCH_PLACED_XMEM=1`: give reservations the title places at an
+/// address of its own `MEM_WRITE_WATCH` too. Off by default: on the Series S
+/// the title's 3977 MB pool at `0x2000000000` made `VirtualAlloc2` with
+/// `MEM_WRITE_WATCH` never return (v2026.11.29.01, issue #3023), and forcing
+/// that watch off is the one-line change that booted it. Host-placed
+/// reservations (asked for with `MEM_ADDRESS_REQUIREMENTS`) are watched as
+/// before, and switch it on to keep testing the title-placed path.
+fn watch_placed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_PLACED_XMEM").is_some_and(|v| v == "1"))
+}
+
+/// Whether a title-placed reservation with these host `kind` flags takes
+/// `MEM_WRITE_WATCH` when [`watch_placed`] allows it: reservations only, no
+/// placeholders, and no watch the title asked for itself (which is honoured
+/// either way).
+fn can_watch_placement(constrained: bool, kind: u32, asked: bool) -> bool {
+    asked
+        && !constrained
+        && kind & MEM_RESERVE != 0
+        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH) == 0
 }
 
 /// Reserves a large block so the kernel can report which pages were written.
@@ -3904,6 +3927,24 @@ mod tests {
         }
         // 32-bit requests keep the low 4 GiB.
         assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    /// A title-placed reservation takes `MEM_WRITE_WATCH` only when
+    /// `VICTORY_WATCH_PLACED_XMEM=1` asks for it (off by default: #3023),
+    /// and never for a placeholder or a watch the title asked for itself.
+    #[test]
+    fn a_placed_reservation_is_watched_only_when_asked_for() {
+        let placed = MEM_RESERVE | MEM_COMMIT;
+        assert!(can_watch_placement(false, placed, true));
+        assert!(!can_watch_placement(false, placed, false));
+        // Host-placed reservations do not go through this path at all.
+        assert!(!can_watch_placement(true, placed, true));
+        // A commit or a release is not a reservation to keep watched.
+        assert!(!can_watch_placement(false, MEM_COMMIT, true));
+        // Placeholders cannot be watched; the title's own watch is honoured.
+        assert!(!can_watch_placement(false, placed | MEM_RESERVE_PLACEHOLDER, true));
+        assert!(!can_watch_placement(false, placed | MEM_REPLACE_PLACEHOLDER, true));
+        assert!(!can_watch_placement(false, placed | MEM_WRITE_WATCH, true));
     }
 
     #[test]
