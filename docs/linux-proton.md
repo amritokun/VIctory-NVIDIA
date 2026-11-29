@@ -300,6 +300,49 @@ longer. NVIDIA's Linux driver does not move memory out to system RAM the
 way Windows does, so a budget above what is free on the card is worse here
 than on Windows. With the extension off, 19000 on the 24 GB card held.
 
+### Title pages shown with the host's mmap, and renderer port 1 in place (RX 7900 GRE, 2026-11-29)
+
+Two switches, both under Wine only (on Windows nothing changes):
+
+- `VICTORY_WINE_MAP` (on under Wine; `=0`: views in placeholders, as before):
+  the title's physical pages are shown by mapping their section's file with
+  the C library's `mmap` in plain reservations, so the stock Wine server's
+  list of views is not walked for them (the problem above, without a patched
+  server). `crates/victory-hle/src/modules/wine_map.rs`.
+- `VICTORY_PORT_HOME` (on with `VICTORY_PORT_CONSTANTS=1` and
+  `VICTORY_WINE_MAP`; `=0`: off): the title's 32-bit graphics heap is one
+  anonymous mapping at the address the title maps it, and renderer port 1
+  opens its host heap there. Under vkd3d-proton with RADV a heap opened on a
+  view of a section reads as zeros on the card, so without it the port has
+  to leave that memory to copies and guards. Note that with
+  `VICTORY_PORT_CONSTANTS` unset the GPU side's port is on but `xmem`'s half
+  (`arrange`) is off, and the heap is "Scattered", never in place: this
+  switch only acts where `VICTORY_PORT_CONSTANTS=1` is set.
+
+Measured on an RX 7900 GRE + Ryzen 9 9900X, Arch (CachyOS kernel 7.3.6),
+Proton Experimental 11.0-20261112 (ntsync), vkd3d-proton 3.2.0, RADV (Mesa
+26.3.1), this tree's `victory play` settings with the frame clock at
+16.667 ms, a shared save in town (Gapfels', issue 332), the same scripted
+walk, 300 s read from 150 s, diagnostics build, one run each:
+
+| Run | Settings | Frame (median) | fps | Submitting thread | Waiting for the guards | Changing protections | Card busy |
+|---|---|---|---|---|---|---|---|
+| 287 | `main` 829188e9 (+ #2048 to build) | 63.5 ms | 15.7 | 51.2 ms | 49.4 ms | 29.7 ms | 68 % |
+| 291 | this change, `VICTORY_WINE_MAP=0` | 62.2 ms | 16.1 | 49.5 ms | 44.3 ms | 28.4 ms | 70 % |
+| 292 | this change | 64.7 ms | 15.5 | 51.5 ms | 41.0 ms | 28.0 ms | 69 % |
+| 293 | this change, `VICTORY_PORT_CONSTANTS=1` | **55.0 ms** | **18.2** | 40.8 ms | 31.3 ms | 20.9 ms | 78 % |
+
+`VICTORY_WINE_MAP` alone takes the Wine server from 6.1 % of a processor to
+0.4 % and the write-watch askings from 7.1 to 3.1 ms a frame, but does not
+shorten the frame here: the soft views and the section windows already cut
+most mapping calls. With the 32-bit heap in place (run 293) 334 blocks a
+frame are made read-only instead of 494, the frame is 7 ms shorter and the
+card busier. The pictures kept are whole, with the same colour noise on the
+parked car's sill as on `main`. Each protection change still costs about
+60 us here (17 us in borntofrag34/VIctory-7900XTX on the same PC): not
+explained yet. Two runs of one setting lie 1 to 2 ms apart; none of this
+was measured on Windows or on another card.
+
 ### Frames only when the window changes (nested gamescope)
 
 In a nested `gamescope` (SDL backend, on Hyprland) a new frame showed only
