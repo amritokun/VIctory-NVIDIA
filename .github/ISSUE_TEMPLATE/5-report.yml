@@ -47,9 +47,10 @@ body:
     attributes:
       label: Logs
       description: |
-        Drag both files into this box. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
-        1. The play log, in `%LOCALAPPDATA%ictory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
-        2. The crash log: `%LOCALAPPDATA%\VIctory\data952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data952987A	emp\` if there is one from that run.
+        Paste `%LOCALAPPDATA%` into File Explorer's address bar to find the logs.
+        1. Attach the play log from `%LOCALAPPDATA%\victory\logs\`. Use the `Log: ...` line in the launcher to find the file for the affected run.
+        2. If the run produced a crash log, attach `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` and the matching `victory-<date>-<time>-<number>.crash.log` from `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if present.
+        If the game hung without writing a crash log, say so and include the last console messages.
     validations:
       required: false
   - type: dropdown
