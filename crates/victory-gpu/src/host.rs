@@ -8930,6 +8930,14 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if crate::shadow::wc_census() {
+            if shadow.write_combined() {
+                use crate::copystat::{add, C};
+                add(C::WcCopiedBytes, copied as u64);
+                add(C::WcCopiedCalls, 1);
+            }
+        }
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and

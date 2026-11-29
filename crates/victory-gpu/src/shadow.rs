@@ -3283,6 +3283,15 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// WC census (default-off, VICTORY_WC_CENSUS=1): count bytes actually refreshed-
+/// copied for write-combined shadows, to quantify what fraction of copy traffic
+/// a WC direct-map candidate could remove. Read-only; no copy/watch change.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wc_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_CENSUS").is_some_and(|v| v == "1"))
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3444,7 +3453,7 @@ impl Shadow {
 
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
-    fn write_combined(&self) -> bool {
+        pub(crate) fn write_combined(&self) -> bool {
         // 0 unknown, 1 no, 2 yes.
         match self.wc.load(Ordering::Relaxed) {
             1 => false,

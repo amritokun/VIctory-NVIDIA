@@ -156,8 +156,12 @@ pub(crate) enum C {
     CopyCallBytes,
     CopyFallbacks,
     CopyCallBig,
+    /// WC census (default-off, VICTORY_WC_CENSUS=1): bytes actually refreshed-copied
+    /// for write-combined shadows, and the number of such update() calls.
+    WcCopiedBytes,
+    WcCopiedCalls,
 }
-const COUNTERS: usize = 94;
+const COUNTERS: usize = 96;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1304,6 +1308,15 @@ pub(crate) fn log(frames: f64) {
         c[C::CopyFallbacks as usize],
         c[C::CopyCallBytes as usize] / c[C::CopyCalls as usize].max(1.0) / 1024.0,
     );
+    if c[C::WcCopiedCalls as usize] > 0.0 {
+        tracing::info!(
+            "WC census per frame: {:.0} update() calls for write-combined shadows, {:.1} MB copied \
+             ({:.1}% of all copied bytes) [VICTORY_WC_CENSUS=1]",
+            c[C::WcCopiedCalls as usize],
+            mb(c[C::WcCopiedBytes as usize]),
+            100.0 * c[C::WcCopiedBytes as usize] / (c[C::CopyCallBytes as usize] + c[C::WcCopiedBytes as usize]).max(1.0),
+        );
+    }
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
