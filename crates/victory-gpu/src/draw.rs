@@ -202,14 +202,23 @@ thread_local! {
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
 
 /// Whether the reflections' miss program is left out for the rays of `layer`
-/// (its first root constant), `keep` being `VICTORY_RAYMISS_KEEP=1`. Only the
-/// opaque layer's: transparent surfaces (glass) and water keep theirs, since
-/// left out, what their rays did not resolve holds earlier frames' bytes. On
-/// glass that was a yellow-green grain over car windows in the opening
-/// cutscene (2026-11-29, RTX 4070 Ti SUPER, Series S), gone with the
-/// program run for every layer and the floors no worse.
-fn miss_left_out(keep: bool, layer: u32) -> bool {
-    !keep && layer == crate::ambient::MISS_OPAQUE
+/// (its first root constant), `keep` being `VICTORY_RAYMISS_KEEP=1` and
+/// `estimated` the reflection stand-in following the program
+/// (`VICTORY_AMBIENT_SPECULAR`, `crate::ambient::on(Role::Miss)`).
+///
+/// Left out, what a layer's rays did not resolve holds earlier frames' bytes,
+/// and the reflections feed them back frame after frame (the half-size
+/// reflection image is resolved from the frame before): colour noise over a
+/// convex mirror and glowing blue patches on a cell floor, frame capture
+/// 14940 (2026-11-29, RTX 4070 Ti SUPER, Series S). Transparent surfaces and
+/// water always keep theirs (on glass: a yellow-green grain over car windows).
+/// The opaque layer's is left out only without the stand-in: run, it gives
+/// each ray the sky's light, a white grain on floors at a grazing angle
+/// (2026-11-27, the house's parquet); with the stand-in that light is the
+/// estimate along the reflected direction, and the same run had clean floors,
+/// mirror and glass.
+fn miss_left_out(keep: bool, estimated: bool, layer: u32) -> bool {
+    !keep && !estimated && layer == crate::ambient::MISS_OPAQUE
 }
 
 #[cfg(test)]
@@ -218,12 +227,14 @@ mod miss_tests {
     use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
 
     #[test]
-    fn only_the_opaque_layers_miss_program_is_left_out() {
-        assert!(miss_left_out(false, MISS_OPAQUE));
-        assert!(!miss_left_out(false, MISS_ALPHA));
-        assert!(!miss_left_out(false, MISS_ALPHA + 1));
-        assert!(!miss_left_out(false, u32::MAX));
-        assert!(!miss_left_out(true, MISS_OPAQUE));
+    fn only_the_opaque_layers_miss_program_is_left_out_and_not_with_the_estimate() {
+        assert!(miss_left_out(false, false, MISS_OPAQUE));
+        assert!(!miss_left_out(false, false, MISS_ALPHA));
+        assert!(!miss_left_out(false, false, MISS_ALPHA + 1));
+        assert!(!miss_left_out(false, false, u32::MAX));
+        assert!(!miss_left_out(true, false, MISS_OPAQUE));
+        // The reflection stand-in follows the program: the opaque layer's runs too.
+        assert!(!miss_left_out(false, true, MISS_OPAQUE));
     }
 }
 
@@ -4817,16 +4828,21 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
-    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing
-    /// structures nearly every ray the screen-space march does not resolve reaches it, and it
-    /// gives each the sky's light: on floors seen at a grazing angle, a white grain the title's
-    /// denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out, those
-    /// rays keep what the screen-space passes found. See [`miss_left_out`] for the other layers.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, left
+    /// out when no reflection stand-in follows it (`VICTORY_RAYMISS_KEEP=1`: run, as before).
+    /// Without the ray-tracing structures nearly every ray the screen-space march does not
+    /// resolve reaches it, and it gives each the sky's light: on floors seen at a grazing angle,
+    /// a white grain the title's denoiser cannot smooth (play session 2026-11-27, the house's
+    /// parquet). See [`miss_left_out`] for the other layers and the stand-in.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && miss_left_out(*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")), self.miss_layer(p))
+        let role = crate::ambient::Role::Miss;
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(role)
+            && miss_left_out(
+                *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")),
+                crate::ambient::on(role),
+                self.miss_layer(p),
+            )
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6576,7 +6592,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (no reflection stand-in; VICTORY_RAYMISS_KEEP=1 or VICTORY_AMBIENT_SPECULAR runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
