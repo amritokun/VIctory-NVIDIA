@@ -578,6 +578,31 @@ fn show_config() -> Result<()> {
 }
 
 /// Paths given on the command line, or the configured game + test titles.
+/// The folder of the translated shaders, with the pipelines beside it:
+/// `<VICTORY_SHADER_CACHE_DIR>\shaders` where that is set, else the cache's
+/// `shaders`. `victory run`, `shaders`, `warm` and `preload` all
+/// keep to it, so that a preload fills the folder the runs read.
+///
+/// A launcher that keeps the cache in a folder of its own may empty it: on
+/// an RTX 3070 Ti started by VILauncher, 7 of 11 sessions in a day began
+/// with no translation and no pipeline library (hits=0, about 2,250
+/// shaders translated and 800 pipelines made again, the first cutscene
+/// black for a minute), the sessions after a change of its launch options
+/// or an update. A folder it does not know of keeps them.
+pub(crate) fn shader_cache_dir(cfg: &victory_core::Config) -> Result<PathBuf> {
+    match std::env::var_os("VICTORY_SHADER_CACHE_DIR").filter(|v| !v.is_empty()) {
+        Some(root) => {
+            use anyhow::Context as _;
+            let dir = PathBuf::from(root).join("shaders");
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {} (VICTORY_SHADER_CACHE_DIR)", dir.display()))?;
+            // (On stderr: the processes of `warm` answer on stdout, line by line.)
+            eprintln!("shaders        kept in {} (VICTORY_SHADER_CACHE_DIR)", dir.display());
+            Ok(dir)
+        }
+        None => cfg.cache_subdir("shaders"),
+    }
+}
+
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);

@@ -23,7 +23,7 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    Ok(crate::shader_cache_dir(&cfg)?.with_file_name("pipelines"))
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -160,7 +160,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
+    known::use_library(crate::shader_cache_dir(&cfg)?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
@@ -269,7 +269,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
 fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
-    victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    victory_hle::known_pipelines::use_translations(crate::shader_cache_dir(&cfg)?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {

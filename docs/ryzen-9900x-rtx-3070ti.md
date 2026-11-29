@@ -58,6 +58,18 @@ Not set, on purpose: `VICTORY_OWN_CPUS` (below), `VICTORY_THIN_THREADS`,
 `VICTORY_FRAME_INTERVAL_US` (a cap under the title's rate made cutscenes
 stutter and cut their sound).
 
+## Precaching
+
+`PRECACHE.cmd` (in the repository's folder, with the game closed) translates
+every shader of the title and builds the pipelines earlier runs wrote down,
+into `C:\VictoryCache` (the `VICTORY_SHADER_CACHE_DIR` the runs read), with the
+`victory.exe` VILauncher built: the NVIDIA driver keeps pipelines by program
+path, so another copy's are built again. It asks once for the game folder
+(kept in `game_dir.txt`). It takes a while the first time; stopped, the next
+run goes on from there. Worth running after a new build, a new NVIDIA driver,
+and before areas not played yet. (XSEmu Launcher offers pre-caching only for
+the runners it ships; a repository added as a custom runner gets none.)
+
 ## The PC itself
 
 - **The graphics card in PCIe x16.** It ran at 4.0 x8: on the Gigabyte X870E

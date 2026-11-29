@@ -84,3 +84,6 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+
+# The game folder the launch and precache scripts remember (a path on this PC)
+/game_dir.txt
