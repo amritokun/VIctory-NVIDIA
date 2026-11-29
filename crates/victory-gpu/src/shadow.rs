@@ -862,6 +862,75 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
+/// A single-sided CPU-mapped card buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`, ReBAR)
+/// for a loose window wholly inside GPU-read-only or write-combined title
+/// memory, counted in [`WINDOW_MAPPED_BYTES`] (symmetrically decremented in
+/// [`Shadow::drop`] when `self.mapped && self.window`).
+fn window_direct_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (_, most) = card_limits();
+    if size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if !host.mapped_card_memory() {
+        return None;
+    }
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// Allocates a hybrid ReBAR `Card` window (`D3D12_HEAP_TYPE_GPU_UPLOAD`) plus
+/// its RAM mirror (`CardCpu`), counted in [`WINDOW_CARD_BYTES`] (symmetrically
+/// decremented in [`Shadow::drop`] when `self.window && self.card.is_some()`).
+fn window_card_bar_sides(size: u64) -> Option<(ID3D12Resource, *mut u8, *mut u8, CardCpu)> {
+    let most = window_card_most();
+    if most == 0 || !card_bar(size) {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() || !host.mapped_card_memory() {
+        return None;
+    }
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size
+            > window_line(
+                budget,
+                window_card_percent(budget),
+                card_room_kept() + crate::resource::targets_room_kept(memory),
+                crate::resource::room_line(budget),
+            )
+            || !crate::resource::card_copy_fits(budget, used, size))
+    {
+        return None;
+    }
+    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let Some((buffer, bar)) = host.mapped_card_buffer(size, true) else {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    let Some((staging, data)) = CardCpu::allocate(size) else {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    Some((buffer, data, bar, staging))
+}
+
 /// Whether windows outside buffers have two sides too, so that submissions
 /// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
 /// off by default: it takes the windows' bytes again, 3.3 GB in capture
@@ -4242,6 +4311,53 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Compares `title` and `held` (same length) and updates `held` from `title`
+/// in a single pass, returning whether any byte differed.
+fn compare_and_update(title: &[u8], held: &mut [u8]) -> bool {
+    debug_assert_eq!(title.len(), held.len());
+    #[cfg(target_arch = "x86_64")]
+    if title.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and both slices have equal length.
+        return unsafe { compare_and_update_avx2(title, held) };
+    }
+    if title == held {
+        false
+    } else {
+        held.copy_from_slice(title);
+        true
+    }
+}
+
+/// # Safety
+/// AVX2 is available and `title.len() == held.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn compare_and_update_avx2(title: &[u8], held: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let mut i = 0;
+    let mut changed = false;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` for both slices.
+        unsafe {
+            let tv = _mm256_loadu_si256(title.as_ptr().add(i).cast());
+            let hp = held.as_mut_ptr().add(i).cast();
+            let hv = _mm256_loadu_si256(hp);
+            let same = _mm256_cmpeq_epi8(tv, hv);
+            if _mm256_movemask_epi8(same) != -1 {
+                _mm256_storeu_si256(hp, tv);
+                changed = true;
+            }
+        }
+        i += 32;
+    }
+    if i < n && title[i..] != held[i..] {
+        held[i..].copy_from_slice(&title[i..]);
+        changed = true;
+    }
+    changed
+}
+
 /// Fused single-pass [`word_runs`] + in-place update of `held` from `title`:
 /// writes each differing 32-byte AVX2 chunk into `held` during the compare
 /// pass itself, avoiding a second pass and tens of thousands of tiny
@@ -4646,6 +4762,26 @@ mod merge_tests {
             let all_diff: Vec<u8> = was.iter().map(|&b| b ^ 0xff).collect();
             check(0x1000, &all_diff, &was, &format!("all-differ n={n}"));
             check(0x1000, &was, &was, &format!("none-differ n={n}"));
+        }
+    }
+
+    #[test]
+    fn compare_and_update_detects_single_byte_diffs_and_updates_in_place() {
+        for &n in &[0usize, 1, 31, 32, 33, 64, 100, 4096] {
+            let base: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(29) ^ 0x3c) as u8).collect();
+            let mut held = base.clone();
+            assert!(!super::compare_and_update(&base, &mut held));
+            assert_eq!(held, base);
+            for pos in [0, n / 2, n.saturating_sub(1)] {
+                if pos >= n {
+                    continue;
+                }
+                let mut title = base.clone();
+                title[pos] ^= 0x80;
+                let mut held = base.clone();
+                assert!(super::compare_and_update(&title, &mut held), "n={n} pos={pos}");
+                assert_eq!(held, title, "n={n} pos={pos}");
+            }
         }
     }
 
@@ -6933,7 +7069,14 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy_staged(from, to);
+                    // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+                    let dst = unsafe { self.data.add(from - start) };
+                    crate::host::copy_mapped(dst, from as *const u8, to - from, false);
+                    let (lo, hi) = (from - start, to - start);
+                    match dirty_runs.last_mut() {
+                        Some((_, end)) if *end == lo => *end = hi,
+                        _ => dirty_runs.push((lo, hi)),
+                    }
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -6947,11 +7090,10 @@ impl Shadow {
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
+                    if !compare_and_update(title, held) {
                         echo_same += (next - at) as u64;
                     } else {
                         echo_diff += (next - at) as u64;
-                        held.copy_from_slice(title);
                         let (lo, hi) = (at - start, next - start);
                         match dirty_runs.last_mut() {
                             Some((_, end)) if *end == lo => *end = hi,
@@ -7164,6 +7306,14 @@ impl Shadow {
             });
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            if self.mapped && from < to {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: SSE `sfence` is architecturally guaranteed on x86_64 and
+                // flushes write-combining buffers for `GPU_UPLOAD` memory before submit.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+            }
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -8755,6 +8905,51 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.window = true;
         shadow.mapped = true;
         return Some(Arc::new(shadow));
+    }
+    // Write-combined or GPU-read-only loose windows go straight into ReBAR
+    // (`GPU_UPLOAD`) with no CPU mirror, no staging uploads, and no GPU hashes.
+    if wc_bar(len)
+        && is_write_combined(start, len)
+        && let Some((buffer, data)) = window_direct_mapped_for(len)
+    {
+        crate::host::name(&buffer, || format!("title WC window {start:#x}+{len:#x} mapped on the card"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.mapped = true;
+        *shadow.wc.get_mut() = 2;
+        return Some(Arc::new(shadow));
+    }
+    if ro_bar(len)
+        && is_gpu_readonly(start, len)
+        && let Some((buffer, data)) = window_direct_mapped_for(len)
+    {
+        crate::host::name(&buffer, || format!("title RO window {start:#x}+{len:#x} mapped on the card"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.mapped = true;
+        shadow.ro = true;
+        return Some(Arc::new(shadow));
+    }
+    // Hybrid loose window overlapping GPU-read-only memory (`VICTORY_CARD_BAR=1`).
+    if overlaps_gpu_readonly(start, len)
+        && let Some((buffer, data, bar, staging)) = window_card_bar_sides(len)
+    {
+        crate::host::name(&buffer, || format!("title hybrid window {start:#x}+{len:#x} mapped on the card"));
+        if let Some(cpu) = staging.shared() {
+            crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
+        }
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.card = Some(Card::with_bar(staging, bar, len, Arena::No));
+        let shadow = Arc::new(shadow);
+        carded(&shadow);
+        return Some(shadow);
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
