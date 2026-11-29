@@ -394,6 +394,8 @@ impl Module {
                     _ => return None,
                 })
             }
+            Op::Cmp(pred::EQ, a, b) => Some(u32::from(eval(*a)? == eval(*b)?)),
+            Op::Select(cond, yes, no) => eval(if eval(*cond)? != 0 { *yes } else { *no }),
             Op::Extract(V::Inst(i), dword) => {
                 let Op::Call(f, args) = &self.insts[*i as usize].op else {
                     return None;

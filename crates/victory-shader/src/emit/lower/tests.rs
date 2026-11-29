@@ -607,6 +607,10 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_wave(body, false)
+}
+
+fn lower_valu_wave(body: &[u32], wave64: bool) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -634,10 +638,11 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_wave(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        wave64,
     )
 }
 
@@ -897,6 +902,38 @@ fn waterfall_loops_over_descriptors_joined_per_lane_sample_with_each_lanes_own()
         // One image handle, from the join's per-lane heap index.
         assert_eq!(l.nonuniform_handles, 1);
         assert!(!l.wave_ops);
+    }
+}
+
+#[test]
+fn s_cmovk_i32_selects_a_signed_immediate_without_changing_scc() {
+    let words = [
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xB480_0001, // s_cmpk_eq_u32 s0, 1
+        0xB106_FFEF, // s_cmovk_i32 s6, -17
+        0x8507_8081, // s_cselect_b32 s7, 1, 0 (read SCC after the move)
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0xE070_0004, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0 offset:4
+        0x7E00_0206, // v_mov_b32 v0, s6 (the harness stores this at offset 0)
+    ];
+    for wave64 in [false, true] {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let stores: Vec<_> = m.call_args("dx.op.rawBufferStore.i32").collect();
+            assert_eq!(stores.len(), 2);
+            // RDNA 2 ISA §§5.5 and 12.2: SCC selects the sign-extended
+            // immediate or the old destination, and is unchanged itself.
+            for (s0, expected) in [(0, [0, 42]), (1, [1, (-17i32) as u32])] {
+                let user = [s0, 42];
+                let values: Vec<_> = stores.iter().map(|args| m.address_value(args[4], &user)).collect();
+                assert_eq!(values, expected.map(Some), "s0 = {s0}");
+            }
+        }));
+        let was = super::TEST_HOST_WAVE.replace(Some(if wave64 { 64 } else { 32 }));
+        let result = lower_valu_wave(&words, wave64);
+        super::TEST_HOST_WAVE.set(was);
+        let uncalled = INSPECT_OFFSETS.take();
+        result.expect("conditional immediate move must translate");
+        assert!(uncalled.is_none());
     }
 }
 
