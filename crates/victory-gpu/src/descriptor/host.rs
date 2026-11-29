@@ -4103,7 +4103,7 @@ impl HostHeap {
                     crate::draw::table_stats(5, 1, 0);
                     return Some(emit(made, views));
                 }
-                if made.identity.is_some() && made.identity == buffer_identity(&made.view) {
+                if made.identity.is_some() && made.identity == view_identity(&made.view) {
                     let made = views.made.get_mut(&words)?;
                     made.recording = recording;
                     made.listed.ready = (0, 0, false);
@@ -4147,7 +4147,7 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let identity = if keep { buffer_identity(&view) } else { None };
+            let identity = if keep { view_identity(&view) } else { None };
             let entry = ListView { view, at, twin, stride_word, kept, listed, recording, identity };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
@@ -8855,6 +8855,50 @@ fn buffer_identity(view: &View) -> Option<[u64; 6]> {
         // begins in the copy says which.)
         home.offset(data + first * unit),
     ])
+}
+
+/// [`buffer_identity`], and with `VICTORY_LIST_VIEWS_TEXTURES=1` also a
+/// texture shader view's: its host texture, the first level shown and the
+/// base it is viewed from ([`make_twinned`] makes the descriptor of these and
+/// the title's view words alone), and those words. Texture views were made
+/// again in every recording: ~16,500 `CreateShaderResourceView` a frame on
+/// the translating threads (29.11), the driver's share of `make_listed`.
+fn view_identity(view: &View) -> Option<[u64; 6]> {
+    if let Some(identity) = buffer_identity(view) {
+        return Some(identity);
+    }
+    if !list_views_textures() {
+        return None;
+    }
+    let View::Shader(resource, desc) = view else { return None };
+    let resource = *resource as crate::object::This;
+    let copy = crate::resource::made_copy(resource)?;
+    let words = desc.map_or(0, |d| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        d.hash(&mut h);
+        h.finish()
+    });
+    use windows::core::Interface;
+    Some([
+        u64::MAX, // (no buffer identity begins so: a host copy's address)
+        copy.texture.as_raw() as u64,
+        u64::from(crate::resource::first_shown(resource).unwrap_or(0)),
+        u64::from(copy.base),
+        words,
+        resource as u64,
+    ])
+}
+
+/// See [`view_identity`] (`VICTORY_LIST_VIEWS_TEXTURES`, off by default; an
+/// A/B switch in diagnostics builds).
+fn list_views_textures() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_VIEWS_TEXTURES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_TEXTURES").is_some_and(|v| v == "1"))
 }
 
 thread_local! {
