@@ -561,9 +561,15 @@ pub(crate) fn batches() -> u8 {
 /// write only their scratch buffers, which move state before the draws
 /// read them, and the budget, by atomics; the ambient light brings its own
 /// waits. The first wait in each host list is always kept.
+///
+/// Read through `asked_for!`, so that `VICTORY_AB` naming it (diagnostics and
+/// `ab` builds) turns it on and off while the title runs: the lists keep
+/// their "nothing written since" state either way, and only whether such a
+/// wait is recorded changes. A timing run on an RTX 3060 Laptop counted 845
+/// of these waits a frame for the title's barrier groups, 218 of them after
+/// nothing that writes.
 pub(crate) fn quiet_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+    crate::asked_for!("VICTORY_QUIET_WAITS")
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
