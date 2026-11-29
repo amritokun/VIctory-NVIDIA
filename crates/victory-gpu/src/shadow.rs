@@ -722,13 +722,33 @@ static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes alive of arenas whose card side is in the PC's memory instead.
 static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise.
+/// The most [`ARENA_CARD_BYTES`] may come to (`VICTORY_MEMORY_CARD_MB`; not
+/// given: on a card of 12 GiB or less, the windows' share — 9 % of the
+/// budget, at most 1024 MiB —; on a bigger card, 4 GiB). The flat 4 GiB
+/// filled an 8 GiB card beside the texture line: the arenas leave the
+/// texture queue's room, so the card ran out whole and a world entry died
+/// of one 6 MiB shared buffer that no longer fit (0x8007000E, four runs of
+/// four on main 568c5e5; #1962). Past the most the arenas spill to the
+/// PC's memory, as they all did before the card took them.
 fn arena_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let asked = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        arena_card_default_mb(asked, budget()) << 20
     })
+}
+
+/// The default of [`arena_card_most`], in MiB, of what was asked and the
+/// card's budget in bytes, as [`default_window_card_mb`] takes them.
+fn arena_card_default_mb(asked: Option<u64>, budget: Option<u64>) -> u64 {
+    match asked {
+        Some(mb) => mb,
+        None => match budget.map(|b| b >> 20) {
+            Some(mb) if mb <= 12 * 1024 => (mb * 9 / 100).min(1024),
+            _ => 4096,
+        },
+    }
 }
 
 /// `(on the card, in the PC's memory, at most on the card)`, in bytes, of the arenas alive.
@@ -9407,6 +9427,20 @@ mod window_tests {
         // A lower share asked for is kept to.
         assert_eq!(window_line(b, 60, 0, ANY), b / 100 * 60);
         assert_eq!(window_line(b, 60, GIB, ANY), b / 100 * 60);
+    }
+
+    /// The arenas' card room follows the budget on a card of 12 GiB or less
+    /// (the windows' share), and stays 4 GiB on a bigger one; an ask wins,
+    /// and no budget keeps the old default (#1962).
+    #[test]
+    fn arena_card_room_follows_the_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::arena_card_default_mb(Some(512), Some(8 * GIB)), 512);
+        assert_eq!(super::arena_card_default_mb(None, None), 4096);
+        assert_eq!(super::arena_card_default_mb(None, Some(8 * GIB)), 737);
+        assert_eq!(super::arena_card_default_mb(None, Some(12 * GIB)), 1024);
+        assert_eq!(super::arena_card_default_mb(None, Some(13 * GIB)), 4096);
+        assert_eq!(super::arena_card_default_mb(None, Some(24 * GIB)), 4096);
     }
 
     /// An ask that may take any window takes the longest that holds all of
