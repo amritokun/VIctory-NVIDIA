@@ -653,21 +653,23 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            let mut batch = host::QueueFlusher::new(host);
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    batch.mirror(index, start + u64::from(index) * step, false);
+        if !before.is_empty() {
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                let mut batch = host::QueueFlusher::new(host);
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        batch.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
-            }
-        });
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+            });
+            let of_tables = of_tables.into_inner();
+            tabled += of_tables;
+            mirrored += before.len() as u64 - of_tables;
+            kinds[4] += before.len() as u64 - of_tables;
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         // Ranges of the heap to look at.
@@ -698,6 +700,9 @@ pub(crate) fn sync_heaps() {
                 }
             }
         }
+        if parts.is_empty() {
+            continue;
+        }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
@@ -710,7 +715,7 @@ pub(crate) fn sync_heaps() {
         // marked slots is no page, and the heap's memory is read-only at the
         // title's addresses by design.)
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let found: Vec<std::sync::OnceLock<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
@@ -732,7 +737,7 @@ pub(crate) fn sync_heaps() {
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
                     out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.views += u64::from(crate::watch::guarded_relaxed(from, to));
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);
@@ -753,7 +758,7 @@ pub(crate) fn sync_heaps() {
                     // the guards.)
                     if !hooked {
                         out.pages += 1;
-                        out.views += u64::from(crate::watch::guarded(from, to));
+                        out.views += u64::from(crate::watch::guarded_relaxed(from, to));
                     }
                     out.bytes += (to - from) as u64;
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
@@ -814,11 +819,10 @@ pub(crate) fn sync_heaps() {
                     }] += 1;
                 }
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            let _ = found[n].set(out);
         });
         drop(copied);
-        for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+        for mut part in found.into_iter().filter_map(std::sync::OnceLock::into_inner) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -835,14 +839,16 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
-        let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            let mut batch = host::QueueFlusher::new(host);
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                batch.mirror(index, start + u64::from(index) * step, false);
-            }
-        });
-        spent[2] += since(began);
+        if !make.is_empty() {
+            let began = std::time::Instant::now();
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let mut batch = host::QueueFlusher::new(host);
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    batch.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
+            spent[2] += since(began);
+        }
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
@@ -1930,23 +1936,29 @@ pub(crate) fn make_waiting() {
         HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *guard)
     };
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
-            // Only if the slot still holds a view of that texture: the
-            // title may have written it since (and a view of another
-            // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut handles = Vec::new();
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for resource in made {
+            if let Some(list) = waiting.remove(&resource) {
+                for handle in list {
+                    handles.push((resource, handle));
+                }
+            }
+        }
+    }
+    if handles.is_empty() {
+        return;
+    }
+    // (The heaps stay while the lock is held: `mirror` and `QueueFlusher::drop`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut flushers: Vec<(usize, host::QueueFlusher<'_>)> = Vec::new();
+        for (resource, handle) in handles {
             let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
                 continue;
             };
-            // SAFETY: a registered heap, live while the lock is held.
+            // SAFETY: a registered heap, live while `heaps` read lock is held.
             let heap = unsafe { &*(at as *const Heap) };
             let Some(index) = heap.index(handle) else {
                 continue;
@@ -1956,10 +1968,18 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                let flusher = match flushers.iter_mut().find(|(k, _)| *k == at) {
+                    Some((_, f)) => f,
+                    None => {
+                        flushers.push((at, host::QueueFlusher::new(host)));
+                        &mut flushers.last_mut().expect("just pushed").1
+                    }
+                };
+                flusher.mirror(index, handle, true);
             }
         }
     }
+    drop(heaps);
 }
 
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by

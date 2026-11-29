@@ -208,11 +208,57 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     }
 }
 
+/// Upper bound on pages stored densely in [`Tracked`]: 16,384 × 64 KiB = 1 GiB
+/// (128 KiB of epochs); larger/degenerate ranges fall back to a map.
+const MAX_DENSE_TRACKED_PAGES: usize = 16_384;
+
+enum Seen {
+    Dense { base: usize, epochs: Box<[u64]> },
+    Sparse(BTreeMap<usize, u64>),
+}
+
+impl Seen {
+    fn new(start: usize, end: usize) -> Self {
+        let base = start / PAGE;
+        let count = end.div_ceil(PAGE) - base;
+        if count <= MAX_DENSE_TRACKED_PAGES {
+            Self::Dense {
+                base,
+                epochs: vec![0u64; count].into_boxed_slice(),
+            }
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+
+    #[inline]
+    fn get(&self, page: usize) -> u64 {
+        match self {
+            Self::Dense { base, epochs } => epochs.get(page.wrapping_sub(*base)).copied().unwrap_or(0),
+            Self::Sparse(map) => map.get(&page).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, page: usize, epoch: u64) {
+        match self {
+            Self::Dense { base, epochs } => {
+                if let Some(slot) = epochs.get_mut(page.wrapping_sub(*base)) {
+                    *slot = epoch;
+                }
+            }
+            Self::Sparse(map) => {
+                map.insert(page, epoch);
+            }
+        }
+    }
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<Seen>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -225,7 +271,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(Seen::new(start, end)),
     })
 }
 
@@ -383,6 +429,58 @@ impl PageEpochs {
                         }
                     }
                     page += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether every page in `[first, last)` has write epoch <= `seen.get(page)`.
+    fn all_seen(&self, first: usize, last: usize, seen: &Seen) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                match seen {
+                    Seen::Dense { base, epochs } if first >= *base && last <= *base + epochs.len() => {
+                        let start_idx = page & (Self::L2_LEN - 1);
+                        let count = l1_end - page;
+                        for (slot, &s) in leaf[start_idx..start_idx + count].iter().zip(&epochs[page - *base..l1_end - *base]) {
+                            if slot.load(Acquire) > s {
+                                return false;
+                            }
+                        }
+                        page = l1_end;
+                    }
+                    _ => {
+                        while page < l1_end {
+                            if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > seen.get(page) {
+                                return false;
+                            }
+                            page += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1399,21 +1497,30 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+    writes_with_inner(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+        .map(|(now, pages, _)| (now, pages))
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
 /// write matters. Texture refreshes avoid collecting the page records.
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
-    writes_with(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+    writes_with_inner(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+        .map(|(now, changed, _)| (now, changed))
 }
 
-fn writes_with<T>(
+/// Like [`writes`], also returning whether view-memory guards answered (so
+/// callers know `guard()` noted `WHOLE` and no sub-page `j.parts` exist for
+/// those writes).
+fn writes_inner(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    writes_with_inner(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+}
+
+fn writes_with_inner<T>(
     start: usize,
     end: usize,
     guarded: bool,
     project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
-) -> Option<(u64, T)> {
+) -> Option<(u64, T, bool)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1423,14 +1530,14 @@ fn writes_with<T>(
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j), false));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), of(&j), false));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1440,7 +1547,7 @@ fn writes_with<T>(
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), of(&j), true));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
@@ -1478,7 +1585,7 @@ fn writes_with<T>(
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), of(&j), guards_asked));
     }
     let answer = {
         let mut j = journal_mut();
@@ -1486,7 +1593,7 @@ fn writes_with<T>(
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j))
+        (now, of(&j), guards_asked)
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1593,30 +1700,56 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        if published(from, to) && last <= PageEpochs::MAX_PAGES {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if WRITTEN_EPOCHS.all_seen(first, last, &seen) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally(2, 1);
+                    crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+                }
+                return Vec::new();
+            }
+        }
+        let Some((_, pages, guards_asked)) = writes_inner(from, to, true) else {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+            let last = seen.get(page);
+            if last >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
                 continue;
             }
             // Keep partial pages dirty: the caller has not taken the rest.
             if (page * PAGE).max(self.start) >= from
                 && ((page + 1) * PAGE).min(self.end) <= to
             {
-                seen.insert(page, write);
+                seen.set(page, write);
             }
-            new.push((page, last.unwrap_or(0)));
+            new.push((page, last));
+        }
+        drop(seen);
+        if new.is_empty() {
+            return Vec::new();
         }
         // Of a page taken before, the parts written since, where they are
-        // known (`VICTORY_TAKE_PARTS=0`: the page).
-        let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
+        // known (`VICTORY_TAKE_PARTS=0`: the page). View-memory guards always
+        // note `WHOLE` (removing `j.parts`), so skip the journal read there.
+        let parts = if !guards_asked
+            && parts_on()
+            && crate::toggled!("VICTORY_TAKE_PARTS")
+            && new.iter().any(|&(_, last)| last != 0)
+        {
+            Some(parts_written(&new))
+        } else {
+            None
+        };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for (&(page, last), &parts) in new.iter().zip(&parts) {
-            for (first, past) in part_runs(if last == 0 { WHOLE } else { parts }) {
+        for (i, &(page, last)) in new.iter().enumerate() {
+            let parts = if last == 0 { WHOLE } else { parts.as_deref().map_or(WHOLE, |p| p[i]) };
+            for (first, past) in part_runs(parts) {
                 let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past * KERNEL_PAGE).min(to));
                 if start >= end {
                     continue;
@@ -1742,6 +1875,16 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        self.any_with(first, last, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a bit of `[first, last)` is set, with relaxed word loads
+    /// (piece pointers still load with Acquire).
+    fn any_relaxed(&self, first: usize, last: usize) -> bool {
+        self.any_with(first, last, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn any_with(&self, first: usize, last: usize, ordering: std::sync::atomic::Ordering) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1749,7 +1892,7 @@ impl Bits {
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             match self.piece(word) {
                 Some(piece) => {
-                    if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst) & mask != 0 {
+                    if piece[word % Bits::WORDS].load(ordering) & mask != 0 {
                         return true;
                     }
                     block = until;
@@ -2442,6 +2585,11 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Relaxed variant of [`guarded`], for diagnostic log counters only.
+pub(crate) fn guarded_relaxed(start: usize, end: usize) -> bool {
+    PROTECTED.any_relaxed(start / BLOCK, end.div_ceil(BLOCK))
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
@@ -3034,7 +3182,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
-    if !unsure.is_empty() || !crate::asked_for!("VICTORY_KEEP_GUARD_LOCK") {
+    if !unsure.is_empty() {
         drop(g);
         let mut uncommitted_until = first;
         for block in unsure {
@@ -3052,10 +3200,6 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         g = guards_timed();
     }
-    let rest = rest();
-    // Read under the lock: a view made real meanwhile (`title_memory_made_real`, which
-    // opens it under this lock) must not be taken as still soft, guarded with no protection.
-    let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
@@ -3071,52 +3215,58 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
-    let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
-        if let Some((from, to)) = run
-            && to != block
-        {
-            protect(&mut g, from, to, &soft);
-            run = None;
-            // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
-        }
-        // Opened by a fault that took no lock, or another view of such a
-        // block's page, and not settled yet: told as written, and left as it
-        // is (`OPENING`).
-        if unsettled(block, block + 1) {
-            if let Some((from, to)) = run.take() {
+    if !written.is_empty() {
+        let rest = rest();
+        // Read under the lock: a view made real meanwhile (`title_memory_made_real`, which
+        // opens it under this lock) must not be taken as still soft, guarded with no protection.
+        let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
+        let mut run: Option<(usize, usize)> = None;
+        for &block in &written {
+            if let Some((from, to)) = run
+                && to != block
+            {
                 protect(&mut g, from, to, &soft);
+                run = None;
+                // Faults of the title's wait for the lock: each block is done on
+                // its own, and looked at anew below.
+                drop(g);
+                g = guards_timed();
             }
-            continue;
-        }
-        // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
-            put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        if g.protected.contains(block) {
-            // Read-only by way of another view of its page, or not clean
-            // because one could not be made so. (Or clean, and bytes were put
-            // in beside the guard: it stays.)
-            if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
-            }
-            if g.clean.contains(block) {
+            // Opened by a fault that took no lock, or another view of such a
+            // block's page, and not settled yet: told as written, and left as it
+            // is (`OPENING`).
+            if unsettled(block, block + 1) {
+                if let Some((from, to)) = run.take() {
+                    protect(&mut g, from, to, &soft);
+                }
                 continue;
             }
-            if cover(&mut g, block, block + 1) {
-                g.clean.insert(block);
+            // Told as written by this, and read by the caller after.
+            if BESIDE.take(block) {
+                put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
+            if g.protected.contains(block) {
+                // Read-only by way of another view of its page, or not clean
+                // because one could not be made so. (Or clean, and bytes were put
+                // in beside the guard: it stays.)
+                if let Some((from, to)) = run.take() {
+                    protect(&mut g, from, to, &soft);
+                }
+                if g.clean.contains(block) {
+                    continue;
+                }
+                if cover(&mut g, block, block + 1) {
+                    g.clean.insert(block);
+                }
+            } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                run = Some((run.map_or(block, |r| r.0), block + 1));
+            } else if let Some((from, to)) = run.take() {
+                protect(&mut g, from, to, &soft);
+            }
+        }
+        if let Some((from, to)) = run {
             protect(&mut g, from, to, &soft);
         }
-    }
-    if let Some((from, to)) = run {
-        protect(&mut g, from, to, &soft);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
@@ -5868,6 +6018,56 @@ mod tests {
         assert_eq!(tracked.take(p, p + 4 * PAGE), [(p + 2 * PAGE, p + 2 * PAGE + 4096), (p + 2 * PAGE + 8192, p + 2 * PAGE + 12288)]);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn tracked_dense_seen_clean_partial_full_and_coalesce() {
+        let _one = crate::watch::one_view_test();
+        const SIZE: usize = 4 * PAGE;
+        let (section, at, other) = two_views(SIZE);
+        let write = |offset: usize, val: u8| {
+            // SAFETY: view mapped by `two_views`, opened by the guard handler.
+            unsafe { ((at + offset) as *mut u8).write_volatile(val) }
+        };
+        let tracked = track(at, SIZE, true).expect("view is tracked");
+        assert!(matches!(*tracked.seen.lock().unwrap_or_else(|e| e.into_inner()), Seen::Dense { .. }));
+
+        // Initial take sees all four pages coalesced and leaves them published.
+        assert_eq!(tracked.take(at, at + SIZE), [(at, at + SIZE)]);
+        assert!(published(at, at + SIZE));
+        // Clean round takes the lock-free WRITTEN_EPOCHS fast path.
+        assert!(tracked.take(at, at + SIZE).is_empty());
+
+        // Write page 1: partial takes keep page 1 dirty until a full-page take advances `seen`.
+        write(PAGE + 16, 1);
+        assert_eq!(tracked.take(at + PAGE, at + PAGE + 8192), [(at + PAGE, at + PAGE + 8192)]);
+        assert_eq!(tracked.take(at + PAGE + 8192, at + 2 * PAGE), [(at + PAGE + 8192, at + 2 * PAGE)]);
+        assert_eq!(tracked.take(at + PAGE, at + 2 * PAGE), [(at + PAGE, at + 2 * PAGE)]);
+        assert!(published(at, at + SIZE));
+        assert!(tracked.take(at, at + SIZE).is_empty());
+
+        // Adjacent dirty pages coalesce into one range; non-adjacent stay separate.
+        write(PAGE + 32, 2);
+        write(2 * PAGE + 64, 3);
+        write(3 * PAGE + 96, 4);
+        assert_eq!(tracked.take(at, at + SIZE), [(at + PAGE, at + 4 * PAGE)]);
+        assert!(tracked.take(at, at + SIZE).is_empty());
+
+        write(8, 5);
+        write(2 * PAGE + 8, 6);
+        assert_eq!(tracked.take(at, at + SIZE), [(at, at + PAGE), (at + 2 * PAGE, at + 3 * PAGE)]);
+        assert!(tracked.take(at, at + SIZE).is_empty());
+
+        // Huge ranges fall back to sparse storage cleanly.
+        let huge_start = PAGE;
+        let huge_end = huge_start + (MAX_DENSE_TRACKED_PAGES + 1) * PAGE;
+        let mut sparse = Seen::new(huge_start, huge_end);
+        assert!(matches!(sparse, Seen::Sparse(_)));
+        assert_eq!(sparse.get(100), 0);
+        sparse.set(100, 42);
+        assert_eq!(sparse.get(100), 42);
+
+        drop_views(section, &[at, other], SIZE);
     }
 
     /// The frames pages were last landed in.

@@ -1774,7 +1774,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // retired by `keep`.
         if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
-            view = host.mirror(index, heap.handle(index)?, true)?;
+            view = batch.mirror(index, heap.handle(index)?, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {

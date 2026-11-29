@@ -179,6 +179,9 @@ std::arch::global_asm!(
     "mov rax, r9",
     "ret",
     ".globl victory_safe_changed",
+    ".globl victory_safe_changed_at4",
+    ".globl victory_safe_changed_after4",
+    ".globl victory_safe_changed_tail",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
     ".globl victory_safe_changed_failed",
@@ -187,10 +190,38 @@ std::arch::global_asm!(
     // title memory is read once; where it differs from the one last seen it
     // goes over that one, and then its bit is set. eax: whether all could
     // be read (where one could not, those before it are done).
+    // Uses only Windows x64 volatile registers (rax, rcx, rdx, r8-r11, ymm0-ymm5).
     "victory_safe_changed:",
     "xor r10d, r10d",
-    "test r8, r8",
-    "jz 3f",
+    "cmp r8, 4",
+    "jb victory_safe_changed_tail",
+    "1:",
+    "victory_safe_changed_at4:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "victory_safe_changed_after4:",
+    "vpcmpeqb ymm4, ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm5, ymm1, ymmword ptr [rdx + 32]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpcmpeqb ymm5, ymm2, ymmword ptr [rdx + 64]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpcmpeqb ymm5, ymm3, ymmword ptr [rdx + 96]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "jne 6f",
+    "5:",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r10, 4",
+    "lea r11, [r10 + 4]",
+    "cmp r11, r8",
+    "jbe 1b",
+    "victory_safe_changed_tail:",
+    "cmp r10, r8",
+    "jae 3f",
     "2:",
     "victory_safe_changed_at:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
@@ -211,6 +242,38 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov eax, 1",
     "ret",
+    "6:",
+    "vpcmpeqb ymm4, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 61f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "61:",
+    "vpcmpeqb ymm4, ymm1, ymmword ptr [rdx + 32]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 62f",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "lea r11, [r10 + 1]",
+    "bts qword ptr [r9], r11",
+    "62:",
+    "vpcmpeqb ymm4, ymm2, ymmword ptr [rdx + 64]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 63f",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "lea r11, [r10 + 2]",
+    "bts qword ptr [r9], r11",
+    "63:",
+    "vpcmpeqb ymm4, ymm3, ymmword ptr [rdx + 96]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 5b",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "lea r11, [r10 + 3]",
+    "bts qword ptr [r9], r11",
+    "jmp 5b",
     "victory_safe_changed_failed:",
     "vzeroupper",
     "xor eax, eax",
@@ -231,6 +294,9 @@ unsafe extern "system" {
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
     fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed_at4();
+    fn victory_safe_changed_after4();
+    fn victory_safe_changed_tail();
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
@@ -467,6 +533,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_changed_at4 as *const () as usize, victory_safe_changed_after4 as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_tail as *const () as usize);
+    }
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
@@ -565,6 +635,18 @@ mod tests {
         assert_eq!(found, [0]);
         assert_eq!(seen[..32], title[..32]);
         assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+
+        // Unaligned straddle across the decommitted boundary: 2 readable records
+        // before the hole must still commit via the 4x->1x fault fallback.
+        let straddle_start = 4096 - 64;
+        let mut seen2 = title[straddle_start..straddle_start + 128].to_vec();
+        seen2[0] ^= 0x33;
+        seen2[32] ^= 0x44;
+        let mut bits2 = [0u64; 1];
+        // SAFETY: first 64 bytes committed, next 64 bytes decommitted; fallback handles fault.
+        assert!(!unsafe { changed(pages.0.add(straddle_start), seen2.as_mut_ptr(), 4, &mut bits2) });
+        assert_eq!(bits2[0], 0b11);
+        assert_eq!(&seen2[..64], &title[straddle_start..straddle_start + 64]);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at
