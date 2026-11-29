@@ -664,6 +664,22 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// What the title pipeline `this` is, for the defect ledger: its shaders
+/// and the state of its host pipeline.
+#[cfg(windows)]
+pub(crate) fn describe(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline set".to_owned();
+    }
+    let p = pipeline(this);
+    match make::missing(&p.host) {
+        // Hundreds of pipelines share each of these reasons: one line.
+        Some(why) if why.starts_with("left out on purpose") => why,
+        Some(why) => format!("[{}] {why}", make::hashes(&p.host)),
+        None => format!("[{}] host pipeline ready", make::hashes(&p.host)),
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

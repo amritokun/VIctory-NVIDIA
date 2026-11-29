@@ -1647,8 +1647,14 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
 
 macro_rules! once {
     ($($arg:tt)*) => {{
+        // Logged once, counted at every pass (`crate::ledger`).
+        static SITE: crate::ledger::Site = crate::ledger::Site::new(concat!(file!(), ":", line!()));
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
+        ONCE.call_once(|| {
+            crate::ledger::enlist(&SITE);
+            tracing::warn!(site = SITE.at, $($arg)*);
+        });
+        SITE.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }};
 }
 
@@ -4697,6 +4703,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::tally("dispatch: a stage of the ray-tracing structure builder, which is off");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4710,6 +4717,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::drop(self.pipeline, "dispatch: no host pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4726,6 +4734,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::drop(self.pipeline, "dispatch: could not be bound");
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5457,6 +5466,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::drop(self.pipeline, "mesh dispatch: not run");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6128,6 +6138,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::drop(self.pipeline, "draw: not run");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6312,6 +6323,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::ledger::drop(self.pipeline, "indexed draw: not run");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6536,17 +6548,21 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::ledger::tally("indirect: a stage of the ray-tracing structure builder, which is off");
             return false;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        #[cfg(feature = "diagnostics")]
-        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let pipeline = self.pipeline;
+        let why = move |what: &'static str| {
+            crate::ledger::drop(pipeline, what);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+        };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::ledger::drop(self.pipeline, "indirect: no host pipeline");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -6579,10 +6595,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
-                "pipeline mismatch (compute {}, mesh {}, topology {})",
-                p.compute, p.mesh, self.topology
-            ));
+            why("indirect: the pipeline is not of the execution's kind");
             return false;
         }
         // The copies and clamp passes below are recorded past no mesh
@@ -6591,14 +6604,14 @@ impl State {
         list.leave_mesh();
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
-            why("arguments outside title buffers");
+            why("indirect: arguments outside title buffers");
             return false;
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
+                    why("indirect: count outside title buffers");
                     return false;
                 }
             },
@@ -6610,11 +6623,11 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            why("no host signature");
+            why("indirect: no host signature");
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
-            why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            why("indirect: mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
@@ -6696,7 +6709,7 @@ impl State {
                 let Some(bounded) = bounded else {
                     self.window = None;
                     self.quiet = false;
-                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    why("indirect: not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
                 self.host_pipeline = 0;
@@ -6779,7 +6792,7 @@ impl State {
                 _ => false,
             };
             if !ran {
-                why("prepare failed");
+                why("indirect: prepare failed");
                 return false;
             }
             #[cfg(feature = "diagnostics")]
