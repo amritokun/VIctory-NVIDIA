@@ -21,13 +21,17 @@
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
+//! DLSS, FRAME GENERATION, FRAME GEN TYPE, CONSOLE, the two pictures and DLSS
+//! MODEL are typed settings: their values are the choices the game's own
+//! Settings rows share with this menu ([`crate::graphics_choices`]), and FRAME
+//! GENERATION offers as many of them as the frame generation picked can run.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -39,6 +43,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
+use crate::graphics_choices::{
+    self, CONSOLE, DLSS, S_RES, X_RES, ConsoleProfile, DlssModel, DlssQuality, FrameGenProvider, FrameGeneration,
+    SeriesSResolution, SeriesXResolution,
+};
+use crate::launcher_settings::{DLSS_PRESET, FG_TYPE, FRAMEGEN};
+use victory_core::settings::Choice;
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
@@ -126,15 +136,12 @@ const ABOUT_MFG: [&str; 3] = [
     "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
     "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
 ];
-/// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
-const DLSS: &str = "VICTORY_MENU_DLSS";
+/// What is said while DLSS is picked, on in a start without NVIDIA's files.
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
     "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
     "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
 ];
-const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
-const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
 
 /// The lines under the settings while FRAME GENERATION or FRAME GEN TYPE is picked: both change
 /// frame generation while the game runs ([`crate::streamline::request_framegen`]), and these say
@@ -174,16 +181,7 @@ fn framegen_about(status: crate::streamline::FramegenStatus) -> [String; 3] {
     }
 }
 
-/// The console, and the picture row of each: only the one of the console picked is shown.
-const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
-const X_RES: &str = "VICTORY_MENU_RES";
-const S_RES: &str = "VICTORY_MENU_S_RES";
-/// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
-/// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
-/// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
-/// No 1080 and no DLAA: with its scene at 1920x1080 the Series S title stops during the boot
-/// screens (`streamline::Mode::on_console`, #707, #710).
-const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
+/// What is said while SERIES S PICTURE is picked.
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
     "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
@@ -197,7 +195,9 @@ const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
-/// (`""`: not set, the build's own default), and whether a change applies at once.
+/// (`""`: not set, the build's own default), and whether a change applies at once. A typed
+/// setting's row has no table of its own: its values are the choices both menus share
+/// ([`typed_values`]).
 struct Item {
     var: &'static str,
     label: &'static str,
@@ -206,9 +206,16 @@ struct Item {
 }
 
 impl Item {
-    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look; a typed setting's
+    /// are [`typed_values`]; any other's the row's table.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
-        if self.var == ADAPTER { adapters() } else { self.values }
+        if self.var == ADAPTER {
+            adapters()
+        } else if let Some(typed) = typed_values(self.var) {
+            typed
+        } else {
+            self.values
+        }
     }
 }
 
@@ -248,6 +255,46 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
+/// `C`'s choices ([`graphics_choices::values`]) as a row's table: how each is stored, and its
+/// label in capitals, the menu's letters.
+fn capitals<C: Choice>() -> Vec<(&'static str, &'static str)> {
+    graphics_choices::values::<C>()
+        .map(|(stored, label)| {
+            let upper: &'static str = String::leak(label.to_ascii_uppercase());
+            (stored, upper)
+        })
+        .collect()
+}
+
+/// The values of the rows whose setting is typed ([`crate::graphics_choices`]): the choices the
+/// launcher and both menus share, as each is stored and as this menu shows it, made at the first
+/// look. `None`: the setting is not one of them.
+fn typed_values(var: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    // DLSS, FRAME GENERATION, FRAME GEN TYPE, CONSOLE, SERIES X PICTURE, SERIES S PICTURE, DLSS MODEL.
+    static TYPED: LazyLock<[&'static [(&'static str, &'static str)]; 7]> = LazyLock::new(|| {
+        [
+            capitals::<DlssQuality>().leak(),
+            capitals::<FrameGeneration>().leak(),
+            capitals::<FrameGenProvider>().leak(),
+            capitals::<ConsoleProfile>().leak(),
+            capitals::<SeriesXResolution>().leak(),
+            capitals::<SeriesSResolution>().leak(),
+            capitals::<DlssModel>().leak(),
+        ]
+    });
+    let [dlss, framegen, fg_type, console, x_res, s_res, model] = *TYPED;
+    match var {
+        DLSS => Some(dlss),
+        FRAMEGEN => Some(framegen),
+        FG_TYPE => Some(fg_type),
+        CONSOLE => Some(console),
+        X_RES => Some(x_res),
+        S_RES => Some(s_res),
+        DLSS_PRESET => Some(model),
+        _ => None,
+    }
+}
+
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
@@ -262,13 +309,14 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: true },
+    // The launcher's own choices. The typed settings have no table here ([`Item::values`]).
+    Item { var: DLSS, label: "DLSS", values: &[], live: false },
+    // As many of its values as the type picked can run are offered (`offered`).
+    Item { var: FRAMEGEN, label: "FRAME GENERATION", values: &[], live: true },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
     // Live between those two; experimental FSR 4 (its PC upscaler in DLSS's place) only at a
     // start (`Menu::live`).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: true },
+    Item { var: FG_TYPE, label: "FRAME GEN TYPE", values: &[], live: true },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
@@ -288,15 +336,17 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: CONSOLE, label: "CONSOLE", values: &[], live: false },
+    Item { var: X_RES, label: "SERIES X PICTURE", values: &[], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "SERIES S PICTURE", values: &[], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // Live where DLSS upscales: Streamline takes the model from the next upscaling on.
+    // Every choice is a model the layer takes (`streamline::plan::preset`).
+    Item { var: DLSS_PRESET, label: "DLSS MODEL", values: &[], live: true },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -348,7 +398,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
             "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
         ],
-        "VICTORY_MENU_FG_TYPE" => [
+        FG_TYPE => [
             "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
             "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
             "YOUR CARD RUNS.",
@@ -413,7 +463,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THAN ONE. AUTO LETS WINDOWS AND THE GAME PICK.",
             "",
         ],
-        "VICTORY_MENU_CONSOLE" => [
+        CONSOLE => [
             "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
             "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
             "SMALLER CARDS.",
@@ -424,7 +474,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         S_RES => ABOUT_S_RES,
-        "VICTORY_DLSS_PRESET" => [
+        DLSS_PRESET => [
             "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
             "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
             "OR PICK ONE YOURSELF.",
@@ -761,6 +811,36 @@ fn shown_value(item: &Item, value: &str) -> String {
     }
 }
 
+/// The row's values as the menu offers them, in order: all of them ([`Item::values`]), but FRAME
+/// GENERATION's the first `framegen_options()` asks for, from Off, two at the least
+/// ([`frame_generation_options`]; asked of FRAME GENERATION's row alone).
+/// A stored value past them is kept as it is and shown by its name ([`shown_value`]).
+fn offered(item: &Item, framegen_options: impl FnOnce() -> usize) -> &'static [(&'static str, &'static str)] {
+    let all = item.values();
+    if item.var == FRAMEGEN { &all[..framegen_options().clamp(2, all.len())] } else { all }
+}
+
+/// How many of FRAME GENERATION's values are offered with FRAME GEN TYPE stored as `fg_type`
+/// ([`FrameGenProvider::option_count`]): what the frame generation this run's swap chain is made
+/// for can change, and the most frames the card's driver reported for each one rendered
+/// (`streamline::framegen_kind`, `streamline::dlss_framegen_multiplier_limit`; #1382).
+fn frame_generation_options(fg_type: &str) -> usize {
+    FrameGenProvider::from_stored(fg_type)
+        .unwrap_or_default()
+        .option_count(crate::streamline::framegen_kind(), crate::streamline::dlss_framegen_multiplier_limit())
+}
+
+/// The place stepped to from the `at`th of `len` values by `step` (+1 / -1), round the ends; from
+/// none (`None`: an unknown value, or one stored past FRAME GENERATION's offered): the first
+/// stepping forwards, the last backwards.
+fn stepped(len: usize, at: Option<usize>, step: isize) -> usize {
+    match at {
+        Some(at) => (at as isize + step).rem_euclid(len as isize) as usize,
+        None if step > 0 => 0,
+        None => len - 1,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MenuKey {
     Keyboard(u16),
@@ -986,9 +1066,16 @@ impl Menu {
     }
 
     /// Whether a change of row `i` shows at once: its item's, except FRAME GEN TYPE to experimental
-    /// FSR 4 or in a run of it ([`crate::streamline::fg_type_live`]), taken at the next start.
+    /// FSR 4 or in a run of it ([`crate::streamline::fg_type_live`]) and DLSS MODEL where DLSS is
+    /// not upscaling ([`crate::streamline::upscaling`]), taken at the next start.
     fn live(&self, i: usize) -> bool {
-        ITEMS[i].live && (ITEMS[i].var != FG_TYPE || crate::streamline::fg_type_live(&self.values[i]))
+        let (var, value) = (ITEMS[i].var, self.values[i].as_str());
+        ITEMS[i].live
+            && match var {
+                FG_TYPE => crate::streamline::fg_type_live(value),
+                DLSS_PRESET => crate::streamline::upscaling(),
+                _ => true,
+            }
     }
 
     /// Row `row` is left out: the picture row of the console not picked.
@@ -1163,17 +1250,21 @@ impl Menu {
         out
     }
 
-    /// Changes item `i` by `step` (+1 / -1) through its values.
+    /// Changes item `i` by `step` (+1 / -1) through the values it offers ([`offered`]).
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values().len() as isize;
-        let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
-        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+        let offered = offered(item, || frame_generation_options(self.value(FG_TYPE)));
+        let n = offered.len() as isize;
+        // The value's place among them as `index_of` reads it (a value not set: the first); a value
+        // stored past them has none.
+        let now = index_of(item, &self.values[i]).filter(|&at| at < offered.len());
+        let mut next = stepped(offered.len(), now, step) as isize;
+        // No DLAA on Series S (the Series S title stops at DLAA's scene size, `graphics_choices`):
+        // the DLSS line goes past it.
+        if item.var == DLSS && offered[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
         }
-        self.values[i] = item.values()[next as usize].0.to_owned();
+        self.values[i] = offered[next as usize].0.to_owned();
         if self.live(i) {
             self.apply_live(i);
         }
@@ -1196,15 +1287,14 @@ impl Menu {
             "720".clone_into(&mut self.values[res]);
             return;
         }
-        let off = matches!(self.values[dlss].as_str(), "" | "off");
+        // The pairs are `graphics_choices`': the size of a DLSS mode (the game's 720 off or unset),
+        // and the mode of a size that has one.
         if changed == DLSS {
-            let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
-            size.clone_into(&mut self.values[res]);
+            graphics_choices::series_s_size(&self.values[dlss]).clone_into(&mut self.values[res]);
         } else if changed == S_RES
-            && !(off && self.values[res] == "720")
-            && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
+            && let Some(mode) = graphics_choices::series_s_mode(&self.values[res], &self.values[dlss])
         {
-            (*mode).clone_into(&mut self.values[dlss]);
+            mode.clone_into(&mut self.values[dlss]);
         }
     }
 
@@ -1228,6 +1318,12 @@ impl Menu {
                 self.value(FRAMEGEN).parse().unwrap_or(0),
                 crate::streamline::fg_kind_for(self.value(FG_TYPE)),
             ),
+            // The DLSS model: Streamline takes the new one from the next upscaling on.
+            DLSS_PRESET => {
+                if let Some(preset) = crate::streamline::plan::preset(value) {
+                    crate::streamline::set_dlss_preset(preset);
+                }
+            }
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
@@ -1872,6 +1968,10 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// The tests that change the process's settings (`std::env`) hold this, as they run side by side:
+    /// one's `VICTORY_MENU_FILE` would be another's save's file.
+    static ENV: Mutex<()> = Mutex::new(());
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1897,6 +1997,7 @@ mod tests {
 
     #[test]
     fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -2026,9 +2127,10 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
+        // SAFETY: the tests that change these hold `ENV`.
         unsafe {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
@@ -2232,7 +2334,7 @@ mod tests {
         menu.change(s, -1);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("360", "ultraperformance"));
         // no DLAA on Series S: no 1080, and the DLSS line goes past DLAA both ways
-        assert!(ITEMS[s].values.iter().all(|(v, _)| *v != "1080"));
+        assert!(ITEMS[s].values().iter().all(|(v, _)| *v != "1080"));
         menu.change(dlss, 1);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
         menu.change(dlss, -1);
@@ -2288,15 +2390,15 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values()[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
-        let n = ITEMS[0].values.len();
+        let n = ITEMS[0].values().len();
         for _ in 0..n {
             menu.change(0, 1);
         }
-        assert_eq!(menu.values[0], ITEMS[0].values[0].0);
+        assert_eq!(menu.values[0], ITEMS[0].values()[0].0);
         menu.change(0, -1);
-        assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+        assert_eq!(menu.values[0], ITEMS[0].values()[n - 1].0);
     }
 
     #[test]
@@ -2363,5 +2465,140 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    /// A menu holding `held` (any other setting as a start that set nothing leaves it), nothing
+    /// changed yet; and a row's place.
+    fn holding(held: &[(&'static str, &str)]) -> Menu {
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|i| held.iter().find(|(var, _)| *var == i.var).map_or_else(String::new, |(_, value)| (*value).to_owned())).collect(),
+            started: Vec::new(), at: 0, note: String::new(), changed: false, framegen: None, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None,
+        };
+        menu.started = menu.values.clone();
+        menu
+    }
+
+    fn row(var: &str) -> usize {
+        ITEMS.iter().position(|i| i.var == var).expect("in the menu")
+    }
+
+    /// `C`'s row takes its values from the typed choices and from nowhere else: stored as `stored`
+    /// (what the launcher and the game's own rows read), named `labels` (the choices' names in the
+    /// menu's capitals), and shown by that name.
+    fn typed_row<C: Choice>(stored: &[&str], labels: &[&str]) {
+        let item = &ITEMS[row(C::KEY)];
+        assert!(item.values.is_empty(), "{}: a table of its own", C::KEY);
+        assert_eq!(typed_values(C::KEY), Some(item.values()));
+        let typed: Vec<(&str, String)> = graphics_choices::values::<C>().map(|(stored, label)| (stored, label.to_ascii_uppercase())).collect();
+        assert_eq!(item.values().len(), typed.len(), "{}", C::KEY);
+        for ((stored, label), (want_stored, want_label)) in item.values().iter().zip(&typed) {
+            assert_eq!((*stored, *label), (*want_stored, want_label.as_str()), "{}", C::KEY);
+        }
+        assert_eq!(item.values().iter().map(|(v, _)| *v).collect::<Vec<_>>(), stored, "{}", C::KEY);
+        assert_eq!(item.values().iter().map(|(_, l)| *l).collect::<Vec<_>>(), labels, "{}", C::KEY);
+        for (stored, label) in item.values() {
+            assert_eq!(shown_value(item, stored), *label);
+        }
+    }
+
+    /// The typed rows are the typed choices ([`crate::graphics_choices`]): the stored spellings the
+    /// launcher and the game's own rows read, the names in the menu's capitals, and no table of
+    /// their own. Nothing else in the menu is typed, and every row steps through something.
+    #[test]
+    fn the_typed_rows_are_the_typed_choices() {
+        typed_row::<DlssQuality>(
+            &["quality", "balanced", "performance", "ultraperformance", "dlaa", "off"],
+            &["QUALITY", "BALANCED", "PERFORMANCE", "ULTRA PERFORMANCE", "DLAA (NATIVE)", "OFF"],
+        );
+        typed_row::<FrameGeneration>(&["0", "2", "3", "4", "5", "6"], &["OFF", "2X", "3X", "4X", "5X", "6X"]);
+        typed_row::<FrameGenProvider>(&["auto", "dlss", "fsr", "fsr4"], &["AUTO", "DLSS", "FSR 3", "FSR 4 (EXPERIMENTAL)"]);
+        typed_row::<ConsoleProfile>(&["series-x", "series-s"], &["SERIES X", "SERIES S (FASTER)"]);
+        typed_row::<SeriesXResolution>(&["1440", "1080to1440", "4k"], &["2560X1440", "1080P TO 1440P", "3840X2160"]);
+        typed_row::<SeriesSResolution>(&["720", "626", "540", "360"], &["1280X720 (THE GAME)", "1113X626", "960X540", "640X360 (FASTEST)"]);
+        typed_row::<DlssModel>(&["", "auto", "k", "j", "m", "l"], &["DEFAULT", "AUTO", "K", "J", "M", "L"]);
+        for var in ["VICTORY_MENU_FPS", ADAPTER, "VICTORY_SHADOW_LIFT"] {
+            assert_eq!(typed_values(var), None, "{var}");
+        }
+        for item in ITEMS {
+            assert!(!item.values().is_empty(), "{}", item.var);
+        }
+    }
+
+    /// FRAME GENERATION offers as many of its values as said, from Off, never fewer than two or
+    /// more than it has; every other row all of its, whatever is said. What a run offers follows the
+    /// typed rules; and a value stored past what is offered is kept as it is, shown by its name, and
+    /// stepped from to the end stepped towards.
+    #[test]
+    fn frame_generation_offers_what_the_type_picked_can_run_and_keeps_what_is_stored() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (item, all) = (&ITEMS[row(FRAMEGEN)], ITEMS[row(FRAMEGEN)].values());
+        assert_eq!(all.len(), 6);
+        for (count, len) in [(0, 2), (1, 2), (2, 2), (4, 4), (6, 6), (7, 6), (usize::MAX, 6)] {
+            assert_eq!(offered(item, || count).len(), len, "{count}");
+        }
+        assert_eq!(offered(item, || 2), &[("0", "OFF"), ("2", "2X")]);
+        assert_eq!(offered(item, || 6), all);
+        for other in ITEMS.iter().filter(|i| i.var != FRAMEGEN) {
+            assert_eq!(offered(other, || 0), other.values(), "{}", other.var);
+            assert_eq!(offered(other, || usize::MAX), other.values(), "{}", other.var);
+        }
+        // No frame generation's swap chain in a test's run (`streamline::framegen_kind`: none): FSR 3 and
+        // FSR 4 two; DLSS picked all, saved for a start it fits; Auto the card's, two to six.
+        assert_eq!(frame_generation_options("fsr"), 2);
+        assert_eq!(frame_generation_options("fsr4"), 2);
+        assert_eq!(frame_generation_options("dlss"), 6);
+        let auto = frame_generation_options("auto");
+        assert!((2..=6).contains(&auto), "{auto}");
+        assert_eq!(frame_generation_options("no such type"), auto, "not a type: Auto");
+        assert_eq!(frame_generation_options(""), auto);
+        // Stepping: round what is offered, both ways; from a value not among them, to that end.
+        for (at, step, next) in [(Some(0), 1, 1), (Some(1), 1, 0), (Some(1), -1, 0), (Some(0), -1, 1), (None, 1, 0), (None, -1, 1)] {
+            assert_eq!(stepped(2, at, step), next, "{at:?} by {step}");
+        }
+        for (at, step, next) in [(Some(0), -1, 5), (Some(5), 1, 0), (Some(5), -1, 4), (Some(3), 2, 5), (Some(3), -2, 1), (None, 1, 0), (None, -1, 5)] {
+            assert_eq!(stepped(6, at, step), next, "{at:?} by {step}");
+        }
+        // Through the menu, FSR 3 picked: a 4X stored is shown as 4X and kept; a step from it goes
+        // to 2X or Off, and round those two.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: puts back what the test changed.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var(FRAMEGEN, value),
+                        None => std::env::remove_var(FRAMEGEN),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(FRAMEGEN));
+        let mut menu = holding(&[(FG_TYPE, "fsr"), (FRAMEGEN, "4")]);
+        let lines = menu.lines();
+        assert!(lines.iter().any(|l| l.contains("FRAME GENERATION") && l.contains("< 4X >")), "{lines:?}");
+        assert_eq!(menu.values[row(FRAMEGEN)], "4");
+        menu.change(row(FRAMEGEN), -1);
+        assert_eq!(menu.values[row(FRAMEGEN)], "2");
+        menu.change(row(FRAMEGEN), 1);
+        assert_eq!(menu.values[row(FRAMEGEN)], "0");
+        menu.change(row(FRAMEGEN), -1);
+        assert_eq!(menu.values[row(FRAMEGEN)], "2");
+        menu.change(row(FRAMEGEN), 1);
+        assert_eq!(menu.values[row(FRAMEGEN)], "0");
+    }
+
+    /// DLSS MODEL is live where DLSS upscales: its row says so, and each of its choices is a model
+    /// the layer takes ([`crate::streamline::plan::preset`]); where DLSS does not upscale (a test's
+    /// run) a change is saved for the next start only.
+    #[test]
+    fn dlss_model_is_live_where_dlss_upscales() {
+        assert!(ITEMS[row(DLSS_PRESET)].live);
+        for (stored, _) in graphics_choices::values::<DlssModel>() {
+            assert!(crate::streamline::plan::preset(stored).is_some(), "{stored:?}");
+        }
+        assert!(!crate::streamline::upscaling());
+        let menu = holding(&[(DLSS_PRESET, "k")]);
+        assert!(!menu.live(row(DLSS_PRESET)));
+        assert_eq!(shown_value(&ITEMS[row(DLSS_PRESET)], &menu.values[row(DLSS_PRESET)]), "K");
     }
 }

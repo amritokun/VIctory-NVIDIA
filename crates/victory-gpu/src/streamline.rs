@@ -2020,6 +2020,15 @@ fn most_generated(code: i32, max: u32) -> u32 {
     if state_read(code) { max.max(1) } else { 1 }
 }
 
+/// What a state read of DLSS Frame Generation's says of the most frames it makes for each one
+/// rendered (`numFramesToGenerateMax`), remembered for the settings menus' FRAME GENERATION range
+/// ([`dlss_framegen_multiplier_limit`]) where it read something.
+fn note_multiplier_limit(code: i32, most: u32) {
+    if state_read(code) && most != 0 {
+        DLSS_FG_LIMIT.store(most.saturating_add(1), Relaxed);
+    }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -2598,6 +2607,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 let mut state = abi::DlssgState::default();
                 // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
                 let code = unsafe { get_state(&viewport, &mut state, &options) };
+                note_multiplier_limit(code, state.num_frames_to_generate_max);
                 most_generated(code, state.num_frames_to_generate_max)
             })
         });
@@ -2831,6 +2841,13 @@ static MEMORY_WAIT: AtomicU64 = AtomicU64::new(0);
 const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
+
+/// The most frames for each one rendered DLSS Frame Generation's state last said the card makes
+/// (`numFramesToGenerateMax` + 1: 2 on an RTX 40, up to 6 on an RTX 50; 0: nothing said yet), read
+/// at the presents ([`present_begins`], [`present_ends`]) for the settings menus' FRAME GENERATION
+/// range ([`dlss_framegen_multiplier_limit`]). From #1382 (AwkGrep256's typed graphics settings).
+static DLSS_FG_LIMIT: AtomicU32 = AtomicU32::new(0);
+
 /// Whether DLSS Frame Generation's build presents with a sync interval of 1, as its last state
 /// read said (`bIsVsyncSupportAvailable`; DLSS-G guide, section 22): not until one was read.
 static DLSSG_VSYNC: AtomicBool = AtomicBool::new(false);
@@ -3075,6 +3092,37 @@ pub(crate) fn framegen_live() -> bool {
     FG_AVAILABLE.load(Acquire) || fsr::loaded()
 }
 
+/// Which frame generation this run's swap chain is made for, as the settings menus name the one a
+/// run prepared (`graphics_choices::FrameGenProvider::option_count`): "DLSS", "FSR 3" or "FSR 4";
+/// `None` while the swap chain is our own, frame generation off.
+pub(crate) fn framegen_kind() -> Option<&'static str> {
+    match Chain::now() {
+        Chain::Plain => None,
+        Chain::Dlss => Some("DLSS"),
+        Chain::Fsr => Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" }),
+    }
+}
+
+/// The most frames for each one rendered the settings menus offer with DLSS Frame Generation (2 to
+/// 6): what the card's driver last said ([`DLSS_FG_LIMIT`]), and until it says, by the card's name:
+/// 6 on a Blackwell one (an RTX 50), 2 on any other. Ported from #1382 (AwkGrep256's
+/// `dlss_framegen_multiplier_limit`).
+pub(crate) fn dlss_framegen_multiplier_limit() -> usize {
+    static STARTUP: LazyLock<usize> = LazyLock::new(|| startup_limit(adapter_name().as_deref()));
+    multiplier_limit(DLSS_FG_LIMIT.load(Relaxed), *STARTUP)
+}
+
+/// [`dlss_framegen_multiplier_limit`] from the driver's `reported` (0: nothing yet) over `startup`.
+fn multiplier_limit(reported: u32, startup: usize) -> usize {
+    if reported == 0 { startup } else { reported as usize }
+}
+
+/// What a card named `name` is taken to generate before its driver says: 6 frames on an RTX of the
+/// 50 series or later ([`rtx_generation`]), 2 on any other.
+fn startup_limit(name: Option<&str>) -> usize {
+    if name.and_then(rtx_generation).is_some_and(|(series, _)| series >= 50) { 6 } else { 2 }
+}
+
 /// Whether upscalings are noted for frame generation's presents: it runs, or is asked and can.
 fn noting() -> bool {
     Chain::now() != Chain::Plain || framegen_wanted() != 0 && framegen_live()
@@ -3298,6 +3346,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
+            note_multiplier_limit(code, state.num_frames_to_generate_max);
             note_vsync(state.is_vsync_support_available);
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -4286,5 +4335,47 @@ mod framegen_tests {
         assert_eq!(reset_steps(Chain::Fsr, true), (true, true));
         assert_eq!(reset_steps(Chain::Plain, true), (false, true));
         assert_eq!(reset_steps(Chain::Plain, false), (false, false), "no frame generation in this run");
+    }
+
+    /// The FRAME GENERATION range's limit (#1382): what a state read says once it says something
+    /// (`numFramesToGenerateMax` + 1), kept otherwise; and until the driver says, the card's: 6 on an
+    /// RTX 50, named with a mark or without, or a Blackwell workstation card, 2 on any other.
+    #[test]
+    fn the_multiplier_limit_is_the_drivers_once_it_said_else_the_cards() {
+        let was = DLSS_FG_LIMIT.swap(0, Relaxed);
+        assert_eq!(dlss_framegen_multiplier_limit(), multiplier_limit(0, startup_limit(adapter_name().as_deref())));
+        note_multiplier_limit(0, 5);
+        assert_eq!((DLSS_FG_LIMIT.load(Relaxed), dlss_framegen_multiplier_limit()), (6, 6));
+        note_multiplier_limit(OUT_OF_VRAM, 1);
+        assert_eq!(DLSS_FG_LIMIT.load(Relaxed), 2, "read like 0 (state_read)");
+        note_multiplier_limit(0, 0);
+        note_multiplier_limit(38, 5);
+        assert_eq!(DLSS_FG_LIMIT.load(Relaxed), 2, "nothing said, or not read: kept");
+        DLSS_FG_LIMIT.store(was, Relaxed);
+        assert_eq!(multiplier_limit(0, 2), 2);
+        assert_eq!(multiplier_limit(0, 6), 6);
+        assert_eq!(multiplier_limit(2, 6), 2, "an RTX 40's driver says 2");
+        assert_eq!(multiplier_limit(4, 2), 4);
+        assert_eq!(multiplier_limit(6, 2), 6);
+        for name in [
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA GeForce RTX\u{2122} 5080",
+            "NVIDIA GeForce RTX 5090 Laptop GPU",
+            "NVIDIA RTX PRO 4000 Blackwell SFF Edition",
+        ] {
+            assert_eq!(startup_limit(Some(name)), 6, "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 4070 SUPER",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA GeForce RTX 3080",
+            "AMD Radeon RX 7900 XTX",
+            "",
+        ] {
+            assert_eq!(startup_limit(Some(name)), 2, "{name}");
+        }
+        assert_eq!(startup_limit(None), 2);
+        // A test's run: the swap chain ours, so no frame generation named.
+        assert_eq!(framegen_kind(), None);
     }
 }
