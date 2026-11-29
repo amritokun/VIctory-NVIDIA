@@ -14285,11 +14285,17 @@ impl Meter {
             if crate::resource::slot_evict_on() {
                 let e = crate::resource::SLOT_EVICT.each_ref().map(|a| a.load(Ordering::Relaxed));
                 let s = crate::resource::SLOT_STATE.each_ref().map(|a| a.load(Ordering::Relaxed));
+                // Its own time, which the sweep's "looks for textures to let
+                // go" leave out (#1644).
+                let us = crate::resource::SLOT_EVICT_US
+                    .each_ref()
+                    .map(|a| a.load(Ordering::Relaxed));
                 tracing::info!(
                     "textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: {} textures ({} MB), \
                      {} slots put back to waiting, {} made again ({} of them within 2 s, away {:.1} s on average), {} given up \
                      as a draw used them meanwhile; the last look: {}, of {} idle-looking textures {} kept as a table showed \
-                     them lately and {} not to be taken (a slot shaders pick by index shows them)",
+                     them lately and {} not to be taken (a slot shaders pick by index shows them); its own time: {} passes, \
+                     {:.2} ms each, the longest {:.1}",
                     e[0],
                     e[1] >> 20,
                     e[2],
@@ -14300,7 +14306,10 @@ impl Meter {
                     if s[0] != 0 { "evicting" } else { "not evicting" },
                     s[3],
                     s[1],
-                    s[2]
+                    s[2],
+                    us[0],
+                    us[1] as f64 / 1e3 / us[0].max(1) as f64,
+                    us[2] as f64 / 1e3
                 );
             }
             {

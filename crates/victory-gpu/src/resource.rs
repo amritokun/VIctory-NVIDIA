@@ -3247,7 +3247,14 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
+    // Timed apart from the look above, which `SWEPT_US` holds: once an 8 GB
+    // card is over its line this walk took about 34 ms a pass (#1644).
+    let slot_began = std::time::Instant::now();
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    let slot_us = slot_began.elapsed().as_micros() as u64;
+    SLOT_EVICT_US[0].fetch_add(1, Relaxed);
+    SLOT_EVICT_US[1].fetch_add(slot_us, Relaxed);
+    SLOT_EVICT_US[2].fetch_max(slot_us, Relaxed);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
@@ -3366,14 +3373,14 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
     ))
 }
 
-/// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
-/// copies of textures the title fills are let go although title slots a
-/// draw reads through a table show them. Two lines: eviction starts above
-/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
-/// goes on, at most `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep,
-/// until the card is under `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one
-/// less 10, 40 to the high one less 1). The high one, the low one and the
-/// cap in bytes.
+/// `VICTORY_SLOT_EVICT=1` (the launcher sets it; without it, off): under
+/// pressure, idle host copies of textures the title fills are let go
+/// although title slots a draw reads through a table show them. Two
+/// lines: eviction starts above `VICTORY_SLOT_EVICT_PERCENT` of the card's
+/// budget (85, 50 to 97) and goes on, at most `VICTORY_SLOT_EVICT_MB` (256,
+/// 16 to 2048) a sweep, until the card is under
+/// `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one less 10, 40 to the high
+/// one less 1). The high one, the low one and the cap in bytes.
 #[cfg(windows)]
 fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
@@ -3628,9 +3635,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
-/// longest one's.
+/// longest one's. Without [`slot_evict`], which [`SLOT_EVICT_US`] times.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Since the start: calls of [`slot_evict`] by [`let_go_idle`], their
+/// microseconds, and the longest one's.
+#[cfg(windows)]
+pub(crate) static SLOT_EVICT_US: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Host copies the sweep let go because the PC's memory was tight, and their
 /// bytes, since the start.
 #[cfg(windows)]
