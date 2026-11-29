@@ -5717,8 +5717,14 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 /// Logs `what` the first time it happens.
 macro_rules! once {
     ($($arg:tt)*) => {{
+        // Logged once, counted at every pass (`crate::ledger`).
+        static SITE: crate::ledger::Site = crate::ledger::Site::new(concat!(file!(), ":", line!()));
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
+        ONCE.call_once(|| {
+            crate::ledger::enlist(&SITE);
+            tracing::warn!(site = SITE.at, $($arg)*);
+        });
+        SITE.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }};
 }
 

@@ -60,6 +60,7 @@ mod gpudetile;
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+mod ledger;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
