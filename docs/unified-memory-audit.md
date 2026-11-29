@@ -1330,6 +1330,42 @@ and writable memory, as the 174 MiB heap does with its 27 MiB ring, is not
 reached by this: it wants the two kinds of memory under one buffer, which
 is what 11.3 shows a sparse buffer can have.
 
+**And for such a buffer that gets no card memory: in place
+(`VICTORY_RO_INPLACE=1`, written, off).** `VICTORY_INPLACE=2` opens every
+title buffer in place and must not be combined with submissions sent ahead,
+because the flights' rules know shader writes only by what copies declare
+(`inplace.rs`, `level`). Memory the card cannot write has no shader write,
+so that reason does not reach it. With the switch a buffer that lies whole
+in such memory and would have had its copy in the PC's memory (too small
+for the card's, or no room there, which on a card of 8 GB is most) has no
+copy: no second `L`, no refresh, no asking. The same bench, the buffer kept
+off the card, four runs:
+
+| | A copy in the PC's memory | In place |
+|---|---|---|
+| Prepared and sent, 1 MiB written | 0.19 to 0.30 ms | 0.05 to 0.06 ms |
+| Prepared and sent, 16 MiB written | 0.70 to 0.87 ms | 0.05 to 0.07 ms |
+| The card's run (64 MiB read across the bus) | 2.1 to 3.4 ms | 2.0 to 3.8 ms |
+
+The card's run was the slower in place in seven of the eight pairs, by a
+tenth or so; the runs differ more among themselves than that. So in place
+gives the submitting thread its time and the PC its memory, and gives the
+card nothing: where the card is what the frame waits for, it is no gain.
+
+It carries all of in place's old risk, and the bench now shows it on the
+card: with the buffer open, the title's `VirtualProtect` of the memory is
+refused; after the runtime's call that lets the buffer go
+(`title_memory_protecting`, new, called before the title's `VirtualProtect`
+and before a commit at an address) it is still refused, and taken only with
+`VICTORY_BURY_LAG=0`. What is let go is dropped 64 submissions later, by
+design (`host.rs`, `bury_lag`: device losses when it was sooner), and until
+then the heap is open. The same holds for `title_memory_freeing`, which
+section 8 added before the title's `VirtualFree`: it shortens the time the
+free fails for from as long as the buffer is used to some two frames, and
+does not end it. A title that frees or protects such memory while playing
+needs more than this: the heap closed at the call, after the submissions
+that name the buffer, which is the lag's own question.
+
 ### 11.5 What was not found
 
 No layer has a cheaper way to notice writes than this tree's on Windows;

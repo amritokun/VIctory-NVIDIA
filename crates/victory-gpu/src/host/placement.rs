@@ -62,6 +62,8 @@ const PLACEMENTS: &[(&str, &str, &[(&str, &str)])] = &[
     ("no shader writes it: two sides", "quiet", &[]),
     ("read-only to the card: two sides", "ro", &[]),
     ("read-only to the card: card memory the CPU maps, one side", "ro", &[("VICTORY_RO_BAR", "1")]),
+    ("read-only to the card: the PC's memory, one side", "ro", &[("VICTORY_CARD_BUFFERS", "0")]),
+    ("read-only to the card: in place, no copy", "ro", &[("VICTORY_CARD_BUFFERS", "0"), ("VICTORY_RO_INPLACE", "1")]),
 ];
 
 const CHILD: &str = "VICTORY_PLACEMENT_CHILD";
@@ -296,12 +298,13 @@ fn child(kind: &str, pages: usize) {
     let took = send::STATS.each_ref().map(|n| n.load(Ordering::Relaxed) as f64 / ROUNDS as f64);
     println!(
         "placement-result: {:>5.2} ms = recorded {r:.2} + prepared and sent {p:.2} + run and landed {s:.2}; shader writes in title memory \
-         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}; the one copy `VICTORY_RO_BAR` makes: {}\n\
+         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}; made for memory read-only to the card: {}; in place: {}\n\
          placement-split: of the preparing, us: asking the write watch {:.0}, refreshes {:.0}, snapshots {:.0}, for the card's side {:.0} \
          (taking {:.2} MiB in {:.0} runs out of the CPU's side {:.0}), sending the lists {:.0}",
         r + p + s,
         shadow.carded(),
         shadow.read_only_to_the_card(),
+        shadow.in_place(),
         split(0),
         split(6),
         split(3),
@@ -311,6 +314,35 @@ fn child(kind: &str, pages: usize) {
         took[3],
         split(5),
     );
+    // In place, the title cannot change the memory's protection (the host's
+    // rule, `crate::inplace`). What the runtime calls before the title's
+    // call lets the buffer go, but what is let go is dropped
+    // `VICTORY_BURY_LAG` submissions later (64): until then the title's call
+    // is still refused. Said, not checked: with `VICTORY_BURY_LAG=0` in the
+    // environment this run says "taken".
+    if shadow.in_place() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+        let protect = |how: u32| {
+            let mut was = 0;
+            // SAFETY: the test's own memory, all of it.
+            unsafe { VirtualProtect(start as *const _, LEN, how, &mut was) != 0 }
+        };
+        let while_open = protect(PAGE_READONLY);
+        if while_open {
+            protect(PAGE_READWRITE);
+        }
+        drop(lists);
+        drop(shadow);
+        crate::inplace::title_memory_protecting(start, LEN);
+        let let_go = protect(PAGE_READONLY);
+        protect(PAGE_READWRITE);
+        println!(
+            "placement-protect: the title's change of protection while the memory is open in place: {}; after \
+             `title_memory_protecting`: {}",
+            if while_open { "taken" } else { "refused" },
+            if let_go { "taken" } else { "refused" },
+        );
+    }
 }
 
 #[test]
@@ -338,6 +370,9 @@ fn placements() {
             let output = cmd.output().unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
             let split = text.lines().find_map(|line| line.split_once("placement-split: ")).map_or("", |s| s.1);
+            if let Some((_, protect)) = text.lines().find_map(|line| line.split_once("placement-protect: ")) {
+                eprintln!("      {protect}");
+            }
             match text.lines().find_map(|line| line.split_once("placement-result: ")) {
                 Some((_, result)) => eprintln!("  {name:<58} {result}\n      {split}"),
                 None => eprintln!("  {name}: no result ({})\n{}", output.status, String::from_utf8_lossy(&output.stderr)),

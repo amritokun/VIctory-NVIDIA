@@ -3818,12 +3818,59 @@ fn ro_bar() -> bool {
     crate::asked_for!("VICTORY_RO_BAR")
 }
 
+/// Whether a title buffer that lies whole in memory read-only to the card,
+/// and whose copy would be in the PC's memory (too small for the card's, or
+/// the card had no room), is no copy at all: the title's memory is opened in
+/// place and the card reads it there (`VICTORY_RO_INPLACE=1`; off by default:
+/// no run of the title has had it).
+///
+/// `VICTORY_INPLACE=2` does this for every title buffer, and has to assume
+/// that nothing reads title memory which a submission not yet run writes
+/// through such a buffer, which does not hold with submissions sent ahead
+/// (`crate::inplace::level`). Memory the card cannot write has no such
+/// submission. What is left of in place there is what it gives: no second
+/// copy of the bytes in the PC's memory, no refresh, no asking what the title
+/// wrote; and what it costs where the copy would have been in the PC's memory
+/// too is nothing on the card's side, which crosses the bus for either.
+///
+/// What it does not cover: view memory (the title's page pool), which the
+/// host cannot open (`crate::inplace`); and the pages are locked into the
+/// PC's memory while open.
+///
+/// What it risks, as all of in place does: while the heap is open the title
+/// cannot free, decommit or protect the memory. The buffer is let go before
+/// such a call (`crate::inplace::title_memory_protecting`,
+/// `title_memory_freeing`) and when the title makes the memory writable to
+/// the card ([`ro_let_go`]), but its heap closes some 64 submissions later
+/// (`VICTORY_BURY_LAG`), and a call within that time fails. For memory the
+/// title allocates once and keeps that is never met; whether this title's
+/// read-only memory is such is for a run to say.
+fn ro_inplace() -> bool {
+    crate::asked_for!("VICTORY_RO_INPLACE")
+}
+
+/// A title buffer in memory read-only to the card, opened in place
+/// ([`ro_inplace`]).
+fn placed_read_only(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        "a buffer in memory read-only to the card is opened in place: no host copy (VICTORY_RO_INPLACE)"
+    );
+    let mut shadow = Shadow::placed(placed, start, len, false);
+    shadow.ro = true;
+    RO_COPIES.store(true, Ordering::Relaxed);
+    RO_STATS[5].fetch_add(1, Ordering::Relaxed);
+    RO_STATS[6].fetch_add(len, Ordering::Relaxed);
+    Arc::new(shadow)
+}
+
 /// Since the start, of title buffers that lie whole in memory read-only to
-/// the card and are of a size for the card's memory: those whose copy got two
-/// sides, and their bytes; those [`ro_bar`] gave one mapped copy, and their
-/// bytes; and those it would have, where the host had no such memory or no
-/// room.
-static RO_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// the card: of those of a size for the card's memory, those whose copy got
+/// two sides, and their bytes; those [`ro_bar`] gave one mapped copy, and
+/// their bytes; and those it would have, where the host had no such memory
+/// or no room. And those [`ro_inplace`] opened in place, and their bytes.
+static RO_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether what goes up to the card's sides of copies is counted by whether
 /// it lies in memory read-only to the card (`VICTORY_RO_CENSUS=1`; off: it
@@ -3872,20 +3919,23 @@ pub(crate) fn ro_line(frames: f64) {
         );
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
-    let n: [u64; 5] = std::array::from_fn(|i| RO_STATS[i].load(Ordering::Relaxed));
-    let all = n[0] + n[2] + n[4];
+    let n: [u64; 7] = std::array::from_fn(|i| RO_STATS[i].load(Ordering::Relaxed));
+    let all = n[0] + n[2] + n[4] + n[5];
     if all == 0 || SAID.swap(all, Ordering::Relaxed) == all {
         return;
     }
     tracing::info!(
         "title buffers that lie whole in memory read-only to the card, since the start: {} of {:.1} MB have a copy with two sides \
          (VICTORY_RO_BAR=1 gives such a buffer one copy, in card memory the CPU maps: no CPU's side, nothing sent up); {} of {:.1} MB \
-         have that one copy; {} were turned down for it (no such memory on this host, or no room)",
+         have that one copy; {} were turned down for it (no such memory on this host, or no room); {} of {:.1} MB are opened in \
+         place, no copy at all (VICTORY_RO_INPLACE=1)",
         n[0],
         n[1] as f64 / 1e6,
         n[2],
         n[3] as f64 / 1e6,
         n[4],
+        n[5],
+        n[6] as f64 / 1e6,
     );
 }
 
@@ -8166,7 +8216,29 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        // Memory read-only to the card, with `VICTORY_RO_INPLACE`: a buffer
+        // too small for the card's memory is the title's own memory, opened
+        // in place ([`ro_inplace`]).
+        if !big
+            && ro_inplace()
+            && is_gpu_readonly(key.0, len)
+            && let Some(placed) = crate::inplace::place_read_only(key.0, len)
+        {
+            entry.shadow = Some(placed_read_only(placed, key.0, len));
+            return entry.shadow.clone();
+        }
         let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // And so is one the card had no room for: the copy just made in the
+        // PC's memory is given back.
+        if cpu.is_none()
+            && read_only
+            && ro_inplace()
+            && let Some(placed) = crate::inplace::place_read_only(key.0, len)
+        {
+            drop(buffer);
+            entry.shadow = Some(placed_read_only(placed, key.0, len));
+            return entry.shadow.clone();
+        }
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
