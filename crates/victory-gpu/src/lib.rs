@@ -253,6 +253,24 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+/// Whether renderer port 1 is on (`port`: the title's 32-bit graphics heap
+/// used in place): the one answer for both of its halves. The runtime's half
+/// (`victory-hle`'s `xmem`, which gives that heap's pages their section's
+/// slices in address order) asks here.
+///
+/// It read the switch itself and was on only for `VICTORY_PORT_CONSTANTS=1`,
+/// while this side has been on by default except on Ampere cards since
+/// e4860ebc (#1223), and no launcher sets the switch. So by default the
+/// pages stayed in the order the title maps them, this side found the heap
+/// "not one ... stretch of a section: Scattered" and left it a copy, in every
+/// run: on an RTX 4070 Ti SUPER (2026-11-29) "3 views of 1 sections in 2
+/// runs", the 174 MB buffer refreshed 17 times a frame, 3.2 GB a frame
+/// looked at. With the switch set by hand the same run had it in place.
+#[cfg(windows)]
+pub fn title_graphics_heap_in_place() -> bool {
+    port::on()
+}
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,

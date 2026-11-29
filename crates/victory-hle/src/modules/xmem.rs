@@ -1758,20 +1758,13 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
-fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "on") => Some(true),
-        Some("0" | "false" | "off") => Some(false),
-        _ => None,
-    }
-}
-
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS`; the GPU side's half is
+/// `victory_gpu`'s `port`), for xmem's part, [`arrange`]: on where that side
+/// is, by its own answer. Read here from the switch alone it was off by
+/// default while that side was on, and the port never took in a default run
+/// (`victory_gpu::title_graphics_heap_in_place`).
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(false)
-    });
+    static ON: LazyLock<bool> = LazyLock::new(victory_gpu::title_graphics_heap_in_place);
     *ON
 }
 

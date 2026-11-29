@@ -626,6 +626,36 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
 
+/// For the line of a range that is [`Cover::Scattered`]: how its views lie.
+/// The views that touch it, the sections they are of, and the runs they
+/// make (views that follow one another in memory and in one section
+/// alike), with the first runs as (address, bytes, section offset).
+pub(crate) fn scatter(at: usize, len: usize) -> String {
+    let end = at.saturating_add(len.max(1));
+    let v = views();
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at);
+    let rest = v.views.range(at.saturating_add(1)..end);
+    let (mut count, mut sections) = (0usize, std::collections::BTreeSet::new());
+    // (address, bytes, section, offset of the address in it)
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    for (&base, &(bytes, section, offset)) in first.into_iter().chain(rest) {
+        let (from, to) = (base.max(at), base.saturating_add(bytes).min(end));
+        if from >= to {
+            continue;
+        }
+        count += 1;
+        sections.insert(section);
+        let o = offset + (from - base) as u64;
+        match runs.last_mut() {
+            Some((a, n, s, ro)) if *a + *n == from && *s == section && *ro + *n as u64 == o => *n += to - from,
+            _ => runs.push((from, to - from, section, o)),
+        }
+    }
+    let longest = runs.iter().map(|r| r.1).max().unwrap_or(0);
+    let shown: Vec<String> = runs.iter().take(12).map(|&(a, n, s, o)| format!("{a:#x}+{n:#x} section {s:#x}@{o:#x}")).collect();
+    format!("{count} views of {} sections in {} runs, the longest {} KiB: [{}]", sections.len(), runs.len(), longest >> 10, shown.join(", "))
+}
+
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
