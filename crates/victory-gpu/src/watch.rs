@@ -3728,6 +3728,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
+    if crate::memattrs::on() {
+        crate::memattrs::freed(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
+    }
     // What is in place there (`crate::inplace`) is let go as well: the
     // tables forgot it only when the runtime mapped other pages, so after a
     // free a heap opened on the old memory still answered for the address.

@@ -132,6 +132,10 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_MEM_ATTRS=1`: the attribute class of the title memory
+    /// at `start` (`crate::memattrs`), and whether a refresh copied anything yet.
+    pub(crate) attr: u8,
+    uploaded: std::sync::atomic::AtomicBool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -4620,6 +4624,7 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        crate::memattrs::copy_gone(self.attr, self.len);
         if self.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5313,6 +5318,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        crate::memattrs::copy_gone(shadow.attr, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -5424,6 +5430,8 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            attr: crate::memattrs::copy_made(start as usize, len),
+            uploaded: Default::default(),
         }
     }
 
@@ -6400,6 +6408,12 @@ impl Shadow {
 
     /// [`Shadow::update`] with `refreshing` held.
     fn update_held(&self, address: usize, len: usize) -> usize {
+        let n = self.update_held_ranges(address, len);
+        crate::memattrs::refreshed(self.attr, &self.uploaded, n);
+        n
+    }
+
+    fn update_held_ranges(&self, address: usize, len: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {

@@ -12613,6 +12613,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        crate::memattrs::submitted(shadow.attr, copied);
         let us = started.elapsed().as_micros() as u64;
         refresh_work(1, 1, started);
         #[cfg(feature = "diagnostics")]
@@ -14344,6 +14345,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::memattrs::line();
             crate::resource::log_5s();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);

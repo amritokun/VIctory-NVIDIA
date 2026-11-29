@@ -176,6 +176,13 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    let attr_key = victory_gpu::memattrs::virtual_key(
+        protect,
+        kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M,
+        kind & PAGES_64K == PAGES_64K,
+        kind & MEM_COMMIT != 0,
+        flags & ADDRESS_32BIT != 0,
+    );
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -329,6 +336,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() {
+        victory_gpu::memattrs::allocated(at as usize, size, attr_key);
         victory_gpu::procmem::title_virtual_asked(kind & MEM_COMMIT != 0, kind & MEM_RESERVE_PLACEHOLDER != 0, size as u64);
     }
     at
@@ -492,7 +500,11 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            if !at.is_null() {
+                victory_gpu::memattrs::allocated(at as usize, size, victory_gpu::memattrs::alloc_key(attributes));
+            }
+            at
         }
     }
 }
@@ -504,6 +516,7 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
         hook => {
             // SAFETY: the title's own routine of this type.
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
+            victory_gpu::memattrs::freed_block(address as usize);
             free(address, attributes)
         }
     }
@@ -564,6 +577,8 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
+        // The same range as `XMemVirtualAlloc`'s: re-keyed to the attributes.
+        victory_gpu::memattrs::allocated(at as usize, size, victory_gpu::memattrs::alloc_key(attributes));
     }
     at
 }
@@ -599,13 +614,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     victory_gpu::procmem::heap_block(layout.size(), true);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<AllocHeader>()
             .write(AllocHeader { layout, reservation });
-        user.cast()
-    }
+        user
+    };
+    victory_gpu::memattrs::allocated(user as usize, size, victory_gpu::memattrs::alloc_key(attributes));
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned: a reservation it made is
@@ -626,6 +643,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         let user = address.cast::<u8>();
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
         victory_gpu::procmem::heap_block(header.layout.size(), false);
+        victory_gpu::memattrs::freed(user as usize, header.layout.size() - header.layout.align());
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
