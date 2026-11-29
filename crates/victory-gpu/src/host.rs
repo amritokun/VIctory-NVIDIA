@@ -12525,11 +12525,36 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        let ask_us = crate::shadow::Shadow::last_ask_us();
+        let ask_parts = crate::watch::take_ask_parts();
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us);
+        if refresh_census_on() {
+            if copied > 0 {
+                let (start, len, watched) = shadow.census_key();
+                let mut census = REFRESH_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+                let e = census.entry(start).or_insert((len, watched, 0, 0, 0));
+                e.2 += copied as u64;
+                e.3 += us;
+                e.4 += 1;
+            }
+            // By kind (guarded or write-watched, in the card's memory or not):
+            // calls, calls that copied, bytes, all microseconds, of them asking.
+            let (guarded, carded) = shadow.census_kind();
+            let k = usize::from(guarded) * 2 + usize::from(carded);
+            let c = &REFRESH_KINDS[k];
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(u64::from(copied > 0), Ordering::Relaxed);
+            c[2].fetch_add(copied as u64, Ordering::Relaxed);
+            c[3].fetch_add(us, Ordering::Relaxed);
+            c[4].fetch_add(ask_us, Ordering::Relaxed);
+            for (i, us) in ask_parts.iter().enumerate() {
+                c[5 + i].fetch_add(*us, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -12879,6 +12904,88 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// The refresh census (`VICTORY_REFRESH_CENSUS=0`: off): per host copy (by the
+/// title address it starts at) its length, whether it is write-watched, and since
+/// the last line the bytes refreshes copied into it, their microseconds and how
+/// many copied anything. Refreshes cost 21-28 ms a frame on an RTX 3070 +
+/// 5800X3D (2026-11-29) for 60-70 MB, about 2.5 GB/s; nobody knew which buffers
+/// those bytes are. Only refreshes that copied bytes are counted (~1,300 a frame).
+static REFRESH_CENSUS: Mutex<std::collections::BTreeMap<u64, (u64, bool, u64, u64, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The refresh census by kind: [watched, watched in the card, guarded, guarded
+/// in the card] x [updates, updates that copied, bytes, microseconds, of them
+/// asking the write watch and the guards].
+static REFRESH_KINDS: [[std::sync::atomic::AtomicU64; 8]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 4];
+
+fn refresh_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CENSUS").is_none_or(|v| v != "0"))
+}
+
+/// The census line: the copies with the most refreshed bytes per frame, and the
+/// share of all refreshed bytes they hold; then cleared.
+fn refresh_census_line(frames: u64) {
+    if !refresh_census_on() {
+        return;
+    }
+    let taken = std::mem::take(&mut *REFRESH_CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let frames = frames.max(1) as f64;
+    let kinds: Vec<String> = ["write-watched", "write-watched, card copy", "guarded", "guarded, card copy"]
+        .iter()
+        .zip(&REFRESH_KINDS)
+        .filter_map(|(name, c)| {
+            let v: Vec<u64> = c.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+            (v[0] != 0).then(|| {
+                format!(
+                    "{name}: {:.0} updates ({:.0} copied) {:.1} MB {:.2} ms, of it asking {:.2} ms (waiting for another thread's asking {:.2}, the kernel's write watch {:.2}, the guards {:.2})",
+                    v[0] as f64 / frames,
+                    v[1] as f64 / frames,
+                    v[2] as f64 / 1048576.0 / frames,
+                    v[3] as f64 / 1000.0 / frames,
+                    v[4] as f64 / 1000.0 / frames,
+                    v[5] as f64 / 1000.0 / frames,
+                    v[6] as f64 / 1000.0 / frames,
+                    v[7] as f64 / 1000.0 / frames
+                )
+            })
+        })
+        .collect();
+    if !kinds.is_empty() {
+        tracing::info!("refresh census by kind per frame: {}", kinds.join("; "));
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let total: u64 = taken.values().map(|v| v.2).sum();
+    let unwatched: u64 = taken.values().filter(|v| !v.1).map(|v| v.2).sum();
+    let mut all: Vec<(u64, (u64, bool, u64, u64, u64))> = taken.into_iter().collect();
+    all.sort_by_key(|v| std::cmp::Reverse(v.1.2));
+    let top: Vec<String> = all
+        .iter()
+        .take(12)
+        .map(|(start, (len, watched, bytes, us, calls))| {
+            format!(
+                "{start:#x} ({:.1} MB{}): {:.2} MB {:.2} ms in {:.0}",
+                *len as f64 / 1048576.0,
+                if *watched { "" } else { ", not watched" },
+                *bytes as f64 / 1048576.0 / frames,
+                *us as f64 / 1000.0 / frames,
+                *calls as f64 / frames
+            )
+        })
+        .collect();
+    let top_bytes: u64 = all.iter().take(12).map(|v| v.1.2).sum();
+    tracing::info!(
+        "refresh census per frame (VICTORY_REFRESH_CENSUS): {:.1} MB in {} copies ({:.1} MB of them not write-watched); the 12 largest hold {:.0} %: {}",
+        total as f64 / 1048576.0 / frames,
+        all.len(),
+        unwatched as f64 / 1048576.0 / frames,
+        top_bytes as f64 * 100.0 / total.max(1) as f64,
+        top.join("; ")
+    );
 }
 
 /// At a flush among the steps with very many refreshes (the heap's buffer
@@ -13296,13 +13403,19 @@ impl Host {
             0..=0x100_0000 => size.max(64 << 10).next_power_of_two(),
             _ => size.next_multiple_of(8 << 20),
         };
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pooled
-            && let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer))
-        {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
-            return Some(buffer.clone());
+        // The pool's lock is held to look and to keep, never across the
+        // creation below: it was, with the pool off too, and every list
+        // thread closing a list with read backs waited for the others'
+        // CreateCommittedResource (a WPR profile on an RTX 3070 + 5800X3D,
+        // 2026-11-29: 302 ms a second of the six list threads, the texture
+        // read backs of the ocean for the title's CPU under memory pressure).
+        if pooled {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer)) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
+                return Some(buffer.clone());
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -13351,6 +13464,7 @@ impl Host {
         match made {
             Ok(()) => {
                 if pooled && let Some(buffer) = &buffer {
+                    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
                     let full = |pool: &Vec<(u64, ID3D12Resource)>| {
                         pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
                     };
@@ -14071,6 +14185,21 @@ impl Meter {
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
+            {
+                // The frame line's dropped draws and dispatches by cause (`draw::count_drop`).
+                refresh_census_line(table_slot_frames);
+                let why = crate::draw::take_drop_why();
+                let frames = table_slot_frames.max(1) as f64;
+                let causes: Vec<String> = why
+                    .iter()
+                    .zip(crate::draw::DROP_WHY_NAMES)
+                    .filter(|(n, _)| **n != 0)
+                    .map(|(n, name)| format!("{name} {:.1}", *n as f64 / frames))
+                    .collect();
+                if !causes.is_empty() {
+                    tracing::info!("dropped draws and dispatches by cause, per frame: {}", causes.join(", "));
+                }
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
