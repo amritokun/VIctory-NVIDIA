@@ -309,9 +309,23 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 }
 
 /// Whether `device`'s card runs indirect dispatches of more than 65,535
-/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
+/// groups in x as asked ([`widest`]): AMD's, and NVIDIA's unless the title's
+/// structure builder is on (`VICTORY_BVH_BUILDER=1`).
+///
+/// With the builder and the wide bound together an RTX 5090 stopped
+/// answering within a minute of the opening cutscenes in three runs of four
+/// (device hung, 0x887A0006, after frames of more than a second), and in
+/// neither of two runs with the bound at 65,535, which then held 10 to 13
+/// frames a second at DLSS Quality: presumably dispatches of the builder's
+/// that ask for more than 65,535 groups and then run whole. So with the
+/// builder on an NVIDIA card keeps the bound it had;
+/// `VICTORY_INDIRECT_WIDE=force` still sets the wide one.
 fn wide_card(device: &ID3D12Device) -> bool {
-    matches!(vendor(device), Some(0x1002 | 0x10de))
+    match vendor(device) {
+        Some(0x1002) => true,
+        Some(0x10de) => !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+        _ => false,
+    }
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
