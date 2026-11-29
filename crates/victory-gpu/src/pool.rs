@@ -827,6 +827,17 @@ fn stats() {
     );
 }
 
+/// For the card memory line, in every build (`crate::cardmem`): the blocks
+/// shared buffers are cut from ([`SHARED`]): their count and bytes, the
+/// bytes free in them now, the bytes resting (given back, not to be used
+/// again yet), the empty blocks, and the blocks by how full they are (under
+/// a quarter, under a half, under three quarters, above). `None` while
+/// another thread holds the pool: the line says nothing of it then.
+pub(crate) fn shared_census() -> Option<[u64; 9]> {
+    let c = SHARED.try_lock().ok()?.census();
+    Some([c.blocks, c.blocks * BLOCK, c.free, c.resting, c.empty, c.full[0], c.full[1], c.full[2], c.full[3]])
+}
+
 /// For the memory line: texture blocks by how full they are ([`Pool::fullness`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn texture_fullness() -> [u64; 4] {
@@ -1206,6 +1217,9 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        if let Some(h) = &heap {
+            crate::cardmem::heap(h, crate::cardmem::Owner::TextureBlocks);
+        }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;
@@ -1352,6 +1366,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
+        crate::cardmem::heap(&heap, crate::cardmem::Owner::PoolBuffers);
         Some(heap)
     })?;
     let (flags, state) = match kind {

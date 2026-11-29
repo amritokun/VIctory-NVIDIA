@@ -112,6 +112,10 @@ mod popwatch;
 #[cfg(windows)]
 pub mod procmem;
 #[cfg(windows)]
+mod cardmem;
+#[cfg(windows)]
+mod viewreach;
+#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;

@@ -568,6 +568,7 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    crate::cardmem::resource(&texture, crate::cardmem::Owner::Twins);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -630,6 +631,7 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
+            crate::cardmem::resource(&texture, crate::cardmem::Owner::Twins);
             std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
         })
     } else {
@@ -4237,6 +4239,15 @@ fn host_texture_as(
         });
         if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
+        }
+        // (A reserved texture's memory is the heaps its tiles are mapped to.)
+        if !reserved {
+            let owner = if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+                crate::cardmem::Owner::Targets
+            } else {
+                crate::cardmem::Owner::Textures
+            };
+            crate::cardmem::resource(t, owner);
         }
     }
     texture.map(|t| (t, None))

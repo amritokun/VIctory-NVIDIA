@@ -3031,7 +3031,7 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
         }
     }
     let (buffer, data, actual_wb) = if shared {
-        let (b, d) = host.shared_buffer(size)?;
+        let (b, d) = crate::cardmem::within(crate::cardmem::Owner::ListUploads, || host.shared_buffer(size))?;
         (b, d, false)
     } else {
         host.upload_buffer_maybe_wb(size, wb)?
@@ -7621,7 +7621,9 @@ impl Host {
                 // failed growth keeps the caller's allocation-failure path.
                 *buffer = None;
                 *buffer = self.fetch_buffer(needed);
-            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted)) {
+            } else if let Some(replacement) = crate::cardmem::within(crate::cardmem::Owner::CardBack, || self.shared_buffer(wanted))
+                .map(|(b, p)| (b, p as usize, wanted))
+            {
                 // Failed shrinking leaves a usable old allocation.
                 *buffer = Some(replacement);
             }
@@ -10984,7 +10986,7 @@ impl HostList {
             let chunk = match take_upload(shared, class) {
                 Some(chunk) => chunk,
                 None => {
-                    let (buffer, data) = if shared { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+                    let (buffer, data) = if shared { crate::cardmem::within(crate::cardmem::Owner::ListUploads, || host.shared_buffer(class))? } else { host.upload_buffer(class)? };
                     name(&buffer, || format!("list upload, pooled {class:#x}"));
                     {
                         // SAFETY: a live buffer.
@@ -10999,7 +11001,7 @@ impl HostList {
         }
         // (Every caller writes all `size` bytes: one taken again may be.)
         let (buffer, data) = if shared {
-            recycled(recycle::Kind::Shared, size, |size| host.shared_buffer(size))?
+            recycled(recycle::Kind::Shared, size, |size| crate::cardmem::within(crate::cardmem::Owner::ListUploads, || host.shared_buffer(size)))?
         } else {
             recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
         };
@@ -13348,6 +13350,11 @@ impl Host {
             buffer = None;
             made = create(&mut buffer);
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::Owner::ReadBack);
+        }
         match made {
             Ok(()) => {
                 if pooled && let Some(buffer) = &buffer {
@@ -13459,6 +13466,11 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::Owner::Uploads);
+        }
         made?;
         Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
@@ -13538,6 +13550,11 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a write-back upload buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::Owner::Uploads);
         }
         match made {
             Ok(()) => {
@@ -14068,6 +14085,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::cardmem::line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -15721,6 +15739,11 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::scoped_or(crate::cardmem::Owner::SharedBuffers));
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -15805,6 +15828,11 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::scoped_or(crate::cardmem::Owner::CardBuffers));
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -15873,6 +15901,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::cardmem::resource(b, crate::cardmem::scoped_or(crate::cardmem::Owner::CardBuffers));
         }
         let made = made.and_then(|()| match &buffer {
             Some(b) if wait_resident_buffers() => resident_soon(&self.device, b, true),
