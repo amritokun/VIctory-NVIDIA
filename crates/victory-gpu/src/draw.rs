@@ -4317,48 +4317,56 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // When the card is full: re-upload an existing host copy, else
+            // place a fillable texture in the PC's shared memory (D:\), else
+            // admit a bounded first upload over the line, else hold the slot.
+            let mut place_in_pc = false;
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
-                    // A slot with no host texture at all is the black face:
-                    // `reupload_when_full` cannot help it. Admit a bounded
-                    // number of first uploads just over the line, up to the
-                    // hard 80% ceiling that keeps the target/buffer reserves.
-                    let reserve = placed_len;
-                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    first_upload = visible
-                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
-                        refused += 1;
-                        outcome(slot_outcome::HELD);
-                        if full_card_pass() {
-                            // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; the pass
-                            // goes on, within a count that bounds one pass.
-                            tells.tell(index, write, Told::Held(frame + most));
-                            if refused > 1024 {
+                    if crate::resource::textures_in_pc() && crate::resource::pc_room(memory) {
+                        place_in_pc = true;
+                    } else {
+                        // A slot with no host texture at all is the black face:
+                        // `reupload_when_full` cannot help it. Admit a bounded
+                        // number of first uploads just over the line, up to the
+                        // hard 80% ceiling that keeps the target/buffer reserves.
+                        let reserve = placed_len;
+                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                        first_upload = visible
+                            && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
+                            // Both checks use the bytes this upload actually
+                            // takes. The old 64 MiB floor let only two small
+                            // faces through per window and could refuse a face
+                            // while hundreds of MiB were still under the hard
+                            // ceiling. The window bounds the total per 5 s.
+                            && first_upload_reserve(reserve, memory, reserve);
+                        if !first_upload {
+                            refused += 1;
+                            outcome(slot_outcome::HELD);
+                            if full_card_pass() {
+                                // Held back for the frames of about four seconds
+                                // (`most`), or until the card has room; the pass
+                                // goes on, within a count that bounds one pass.
+                                tells.tell(index, write, Told::Held(frame + most));
+                                if refused > 1024 {
+                                    break;
+                                }
+                            } else if refused > 256 {
                                 break;
                             }
-                        } else if refused > 256 {
-                            break;
+                            continue;
                         }
-                        continue;
-                    }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
+                        let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n.is_multiple_of(250) {
+                            tracing::info!(
+                                so_far = n,
+                                slot = index,
+                                bytes = reserve,
+                                "a first host texture was admitted just over the room line (black face fix)"
+                            );
+                        }
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4434,7 +4442,14 @@ impl State {
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
+            let _in_pc = place_in_pc.then(crate::resource::InPc::new);
             let texture = timed(5, || crate::resource::host_resource(resource));
+            if place_in_pc && texture.is_none() {
+                refused += 1;
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;

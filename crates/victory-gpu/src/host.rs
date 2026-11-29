@@ -10448,7 +10448,9 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if *first_upload && crate::pool::is_pooled(&copy.texture) {
+            // PC-memory overflow textures are not pooled; still skip aliasing
+            // if one is marked in_pc (D:\VIctory-NVIDIA).
+            if *first_upload && crate::pool::is_pooled(&copy.texture) && !copy.in_pc {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
