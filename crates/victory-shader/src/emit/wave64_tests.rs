@@ -3364,3 +3364,63 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
 }
+
+/// A lane mask written a dword at a time (`s_mov_b32 s12, lo`, `s_mov_b32 s13, hi`: the
+/// compiler's form of a 64-bit constant) and moved into EXEC, through the whole translation
+/// for a host of 32-lane waves: a write under it, `v_mbcnt` and `s_bcnt1` of EXEC, and a
+/// select on the pair. Lanes 32-63 used to take the low dword's bits (the high dword was
+/// looked for only beside the low one). gfx1036 in wave64 gives these values for the same
+/// masks (hw_oracle).
+#[test]
+fn a_lane_mask_written_a_dword_at_a_time_keeps_its_high_dword() {
+    for mask in [0xFFFF_FFFF_0000_0000u64, 1 << 40, 0x8000_0400_0010_8001, 3 << 31, 0x5555_5555_5555_5555] {
+        let mut body = vec![
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x1602_0083, // v_mul_u32_u24 v1, 3, v0
+            0x4A02_0285, // v_add_nc_u32 v1, 5, v1
+            0x7E04_02FF, 0x0000_1111, // v_mov_b32 v2, 0x1111
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xBE8C_03FF, mask as u32, // s_mov_b32 s12, lo
+            0xBE8D_03FF, (mask >> 32) as u32, // s_mov_b32 s13, hi
+        ];
+        body.extend_from_slice(&[
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E04_0301, // v_mov_b32 v2, v1
+            0xD765_0003, 0x0001_007E, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+            0xD766_0003, 0x0002_067F, // v_mbcnt_hi_u32_b32 v3, exec_hi, v3
+            0xBE90_107E, // s_bcnt1_i32_b64 s16, exec
+            0x7E08_0210, // v_mov_b32 v4, s16
+            0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+            0xD501_0004, 0x0032_0880, // v_cndmask_b32_e64 v4, 0, v4, s[12:13]
+            0x340A_0084, // v_lshlrev_b32 v5, 4, v0
+            0xE070_1000, 0x8002_0205, // buffer_store_dword v2, v5, s[8:11], 0 offen
+            0xE070_1004, 0x8002_0305, // ... v3 ... offset:4
+            0xE070_1008, 0x8002_0405, // ... v4 ... offset:8
+        ]);
+        let n = native(&body);
+        let p = crate::spill::build(&n).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::emit(&c, &n, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let shader = shader.unwrap_or_else(|e| panic!("mask {mask:#x}: {e}"));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let Some(out) = dispatched_words(&shader, &[], 64 * 4) else { return };
+        for t in 0..64usize {
+            let on = mask >> t & 1 == 1;
+            let want = if on {
+                [3 * t as u32 + 5, (mask & ((1 << t) - 1)).count_ones(), mask.count_ones()]
+            } else {
+                [0x1111, 0, 0]
+            };
+            assert_eq!(&out[4 * t..4 * t + 3], &want, "mask {mask:#x}, lane {t}: write, mbcnt, bcnt");
+        }
+    }
+}

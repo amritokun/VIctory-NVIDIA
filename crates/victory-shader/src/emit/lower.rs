@@ -5116,13 +5116,14 @@ impl<'a> Lower<'a> {
                 .find(|q| q.reg == h)
                 .map(|q| q.value);
         }
-        let b = *self.def_block.get(&lo)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        // (halves written apart, `s_mov_b32` twice: the high dword the pair was read with)
+        let apart = self.x.st.opaque_highs.get(&lo).copied();
+        let Some(&b) = self.def_block.get(&lo) else { return apart };
+        let Some(inst) = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == lo)) else {
+            return apart;
+        };
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-        inst.write(pick(reg)?)
+        pick(reg).and_then(|h| inst.write(h)).or(apart)
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
