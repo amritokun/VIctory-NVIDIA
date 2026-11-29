@@ -11,6 +11,11 @@
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only.
 param([string]$StateFile = '', [int]$ReportEvery = 60, [int]$MaxMinutes = 0)
 $ErrorActionPreference = 'SilentlyContinue'
+# Numbers in the same form on every PC: the summary, rig-runs.csv and the -Compare table are written with
+# {0:N1} and read back with [double], which takes '.' only. Under a culture with a decimal comma (Italian,
+# German, French...) 30.5 fps was written as 30,5 and read back as 305, so -Compare called a 10 % change
+# +916 %. Only this script's thread; the console and the game are not affected.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
 $vhome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 $logsDir = Join-Path $vhome 'logs'
