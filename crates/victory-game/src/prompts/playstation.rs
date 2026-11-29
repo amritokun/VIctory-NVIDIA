@@ -29,19 +29,20 @@ type Twips = [f64; 2];
 const LETTER_IN_DISC: f64 = 0.46;
 /// Each face symbol's own width and its stroke (the cross's bars), as
 /// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
-const CIRCLE: [f64; 2] = [0.68, 0.105];
-const TRIANGLE: [f64; 2] = [0.68, 0.12];
-const SQUARE: [f64; 2] = [0.58, 0.10];
-const CROSS: [f64; 2] = [0.55, 0.12];
+const CIRCLE: [f64; 2] = [0.715, 0.105];
+const TRIANGLE: [f64; 2] = [0.755, 0.12];
+const SQUARE: [f64; 2] = [0.62, 0.10];
+const CROSS: [f64; 2] = [0.63, 0.12];
 /// The triangle's height, as a share of its width.
-const TRIANGLE_HEIGHT: f64 = 15.0 / 17.0;
+const TRIANGLE_HEIGHT: f64 = 0.9;
 /// How far the triangle's bounds are raised from the frame's middle, as a
-/// share of its height, so that it looks centred (its centroid is low in
-/// its bounds).
-const TRIANGLE_RAISE: f64 = 1.0 / 12.0;
+/// share of its height, so that it looks centred: its centroid is a sixth
+/// of its height low in its bounds, and a PlayStation pad's prompts leave it
+/// about 4% of the disc low.
+const TRIANGLE_RAISE: f64 = 0.11;
 /// The room of a stick click's L3 or R3, its width and height as shares of
-/// the frame: as tall as the title's L and R of the sticks' directions.
-const STICK_LETTERING: [f64; 2] = [0.70, 0.43];
+/// its plain disc.
+const STICK_LETTERING: [f64; 2] = [0.71, 0.46];
 /// The touchpad, as shares of the frame: its top edge's width, its bottom
 /// edge's, its height, and how far its bottom edge bows down.
 const TOUCHPAD_TOP: f64 = 1.2;
@@ -91,8 +92,9 @@ enum Redraw {
     /// two letters, the two characters on it; the shapes between (a hold
     /// ring) stay.
     Trigger(&'static str),
-    /// The front shape becomes the lettering in a plain disc; the shapes
-    /// between go.
+    /// The back shape becomes a plain disc in the frame's colour, as large
+    /// as the disc of the sticks' own icons, and the front shape the
+    /// lettering on it; the shapes between (a hold ring) stay.
     Stick(&'static str),
     /// The back shape becomes the touchpad, in the frame's colour; the
     /// others go.
@@ -480,6 +482,7 @@ fn redrawn(
     redraw: Redraw,
     shapes: &[u16],
     glyphs: &HashMap<char, Glyph>,
+    stick_disc: Option<f64>,
 ) -> Option<Vec<ShapeBody>> {
     let [back, .., front] = *shapes else {
         return None;
@@ -499,12 +502,19 @@ fn redrawn(
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
         Redraw::Stick(text) => {
-            let [x, y] = middle(frame);
-            let [width, height] = STICK_LETTERING.map(|share| share * across / 2.0);
+            // Around the title's own letter, which sits in the stick's knob.
+            let [x, y] = middle(room);
+            let disc = stick_disc.unwrap_or(across);
+            let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
             let room = [x - width, y - height, x + width, y + height];
-            let mut bodies = vec![drawn(&lettering(text, glyphs, room)?.concat())?];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies
+            vec![
+                gfx::shape(
+                    back,
+                    frame_rgba,
+                    &rounded(&[circle([x, y], disc / 2.0, true)]),
+                )?,
+                drawn(&lettering(text, glyphs, room)?.concat())?,
+            ]
         }
         Redraw::Touchpad => {
             let silhouette = [touchpad(middle(frame), across)];
@@ -586,11 +596,22 @@ pub(crate) fn playstation(
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
+    // The plain disc of the sticks' own icons (a stick's L or R), for the
+    // clicks' L3 and R3: its back shape's smaller side.
+    let stick_disc = icons
+        .iter()
+        .find(|(number, _)| {
+            controls(*number).is_some_and(|controls| {
+                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
+            })
+        })
+        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
+        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
     let bodies: Vec<ShapeBody> = icons
         .iter()
         .filter_map(|(number, shapes)| {
             let redraw = redraw(controls(*number)?)?;
-            redrawn(&movie, redraw, shapes, &glyphs)
+            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
         .flatten()
         .collect();
@@ -733,14 +754,14 @@ mod tests {
         let redrawn = playstation(&title_like(), &square).unwrap();
 
         // The letter was 640 twips tall, 46% of a 1391-twip disc, around the
-        // frame's middle at 640. The cross is 55% of the disc (765), the
-        // square 58% (807); the triangle 68% wide (946), 60% tall (835), and
-        // raised a twelfth of its height (70).
+        // frame's middle at 640. The cross is 63% of the disc (877), the
+        // square 62% (863); the triangle 75.5% wide (1050), 0.9 of that tall
+        // (945), and raised 11% of its height (104).
         let point = |x, y| Point { x, y };
         for (button, bounds) in [
-            (PadControl::A, (point(257, 257), point(1023, 1023))),
-            (PadControl::X, (point(237, 237), point(1043, 1043))),
-            (PadControl::Y, (point(167, 153), point(1113, 988))),
+            (PadControl::A, (point(202, 202), point(1078, 1078))),
+            (PadControl::X, (point(209, 209), point(1071, 1071))),
+            (PadControl::Y, (point(115, 63), point(1165, 1009))),
         ] {
             let drawn = look(&redrawn, front(button)).unwrap();
             assert_eq!((drawn.low, drawn.high), bounds, "{button:?}");
@@ -760,14 +781,14 @@ mod tests {
     #[test]
     fn each_symbol_has_its_stroke_and_keeps_its_hole_open() {
         let disc = 1000.0;
-        // The square's hole is a tenth of the disc in from each side, and
-        // the circle's ring 10.5% wide, 68% of the disc across.
+        // The square (62% of the disc) has its hole a tenth of the disc in
+        // from each side, and the circle (71.5%) a ring 10.5% wide.
         let square = symbol(Symbol::Square, [500.0; 2], disc);
         let (top, _) = extent(&square[1..]);
-        assert!((top - (500.0 - 290.0 + 100.0)).abs() < 1e-9);
+        assert!((top - (500.0 - 310.0 + 100.0)).abs() < 1e-9);
         let circle = symbol(Symbol::Circle, [500.0; 2], disc);
         assert!((circle[0].start[0] - circle[1].start[0] - 105.0).abs() < 1e-9);
-        assert!((circle[0].start[0] - 500.0 - 340.0).abs() < 1e-9);
+        assert!((circle[0].start[0] - 500.0 - 357.5).abs() < 1e-9);
         // The cross's bars are 12% of the disc wide: its shortest edges
         // are their flat ends.
         let cross = &symbol(Symbol::Cross, [500.0; 2], disc)[0];
@@ -809,20 +830,32 @@ mod tests {
 
     #[test]
     fn a_stick_click_reads_its_label_in_a_plain_disc() {
-        let redrawn = playstation(&title_like(), &square).unwrap();
+        // The click's frame narrower than the sticks' own discs (1280).
         let click = front(PadControl::LeftStick);
+        let original = {
+            let movie = title_like();
+            let parsed = Movie::parse(&movie).unwrap();
+            parsed
+                .replace_shapes(&[solid(click - 2, WHITE, [100, 0, 1180, 1280])])
+                .unwrap()
+        };
 
+        let redrawn = playstation(&original, &square).unwrap();
+
+        let disc = look(&redrawn, click - 2).unwrap();
         let label = look(&redrawn, click).unwrap();
-        let between = look(&redrawn, click - 1).unwrap();
-
-        // "L3", two half-em squares 1.1 ems wide, fill the 896 twips (70%
-        // of the frame) of its room, around the frame's middle.
-        assert_eq!((label.low.x, label.high.x), (192, 1088));
+        // The frame becomes a plain disc as large as the sticks' own icons'
+        // (its curves stay inside), in the frame's colour, around the
+        // title's letter.
+        let point = |x, y| Point { x, y };
+        assert_eq!((disc.low, disc.high), (point(0, 0), point(1280, 1280)));
+        assert_eq!(disc.rgba, Some(WHITE));
+        // "L3", two half-em squares 1.1 ems wide, fill the 909 twips (71%
+        // of the disc) of its room, around the disc's middle.
+        assert_eq!((label.low.x, label.high.x), (186, 1094));
         assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        assert_eq!(
-            (between.low, between.high),
-            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
-        );
+        // The shape between (a hold ring) stays.
+        assert_eq!(look(&redrawn, click - 1), look(&original, click - 1));
     }
 
     #[test]

@@ -51,12 +51,12 @@ a shape, give it a colour and empty it, but not add one.
 
   | Symbol | Width | Stroke |
   |---|---|---|
-  | circle | 68% | 10.5% |
-  | triangle | 68% (60% tall) | 12% |
-  | square | 58% | 10% |
-  | cross | 55% | 12% (the bars, with flat ends) |
+  | circle | 71.5% | 10.5% |
+  | triangle | 75.5% (0.9 of that tall) | 12% |
+  | square | 62% | 10% |
+  | cross | 63% | 12% (the bars, with flat ends) |
 
-  The triangle is raised a twelfth of its height so that it looks centred.
+  The triangle is raised 11% of its height so that it looks centred.
 - A shoulder's or trigger's back shape becomes a near-square tag in the
   frame's colour, 1.2 times as wide as it is tall, kept inside the frame.
   L1, R1, L2 and R2 are set on it in Segoe UI Bold (the host's font, as
@@ -64,9 +64,10 @@ a shape, give it a colour and empty it, but not add one.
   title's own lettering. A trigger's two letters are two shapes, so each
   gets one character; the shapes between them and the frame (a hold ring)
   stay.
-- A stick click reads L3 or R3 in the same font, 43% of its frame tall
-  like the title's L and R of the sticks' directions, and the shapes
-  between its frame and its letter (the click's arrows or ring) go.
+- A stick click's frame becomes a plain disc in the frame's colour, as
+  large as the disc of the sticks' own icons (the L and R), with L3 or R3
+  on it in the same font, 71% of the disc wide and 46% tall, in the
+  letters' colour. The shapes between (a hold ring) stay.
 - View's frame and letters go, and its back shape becomes the touchpad in
   the frame's colour: 1.2 frames wide at the top, one at the bottom, half
   a frame tall, the bottom edge bowing down a little.
