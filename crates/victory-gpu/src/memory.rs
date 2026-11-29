@@ -299,6 +299,25 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// last report.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// Count of plausible 40-bit console pages (`[128 GiB, 1 TiB)`) rejected at
+/// the by-address directory ceiling so silent #218/#2356 corruption is loud.
+static ABOVE_CEILING: AtomicU64 = AtomicU64::new(0);
+
+fn note_above_ceiling(page: u64) {
+    const CONSOLE_40BIT_PAGES: u64 = (1u64 << 40) / PAGE;
+    if page >= u64::from(MEMORY_PAGES) - 1 && page < CONSOLE_40BIT_PAGES {
+        let n = ABOVE_CEILING.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                address = format_args!("{:#x}", page * PAGE),
+                page = format_args!("{page:#x}"),
+                ceiling_pages = MEMORY_PAGES - 1,
+                count = n,
+                "by-address directory: title address exceeds 128 GiB directory ceiling (shaders read 0; #218/#2356)"
+            );
+        }
+    }
+}
 
 /// [`MEMORY`] taken, timed.
 struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
@@ -456,7 +475,11 @@ impl Memory {
     fn possible(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if page >= u64::from(MEMORY_PAGES) - 1 {
+            note_above_ceiling(page);
+            return false;
+        }
+        if page < 0x1_0000 || self.refused.contains(&page) {
             return false;
         }
         let at = (page * PAGE) as usize;
@@ -1806,5 +1829,19 @@ mod tests {
         assert_eq!(gone, [2]);
         assert_eq!(held.len(), 1);
         assert!(held.live.contains(&5));
+    }
+
+    #[test]
+    fn above_ceiling_console_pages_are_counted_and_garbage_pointers_ignored() {
+        let before = ABOVE_CEILING.load(Relaxed);
+        // Inside directory (< 128 GiB): not counted.
+        note_above_ceiling(u64::from(MEMORY_PAGES) - 2);
+        assert_eq!(ABOVE_CEILING.load(Relaxed), before);
+        // Plausible 40-bit console address above 128 GiB: counted loudly.
+        note_above_ceiling(u64::from(MEMORY_PAGES));
+        assert_eq!(ABOVE_CEILING.load(Relaxed), before + 1);
+        // Unrelated garbage pointer >= 1 TiB: ignored (no log spam).
+        note_above_ceiling((1u64 << 40) / PAGE);
+        assert_eq!(ABOVE_CEILING.load(Relaxed), before + 1);
     }
 }
