@@ -480,6 +480,125 @@ fn lower_spilled_root_buffer(
     })
 }
 
+/// Lowers a compute program that reads a dword through the root view in user
+/// SGPRs 4-5 (not the spilled table's) at the lane's v0, and writes it to LDS.
+fn lower_root_view_read() -> Result<Lowered, crate::ShaderError> {
+    lower_root_view_load([
+        0xE030_1000,
+        0x8001_0100, // buffer_load_dword v1, v0, s[4:7], offen
+    ])
+}
+
+/// [`lower_root_view_read`] with the load `load` (two words) in its place.
+fn lower_root_view_load(load: [u32; 2]) -> Result<Lowered, crate::ShaderError> {
+    let words = vec![
+        0xBE80_03FF | 6 << 16,
+        0x0000_1000, // s_mov_b32 s6, records
+        0xBE80_03FF | 7 << 16,
+        0x0002_7FAC, // s_mov_b32 s7, word3
+        load[0],
+        load[1],
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![root(RootType::Descriptor, 4, 0)],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = spill::build(&native)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
+/// With `VICTORY_VIEW_REACH` a read through a root view notes how far it
+/// reached: the program binds `SLOT_VIEW_REACH` and asks the host for the
+/// view's title address, and its DXIL validates; without it, neither.
+#[test]
+fn a_root_view_read_notes_its_reach_only_when_asked() {
+    use crate::emit::shader::{FORCE_VIEW_REACH, SLOT_VIEW_REACH, USER_ROOT_ADDRESS};
+    let asks_address = |l: &Lowered| {
+        [USER_ROOT_ADDRESS, USER_ROOT_ADDRESS + 1]
+            .iter()
+            .all(|&k| l.user_data.iter().any(|u| u.root == RootType::Other(k)))
+    };
+    let plain = lower_root_view_read().unwrap();
+    assert!(!plain.root_uavs.contains(&SLOT_VIEW_REACH));
+    assert!(!asks_address(&plain), "{:?}", plain.user_data);
+    FORCE_VIEW_REACH.set(true);
+    let noted = lower_root_view_read();
+    FORCE_VIEW_REACH.set(false);
+    let noted = noted.unwrap();
+    assert!(noted.root_uavs.contains(&SLOT_VIEW_REACH), "{:?}", noted.root_uavs);
+    assert!(asks_address(&noted));
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+        v.validate(&mut noted.dxil.clone()).unwrap();
+        v.validate(&mut plain.dxil.clone()).unwrap();
+    }
+}
+
+/// A format load through a root view (a vertex fetch) notes its reach too,
+/// and validates.
+#[test]
+fn a_format_load_through_a_root_view_notes_its_reach() {
+    use crate::emit::shader::{FORCE_VIEW_REACH, SLOT_VIEW_REACH};
+    // tbuffer_load_format_x v1, v0, s[4:7], format 20 (32 UINT), offen
+    let load = [0xE800_0000 | 20 << 19 | 1 << 12, 0x8001_0100];
+    let plain = lower_root_view_load(load).unwrap();
+    assert!(!plain.root_uavs.contains(&SLOT_VIEW_REACH));
+    FORCE_VIEW_REACH.set(true);
+    let noted = lower_root_view_load(load);
+    FORCE_VIEW_REACH.set(false);
+    let noted = noted.unwrap();
+    assert!(noted.root_uavs.contains(&SLOT_VIEW_REACH), "{:?}", noted.root_uavs);
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+        v.validate(&mut noted.dxil.clone()).unwrap();
+    }
+}
+
+/// The host computes the entry a view notes in as the shader does.
+#[test]
+fn the_view_reach_entry_is_the_hash_of_the_address() {
+    use crate::emit::shader::{VIEW_REACH_ENTRIES, view_reach_entry};
+    assert_eq!(view_reach_entry(0), 0);
+    for low in [0x10u32, 0x1234_5670, 0xFFFF_FFF0] {
+        let e = view_reach_entry(low);
+        assert!(e < VIEW_REACH_ENTRIES);
+        assert_eq!(e, (low >> 4).wrapping_mul(0x9E37_79B1) >> 16);
+    }
+}
+
 fn iult_count(l: &Lowered) -> usize {
     l.cmp_preds.iter().filter(|&&p| p == pred::IULT).count()
 }

@@ -274,7 +274,7 @@ fn fill() {
         }
         let try_shared = shared_retry.ready(more_shared, Instant::now());
         if try_shared {
-            let made = host.shared_buffer_now(SIZE);
+            let made = crate::cardmem::within(crate::cardmem::Owner::BuffersAhead, || host.shared_buffer_now(SIZE));
             shared_retry.completed(Instant::now(), made.is_some());
             if let Some((buffer, data)) = made {
                 SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
