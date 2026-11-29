@@ -9980,6 +9980,16 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
+        // Every execution has finished. Poolable indirect buffers can serve
+        // another list rather than pinning each list's largest recording.
+        // Only share sizes the pool accepts and scratch closed in COMMON.
+        if uav_pool::uav_pool() && close_lean() < 2 {
+            let reusable = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner())
+                .take_if(|(_, size)| *size <= uav_pool::UAV_SPARE_MAX_ITEM);
+            if let Some(scratch) = reusable {
+                uav_pool::give_uavs(vec![scratch]);
+            }
+        }
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11204,8 +11214,8 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
+    /// clamped indirect arguments, reused across executions of this recording.
+    /// Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(crate::ahead::SIZE);
