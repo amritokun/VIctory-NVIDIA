@@ -11951,10 +11951,8 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
-    /// Room for the submission's one asking's ranges, and for
-    /// [`Batch::refresh_front`]'s walk over the steps.
+    /// Room for the submission's one asking's ranges.
     ranges: Vec<(usize, usize)>,
-    touches: Vec<Touch>,
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
@@ -12068,55 +12066,68 @@ fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
 /// title's bytes of before either.
 #[cfg(test)]
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
-    front_spans_into(steps, &mut at, &mut spans, &mut given);
+    let mut at = ByCopy::default();
+    let mut spans = Vec::new();
+    let mut given = Vec::new();
+    let mut plan = FrontSpans::new(&mut at, &mut spans, &mut given);
+    for step in steps {
+        plan.touch(step);
+    }
+    plan.finish();
     spans
 }
 
-fn front_spans_into(
-    steps: impl Iterator<Item = Touch>,
-    at: &mut ByCopy<usize>,
-    spans: &mut Vec<(usize, usize, usize)>,
-    given: &mut Vec<u32>,
-) {
-    at.clear();
-    spans.clear();
-    given.clear();
-    let (mut part, mut last) = (1, usize::MAX);
-    for step in steps {
+struct FrontSpans<'a> {
+    at: &'a mut ByCopy<usize>,
+    spans: &'a mut Vec<(usize, usize, usize)>,
+    given: &'a mut Vec<u32>,
+    part: u32,
+    last: usize,
+}
+
+impl<'a> FrontSpans<'a> {
+    fn new(at: &'a mut ByCopy<usize>, spans: &'a mut Vec<(usize, usize, usize)>, given: &'a mut Vec<u32>) -> Self {
+        at.clear();
+        spans.clear();
+        given.clear();
+        Self { at, spans, given, part: 1, last: usize::MAX }
+    }
+
+    fn touch(&mut self, step: Touch) {
         match step {
             Touch::Refresh(copy, from, to) => {
                 // (Most come several times on end.)
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
+                let i = if self.spans.get(self.last).is_some_and(|s| s.0 == copy) {
+                    self.last
                 } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
-                        given.push(0);
-                        spans.len() - 1
-                    })
+                    self.index(copy)
                 };
-                last = i;
-                if given[i] != part {
-                    let span = &mut spans[i];
+                self.last = i;
+                if self.given[i] != self.part {
+                    let span = &mut self.spans[i];
                     (span.1, span.2) = (span.1.min(from), span.2.max(to));
                 }
             }
             Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
+                let i = self.index(copy);
+                self.given[i] = self.part;
             }
-            Touch::Part => part += 1,
+            Touch::Part => self.part += 1,
             Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1 < s.2);
+
+    fn index(&mut self, copy: usize) -> usize {
+        *self.at.entry(copy).or_insert_with(|| {
+            self.spans.push((copy, usize::MAX, 0));
+            self.given.push(0);
+            self.spans.len() - 1
+        })
+    }
+
+    fn finish(self) {
+        self.spans.retain(|s| s.1 < s.2);
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -12282,7 +12293,6 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
-        self.touches.clear();
         self.front_at.clear();
         self.front_spans.clear();
         self.front_given.clear();
@@ -12438,19 +12448,20 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
+        let mut plan = FrontSpans::new(&mut self.front_at, &mut self.front_spans, &mut self.front_given);
+        // Plan in list order without storing a second copy of every touch.
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+                plan.touch(Touch::Part);
             }
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        plan.touch(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => plan.touch(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.textures.insert(std::sync::Arc::as_ptr(staging) as usize) {
                             due.push(staging.clone());
                         }
                     }
@@ -12458,12 +12469,7 @@ impl Batch {
                 }
             }
         }
-        front_spans_into(
-            self.touches.drain(..),
-            &mut self.front_at,
-            &mut self.front_spans,
-            &mut self.front_given,
-        );
+        plan.finish();
         let spans: Vec<_> = self
             .front_spans
             .drain(..)
