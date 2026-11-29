@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "monitor.rs"]
+mod monitor;
 
 #[path = "heap_budget.rs"]
 mod heap_budget;

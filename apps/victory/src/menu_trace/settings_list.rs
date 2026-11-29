@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use victory_core::settings::Text;
+use victory_core::settings::{ChoiceSetting, Text};
 use victory_gpu::graphics_settings::{
     self, ConsoleProfile, DlssQuality, FrameGenProvider, FrameGeneration,
     FrameGenerationActivity, GraphicsChoice, GraphicsUpscaler, SeriesSResolution,
@@ -77,8 +77,9 @@ pub(super) struct ListSetting {
 
 impl ListSetting {
     pub(super) const fn of<C: GraphicsChoice>() -> Self {
+        let typed = ChoiceSetting::<C>::new();
         Self {
-            name: C::NAME,
+            name: typed.name(),
             labels: labels_of::<C>,
             selection: selection_of::<C>,
             available: C::available,

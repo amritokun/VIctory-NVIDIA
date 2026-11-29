@@ -4,6 +4,11 @@ VIctory adds an opt-in **Settings → Graphics** tab to the game's native settin
 
 The native tab and the **F1** overlay use the same typed graphics choices and launcher settings file. A choice made in either menu is therefore reflected in the other. Restart-required preferences are saved immediately; Frame Generation can also request a live change when the selected presenter is ready.
 
+The implementation also carries runtime-generated display choices through the
+same settings model. Windows display-output enumeration supplies connected
+monitor labels for callers that need them, while the stock Monitor setter
+remains isolated until its title-side value contract is verified.
+
 This document describes the implementation in [PR #1382](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1382). It supersedes the original one-row integration proposal in [PR #75](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/75), which was incorporated into main in commit [8fc2254](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/8fc22547c81a0ae6e2e9d0669f776854016fb8a1).
 
 ## What the tab contains
@@ -19,6 +24,32 @@ This document describes the implementation in [PR #1382](https://github.com/trus
 | **Advanced** | Frame Generation multiplier | Off / 2× / 3× / 4× / 5× / 6×, limited by provider and GPU | Live when the presenter is prepared; otherwise on restart |
 
 The tab is inserted after **Display**. Its **Display** and **Advanced** groups contain seven VIctory-owned settings. The title's native list widgets provide the arrows, option labels, selection counter, help text, keyboard navigation, and controller navigation.
+
+## Stock Graphics inventory
+
+The upstream investigation in issue #2862 established that the hidden Graphics
+page builds 77 row objects and displays 76 rows. The rows fall into these
+auditable ranges:
+
+| Rows | Meaning |
+| :--- | :--- |
+| G1-G19 | Ambient lighting, anisotropic filtering, target frame rate, directional shadows, AMD FSR quality, global illumination, preset, hair, lighting, local shadows, mirrors, particles, reflections, subsurface scattering, TAA, tessellation, textures, volumetrics, and water |
+| G20-G34 | Async compute, alpha transmission, BVH quality, damage, decals, deep surface quality, screen-space sun shadows, FSR sharpening, fur, grass LOD, hair memory, hair simulation, LOD scale, texture streaming, and lens-flare resolution |
+| G35-G44 | Motion blur, particle lighting, pedestrian textures, prop textures, parallax occlusion, ray-traced directional/local/LOD/dynamic shadows, and render scaling |
+| G45-G59 | Scattering volumes, alpha and tinted shadows, grass/long/particle/soft shadows, sharpening, terrain, terrain shadows, trees, tree tessellation, imposters, and vehicle LOD |
+| G60-G73 | Vehicle textures, volumetric lighting and resolution, water lighting, water reflection axes, screen-space reflections, water reflections/refraction/simulation/waves/tessellation, world-height shadows, and map MSAA |
+| G74-G77 | GPU adapter, monitor, triple buffering, and VSync |
+
+The row metadata identifies list, toggle, numeric, and slider controls, but the
+stock save path can recreate render targets and has reproduced an out-of-memory
+failure. The repository therefore keeps stock rows read-only while the
+settings framework validates values independently. The native list adapter is
+used only for VIctory-owned rows whose setter and restart semantics are known.
+
+Monitor enumeration is implemented as a dynamic, platform-independent choice
+model with a Windows display-output provider. The stock Monitor row is not wired
+to it until its backing value and setter are verified. GPU adapter selection and
+monitor-output selection remain separate concepts.
 
 When a setting is unavailable, VIctory publishes its availability to the native row. The game can then show its own lock icon and greyed-out label. Availability is checked again when a choice is saved, so a disabled row cannot be bypassed by sending a commit directly.
 
@@ -529,6 +560,8 @@ Open **Settings → Graphics**. Check the Display and Advanced groups, switch be
 - [x] Unavailable controls showed the native lock icon and greyed-out label.
 - [x] DLSS multiplier reached 5× without reopening Graphics.
 - [x] FSR 3 navigation wrapped between Off and 2×.
+- [x] Added the typed `ChoiceSetting` and `DynamicChoice` setting abstractions.
+- [x] Added the Windows connected-monitor enumerator and its UTF-16 label test.
 
 **Still to verify on the latest branch head:**
 
@@ -538,6 +571,7 @@ Open **Settings → Graphics**. Check the Display and Advanced groups, switch be
 - [ ] Recheck provider-dependent multiplier limits.
 - [ ] Verify pending and active Frame Generation help states.
 - [ ] Complete reset/save verification on a copied profile.
+- [ ] Wire detected monitor choices to the title's stock Monitor setter.
 
 ### Rust tests and build checks
 
