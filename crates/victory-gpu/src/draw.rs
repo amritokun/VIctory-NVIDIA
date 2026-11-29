@@ -2588,6 +2588,7 @@ impl State {
         if !self.targets_synced {
             for &t in &self.targets {
                 crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                list.render_target_written(t as This);
             }
             self.targets_synced = true;
         }
