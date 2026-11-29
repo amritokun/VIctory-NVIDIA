@@ -11,7 +11,7 @@ impl Taken {
         Self { words: vec![0; len.div_ceil(64)], len }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn get(&self, at: usize) -> Option<bool> {
         (at < self.len).then(|| self.words[at / 64] >> (at % 64) & 1 != 0)
     }
