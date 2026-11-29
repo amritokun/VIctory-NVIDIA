@@ -56,7 +56,9 @@
    signed): "More info", then "Run anyway".
 
 Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
-by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
+by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on,
+PlayStation buttons when CONTROLS is DUALSENSE or `VICTORY_PROMPTS=playstation`
+is set ([docs/playstation-prompts.md](docs/playstation-prompts.md)).
 Animated hold prompts keep their original icons. A custom mouse-and-keyboard
 bindings file keeps the gamepad pictures.
 
