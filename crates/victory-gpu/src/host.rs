@@ -3450,6 +3450,100 @@ impl CardShared {
 /// slots fetched instead (its slots ran out, or the range was not compared).
 static CAPTURE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Diagnostics: which shaders' declared writes the compare hashes, and how
+/// much of it changed (`VICTORY_DECLARED_BY=1`; off by default). A shader's
+/// declarations are kept in the list that records them ([`declared_by`]),
+/// go to its submission's card plan, and when the flight lands each piece
+/// the compare hashed is counted for every shader whose declarations reach
+/// it ([`declared_by_hashed`]). The pieces hashed and found the same are what
+/// a record of the pieces shaders actually write would spare.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn declared_by_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DECLARED_BY"))
+}
+
+/// A shader (its hash as a number) declares `[address, address + len)` of
+/// `shadow` written in `list`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn declared_by(list: &HostList, shadow: &crate::shadow::Shadow, address: u64, len: u64, shader: u64) {
+    if !declared_by_on() || !shadow.carded() || len == 0 {
+        return;
+    }
+    list.deferred().declared_by.insert((shadow.id(), address as usize, (address + len) as usize, shader));
+}
+
+/// Per shader: pieces hashed, of them found changed; then all pieces hashed
+/// and those no declaration of a known shader reaches (under `u64::MAX`).
+#[cfg(feature = "diagnostics")]
+static DECLARED_BY: Mutex<Option<std::collections::HashMap<u64, [u64; 2]>>> = Mutex::new(None);
+
+/// A landed flight's compare results: each piece counted for the shaders
+/// whose declarations reach it.
+#[cfg(feature = "diagnostics")]
+fn declared_by_hashed(plan: &CardPlan, differs: &[u32]) {
+    let mut all = DECLARED_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    for r in plan.ranges.iter().filter(|r| !r.picked && r.compared) {
+        let (id, (from, to)) = (r.shadow.id(), r.declared);
+        // Per shader, what it declared over this range, joined.
+        let mut per: std::collections::BTreeMap<u64, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
+        for &(_, a, b, shader) in plan.declared_by.iter().filter(|d| d.0 == id && d.1 < to && from < d.2) {
+            per.entry(shader).or_default().push((a, b));
+        }
+        for spans in per.values_mut() {
+            join_ranges(spans, []);
+        }
+        let start = r.shadow.span().0 as usize;
+        for p in 0..r.span.pieces {
+            let (lo, hi) = r.shadow.card_piece(&r.span, p);
+            let (lo, hi) = (start + lo, start + hi);
+            let changed = differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+            let mut known = false;
+            for (shader, spans) in &per {
+                if touches(spans, lo, hi) {
+                    known = true;
+                    let e = all.entry(*shader).or_default();
+                    e[0] += 1;
+                    e[1] += u64::from(changed);
+                }
+            }
+            let e = all.entry(u64::MAX).or_default();
+            e[0] += 1;
+            e[1] += u64::from(!known);
+        }
+    }
+}
+
+/// For the frame-rate line ([`declared_by_on`]).
+#[cfg(feature = "diagnostics")]
+fn declared_by_line(frames: f64) {
+    if !declared_by_on() {
+        return;
+    }
+    let all = DECLARED_BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let [total, unknown] = all.get(&u64::MAX).copied().unwrap_or_default();
+    let mut by: Vec<(u64, [u64; 2])> = all.into_iter().filter(|(s, _)| *s != u64::MAX).collect();
+    by.sort_unstable_by_key(|(_, [hashed, _])| std::cmp::Reverse(*hashed));
+    let mb = |pieces: u64| pieces as f64 * 65536.0 / 1e6 / frames;
+    tracing::info!(
+        "the compare per frame (VICTORY_DECLARED_BY): {:.0} pieces hashed ({:.0} MB), {:.0} of them no shader of a list declared",
+        total as f64 / frames,
+        mb(total),
+        unknown as f64 / frames,
+    );
+    for (shader, [hashed, changed]) in by.into_iter().take(15) {
+        tracing::info!(
+            "  declared by shader {shader:016x}: {:.0} pieces a frame hashed ({:.0} MB), {:.1} changed ({:.1}%), {:.0} MB hashed for nothing",
+            hashed as f64 / frames,
+            mb(hashed),
+            changed as f64 / frames,
+            100.0 * changed as f64 / hashed.max(1) as f64,
+            mb(hashed - changed),
+        );
+    }
+}
+
 /// The bytes of a slot of the capture: as `SLOT` in [`CARD_COMPARE`].
 const CAPTURE_SLOT: u64 = 65600;
 
@@ -3959,6 +4053,9 @@ struct CardPlan {
     /// With [`land_capture`]: its slots of the capture, and the run of the
     /// ring they are (given back by `Host::card_done`).
     capture: Option<(Capture, (u32, u32))>,
+    /// Diagnostics: the declarations of its lists, by shader ([`declared_by`]).
+    #[cfg(feature = "diagnostics")]
+    declared_by: Vec<(u64, usize, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3998,6 +4095,11 @@ struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Diagnostics (`VICTORY_DECLARED_BY=1`, [`declared_by`]): which shader
+    /// declared which range of which host copy written, in this list: host
+    /// copy, title addresses, shader.
+    #[cfg(feature = "diagnostics")]
+    declared_by: std::collections::HashSet<(u64, usize, usize, u64)>,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -4752,6 +4854,10 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// Diagnostics: the declarations of the submission's lists, by shader
+    /// ([`declared_by`]), for its plan.
+    #[cfg(feature = "diagnostics")]
+    declared_by: Vec<(u64, usize, usize, u64)>,
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -6536,6 +6642,8 @@ fn late_line(frames: f64) {
     fill_wait::log(frames);
     #[cfg(feature = "diagnostics")]
     crate::fence::stage_line();
+    #[cfg(feature = "diagnostics")]
+    declared_by_line(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
@@ -7291,6 +7399,9 @@ impl Host {
             dirty,
             whole,
             own,
+            // (The caller's, who has the lists.)
+            #[cfg(feature = "diagnostics")]
+            declared_by: Vec::new(),
         })
     }
 
@@ -7306,6 +7417,8 @@ impl Host {
             dirty,
             whole,
             own,
+            #[cfg(feature = "diagnostics")]
+            declared_by,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -7503,6 +7616,8 @@ impl Host {
             _fallback_uploads: fallback_uploads,
             upload_slot,
             capture: None,
+            #[cfg(feature = "diagnostics")]
+            declared_by,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -8070,6 +8185,12 @@ impl Host {
                     }
                 }
                 captured.extend(this);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if declared_by_on() && let Some(differs) = differs {
+            for &(plan, _) in plans {
+                declared_by_hashed(plan, differs);
             }
         }
         if let Some(differs) = differs {
@@ -9513,6 +9634,24 @@ impl Host {
             (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
         } else {
             (self.card_before(&declared, &picked, flown), None)
+        };
+        // Diagnostics (`VICTORY_DECLARED_BY`): which shader declared what, for
+        // the plan, made now or by the thread that sends.
+        #[cfg(feature = "diagnostics")]
+        let (card, take) = {
+            let by: Vec<(u64, usize, usize, u64)> = if declared_by_on() {
+                runs.iter().flat_map(|l| l.deferred().declared_by.iter().copied().collect::<Vec<_>>()).collect()
+            } else {
+                Vec::new()
+            };
+            let card = card.map(|mut plan| {
+                plan.declared_by.extend(by.iter().copied());
+                plan
+            });
+            (card, take.map(|mut take| {
+                take.declared_by = by;
+                take
+            }))
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
