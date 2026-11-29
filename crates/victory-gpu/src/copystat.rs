@@ -1558,6 +1558,12 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    tracing::info!(
+        "  R20 barrier groups since start: {} calls named exactly 1 group; {} calls named >1 ({} groups in all)          [read-only classifier, no barrier changed]",
+        crate::list::BARRIER_G1.load(std::sync::atomic::Ordering::Relaxed),
+        crate::list::BARRIER_GN_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        crate::list::BARRIER_GN_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
+    );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();

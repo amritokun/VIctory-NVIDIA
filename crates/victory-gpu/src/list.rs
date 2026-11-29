@@ -2260,6 +2260,13 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static BARRIER_G1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static BARRIER_GN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static BARRIER_GN_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2270,6 +2277,15 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        // R20 read-only: how many groups a call named (a call always emits ONE
+        // global UAV barrier regardless), so [1]=calls with exactly 1 group,
+        // [2]=groups named in calls with >1 (the targeted-barrier headroom).
+        if count == 1 {
+            BARRIER_G1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            BARRIER_GN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BARRIER_GN_GROUPS.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+        }
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
