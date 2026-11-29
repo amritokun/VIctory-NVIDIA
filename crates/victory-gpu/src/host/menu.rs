@@ -1963,26 +1963,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    // SAFETY: restore the two variables changed by this Windows-only test.
-                    unsafe {
-                        match value {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Restore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&key| (key, std::env::var_os(key))).collect())
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                // SAFETY: caller holds `ENV_LOCK` for the lifetime of this guard.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
                     }
                 }
             }
         }
-        let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
+    }
+
+    #[test]
+    fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore::capture(&["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"]);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
-        // SAFETY: the focused test runs serially; Windows serializes environment access.
+        // SAFETY: `ENV_LOCK` serializes tests touching these environment variables.
         unsafe {
             std::env::set_var("VICTORY_MENU_FILE", &file);
             std::env::remove_var("VICTORY_SHADOW_LIFT");
@@ -2023,6 +2032,7 @@ mod tests {
 
     #[test]
     fn preload_restart_preserves_paths_and_working_directory() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A successful menu restart exits its process. Only the child takes that path.
         const RESULT: &str = "VICTORY_TEST_PRELOAD_RESTART_RESULT";
         if std::env::var_os(RESULT).is_some() {
@@ -2094,9 +2104,23 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        struct RemoveDir(std::path::PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore::capture(&[
+            "VICTORY_MENU_FILE",
+            "VICTORY_HOME",
+            "VICTORY_MENU_DLSS",
+            "VICTORY_MENU_FPS",
+        ]);
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
+        let _clean_home = RemoveDir(home.clone());
+        // SAFETY: `ENV_LOCK` serializes tests touching these environment variables.
         unsafe {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
@@ -2124,7 +2148,6 @@ mod tests {
             assert!(note.len() <= COLUMNS as usize, "{note}");
             assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
         }
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2345,23 +2368,18 @@ mod tests {
 
     #[test]
     fn vehicle_auto_center_zero_is_normalized_to_off() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
         assert_eq!(shown_value(item, ""), "OFF");
         assert_eq!(shown_value(item, "1"), "ON");
-        // SAFETY: isolated env var check inside menu unit tests.
-        let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
+        let _restore = Restore::capture(&["VICTORY_VEHICLE_AUTO_CENTER"]);
+        // SAFETY: `ENV_LOCK` serializes tests touching these environment variables.
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
         let menu = Menu::new();
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
         assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
-                None => std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER"),
-            }
-        }
     }
 
     #[test]

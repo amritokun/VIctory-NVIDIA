@@ -10516,10 +10516,21 @@ mod audit_regressions {
             return; // no host GPU
         };
         heap.host.set(Some(host_heap)).ok().unwrap();
+        let heap_ptr = &*heap as *const Heap as usize;
+        struct Unregister(usize);
+        impl Drop for Unregister {
+            fn drop(&mut self) {
+                crate::descriptor::SHADER_HEAPS
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|&(_, _, at)| at != self.0);
+            }
+        }
         SHADER_HEAPS
             .write()
             .unwrap()
-            .push((start, start + 256, &*heap as *const Heap as usize));
+            .push((start, start + 256, heap_ptr));
+        let _unregister = Unregister(heap_ptr);
         let h = heap.host.get().unwrap().as_ref().unwrap();
         std::thread::scope(|s| {
             // Pause the copy at slot 1 so the observer runs after slot 0 was mirrored.
