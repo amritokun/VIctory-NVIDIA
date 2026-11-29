@@ -1388,7 +1388,18 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
-        require_direct_heaps(&device);
+        if let Err(text) = require_direct_heaps(&device) {
+            // A title's run says so and ends (the text already reads as the
+            // reason); a test binary hands it back, so `host()` is `None` and
+            // the device tests skip as they do without an adapter.
+            if cfg!(test) {
+                tracing::warn!("{text}");
+                return Err(anyhow::anyhow!("{text}"));
+            }
+            tracing::error!("{text}");
+            println!("{text}");
+            std::process::exit(3);
+        }
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -16195,7 +16206,11 @@ pub(crate) fn transition(
 /// could be made, and the title failed a few seconds later with nothing said
 /// of why (RTX 2080 Ti and RTX 2070 reports, Windows 10, 2026-11-27). Said
 /// plainly here, and the process ends.
-fn require_direct_heaps(device: &ID3D12Device) {
+///
+/// The ending is for a title's run. A unit-test binary must not end: the
+/// tests that need a device take `host()` being `None` and skip, as they do on
+/// a PC with no adapter at all, so [`create`] hands the reason back instead.
+fn require_direct_heaps(device: &ID3D12Device) -> Result<(), String> {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
     // SAFETY: the feature query writes the structure of the given size.
     let asked = unsafe {
@@ -16204,16 +16219,14 @@ fn require_direct_heaps(device: &ID3D12Device) {
     let model_ok = asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
     let root_ok = root_with_direct_heaps(device);
     if model_ok && root_ok {
-        return;
+        return Ok(());
     }
     let text = format!(
         "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.",
         model.HighestShaderModel.0,
         if root_ok { "made" } else { "refused" }
     );
-    tracing::error!("{text}");
-    println!("{text}");
-    std::process::exit(3);
+    Err(text)
 }
 
 fn root_with_direct_heaps(device: &ID3D12Device) -> bool {

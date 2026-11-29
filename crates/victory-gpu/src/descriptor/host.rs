@@ -10738,7 +10738,11 @@ mod view_limit_tests {
                 "chosen host view heap size {chosen_total} exceeds device limit {limit}"
             );
         }
-        let heap = HostHeap::new(false, 1024).expect("host view heap");
+        // A heap needs the host device, which a PC without SM 6.6 has none of.
+        let Some(heap) = HostHeap::new(false, 1024) else {
+            eprintln!("no host view heap without an SM 6.6 device; the rest of this test is not run");
+            return;
+        };
         assert!(heap.count() > 0);
 
         if let Some(q) = &info {

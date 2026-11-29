@@ -2422,6 +2422,12 @@ mod tests {
     fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 64 << 10;
+        // `find` makes the window's copy when none is made yet, which needs a
+        // device; without one the test has nothing to hold.
+        let Some(_) = host() else {
+            eprintln!("no host D3D12 device; the stale shadow holder test is not run");
+            return;
+        };
         // SAFETY: private committed test pages kept alive for the registered Shadow.
         let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(start, 0);
