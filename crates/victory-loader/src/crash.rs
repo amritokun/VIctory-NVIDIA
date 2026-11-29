@@ -47,9 +47,20 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone.
+/// crash can be read after the console is gone, and every allocation the
+/// system refuses (`victory_core::heap`).
 pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
+        // Opened now and kept open for the allocator: a refusal is written
+        // without allocating, and opening a file allocates.
+        if let Some(path) = LOG.get()
+            && let Ok(log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            victory_core::heap::log_failures_to(log);
+        }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
@@ -1702,5 +1713,35 @@ mod tests {
             assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    /// In a child process of the next test: the crash log where
+    /// `VICTORY_HEAP_LOG` says, then an allocation no PC can give.
+    #[test]
+    fn refused_allocation_child() {
+        let Some(log) = std::env::var_os("VICTORY_HEAP_LOG") else {
+            return;
+        };
+        log_crashes_to(log.into());
+        let layout = std::alloc::Layout::from_size_align(1 << 62, 64).unwrap();
+        // SAFETY: a layout of non-zero size; nothing is made.
+        let at = unsafe { std::alloc::GlobalAlloc::alloc(&victory_core::heap::Heap, layout) };
+        assert!(at.is_null());
+    }
+
+    #[test]
+    fn a_refused_allocation_is_in_the_crash_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("crashes.log");
+        let child = "crash::tests::refused_allocation_child";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", child, "--nocapture"])
+            .env("VICTORY_HEAP_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let named = "VIctory: an allocation of 4611686018427387904 bytes (alignment 64) failed: ";
+        assert!(text.contains(named), "crash log: {text:?}");
     }
 }
