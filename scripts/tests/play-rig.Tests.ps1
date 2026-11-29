@@ -199,10 +199,13 @@ try {
         It 'records the run with its memory columns, keeping older rows' {
             New-Runs @((Row '' 29))
             $env:FAKE_PLAY_SECONDS = '12'
-            [void](Invoke-Launcher @('-Preload', 'no', '-Try', 'cores'))
+            $out = Invoke-Launcher @('-Preload', 'no', '-Try', 'cores')
             $rows = @(Import-Csv (Join-Path $home_ 'rig-runs.csv'))
             $rows.Count | Should Be 2
-            $rows[1].Variant | Should Match '^cores=(layer|pcores)$'
+            # -Try cores only picks a variant on a CPU with fast and slow cores; on one with a single kind (most
+            # AMD parts, older Intel ones, CI runners) the launcher says so and the row has no variant.
+            if ($out -match 'this CPU has one kind of core') { $rows[1].Variant | Should BeNullOrEmpty }
+            else { $rows[1].Variant | Should Match '^cores=(layer|pcores)$' }
             $rows[1].GameSeconds | Should Be '90'
             $rows[1].CommitStartGB | Should Not BeNullOrEmpty
             $rows[1].PeakGameGB | Should Not BeNullOrEmpty
