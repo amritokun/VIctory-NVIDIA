@@ -1404,6 +1404,30 @@ tiles in a heap the CPU maps are spoken of by no document, one driver was
 asked, and a driver that refuses may remove the device, at the first such
 copy. It is a switch to try on a card and report, not a default.
 
+**Through the title's own calls, without the title.** `host::membench`
+makes its frames through the objects' tables as a title does: queues,
+lists, buffer copies, a fence, the relay. Its source buffer is what the
+title's CPU writes and the card only reads; `VICTORY_MEMBENCH_RO=whole`
+now says so of all of it and `=half` of its second half, as a title does
+with read-only GPU page protection. Then
+`memory_bench_reclaims_and_regrows_with_correct_bytes`, which copies
+32 MiB out of that source on the card, fetches it back and compares every
+byte with the source, twice:
+
+| The source's copy | Without the relay | With `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` |
+|---|---|---|
+| Two sides (nothing set) | bytes match | bytes match |
+| One mapped copy (`whole`, `VICTORY_RO_BAR=1`) | bytes match | bytes match |
+| Its second half in mapped tiles (`half`, `VICTORY_RO_TILES=1`) | bytes match | bytes match |
+| In place (`whole`, `VICTORY_RO_INPLACE=1`, `VICTORY_CARD_BUFFERS_MIN_MB=16`) | bytes match | bytes match, with the bench's own count of what was fetched set aside: it fails at that count with or without the switch whenever the source is not on the card |
+
+The test prints what copy the source got, and each row got the one named.
+`memory_bench_pressure_lets_idle_go` passes with the second and third
+rows. `memory_bench_steady_state` fails on `f72cec77` itself (the
+process's private bytes grow by 17 to 40 MB over its 240 frames) and the
+same with these switches off, run by run in turn with it; it is no judge
+here until that is found.
+
 **The runs that judge these four.** None has met the title. Each of these
 is one run over the same stretch from the same save, read off the
 ten-second lines, and each answers one question:

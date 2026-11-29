@@ -277,6 +277,18 @@ impl Rig {
             (resource, at as usize)
         };
         let (src, dst, big) = (buffer(SRC), buffer(DST), buffer(BIG));
+        // The source is what the title's CPU writes and the card only reads.
+        // `VICTORY_MEMBENCH_RO=whole` says so of all of it, as a title does
+        // with read-only GPU page protection, `=half` of its second half:
+        // with `VICTORY_RO_BAR=1`, or `VICTORY_RO_TILES=1`, the copies that
+        // read it then read a copy made for such memory, and the bytes the
+        // tests compare came through it. (Before its copy is first asked
+        // for.)
+        match std::env::var("VICTORY_MEMBENCH_RO").as_deref() {
+            Ok("whole") => crate::shadow::title_memory_gpu_readonly(src.1, SRC),
+            Ok("half") => crate::shadow::title_memory_gpu_readonly(src.1 + SRC / 2, SRC / 2),
+            _ => {}
+        }
         // Host copies made by views, as a draw's would.
         crate::shadow::find(dst.1 as u64, 1).expect("the destination's host copy");
         let carded = crate::shadow::find(big.1 as u64, 1)
@@ -895,5 +907,13 @@ fn memory_bench_reclaims_and_regrows_with_correct_bytes() {
             }
         }
         println!("reclaim/regrow round {round}: copied bytes match; idle lists and peak fetch capacity reclaimed");
+        if let Some(source) = crate::shadow::find(rig.src.1 as u64, 1) {
+            println!(
+                "the source's host copy: two sides {}, made for memory read-only to the card {}, a part in tiles the CPU maps {}",
+                source.carded(),
+                source.read_only_to_the_card(),
+                source.has_mapped_tiles()
+            );
+        }
     }
 }
