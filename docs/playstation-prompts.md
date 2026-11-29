@@ -17,22 +17,21 @@ instead, drawn in the colours of the title's own pictures.
 
 ## Turning it on
 
-The switch is read once, at start.
+The prompts follow the F1 settings, read once at start (SAVE AND RESTART
+NOW applies a change):
 
-- `victory play --set VICTORY_PROMPTS=playstation`, or
-- `setx VICTORY_PROMPTS playstation` in a command prompt, then a new window:
-  `victory play` keeps `VICTORY_PROMPTS` when it clears the other switches.
-
-`VICTORY_PROMPTS` takes:
-
-| Value | Prompts |
+| Setting | Prompts |
 |---|---|
-| not set, `keys` | keyboard key caps (the default) |
-| `playstation` | PlayStation buttons |
-| anything else (`gamepad`) | the title's Xbox pictures |
+| CONTROLS KEYBOARD, or MOUSE AND KEYBOARD on | keyboard key caps |
+| CONTROLS DUALSENSE (NATIVE) | PlayStation buttons |
+| anything else (AUTO, GAMEPAD) | the title's Xbox pictures |
 
-It only changes the pictures. Which pad is read is `VICTORY_CONTROLS`
-(F1: CONTROLS); a DualSense works with any prompts.
+The keyboard settings are asked first, so MOUSE AND KEYBOARD on gives key
+caps whatever CONTROLS says. `VICTORY_PROMPTS=playstation` gives the
+PlayStation buttons with any other CONTROLS setting too, for a PlayStation
+pad read through a remapper: `victory play --set VICTORY_PROMPTS=playstation`,
+or `setx VICTORY_PROMPTS playstation` in a command prompt, then a new window
+(`victory play` keeps `VICTORY_PROMPTS` when it clears the other switches).
 
 ## How it works
 
