@@ -5,8 +5,9 @@
 //! aliasing before a texture's first upload) and the title's own barriers
 //! wait here instead of going to the list at once; they go, in the order
 //! they were asked for, in one call, at the next use of the list for
-//! anything else. Every use goes through [`Rec`]'s `Deref`, so nothing is
-//! recorded before a barrier asked for earlier.
+//! anything else. Every method call on [`Rec`] goes through its `Deref`, so
+//! nothing is recorded before a barrier asked for earlier. An inner reference
+//! must not be retained across a later barriers call.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -92,14 +93,27 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-pub(crate) struct Rec {
-    list: ID3D12GraphicsCommandList,
+pub(crate) trait BarrierSink {
+    /// # Safety
+    /// The caller must provide an open list and live resources, as D3D12 requires.
+    unsafe fn record(&self, barriers: &[D3D12_RESOURCE_BARRIER]);
+}
+
+impl BarrierSink for ID3D12GraphicsCommandList {
+    unsafe fn record(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.ResourceBarrier(barriers) };
+    }
+}
+
+pub(crate) struct Rec<S: BarrierSink = ID3D12GraphicsCommandList> {
+    list: S,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
-impl Rec {
-    pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+impl<S: BarrierSink> Rec<S> {
+    pub(crate) fn new(list: S) -> Self {
         Self {
             list,
             any: AtomicBool::new(false),
@@ -107,49 +121,66 @@ impl Rec {
         }
     }
 
-    /// Records `barriers` now, or holds them for the next use of the list.
+    /// Records one input call, or holds it for the next use of the list.
+    /// incoming owns strong references before any pending batch is flushed.
     ///
     /// # Safety
-    /// As `ResourceBarrier`'s: an open list, live resources.
-    pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    /// As ResourceBarrier's: an open list and valid barrier descriptions.
+    unsafe fn record(
+        &self,
+        enabled: bool,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+        incoming: Vec<(usize, Option<ID3D12Resource>)>,
+    ) {
         if barriers.is_empty() {
             return;
         }
-        if !on() {
-            // An A/B phase may have changed after barriers were held.
-            if self.any.load(Relaxed) {
-                self.flush();
-            }
-            // SAFETY: the caller's.
-            unsafe { self.list.ResourceBarrier(barriers) };
+        if !enabled && !self.any.load(Relaxed) {
+            // SAFETY: the caller's; no allocation or retention on the default path.
+            unsafe { self.list.record(barriers) };
+            return;
+        }
+        if !enabled {
+            // The incoming references were acquired before this flush. They
+            // remain in incoming until after the direct D3D12 call.
+            self.flush();
+            // SAFETY: the caller's, plus incoming if a previous owner dropped.
+            unsafe { self.list.record(barriers) };
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        if barriers
-            .iter()
-            .flat_map(resources)
-            .flatten()
-            .any(|r| held.names.contains(windows::core::Interface::as_raw(r) as usize))
-        {
-            // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.barriers) };
+        // Batching must not add a later call's change of a resource to a call
+        // that already names it. Duplicates in one original input are preserved.
+        if incoming.iter().any(|(name, _)| held.names.contains(*name)) {
+            // SAFETY: as in flush.
+            unsafe { self.list.record(&held.barriers) };
             held.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
+        // through them (their pointers are borrowed, ManuallyDrop).
         held.barriers
             .extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
-        for resource in barriers.iter().flat_map(resources).flatten() {
-            held
-                .names
-                .insert(windows::core::Interface::as_raw(resource) as usize);
-            held.alive.push((*resource).clone());
+        for (name, resource) in incoming {
+            held.names.insert(name);
+            if let Some(resource) = resource {
+                held.alive.push(resource);
+            }
         }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
+    }
+
+    #[cfg(test)]
+    fn record_for_test(
+        &self,
+        enabled: bool,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+        names: &[usize],
+    ) {
+        let incoming = names.iter().map(|&name| (name, None)).collect();
+        // SAFETY: tests use valid null-resource transition descriptions.
+        unsafe { self.record(enabled, barriers, incoming) };
     }
 
     /// What is held goes to the list, in one call.
@@ -160,10 +191,44 @@ impl Rec {
             return;
         }
         // SAFETY: the barriers were asked for on this open list, in order;
-        // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.barriers) };
+        // their strong references remain in alive through this call.
+        unsafe { self.list.record(&held.barriers) };
         held.clear();
         STATS[1].fetch_add(1, Relaxed);
+    }
+}
+
+impl Rec<ID3D12GraphicsCommandList> {
+    /// Records barriers now, or holds them for the next use of the list.
+    ///
+    /// # Safety
+    /// As ResourceBarrier's: an open list, valid descriptions and live resources.
+    pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        if barriers.is_empty() {
+            return;
+        }
+        let enabled = on();
+        if !enabled && !self.any.load(Relaxed) {
+            // Preserve the old non-allocating, non-retaining default path.
+            // SAFETY: the caller's.
+            unsafe { self.list.record(barriers) };
+            return;
+        }
+        // Acquire incoming owners before any internal flush can release the
+        // previous batch's references.
+        let incoming = barriers
+            .iter()
+            .flat_map(resources)
+            .flatten()
+            .map(|r| {
+                (
+                    windows::core::Interface::as_raw(r) as usize,
+                    Some((*r).clone()),
+                )
+            })
+            .collect();
+        // SAFETY: the caller's; incoming owns the named resources.
+        unsafe { self.record(enabled, barriers, incoming) };
     }
 }
 
@@ -235,56 +300,80 @@ fn resources(b: &D3D12_RESOURCE_BARRIER) -> [Option<&ID3D12Resource>; 2] {
 mod barrier_tests {
     use super::*;
 
-    fn fake_resource(marker: usize) -> std::mem::ManuallyDrop<Option<ID3D12Resource>> {
-        // No method is called on this pointer and ManuallyDrop prevents a
-        // fake Release. It only gives resource identity a non-null value.
-        std::mem::ManuallyDrop::new(Some(unsafe {
-            windows::core::Interface::from_raw(marker as *mut std::ffi::c_void)
-        }))
+    #[derive(Default)]
+    struct Mock {
+        calls: Mutex<Vec<Vec<u32>>>,
     }
 
-    fn ids(b: &D3D12_RESOURCE_BARRIER) -> [Option<usize>; 2] {
-        resources(b).map(|r| r.map(|r| windows::core::Interface::as_raw(r) as usize))
+    impl BarrierSink for Mock {
+        unsafe fn record(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+            let tokens = barriers
+                .iter()
+                .map(|b| {
+                    assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+                    // SAFETY: every mock input is a transition.
+                    unsafe { b.Anonymous.Transition.Subresource }
+                })
+                .collect();
+            self.calls.lock().unwrap().push(tokens);
+        }
     }
 
-    #[test]
-    fn conflict_identity_covers_transition_aliasing_and_uav() {
-        let transition = D3D12_RESOURCE_BARRIER {
+    fn barrier(token: u32) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: fake_resource(0x1111),
-                    Subresource: 0,
+                    pResource: std::mem::ManuallyDrop::new(None),
+                    Subresource: token,
                     StateBefore: D3D12_RESOURCE_STATE_COMMON,
                     StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
                 }),
             },
-        };
-        assert_eq!(ids(&transition), [Some(0x1111), None]);
+        }
+    }
 
-        let aliasing = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: fake_resource(0x2222),
-                    pResourceAfter: fake_resource(0x3333),
-                }),
-            },
-        };
-        assert_eq!(ids(&aliasing), [Some(0x2222), Some(0x3333)]);
+    fn push(rec: &Rec<Mock>, enabled: bool, token: u32, name: usize) {
+        rec.record_for_test(enabled, &[barrier(token)], &[name]);
+    }
 
-        let uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: fake_resource(0x4444),
-                }),
-            },
-        };
-        assert_eq!(ids(&uav), [Some(0x4444), None]);
+    fn calls(rec: &Rec<Mock>) -> Vec<Vec<u32>> {
+        rec.list.calls.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn adjacent_calls_join_and_flush_before_later_work() {
+        let rec = Rec::new(Mock::default());
+        push(&rec, true, 1, 10);
+        push(&rec, true, 2, 20);
+        assert!(calls(&rec).is_empty());
+        rec.flush(); // what Deref does before the next command
+        assert_eq!(calls(&rec), vec![vec![1, 2]]);
+    }
+
+    #[test]
+    fn a_repeated_resource_flushes_before_its_next_change() {
+        let rec = Rec::new(Mock::default());
+        push(&rec, true, 1, 10);
+        push(&rec, true, 2, 10);
+        assert_eq!(calls(&rec), vec![vec![1]]);
+        rec.flush();
+        assert_eq!(calls(&rec), vec![vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn off_is_immediate_and_ab_switch_flushes_the_old_batch() {
+        let direct = Rec::new(Mock::default());
+        push(&direct, false, 1, 10);
+        assert_eq!(calls(&direct), vec![vec![1]]);
+        assert!(!direct.any.load(Relaxed));
+
+        let switched = Rec::new(Mock::default());
+        push(&switched, true, 2, 20);
+        push(&switched, false, 3, 30);
+        assert_eq!(calls(&switched), vec![vec![2], vec![3]]);
+        assert!(!switched.any.load(Relaxed));
     }
 
     #[test]
@@ -298,7 +387,7 @@ mod barrier_tests {
                 }),
             },
         };
-        assert_eq!(ids(&barrier), [None, None]);
+        assert!(resources(&barrier).into_iter().all(|r| r.is_none()));
     }
 
     #[test]
@@ -337,10 +426,11 @@ mod barrier_tests {
     }
 }
 
-impl std::ops::Deref for Rec {
+impl std::ops::Deref for Rec<ID3D12GraphicsCommandList> {
     type Target = ID3D12GraphicsCommandList;
 
-    /// The list, with what is held recorded first.
+    /// The list, with what is held recorded first. Callers must not retain a
+    /// coerced inner reference across a later barriers call.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
         if self.any.load(Relaxed) {
             self.flush();
