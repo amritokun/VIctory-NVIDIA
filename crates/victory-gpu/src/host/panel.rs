@@ -837,7 +837,7 @@ fn advice(s: &Sample) -> Vec<String> {
         add(gpu_line("LIMIT"), gpu_help);
     } else {
         let help = if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+            "TURN ON FRAME GEN; ALSO NEEDS RELAY WITH THIN OR ASYNC"
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
         };
