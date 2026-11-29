@@ -135,6 +135,20 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+fn allocation_size(size: u64, limit: u64) -> u64 {
+    size.max(8 << 20).checked_next_power_of_two().filter(|&rounded| rounded <= limit).unwrap_or(size)
+}
+
+#[test]
+fn submission_uploads_round_only_within_the_spare_limit() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(allocation_size(1, 256 * MIB), 8 * MIB);
+    assert_eq!(allocation_size(129 * MIB, 256 * MIB), 256 * MIB);
+    assert_eq!(allocation_size(257 * MIB, 256 * MIB), 257 * MIB);
+    assert_eq!(allocation_size(513 * MIB, 768 * MIB), 513 * MIB);
+    assert_eq!(allocation_size(u64::MAX, 768 * MIB), u64::MAX);
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,9 +157,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // Round for the next submission only if the spare pool can keep that buffer.
+    let size = allocation_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
