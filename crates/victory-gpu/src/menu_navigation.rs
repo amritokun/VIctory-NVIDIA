@@ -27,10 +27,9 @@ pub(crate) fn window(at: usize, total: usize, size: usize) -> std::ops::Range<us
     first..first.saturating_add(size).min(total)
 }
 
-pub(crate) fn caption(at: usize, total: usize, size: usize) -> String {
+pub(crate) fn page(at: usize, total: usize, size: usize) -> (usize, usize) {
     let size = size.max(1);
-    let page = at.min(total.saturating_sub(1)) / size + 1;
-    format!("PAGE {page}/{}   PGUP/PGDN PAGE   HOME/END FIRST/LAST", total.div_ceil(size).max(1))
+    (at.min(total.saturating_sub(1)) / size + 1, total.div_ceil(size).max(1))
 }
 
 #[cfg(test)]
@@ -72,12 +71,13 @@ mod tests {
     }
 
     #[test]
-    fn captions_match_the_visible_page() {
-        assert!(caption(0, 46, 20).starts_with("PAGE 1/3"));
-        assert!(caption(20, 46, 20).starts_with("PAGE 2/3"));
-        assert!(caption(45, 46, 20).starts_with("PAGE 3/3"));
-        assert!(caption(0, 1, 20).starts_with("PAGE 1/1"));
-        assert!(caption(0, 0, 20).starts_with("PAGE 1/1"));
-        assert!(caption(45, 46, 20).len() <= 60);
+    fn page_numbers_match_the_visible_window() {
+        assert_eq!(page(0, 46, 20), (1, 3));
+        assert_eq!(page(20, 46, 20), (2, 3));
+        assert_eq!(page(45, 46, 20), (3, 3));
+        assert_eq!(page(0, 1, 20), (1, 1));
+        assert_eq!(page(0, 0, 20), (1, 1));
+        assert_eq!(page(99, 46, 20), (3, 3));
+        assert_eq!(page(0, 1, 0), (1, 1));
     }
 }

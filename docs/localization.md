@@ -7,7 +7,7 @@ selected in the game.
 
 ## Selecting a language
 
-Open **F1 > LANGUAGE** and choose:
+Open **F1 > LANGUAGE** (the first settings row) and choose:
 
 - **AUTO** follows the Windows user locale.
 - **ENGLISH** keeps the original UI.
@@ -16,7 +16,25 @@ Open **F1 > LANGUAGE** and choose:
 The choice applies live and is stored in `victory-settings.txt`. The same
 setting can be passed as `VICTORY_UI_LANGUAGE` (`auto`, `en`, `zh-CN`, or a
 language tag installed below). If the variable is unset, existing
-installations continue to start in English.
+installations continue to start in English. An empty setting also means English;
+following Windows requires choosing **AUTO** explicitly.
+
+## Settings profiles and page navigation
+
+Language selection also covers the named settings-profile panel: save/load/restore
+buttons, the name editor, confirmations, errors and help are translated. Profile
+names are user data and are never translated. Names keep the original safe filename
+rules: 1-32 ASCII letters, digits, spaces, hyphens or underscores, without leading
+or trailing spaces or reserved Windows device names.
+
+Saving a profile includes `VICTORY_UI_LANGUAGE`. Loading it applies the language
+immediately, and restoring the pre-load settings restores the previous language.
+Older profiles without that key keep the current language instead of resetting it.
+
+**Page Up / Page Down** move by one page and **Home / End** select the first/last
+entry in the main menu, bindings, save picker and settings-profile picker. Page
+counters and key hints follow the selected language. These keys do not navigate
+away while a profile name is being entered or a binding is being captured.
 
 ## Adding another language
 

@@ -197,7 +197,8 @@ impl Store {
     }
 }
 
-/// ASCII name editing matches the overlay's glyph set. Held keys are sampled
+/// ASCII names keep file naming predictable on Windows in every UI language.
+/// Held keys are sampled
 /// on entry, so the Enter which opened the editor cannot also submit it.
 pub(crate) struct NameEntry {
     pub(crate) text: String,
@@ -269,6 +270,24 @@ mod tests {
         assert_eq!(store.restore(&next).unwrap(), values("quality"));
         assert!(read_text(&store.settings).unwrap().contains("VICTORY_MENU_DLSS=quality"));
         assert_eq!(store.names().unwrap(), ["TEST"]); // .previous is never a named profile.
+    }
+
+    #[test]
+    fn language_round_trips_and_older_profiles_keep_the_current_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("settings.txt")).unwrap();
+        let mut english = values("quality");
+        english.push(("VICTORY_UI_LANGUAGE".to_owned(), "en".to_owned()));
+        let mut chinese = english.clone();
+        chinese.last_mut().unwrap().1 = "zh-CN".to_owned();
+        store.save_new("chinese", &chinese).unwrap();
+        assert_eq!(store.load("chinese", &english).unwrap(), chinese);
+        assert_eq!(store.restore(&chinese).unwrap(), english);
+        store.save_new("legacy", &values("off")).unwrap();
+        let next = store.load("legacy", &chinese).unwrap();
+        assert_eq!(next[0].1, "off");
+        assert_eq!(next.last().unwrap().1, "zh-CN");
+        assert_eq!(store.restore(&next).unwrap(), chinese);
     }
 
     #[test]

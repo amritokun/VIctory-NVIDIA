@@ -83,17 +83,22 @@ pub fn language() -> String {
     }
     // An unset setting keeps the historical English UI.  AUTO is an explicit
     // choice and follows Windows; this avoids surprising existing users.
-    let requested = std::env::var("VICTORY_UI_LANGUAGE").unwrap_or_else(|_| ENGLISH.to_owned());
-    match requested.trim() {
-        "" | "auto" | "AUTO" => system_language(),
-        code => normalize(code),
-    }
+    let requested = requested_language();
+    if requested == "auto" { system_language() } else { requested }
 }
 
 /// The language requested without following the system locale.  Used by the
 /// F1 selector, which displays AUTO separately.
 pub fn requested_language() -> String {
-    std::env::var("VICTORY_UI_LANGUAGE").unwrap_or_else(|_| "auto".to_owned())
+    requested_value(std::env::var("VICTORY_UI_LANGUAGE").ok().as_deref())
+}
+
+fn requested_value(value: Option<&str>) -> String {
+    match value.map(str::trim) {
+        None | Some("") => ENGLISH.to_owned(),
+        Some(code) if code.eq_ignore_ascii_case("auto") => "auto".to_owned(),
+        Some(code) => normalize(code),
+    }
 }
 
 /// Translates an English source string.  Unknown strings and the English
@@ -480,6 +485,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absent_or_empty_preference_keeps_english_not_system_locale() {
+        for value in [None, Some(""), Some("  "), Some("en"), Some("en-US")] {
+            assert_eq!(requested_value(value), ENGLISH);
+        }
+        assert_eq!(requested_value(Some("auto")), "auto");
+        assert_eq!(requested_value(Some("AUTO")), "auto");
+        assert_eq!(requested_value(Some("zh_CN")), SIMPLIFIED_CHINESE);
+    }
+
+    #[test]
     fn built_in_catalog_has_the_expected_shape() {
         let catalog = parse_catalog(BUILTIN_ZH_CN).expect("built-in catalog parses");
         assert_eq!(catalog.name, "简体中文");
@@ -579,6 +594,47 @@ mod tests {
     fn simplified_script_tags_use_the_built_in_catalog_only() {
         assert!(load_catalog_from(&[], "zh-Hans-CN").is_some());
         assert!(load_catalog_from(&[], "zh-Hant-HK").is_none());
+    }
+
+    #[test]
+    fn profile_and_paging_messages_are_translated_with_safe_placeholders() {
+        with_language("zh-CN", || {
+            for key in [
+                "SETTINGS PROFILES (SAVE, LOAD, RESTORE)",
+                "SETTINGS PROFILES",
+                "SAVE NEW SETTINGS PROFILE",
+                "TYPE A NAME  BACKSPACE ERASES  ENTER SAVES  ESC CANCELS",
+                "UP/DOWN PICK  ENTER SELECTS  ESC GOES BACK",
+                "> NAME: {name}_",
+                "  {count} / {limit} CHARACTERS",
+                "  LETTERS, NUMBERS, SPACES, HYPHENS AND UNDERSCORES",
+                "  EXISTING NAMES ARE NEVER OVERWRITTEN",
+                "SAVE CURRENT AS A NEW PROFILE",
+                "RESTORE SETTINGS FROM BEFORE THE LAST LOAD",
+                "LOAD: {name}",
+                "SAVED PROFILE: {name}",
+                "ENTER AGAIN: LOAD PROFILE; RESTART FOR NON-LIVE SETTINGS",
+                "ENTER AGAIN: RESTORE THE SETTINGS FROM BEFORE THE LOAD",
+                "COULD NOT OPEN THE SETTINGS PROFILES",
+                "NAME EXISTS. CHOOSE ANOTHER NAME",
+                "INVALID NAME: USE 1-32 LETTERS, NUMBERS, SPACES, - OR _",
+                "COULD NOT SAVE THE PROFILE. CURRENT SETTINGS ARE KEPT",
+                "RESTORED. RESTART FOR NON-LIVE SETTINGS",
+                "LOADED. RESTART FOR NON-LIVE SETTINGS",
+                "NO PREVIOUS SETTINGS TO RESTORE",
+                "COULD NOT LOAD SETTINGS. CURRENT SETTINGS ARE KEPT",
+                "PAGE {page}/{pages}   PGUP/PGDN PAGE   HOME/END FIRST/LAST",
+                "about:PROFILES",
+            ] {
+                let translated = translated(key).expect("built-in profile/navigation translation");
+                assert_ne!(translated, key);
+            }
+            assert_eq!(format("LOAD: {name}", &[("name", "DAILY")]), "加载：DAILY");
+            assert_eq!(format("SAVED PROFILE: {name}", &[("name", "DAILY")]), "已保存方案：DAILY");
+            let page = format("PAGE {page}/{pages}   PGUP/PGDN PAGE   HOME/END FIRST/LAST", &[("page", "3"), ("pages", "3")]);
+            assert!(page.starts_with("第 3/3 页"));
+            assert!(display_width(&page) <= 60);
+        });
     }
 
     #[test]

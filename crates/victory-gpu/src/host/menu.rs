@@ -622,7 +622,7 @@ impl Then {
 }
 
 fn get(var: &str) -> String {
-    std::env::var(var).unwrap_or_default()
+    if var == UI_LANGUAGE { i18n::requested_language() } else { std::env::var(var).unwrap_or_default() }
 }
 
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
@@ -746,6 +746,13 @@ fn fps_line() -> Option<String> {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     })
+}
+
+/// Page counters use the same geometry in every language and every picker.
+fn page_caption(at: usize, total: usize, size: usize) -> String {
+    let (page, pages) = navigation::page(at, total, size);
+    i18n::format("PAGE {page}/{pages}   PGUP/PGDN PAGE   HOME/END FIRST/LAST",
+        &[("page", &page.to_string()), ("pages", &pages.to_string())])
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -1025,7 +1032,12 @@ impl Menu {
 
     /// Page keys use the same visible rows and page size as the active list.
     fn jump(&mut self, jump: Jump) {
-        if self.picking {
+        if let Some(p) = self.profiles.as_mut() {
+            if p.naming.is_some() {
+                return;
+            }
+            p.at = navigation::destination(p.at, p.names.len() + 3, ROWS, jump);
+        } else if self.picking {
             let size = ROWS - usize::from(self.imports.is_empty());
             self.import_at = navigation::destination(self.import_at, self.imports.len() + 1, size, jump);
         } else if let Some(b) = self.binds.as_mut() {
@@ -1067,7 +1079,7 @@ impl Menu {
             crate::SettingsPadMode::MenuOnly => (i18n::tr("SETTINGS       F1/ESC OR B/CIRCLE CLOSES").into_owned(), pad_help),
             crate::SettingsPadMode::Off => (i18n::tr("SETTINGS                       F1 OR ESC CLOSES").into_owned(), i18n::tr("UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT").into_owned()),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), navigation::caption(at, total, ROWS)];
+        let mut out = vec![title.to_owned(), help.to_owned(), page_caption(at, total, ROWS)];
         for &row in &rows[visible] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
@@ -1159,25 +1171,25 @@ impl Menu {
 
     fn profile_lines(&self, p: &Profiles) -> Vec<String> {
         let naming = p.naming.is_some();
-        let mut out = vec![
-            if naming { "SAVE NEW SETTINGS PROFILE" } else { "SETTINGS PROFILES" }.to_owned(),
-            if naming { "TYPE A NAME  BACKSPACE ERASES  ENTER SAVES  ESC CANCELS" }
-                else { "UP/DOWN PICK  ENTER SELECTS  ESC GOES BACK" }.to_owned(),
-            String::new(),
-        ];
+        let title = if naming { "SAVE NEW SETTINGS PROFILE" } else { "SETTINGS PROFILES" };
+        let help = if naming { "TYPE A NAME  BACKSPACE ERASES  ENTER SAVES  ESC CANCELS" }
+            else { "UP/DOWN PICK  ENTER SELECTS  ESC GOES BACK" };
+        let mut out = vec![i18n::tr(title).into_owned(), i18n::tr(help).into_owned(), String::new()];
         if let Some(entry) = &p.naming {
-            out.push(format!("> NAME: {}_", entry.text));
-            out.push(format!("  {} / {} CHARACTERS", entry.text.len(), crate::settings_profiles::NAME_LIMIT));
-            out.push("  LETTERS, NUMBERS, SPACES, HYPHENS AND UNDERSCORES".to_owned());
-            out.push("  EXISTING NAMES ARE NEVER OVERWRITTEN".to_owned());
+            out.push(i18n::format("> NAME: {name}_", &[("name", &entry.text)]));
+            out.push(i18n::format("  {count} / {limit} CHARACTERS",
+                &[("count", &entry.text.len().to_string()), ("limit", &crate::settings_profiles::NAME_LIMIT.to_string())]));
+            out.push(i18n::tr("  LETTERS, NUMBERS, SPACES, HYPHENS AND UNDERSCORES").into_owned());
+            out.push(i18n::tr("  EXISTING NAMES ARE NEVER OVERWRITTEN").into_owned());
         } else {
             let total = p.names.len() + 3;
-            let first = p.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-            for row in first..(first + ROWS).min(total) {
+            out[2] = page_caption(p.at, total, ROWS);
+            for row in navigation::window(p.at, total, ROWS) {
                 let label = match row {
-                    0 => "SAVE CURRENT AS A NEW PROFILE".to_owned(),
-                    1 => "RESTORE SETTINGS FROM BEFORE THE LAST LOAD".to_owned(),
-                    _ => p.names.get(row - 2).map_or_else(|| "BACK TO THE SETTINGS".to_owned(), |name| format!("LOAD: {name}")),
+                    0 => i18n::tr("SAVE CURRENT AS A NEW PROFILE").into_owned(),
+                    1 => i18n::tr("RESTORE SETTINGS FROM BEFORE THE LAST LOAD").into_owned(),
+                    _ => p.names.get(row - 2).map_or_else(|| i18n::tr("BACK TO THE SETTINGS").into_owned(),
+                        |name| i18n::format("LOAD: {name}", &[("name", name)])),
                 };
                 let cursor = if row == p.at { '>' } else { ' ' };
                 out.push(format!("{cursor} {label}"));
@@ -1187,10 +1199,10 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PROFILES.iter().map(|line| (*line).to_owned()));
-        out.push(self.note.clone());
+        out.extend(localized_about("PROFILES", ABOUT_PROFILES));
+        out.push(i18n::tr(&self.note).into_owned());
         out.push(REPO.to_owned());
-        out
+        out.into_iter().map(|line| i18n::truncate_to_width(&line, COLUMNS as usize)).collect()
     }
 
     fn save_profile(&mut self) {
@@ -1208,7 +1220,7 @@ impl Menu {
                     }
                     Err(e) => tracing::warn!(error = %e, "settings profiles: saved but cannot refresh list"),
                 }
-                self.note = format!("SAVED PROFILE: {name}");
+                self.note = i18n::format("SAVED PROFILE: {name}", &[("name", &name)]);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings profiles: not saved");
@@ -1298,9 +1310,8 @@ impl Menu {
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-
         let total = binds::ROWS.len() + 1;
-        let mut out = vec![i18n::tr(BINDS_TITLE).into_owned(), i18n::tr(BINDS_HELP).into_owned(), navigation::caption(b.at, total, ROWS)];
+        let mut out = vec![i18n::tr(BINDS_TITLE).into_owned(), i18n::tr(BINDS_HELP).into_owned(), page_caption(b.at, total, ROWS)];
         for row in navigation::window(b.at, total, ROWS) {
             let cursor = if row == b.at { '>' } else { ' ' };
             let line = match binds::ROWS.get(row) {
@@ -1359,7 +1370,7 @@ impl Menu {
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
-        out[2] = navigation::caption(self.import_at, total, rows);
+        out[2] = page_caption(self.import_at, total, rows);
         for row in navigation::window(self.import_at, total, rows) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
             let name = self.imports.get(row).map_or_else(|| i18n::tr(PICK_BACK).into_owned(), |n| shown_name(n));
@@ -1742,11 +1753,6 @@ impl Menu {
             if confirmed {
                 self.note.clear();
             }
-            if self.profiles.is_some() {
-                self.profile_key(vk, confirmed);
-                self.changed = true;
-                return;
-            }
             let jump = match vk {
                 VK_PRIOR => Some(Jump::PageUp),
                 VK_NEXT => Some(Jump::PageDown),
@@ -1756,7 +1762,11 @@ impl Menu {
             };
             if let Some(jump) = jump {
                 self.jump(jump);
-
+                continue;
+            }
+            if self.profiles.is_some() {
+                self.profile_key(vk, confirmed);
+                self.changed = true;
                 continue;
             }
             if self.picking {
@@ -2089,6 +2099,122 @@ mod tests {
         let values: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None,
             profiles: Some(Profiles { store: ProfileStore::new(settings).unwrap(), names: Vec::new(), at: 0, naming: None }) }
+    }
+
+
+    #[test]
+    fn profile_picker_paging_preserves_name_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut menu = profile_menu(dir.path().join("settings.txt"));
+        menu.profiles.as_mut().unwrap().names = (0..45).map(|i| format!("PROFILE {i:02}")).collect();
+        menu.jump(Jump::PageDown);
+        assert_eq!(menu.profiles.as_ref().unwrap().at, ROWS);
+        menu.jump(Jump::Last);
+        assert_eq!(menu.profiles.as_ref().unwrap().at, 47);
+        menu.jump(Jump::PageDown);
+        assert_eq!(menu.profiles.as_ref().unwrap().at, 47);
+        menu.jump(Jump::First);
+        assert_eq!(menu.profiles.as_ref().unwrap().at, 0);
+        let mut entry = NameEntry::new([false; 256]);
+        entry.text = "DAILY".to_owned();
+        menu.profiles.as_mut().unwrap().naming = Some(entry);
+        for jump in [Jump::PageDown, Jump::PageUp, Jump::First, Jump::Last] {
+            menu.jump(jump);
+            let p = menu.profiles.as_ref().unwrap();
+            assert_eq!(p.at, 0);
+            assert_eq!(p.naming.as_ref().unwrap().text, "DAILY");
+        }
+    }
+
+    #[test]
+    fn bilingual_profiles_keep_names_confirmation_tokens_and_line_widths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut menu = profile_menu(dir.path().join("settings.txt"));
+        menu.profiles.as_mut().unwrap().names = (0..45).map(|i| format!("DAILY {i:02}")).collect();
+        for language in ["en", "zh-CN"] {
+            i18n::with_language(language, || {
+                for at in [0, ROWS, 46, 47] {
+                    menu.profiles.as_mut().unwrap().at = at;
+                    let lines = menu.profile_lines(menu.profiles.as_ref().unwrap());
+                    assert_eq!(lines.len(), LINES as usize);
+                    assert!(lines.iter().all(|line| i18n::display_width(line) <= COLUMNS as usize));
+                    assert_eq!(lines[0], i18n::tr("SETTINGS PROFILES"));
+                    assert_eq!(lines[2], page_caption(at, 48, ROWS));
+                    if at == 46 {
+                        assert!(lines.iter().any(|line| line.contains("DAILY 44")));
+                    }
+                }
+                menu.profiles.as_mut().unwrap().at = 2;
+                menu.profile_key(VK_RETURN, false);
+                assert_eq!(menu.note, CONFIRM_PROFILE_LOAD);
+                let lines = menu.profile_lines(menu.profiles.as_ref().unwrap());
+                assert!(lines.iter().any(|line| line == i18n::tr(CONFIRM_PROFILE_LOAD).as_ref()));
+                assert!(!dir.path().join("settings.txt").exists());
+                let mut entry = NameEntry::new([false; 256]);
+                entry.text = "DAILY".to_owned();
+                menu.profiles.as_mut().unwrap().naming = Some(entry);
+                let lines = menu.profile_lines(menu.profiles.as_ref().unwrap());
+                assert!(lines.iter().any(|line| line.contains("DAILY_")));
+                assert!(lines.iter().all(|line| i18n::display_width(line) <= COLUMNS as usize));
+                menu.profiles.as_mut().unwrap().naming = None;
+            });
+        }
+        i18n::with_language("en", || assert_eq!(page_caption(0, 0, ROWS), "PAGE 1/1   PGUP/PGDN PAGE   HOME/END FIRST/LAST"));
+        i18n::with_language("zh-CN", || assert!(page_caption(47, 48, ROWS).starts_with("第 3/3 页")));
+    }
+
+    #[test]
+    fn loading_and_restoring_profiles_applies_language_live() {
+        // Isolate live environment changes from other menu tests in this process.
+        const CHILD: &str = "VICTORY_PROFILE_LANGUAGE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::loading_and_restoring_profiles_applies_language_live")])
+                .env(CHILD, "1").env(UI_LANGUAGE, "en").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: like the existing environment tests, run this test serially.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var(UI_LANGUAGE, value),
+                        None => std::env::remove_var(UI_LANGUAGE),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(UI_LANGUAGE));
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.txt");
+        let mut menu = profile_menu(settings.clone());
+        let language = ITEMS.iter().position(|i| i.var == UI_LANGUAGE).unwrap();
+        assert_eq!(language, 0); // LANGUAGE must stay the first F1 row.
+        assert!(live(&ITEMS[language]));
+        menu.values[language] = "en".to_owned();
+        menu.apply_live(language);
+        let mut chinese = menu.profile_values();
+        chinese.iter_mut().find(|(key, _)| key == UI_LANGUAGE).unwrap().1 = "zh-CN".to_owned();
+        let p = menu.profiles.as_mut().unwrap();
+        p.store.save_new("CHINESE", &chinese).unwrap();
+        p.names = vec!["CHINESE".to_owned()];
+        p.at = 2;
+        menu.profile_key(VK_RETURN, false);
+        assert_eq!(i18n::language(), "en");
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(i18n::language(), "zh-CN");
+        assert_eq!(get(UI_LANGUAGE), "zh-CN");
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("VICTORY_UI_LANGUAGE=zh-CN"));
+        menu.profiles.as_mut().unwrap().at = 1;
+        menu.profile_key(VK_RETURN, false);
+        assert_eq!(menu.note, CONFIRM_PROFILE_RESTORE);
+        assert!(menu.profile_lines(menu.profiles.as_ref().unwrap()).iter().any(|line| line.contains("再按 Enter 恢复")));
+        menu.profile_key(VK_RETURN, true);
+        assert_eq!(i18n::language(), "en");
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("VICTORY_UI_LANGUAGE=en"));
     }
 
     #[test]
