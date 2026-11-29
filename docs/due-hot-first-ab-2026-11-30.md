@@ -49,11 +49,22 @@ Two lines of run 1:
 | 1 | BC6H (95), 512×512, 6 levels, at 0x638400000, offset 0 | BC7 (98), 1024×1024, 1,441,792 bytes copied, at 0x638400000 |
 | 2 | BC1 sRGB (72), 1024×1024, at 0x706205000, offset 20,480 | BC3 sRGB (78), 1024×1024, at 0x706200000 |
 
-The view is filled from title memory, which the GPU copy into the other texture never reached: it shows old bytes.
-On the console the two are the same memory (placed resources over one heap share their bytes), so the view would
-see what the copy wrote. Case 1 has 16-byte blocks on both sides, so the bytes can be carried texture → buffer →
-texture on the GPU. Case 2 has different block sizes and an offset, and may be memory reused after the copied
-texture died. Fix in progress, behind a switch off by default.
+A first reading took this for a GPU copy the view never saw. It is not: both are **memory reused** by another
+texture. Case 1 is a 6-face cube map with 10 levels at the start of a 1-face texture with 9 levels; case 2 has
+8-byte blocks in a texture of 16-byte blocks. Views that *are* the copied texture are already served from it
+(`texture_at`: same layout, or same size and block size through a GPU copy of the levels), and filling these two
+from title memory is right; carrying the copy's bytes into them would show wrong texels.
+
+The real risk is elsewhere. Textures made for views live for the whole run, so the copied texture's address stays
+in `HOST_WRITTEN_AT`. A **later** view with the old texture's layout at the same address (a streaming pool) would be
+sent back to the old copy and show the wrong texture. `VICTORY_HOST_WRITTEN_REUSE=1` (off by default, branch
+`claude/placed-view-copy`, 955c9633, `docs/placed-view-hero-lead.md`) forgets that address when a view of another
+layout lands on it; the log then says "a placed texture view of another layout lies in the memory of a texture the
+host copied into: the memory holds another texture now" at INFO, and HERO LEAD stays only for unclassified cases.
+
+The 30 "changed after its upload" are not this mechanism: they are writes by the title (19 when entering the world,
+painted by another view within 4 to 17 frames; 11 on two 55 KiB textures rewritten every ~13 frames). The existing
+`VICTORY_PAINTED_EVERY` addresses them and was not set; `=4` is the value to try.
 
 ## GDKX contracts checked (Markdown docs of the user's GDKX kit, nothing copied into the repository)
 
