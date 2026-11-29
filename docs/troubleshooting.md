@@ -167,6 +167,26 @@ The log shows textures over the card's budget. Try the Series S profile (F1,
 `victory.exe get-dlss` above), the game renders at full resolution with no
 upscaling.
 
+If Series S is not for you, the texture working set can be told to hold back
+by hand (the layer reads each at start; settings persist in the F1 file):
+
+```powershell
+# the card's budget itself, hard-capped (MiB): what every VRAM check scales to
+.	argeteleaseictory.exe --set VICTORY_VRAM_BUDGET_MB=6500 play 'D:\Games\MyDump\game_scarlett_master.exe'
+# the texture working set's line, as percent of the budget (50-97)
+victory.exe --set VICTORY_TEXTURE_ROOM_PERCENT=78 play ...
+# the host texture copies' cap (MiB), if the budget is not the fight
+victory.exe --set VICTORY_TEXTURE_BUDGET_MB=4096 play ...
+# per-level (tiled) textures: on by itself when the budget is at most 8 GiB,
+# unless something set it to 0 (a `1` forces it on)
+victory.exe --set VICTORY_LEVELS_ON_DEMAND=1 play ...
+```
+
+`victory.exe --set VICTORY_VRAM_BUDGET_MB=6500` alone is the one to try first:
+it is the hard limit the card-side checks, the pool trims and the working
+set's line all scale to (2,048 MiB minimum, and it never goes above what the
+driver reports).
+
 ### Faces or objects missing on the first loads
 
 These are shaders not built yet. They appear once the shader cache has them.
