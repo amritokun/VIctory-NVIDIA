@@ -18,6 +18,20 @@ $files = [ordered]@{
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
 }
 
+function Get-Sha256([string]$Path) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
 function Get-File([string]$Url, [string]$To) {
     New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
     $part = "$To.part"
@@ -34,12 +48,12 @@ Write-Host "AMD FSR 3 frame generation (FidelityFX SDK $Tag), from github.com/GP
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name
-    if ((Test-Path $to) -and (Get-FileHash $to -Algorithm SHA256).Hash -eq $files[$name]) {
+    if ((Test-Path $to) -and (Get-Sha256 $to) -eq $files[$name]) {
         Write-Host "  $name already there"
         continue
     }
     $part = Get-File "$base/signedbin/$name" $to
-    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
+    $hash = Get-Sha256 $part
     if ($hash -ne $files[$name]) {
         Remove-Item $part -Force
         throw "$name is not the file this build was tested with (SHA-256 $hash); not kept"
