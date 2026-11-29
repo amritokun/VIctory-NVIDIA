@@ -320,7 +320,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
 /// the spot so a stage still being made cannot slip into the dispatches.
 /// A refusal keeps the group off until the title creates another stage.
 /// After a memory deferral, pipeline workers prepare the remaining stages.
-/// The builder can resume in a later frame once every stage is ready. A stage
+/// The builder stays off until restart because the origin counter does not
+/// identify groups of builder commands across recorded lists. A stage
 /// that could not be bound stops the stages after it for the rest of that
 /// frame and the next ([`builder_rests`]); it turned the builder off for the
 /// rest of the run at first.
@@ -336,7 +337,8 @@ struct Builder {
     whole: bool,
     /// One could not be made, of so many (0: none).
     off: usize,
-    /// The last frame in which a pending stage kept the builder off.
+    /// The last origin token checked during a retry. Once set, it also
+    /// records that the builder must stay off for the rest of this run.
     pending_frame: Option<u64>,
     /// No stage runs before this frame.
     rests: u64,
@@ -464,12 +466,19 @@ impl Builder {
             // An inline build can outlive the frame in which it started.
             self.pending_frame = Some(current_frame());
             if first {
-                tracing::info!(pending, of = self.pipelines.len(), "the ray-tracing structure builder waits for deferred pipelines");
+                tracing::info!(pending, of = self.pipelines.len(), "the ray-tracing structure builder stays off for this run while deferred pipelines are prepared");
             }
             return false;
         }
+        if self.pending_frame.is_some() {
+            // A later origin token can still be recording the tail of a
+            // group whose earlier stages were skipped. The PSOs can be
+            // saved through the normal pipeline library path for a new run.
+            self.off = self.pipelines.len();
+            tracing::info!(pipelines = self.pipelines.len(), "the ray-tracing structure builder's deferred pipelines are ready for a restart");
+            return false;
+        }
         self.off = 0;
-        self.pending_frame = None;
         self.whole = true;
         tracing::info!(pipelines = self.pipelines.len(), "the ray-tracing structure builder runs: all of its programs have host pipelines");
         true
@@ -1337,7 +1346,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_deferred_builder_stage_can_retry_and_resume_in_a_later_frame() {
+    fn a_deferred_builder_stage_is_prepared_without_reenabling_the_group() {
         use super::make::BuilderPipeline::{Pending, Ready};
 
         let mut builder = builder_with_two_stages();
@@ -1355,11 +1364,18 @@ mod tests {
             assert!(!first, "retry without an inline build");
             Pending
         }));
-        assert!(builder.ready(|| 12, |_, first| {
+        assert!(!builder.ready(|| 12, |_, first| {
             assert!(!first);
             Ready
         }));
-        assert!(builder.ready(|| 12, |_, _| panic!("all pipelines were ready")));
+        assert!(!builder.ready(|| 13, |_, _| panic!("no recheck is needed after preparation")));
+        builder.pipelines.push(builder.pipelines[0].clone());
+        assert!(!builder.ready(|| 14, |_, first| {
+            assert!(!first, "queue late stages without re-enabling the builder");
+            Ready
+        }));
+        let mut restarted = builder_with_two_stages();
+        assert!(restarted.ready(|| 1, |_, _| Ready));
     }
 
     #[cfg(windows)]

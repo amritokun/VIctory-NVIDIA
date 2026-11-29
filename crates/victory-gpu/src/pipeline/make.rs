@@ -767,7 +767,8 @@ pub(super) fn prepare_builder(p: &Arc<Pending>, inline: bool) -> BuilderPipeline
         if inline && !p.retry_waits() {
             p.make();
         } else {
-            start(p, REQUESTED);
+            p.asked_frame.store(crate::frame::current(), Ordering::Relaxed);
+            let _ = made_or_start(p);
         }
     }
     match p.made.get() {
