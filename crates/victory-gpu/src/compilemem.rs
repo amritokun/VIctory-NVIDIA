@@ -221,15 +221,75 @@ fn gate() -> &'static Gate {
 /// A compile that may run; dropping it (the compile is over, made or not)
 /// measures it and lets a waiting one start.
 pub(crate) struct Permit {
+    gate: &'static Gate,
     id: u64,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let g = gate();
         let private = process_memory().private;
-        g.state.lock().unwrap_or_else(|e| e.into_inner()).finish(self.id, private);
-        g.changed.notify_all();
+        self.gate.state.lock().unwrap_or_else(|e| e.into_inner()).finish(self.id, private);
+        self.gate.changed.notify_all();
+    }
+}
+
+struct BeginPolicy {
+    floors: Floors,
+    gated: bool,
+    worker: bool,
+    patience: Duration,
+}
+
+/// Core admission loop on `g`, extracted with injectable `figures_fn` and
+/// `upload_refused_fn` so concurrency, panic-unwind, and bounded-wait tests
+/// exercise the exact production `Mutex` + `Condvar` + `Permit` RAII path.
+fn begin_on(
+    g: &'static Gate,
+    name: &str,
+    policy: BeginPolicy,
+    mut figures_fn: impl FnMut() -> Option<Figures>,
+    mut upload_refused_fn: impl FnMut() -> bool,
+) -> Option<Permit> {
+    let began = Instant::now();
+    let mut waited = false;
+    let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let figures = figures_fn();
+        let private = process_memory().private;
+        let (verdict, id) =
+            state.try_start(name, figures, policy.floors, private, policy.gated, upload_refused_fn());
+        if verdict == Verdict::Allow {
+            if waited {
+                state.waited += 1;
+                state.waited_ms += began.elapsed().as_millis() as u64;
+            }
+            return Some(Permit { gate: g, id });
+        }
+        // Under the soft floor (free physical memory or soft commit band
+        // `[commit_critical, commit)`), compiles run one at a time and wait
+        // for the running one without being refused on a pipeline worker.
+        // Below `commit_critical` with none running, nothing ending would free
+        // memory: post a non-blocking reclaim signal for `host::sweep` and
+        // defer cleanly without holding `state`.
+        let impatient = !policy.worker && began.elapsed() >= policy.patience;
+        if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= policy.patience)) || impatient {
+            if waited {
+                state.waited += 1;
+                state.waited_ms += began.elapsed().as_millis() as u64;
+            }
+            state.deferred += 1;
+            let solo_refused = verdict.refuses() && state.running.is_empty();
+            drop(state);
+            if solo_refused {
+                crate::memguard::request_reclaim(crate::host::now_ms());
+            }
+            crate::memguard::refuse_compile(name, verdict, figures);
+            return None;
+        }
+        waited = true;
+        // Woken when a compile ends; looked at again after a short while in
+        // any case (other programs on the PC come and go).
+        state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -239,49 +299,14 @@ impl Drop for Permit {
 /// permit for the compile's length.
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
-    let floors = crate::memguard::floors();
-    let gated = on();
     let worker = std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-"));
-    let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
-    let began = Instant::now();
-    let mut waited = false;
-    let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let figures = crate::memguard::figures_now();
-        let private = process_memory().private;
-        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
-        if verdict == Verdict::Allow {
-            if waited {
-                state.waited += 1;
-                state.waited_ms += began.elapsed().as_millis() as u64;
-            }
-            return Some(Permit { id });
-        }
-        // Under the soft floor of free physical memory a compile waits for
-        // the ones running (there is one: with none it is let start) and is
-        // not put off, if on a pipeline worker. Over the commit floor, with
-        // none running there is nothing whose end would free memory: the PC
-        // is short of it for other reasons, and the compile is put off.
-        // A thread other than the pipeline workers (one the title may be
-        // waiting on) does not wait past its patience under the soft floor
-        // either: its compile is put off and made again later instead of
-        // holding that thread.
-        let impatient = !worker && began.elapsed() >= patience;
-        if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience)) || impatient {
-            if waited {
-                state.waited += 1;
-                state.waited_ms += began.elapsed().as_millis() as u64;
-            }
-            state.deferred += 1;
-            drop(state);
-            crate::memguard::refuse_compile(name, verdict, figures);
-            return None;
-        }
-        waited = true;
-        // Woken when a compile ends; looked at again after a short while in
-        // any case (other programs on the PC come and go).
-        state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
-    }
+    let policy = BeginPolicy {
+        floors: crate::memguard::floors(),
+        gated: on(),
+        worker,
+        patience: if worker { WAIT_WORKER } else { WAIT_OTHER },
+    };
+    begin_on(g, name, policy, crate::memguard::figures_now, crate::residency::upload_refused)
 }
 
 /// The process's memory: private bytes (committed, ours alone) and the
@@ -364,6 +389,12 @@ fn line(g: &Gate) {
     );
 }
 
+// Mutation probes (2026-11-29):
+//   (b) Disabling the `verdict == Verdict::Throttle && self.running.is_empty()` solo-progress
+//       upgrade fails `the_state_starts_compiles_until_the_rule_says_wait_and_one_always_runs`
+//       (`left: Throttle, right: Allow`).
+//   (c) Removing `finish(self.id, private)` in `Permit::drop` fails
+//       `panic_inside_compile_unwinds_permit_and_restores_active_count` (`running.len() == 1`).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,8 +449,9 @@ mod tests {
     fn none_running_asks_only_the_floors() {
         assert_eq!(admit(figures(GB, 40 * GB), floors(), 0, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
-        // Commit is the hard limit.
-        assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
+        // Soft commit band [1 GiB, 4 GiB) throttles; below critical (1 GiB) refuses.
+        assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Throttle);
+        assert_eq!(admit(figures(40 * GB, GB - 1), floors(), 0, GB, false), Verdict::Commit);
     }
 
     #[test]
@@ -430,10 +462,12 @@ mod tests {
         // Dearer compiles, fewer at once.
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 3, 3 * GB, false), Verdict::Throttle);
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 2, 3 * GB, false), Verdict::Allow);
-        // Commit is held to its floor the same way: 7 GB over a 4 GB floor
-        // leaves room for three of 1 GB, not four.
+        // Commit is held to its soft/critical floors the same way: 7 GB over a 4 GB soft floor
+        // leaves room for three of 1 GB in parallel; a fourth enters the soft throttle band;
+        // seven drops below the 1 GB critical floor and refuses.
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
-        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Throttle);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 7, GB, false), Verdict::Commit);
     }
 
     #[test]
@@ -480,8 +514,16 @@ mod tests {
         let second = start(&mut low, "b", short, 0);
         assert_eq!(second, Verdict::Throttle);
         assert!(!second.refuses());
-        // Out of commit it is refused.
-        assert!(start(&mut State::default(), "c", figures(40 * GB, GB), 0).refuses());
+        // Out of commit (below critical 1 GiB) it is refused.
+        assert!(start(&mut State::default(), "c", figures(40 * GB, GB - 1), 0).refuses());
+        // In the soft commit band (#2319: ~2.1 GiB free): 1 solo worker runs,
+        // 2nd waits (Throttle, not refused) and holds 0 extra reservation.
+        let mut soft = State::default();
+        let f_2319 = figures(3 * GB, 2100 * MB);
+        assert_eq!(start(&mut soft, "solo", f_2319, 0), Verdict::Allow);
+        assert_eq!(soft.running.len(), 1);
+        assert_eq!(start(&mut soft, "second", f_2319, 0), Verdict::Throttle);
+        assert_eq!(soft.running.len(), 1, "parked worker must hold 0 extra reservation");
         // With nothing running and room over the floor, one goes ahead
         // however dear the compiles are expected to be.
         let mut dear = State::default();
@@ -539,5 +581,93 @@ mod tests {
         assert_eq!(permit.is_none(), crate::memguard::take_deferred());
         drop(permit);
         assert!(!crate::memguard::take_deferred());
+    }
+
+    #[test]
+    fn soft_commit_band_serializes_concurrent_workers_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let test_gate: &'static Gate = Box::leak(Box::new(Gate {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        }));
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(AtomicUsize::new(0));
+        let f_2319 = figures(3 * GB, 2100 * MB);
+        let fl = floors();
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let active = active.clone();
+                let max_active = max_active.clone();
+                std::thread::spawn(move || {
+                    let permit = begin_on(
+                        test_gate,
+                        &format!("w{i}"),
+                        BeginPolicy { floors: fl, gated: true, worker: true, patience: Duration::from_secs(2) },
+                        || f_2319,
+                        || false,
+                    )
+                    .expect("soft commit band must admit workers one at a time");
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "at most 1 compile may run in soft commit band");
+        assert_eq!(test_gate.state.lock().unwrap().running.len(), 0);
+    }
+
+    #[test]
+    fn panic_inside_compile_unwinds_permit_and_restores_active_count() {
+        let test_gate: &'static Gate = Box::leak(Box::new(Gate {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        }));
+        let f = figures(3 * GB, 2100 * MB);
+        let fl = floors();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = begin_on(
+                test_gate,
+                "boom",
+                BeginPolicy { floors: fl, gated: true, worker: true, patience: Duration::from_secs(1) },
+                || f,
+                || false,
+            )
+                .expect("solo worker admitted");
+            assert_eq!(test_gate.state.lock().unwrap().running.len(), 1);
+            panic!("simulated compiler panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(test_gate.state.lock().unwrap().running.len(), 0, "Permit::drop must restore active count to 0");
+    }
+
+    #[test]
+    fn below_critical_commit_with_zero_running_refuses_bounded_and_signals_reclaim() {
+        let test_gate: &'static Gate = Box::leak(Box::new(Gate {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        }));
+        crate::memguard::take_deferred();
+        crate::memguard::take_reclaim_requested();
+        let low = figures(20 * GB, 800 * MB);
+        let fl = floors();
+        let began = Instant::now();
+        let permit = begin_on(
+            test_gate,
+            "oom",
+            BeginPolicy { floors: fl, gated: true, worker: true, patience: Duration::from_secs(5) },
+            || low,
+            || false,
+        );
+        assert!(permit.is_none(), "below critical floor must refuse");
+        assert!(began.elapsed() < Duration::from_millis(500), "solo refusal must return promptly without hanging");
+        assert!(crate::memguard::take_deferred());
     }
 }

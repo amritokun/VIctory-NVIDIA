@@ -773,7 +773,7 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::pressured() || crate::memguard::take_reclaim_requested() {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
