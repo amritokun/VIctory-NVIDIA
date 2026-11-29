@@ -85,7 +85,7 @@ the logs and what to include.
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
 | `VICTORY_FRAMEGEN_VSYNC` | `1` | off | with frame generation on, presents wait for the screen's refresh (sync interval 1, no tearing flag) where the driver says frame generation can (`bIsVsyncSupportAvailable`); off, they are shown at once and tear where G-SYNC does not cover the frame rate. Needs borderless full screen in front (independent flip); the control panel's v-sync, forced on or off, wins |
-| `VICTORY_REFLEX_SLEEP` | `0` | on (while frame generation is on) | `0`: the title's thread does not sleep for Reflex (`slReflexSleep`) at the end of each Present call; the frame-rate line's "slept" figure says what the sleep took |
+| `VICTORY_REFLEX_SLEEP` | `1` | off | while frame generation is on, the title's thread sleeps for Reflex (`slReflexSleep`) at the end of each Present call; the frame-rate line's "slept" figure says what the sleep took |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
 ## How it works
@@ -153,11 +153,12 @@ Reflex low latency is on while frame generation is asked for (it needs it),
 and off while it is ready but off: its pacing put the submitting thread to
 sleep in the present, with the card idle behind it (first boat mission, RTX
 4080, 4K with DLSS Performance, frame generation ready but off: 25.0 frames a
-second with Reflex on, 26.8 with it off, three runs each). While frame
-generation is on, the title's thread calls `slReflexSleep` at the end of each
-of its Present calls, for the next present's frame, and marks that frame's
-simulation start after it (`VICTORY_REFLEX_SLEEP=0`: not); the thread that
-sends the line never sleeps for it. On Series S, whose interface is a second plane, the scene plane is
+second with Reflex on, 26.8 with it off, three runs each). With
+`VICTORY_REFLEX_SLEEP=1`, while frame generation is on, the title's thread
+calls `slReflexSleep` at the end of each of its Present calls, for the next
+present's frame, and marks that frame's simulation start after it (off by
+default; otherwise `slReflexSleep` is not called); the thread that sends the
+line never sleeps for it. On Series S, whose interface is a second plane, the scene plane is
 the colour without the interface and the interface plane its colour and alpha
 (premultiplied, as our composer blends them).
 

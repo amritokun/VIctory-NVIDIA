@@ -2747,7 +2747,12 @@ fn starts_simulation(marked: Option<u32>, frame: u32) -> bool {
 }
 
 /// Whether the title's thread sleeps for Reflex before each frame while frame
-/// generation is on (`VICTORY_REFLEX_SLEEP=0`: not).
+/// generation is on (`VICTORY_REFLEX_SLEEP=1`; off by default).
+///
+/// Off by default since its first play run (RTX 5070, 2026-11-29): the frame
+/// rate stayed where it was and a flicker came in, put down to the card
+/// copies' share of the same build (reverted) but not yet shown to be only
+/// that; on again once a run with it alone says it does no harm.
 ///
 /// Why: NVIDIA's guides have `slReflexSleep` called every frame where the
 /// game should wait for the driver's best moment to start the next one
@@ -2765,9 +2770,9 @@ fn starts_simulation(marked: Option<u32>, frame: u32) -> bool {
 /// mission, three runs each), so it does not sleep while frame generation is
 /// off either.
 /// shortcut: not measured here yet; the frame-rate line's "slept" figure and
-/// a run with the switch at 0 say what it costs and gives.
+/// a run with the switch on and one without say what it costs and gives.
 fn reflex_sleep_on() -> bool {
-    crate::toggled!("VICTORY_REFLEX_SLEEP")
+    crate::asked_for!("VICTORY_REFLEX_SLEEP")
 }
 
 /// Whether the title's thread sleeps for Reflex and marks the simulation
@@ -2812,7 +2817,7 @@ pub(crate) fn title_presented(frame: u64) {
         calls.simulated = Some(next);
     }
     drop(calls);
-    once!(info, frame, "DLSS Frame Generation: the title's thread sleeps for Reflex before each frame (VICTORY_REFLEX_SLEEP=0: not)");
+    once!(info, frame, "DLSS Frame Generation: the title's thread sleeps for Reflex before each frame (VICTORY_REFLEX_SLEEP=1)");
 }
 
 /// When the present call of a frame [`present_begins`] began begins: `None`
