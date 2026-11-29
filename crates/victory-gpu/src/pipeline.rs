@@ -316,10 +316,12 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
 /// submission, on pointers that had become bounding-box bit patterns).
 ///
 /// So a builder dispatch runs only while every builder pipeline the title
-/// has created has a host pipeline; the first builder dispatch makes them
-/// all on the spot instead of over the next frames (a stage "still being
-/// made" would be a dropped stage). While one cannot be made the builder
-/// is off; it is looked at again when the title creates another. A stage
+/// has created has a host pipeline. The first check tries to make them on
+/// the spot so a stage still being made cannot slip into the dispatches.
+/// A refusal keeps the group off until the title creates another stage.
+/// After a memory deferral, pipeline workers prepare the remaining stages.
+/// The builder stays off until restart because the origin counter does not
+/// identify groups of builder commands across recorded lists. A stage
 /// that could not be bound stops the stages after it for the rest of that
 /// frame and the next ([`builder_rests`]); it turned the builder off for the
 /// rest of the run at first.
@@ -335,6 +337,9 @@ struct Builder {
     whole: bool,
     /// One could not be made, of so many (0: none).
     off: usize,
+    /// The last origin token checked during a retry. Once set, it also
+    /// records that the builder must stay off for the rest of this run.
+    pending_frame: Option<u64>,
     /// No stage runs before this frame.
     rests: u64,
 }
@@ -344,6 +349,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     pipelines: Vec::new(),
     whole: false,
     off: 0,
+    pending_frame: None,
     rests: 0,
 });
 
@@ -409,31 +415,74 @@ pub(crate) fn builder_runs() -> bool {
     if !builder_allowed() {
         return false;
     }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
-        return false;
+    let mut builder = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    builder.ready(crate::frame::current, make::prepare_builder)
+}
+
+#[cfg(windows)]
+impl Builder {
+    fn ready(
+        &mut self,
+        current_frame: impl Fn() -> u64,
+        mut prepare: impl FnMut(&Arc<make::Pending>, bool) -> make::BuilderPipeline,
+    ) -> bool {
+        let frame = current_frame();
+        if self.off == self.pipelines.len() || frame < self.rests
+            || self.pending_frame.is_some_and(|pending| frame <= pending)
+        {
+            return false;
+        }
+        if self.whole {
+            return true;
+        }
+        let first = self.pending_frame.is_none();
+        let mut inline = first;
+        let mut refused = Vec::new();
+        let mut pending = 0;
+        for pipeline in &self.pipelines {
+            match prepare(pipeline, inline) {
+                make::BuilderPipeline::Ready => {}
+                make::BuilderPipeline::Pending => {
+                    pending += 1;
+                    // This frame must skip the group. Queue the remaining
+                    // stages without another inline wait on this thread.
+                    inline = false;
+                }
+                make::BuilderPipeline::Refused => refused.push(make::hashes(pipeline)),
+            }
+        }
+        if !refused.is_empty() {
+            self.off = self.pipelines.len();
+            tracing::warn!(
+                missing = refused.len() + pending,
+                of = self.pipelines.len(),
+                which = ?refused,
+                pending,
+                "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
+            );
+            return false;
+        }
+        if pending != 0 {
+            // An inline build can outlive the frame in which it started.
+            self.pending_frame = Some(current_frame());
+            if first {
+                tracing::info!(pending, of = self.pipelines.len(), "the ray-tracing structure builder stays off for this run while deferred pipelines are prepared");
+            }
+            return false;
+        }
+        if self.pending_frame.is_some() {
+            // A later origin token can still be recording the tail of a
+            // group whose earlier stages were skipped. The PSOs can be
+            // saved through the normal pipeline library path for a new run.
+            self.off = self.pipelines.len();
+            tracing::info!(pipelines = self.pipelines.len(), "the ray-tracing structure builder's deferred pipelines are ready for a restart");
+            return false;
+        }
+        self.off = 0;
+        self.whole = true;
+        tracing::info!(pipelines = self.pipelines.len(), "the ray-tracing structure builder runs: all of its programs have host pipelines");
+        true
     }
-    if b.whole {
-        return true;
-    }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
-    if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
-        return false;
-    }
-    b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
-    b.whole = true;
-    true
 }
 
 /// Classifies a console program's store capabilities in a single decode
@@ -1282,6 +1331,64 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    fn builder_with_two_stages() -> super::Builder {
+        super::Builder {
+            pipelines: (0..2)
+                .map(|_| std::sync::Arc::new(super::make::Pending::new(Vec::new(), None)))
+                .collect(),
+            whole: false,
+            off: 0,
+            pending_frame: None,
+            rests: 0,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deferred_builder_stage_is_prepared_without_reenabling_the_group() {
+        use super::make::BuilderPipeline::{Pending, Ready};
+
+        let mut builder = builder_with_two_stages();
+        let frame = std::cell::Cell::new(9);
+        let mut initial = [(Pending, true), (Ready, false)].into_iter();
+        assert!(!builder.ready(|| frame.get(), |_, first| {
+            let (state, inline) = initial.next().unwrap();
+            assert_eq!(first, inline);
+            frame.set(10);
+            state
+        }));
+        assert!(initial.next().is_none());
+        assert!(!builder.ready(|| 10, |_, _| panic!("builder already skipped this frame")));
+        assert!(!builder.ready(|| 11, |_, first| {
+            assert!(!first, "retry without an inline build");
+            Pending
+        }));
+        assert!(!builder.ready(|| 12, |_, first| {
+            assert!(!first);
+            Ready
+        }));
+        assert!(!builder.ready(|| 13, |_, _| panic!("no recheck is needed after preparation")));
+        builder.pipelines.push(builder.pipelines[0].clone());
+        assert!(!builder.ready(|| 14, |_, first| {
+            assert!(!first, "queue late stages without re-enabling the builder");
+            Ready
+        }));
+        let mut restarted = builder_with_two_stages();
+        assert!(restarted.ready(|| 1, |_, _| Ready));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_builder_stage_keeps_the_group_off() {
+        use super::make::BuilderPipeline::{Pending, Refused};
+
+        let mut builder = builder_with_two_stages();
+        let mut initial = [Refused, Pending].into_iter();
+        assert!(!builder.ready(|| 10, |_, _| initial.next().unwrap()));
+        assert!(!builder.ready(|| 11, |_, _| panic!("a stage was refused")));
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]
