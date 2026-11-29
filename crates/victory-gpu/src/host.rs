@@ -6305,6 +6305,7 @@ mod bus;
 #[cfg(test)]
 mod placement;
 mod card_steps;
+pub(crate) mod mixed;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
@@ -17278,6 +17279,90 @@ mod refresh_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// With `VICTORY_RO_TILES`: a copy with two sides whose middle is
+    /// read-only to the card, that part in tiles the CPU maps (here a block
+    /// of memory that stands in for them). A refresh writes the title's
+    /// pages of that part there and nowhere else, tells the card's side of
+    /// none of them, and treats the rest of the copy as it always did; and
+    /// nothing asked to go up again goes up there.
+    #[test]
+    fn a_refresh_writes_read_only_pages_into_mapped_tiles_and_sends_none_of_them() {
+        const LEN: usize = 4 << 20;
+        const SMALL: usize = 4096;
+        // The part: the second and third megabyte.
+        const PART: (usize, usize) = (16 * PAGE, 48 * PAGE);
+        let mut random = Random(0x7157_0f71_1e50_0001);
+        let joined = |mut runs: Vec<(usize, usize)>| {
+            runs.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (a, b) in runs {
+                match out.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            out
+        };
+        for view in [false, true] {
+            let at = title(LEN, view);
+            let (data, mapped) = (memory(LEN), memory(PART.1 - PART.0));
+            // SAFETY (all blocks): title memory, a CPU's side and a block for
+            // the tiles, all the test's own, written by this thread and, in
+            // `submission`, by the threads that refresh, which are done when
+            // it returns.
+            let bytes = |from: *const u8, n: usize| unsafe { std::slice::from_raw_parts(from, n) };
+            unsafe {
+                std::ptr::write_bytes(at as *mut u8, 7, LEN);
+                std::ptr::write_bytes(data, 0xee, LEN);
+                std::ptr::write_bytes(mapped, 0xdd, PART.1 - PART.0);
+            }
+            let holds = |round: usize| {
+                let title = bytes(at as *const u8, LEN);
+                assert!(title[PART.0..PART.1] == *bytes(mapped, PART.1 - PART.0), "round {round}, a view {view}: the tiles hold the part");
+                assert!(title[..PART.0] == bytes(data, LEN)[..PART.0], "round {round}: the CPU's side holds what lies before the part");
+                assert!(title[PART.1..] == bytes(data, LEN)[PART.1..], "round {round}: and what lies after it");
+                assert!(
+                    bytes(data, LEN)[PART.0..PART.1].iter().all(|&b| b == 0xee),
+                    "round {round}: the CPU's side is not written where the tiles are"
+                );
+            };
+            let shadow = Shadow::unbacked_tiles(at as u64, data, LEN as u64, PART.0, PART.1, mapped);
+            submission(&[(shadow.clone(), at, LEN)], 1);
+            holds(0);
+            assert_eq!(joined(shadow.take_dirty()), [(0, PART.0), (PART.1, LEN)], "all of it goes up but the part");
+            for round in 1..=4usize {
+                // The title's writes: 300 pages, more than a megabyte, so
+                // that the refresh goes to several threads too, and one page
+                // on each side of each end of the part.
+                let mut written = std::collections::BTreeSet::new();
+                let ends = [PART.0 / SMALL - 1, PART.0 / SMALL, PART.1 / SMALL - 1, PART.1 / SMALL];
+                for page in (0..300).map(|_| random.below(LEN / SMALL)).chain(ends) {
+                    let value = 0x80 | (page + round * 5) as u8 & 0x3f;
+                    unsafe { std::ptr::write_bytes((at + page * SMALL) as *mut u8, value, SMALL) };
+                    written.insert(page);
+                }
+                submission(&[(shadow.clone(), at, LEN)], 1);
+                holds(round);
+                let told = joined(shadow.take_dirty());
+                for &(a, b) in &told {
+                    assert!(b <= PART.0 || a >= PART.1, "round {round}, a view {view}: {a:#x}..{b:#x} of the part is told to go up");
+                }
+                for &page in written.iter().filter(|&&page| page * SMALL < PART.0 || page * SMALL >= PART.1) {
+                    assert!(
+                        told.iter().any(|&(a, b)| a <= page * SMALL && (page + 1) * SMALL <= b),
+                        "round {round}, a view {view}: page {page}, outside the part, was taken and the card's side not told of it"
+                    );
+                }
+            }
+            // Asked to go up again whole, as the CPU's side has it: the part
+            // is not in the CPU's side, and does not go.
+            shadow.resend(0, LEN);
+            assert_eq!(joined(shadow.take_dirty()), [(0, PART.0), (PART.1, LEN)]);
+            shadow.resend(PART.0 + 100, PART.1 - 100);
+            assert!(shadow.take_dirty().is_empty(), "nothing of the part alone");
         }
     }
 

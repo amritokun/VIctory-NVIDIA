@@ -1366,6 +1366,44 @@ does not end it. A title that frees or protects such memory while playing
 needs more than this: the heap closed at the call, after the submissions
 that name the buffer, which is the lag's own question.
 
+**And for a buffer that lies in such memory in part: the two kinds of
+memory under one buffer (`VICTORY_RO_TILES=1`, written, off).** This is
+11.3's sparse buffer put to work for one copy, not for all of them. A copy
+with two sides whose title memory has a stretch read-only to the card (the
+largest of whole 64 KiB tiles, a megabyte at least) gets a card's side
+that is one sparse buffer over two heaps: the card's own memory for what
+shaders may write, card memory the CPU maps for that stretch
+(`host/mixed.rs`). A refresh writes the title's pages of the stretch into
+the mapping and never tells the card's side of them; the CPU's side is not
+written there; everything else about the copy, landing with it, is as it
+was. The host is asked once whether it shows through a sparse buffer what
+the CPU wrote beside it (`Host::mixed_ok`), and where it does not the copy
+is made as before.
+
+`host::placement`, the 64 MiB buffer with its first 4 MiB written by
+shaders and landed, and all past that read-only to the card and written by
+the title; two runs, the second on a busier PC:
+
+| The title writes before each submission | Two sides | The stretch in mapped tiles |
+|---|---|---|
+| 1 MiB: a submission | 1.41, 1.37 ms | 1.19, 1.38 ms |
+| of it prepared and sent | 0.47, 0.46 ms | 0.31, 0.35 ms |
+| 16 MiB: a submission | 3.60, 4.37 ms | 1.95, 2.26 ms |
+| of it prepared and sent | 2.12, 2.74 ms | 0.98, 1.22 ms |
+| of that, for the card's side | 1.37, 1.62 ms | 0.02, 0.03 ms |
+| of it run and landed | 1.26, 1.35 ms | 0.77, 0.78 ms |
+
+In every round what shaders wrote was in title memory and the title's last
+written page was on the card. This is the title's 174 MiB heap in small: a
+ring its CPU writes beside pools its shaders write, under one buffer
+(`docs/findings.md`). What the ring sends up in a frame of the title is
+what `VICTORY_RO_CENSUS=1` counts and nobody has yet read off.
+
+What it leans on is 11.3's caution, now in code that a title would run:
+tiles in a heap the CPU maps are spoken of by no document, one driver was
+asked, and a driver that refuses may remove the device, at the first such
+copy. It is a switch to try on a card and report, not a default.
+
 ### 11.5 What was not found
 
 No layer has a cheaper way to notice writes than this tree's on Windows;

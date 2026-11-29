@@ -45,7 +45,8 @@ const BASE: &[(&str, &str)] = &[
 
 /// A placement: its name, what the title memory is (`plain`; `wc`,
 /// write-combined; `quiet`, plain, and no shader writes it; `ro`, read-only
-/// to the card, which no shader writes), and the settings that make it.
+/// to the card, which no shader writes; `ring`, read-only to the card past
+/// the part shaders write), and the settings that make it.
 const PLACEMENTS: &[(&str, &str, &[(&str, &str)])] = &[
     ("the PC's memory, one side", "plain", &[("VICTORY_CARD_BUFFERS", "0")]),
     ("the card's memory, two sides", "plain", &[]),
@@ -64,6 +65,8 @@ const PLACEMENTS: &[(&str, &str, &[(&str, &str)])] = &[
     ("read-only to the card: card memory the CPU maps, one side", "ro", &[("VICTORY_RO_BAR", "1")]),
     ("read-only to the card: the PC's memory, one side", "ro", &[("VICTORY_CARD_BUFFERS", "0")]),
     ("read-only to the card: in place, no copy", "ro", &[("VICTORY_CARD_BUFFERS", "0"), ("VICTORY_RO_INPLACE", "1")]),
+    ("read-only to the card past what shaders write: two sides", "ring", &[]),
+    ("the same, that part in tiles the CPU maps", "ring", &[("VICTORY_RO_TILES", "1")]),
 ];
 
 const CHILD: &str = "VICTORY_PLACEMENT_CHILD";
@@ -170,7 +173,7 @@ impl Look {
 /// prints its line for [`placements`].
 fn child(kind: &str, pages: usize) {
     // Whether shaders write the first `WRITTEN` bytes.
-    let written = matches!(kind, "plain" | "wc");
+    let written = matches!(kind, "plain" | "wc" | "ring");
     let Some(host) = host() else {
         println!("placement-result: no host GPU");
         return;
@@ -183,6 +186,8 @@ fn child(kind: &str, pages: usize) {
     match kind {
         "wc" => crate::shadow::title_memory_write_combined(start, LEN),
         "ro" => crate::shadow::title_memory_gpu_readonly(start, LEN),
+        // What the title's CPU writes and shaders do not: all past what they write.
+        "ring" => crate::shadow::title_memory_gpu_readonly(start + WRITTEN, LEN - WRITTEN),
         _ => {}
     }
     crate::shadow::register(0x9a9a, start as u64, LEN as u64);
@@ -298,13 +303,14 @@ fn child(kind: &str, pages: usize) {
     let took = send::STATS.each_ref().map(|n| n.load(Ordering::Relaxed) as f64 / ROUNDS as f64);
     println!(
         "placement-result: {:>5.2} ms = recorded {r:.2} + prepared and sent {p:.2} + run and landed {s:.2}; shader writes in title memory \
-         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}; made for memory read-only to the card: {}; in place: {}\n\
+         {landed}/{ROUNDS}, title writes on the card {sent_up}/{ROUNDS}; two sides: {}; made for memory read-only to the card: {}; in place: {}; tiles the CPU maps: {}\n\
          placement-split: of the preparing, us: asking the write watch {:.0}, refreshes {:.0}, snapshots {:.0}, for the card's side {:.0} \
          (taking {:.2} MiB in {:.0} runs out of the CPU's side {:.0}), sending the lists {:.0}",
         r + p + s,
         shadow.carded(),
         shadow.read_only_to_the_card(),
         shadow.in_place(),
+        shadow.has_mapped_tiles(),
         split(0),
         split(6),
         split(3),
