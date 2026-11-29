@@ -294,8 +294,41 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// With [`shared_guard_percent`]: whether the PC's memory the card uses
+/// counts as host memory pressure too ([`pressured`]), so that the spares
+/// and pools of ours in it are trimmed as under RAM pressure. Entered at
+/// the guard's share of the budget, left 5 points under it.
+static SHARED_PRESSED: AtomicBool = AtomicBool::new(false);
+
+fn next_shared_pressure(was: bool, budget: u64, used: u64, percent: u64) -> bool {
+    shared_past(budget, used, if was { percent.saturating_sub(5) } else { percent })
+}
+
+/// [`SHARED_PRESSED`] from the card's numbers now; called by [`refresh`].
+fn refresh_shared() {
+    let Some(percent) = shared_guard_percent() else {
+        return;
+    };
+    let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    let was = SHARED_PRESSED.load(Ordering::Relaxed);
+    let now = next_shared_pressure(was, budget, used, percent);
+    if now != was {
+        SHARED_PRESSED.store(now, Ordering::Relaxed);
+        tracing::info!(
+            pressed = now,
+            used_mib = used >> 20,
+            budget_mib = budget >> 20,
+            percent,
+            "PC memory the card may use (VICTORY_SHARED_GUARD): counted as host memory pressure while past the guard's share"
+        );
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    refresh_shared();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -332,7 +365,7 @@ pub(crate) fn physical_free() -> u64 {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSED.load(Ordering::Relaxed)
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -381,6 +414,72 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+}
+
+/// `VICTORY_SHARED_GUARD` (off unless set): the share of the PC's memory
+/// Windows lets the card use (the non-local budget, about half the RAM) at
+/// which the guard holds: `1` is 85 %, another number that percent (50 to
+/// 98); unset or `0`, off.
+///
+/// On a 16 GB PC (RTX 3060 Laptop, a budget of 7,359 MB) the host copies of
+/// title memory came to 5.6 to 5.9 GB of it in the first 75 s of world load
+/// in every run (their CPU sides are made there, `shadow::buffer_sides`),
+/// and two runs of three passed the budget and ended on a host command list
+/// (`0x8007000E`, the crash of issue #1520). The other guards here look at
+/// RAM and commit, which counts what the pagefile may still grow by (41 GB
+/// "left" in those runs), never at this budget.
+pub(crate) fn shared_guard_percent() -> Option<u64> {
+    static PERCENT: OnceLock<Option<u64>> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        let percent = guard_percent_from(std::env::var("VICTORY_SHARED_GUARD").ok().as_deref());
+        if let Some(percent) = percent {
+            tracing::info!(percent, "PC memory the card may use is guarded (VICTORY_SHARED_GUARD): past it new textures wait and windows of title memory may go to card memory");
+        }
+        percent
+    })
+}
+
+/// [`shared_guard_percent`] from the switch's text.
+fn guard_percent_from(text: Option<&str>) -> Option<u64> {
+    match text?.trim().parse::<u64>().ok()? {
+        0 => None,
+        1 => Some(85),
+        percent => Some(percent.clamp(50, 98)),
+    }
+}
+
+/// Whether `used` bytes of the PC's memory the card may use have reached
+/// `percent` of its `budget` (no budget: not).
+fn shared_past(budget: u64, used: u64, percent: u64) -> bool {
+    budget != 0 && used >= budget / 100 * percent
+}
+
+/// With [`shared_guard_percent`]: whether the PC's memory the card uses is
+/// past the guard's share of its budget now. `memory` is
+/// `Host::video_memory`'s answer (the card's budget and use, then the PC's
+/// shared budget and use).
+pub(crate) fn shared_tight(memory: Option<[u64; 4]>) -> bool {
+    let Some(percent) = shared_guard_percent() else {
+        return false;
+    };
+    memory.is_some_and(|[_, _, budget, used]| shared_past(budget, used, percent))
+}
+
+/// The guard's counts since its last log line: the texture room tests it
+/// answered "no room", windows of title memory it let into card memory past
+/// the four fifths of the card's budget they keep to otherwise, and their
+/// bytes.
+pub(crate) static SHARED_GUARD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How far under its budget the card's memory stays when the guard lets
+/// windows of title memory into it.
+pub(crate) const GUARD_CARD_MARGIN: u64 = 256 * MIB;
+
+/// The card's use, in bytes of a budget of `budget`, up to which a window
+/// mapped in card memory may be made: four fifths of it, or with the PC's
+/// shared memory `tight`, all of it but [`GUARD_CARD_MARGIN`].
+pub(crate) fn window_mapped_line(budget: u64, tight: bool) -> u64 {
+    if tight { budget.saturating_sub(GUARD_CARD_MARGIN) } else { budget / 10 * 8 }
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -464,6 +563,46 @@ mod tests {
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(GIB, 0), None);
+    }
+
+    #[test]
+    fn the_shared_guard_is_off_unless_set_and_one_means_85() {
+        assert_eq!(guard_percent_from(None), None);
+        assert_eq!(guard_percent_from(Some("0")), None);
+        assert_eq!(guard_percent_from(Some("x")), None);
+        assert_eq!(guard_percent_from(Some("1")), Some(85));
+        assert_eq!(guard_percent_from(Some(" 90 ")), Some(90));
+        assert_eq!(guard_percent_from(Some("20")), Some(50));
+        assert_eq!(guard_percent_from(Some("100")), Some(98));
+    }
+
+    #[test]
+    fn the_shared_guard_holds_past_its_share_of_the_budget() {
+        // The crashed run: 7,426 MB of a 7,359 MB budget; the run that lived
+        // peaked at 6,790 MB.
+        let budget = 7359 * MIB;
+        assert!(shared_past(budget, 7426 * MIB, 85));
+        assert!(shared_past(budget, 6790 * MIB, 85));
+        assert!(!shared_past(budget, 6000 * MIB, 85));
+        assert!(!shared_past(0, 7426 * MIB, 85), "no budget known: no guard");
+    }
+
+    #[test]
+    fn shared_pressure_enters_at_the_share_and_leaves_five_points_under() {
+        let budget = 100 * MIB * 100;
+        let at = |percent: u64| budget / 100 * percent;
+        assert!(!next_shared_pressure(false, budget, at(84), 85));
+        assert!(next_shared_pressure(false, budget, at(85), 85));
+        assert!(next_shared_pressure(true, budget, at(81), 85));
+        assert!(!next_shared_pressure(true, budget, at(79), 85));
+    }
+
+    #[test]
+    fn windows_may_fill_the_card_but_its_margin_only_when_shared_memory_is_tight() {
+        let budget = 5226 * MIB;
+        assert_eq!(window_mapped_line(budget, false), budget / 10 * 8);
+        assert_eq!(window_mapped_line(budget, true), budget - GUARD_CARD_MARGIN);
+        assert_eq!(window_mapped_line(100 * MIB, true), 0);
     }
 
     #[test]

@@ -2050,6 +2050,16 @@ pub(crate) fn object_texture_bytes(this: This) -> Option<u64> {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
+    // `VICTORY_SHARED_GUARD`: with the PC's memory the card may use near its
+    // budget, new textures wait, under the floor too: a texture late is
+    // better than the host command list that fails when that budget is
+    // passed (issue #1520), and the card's room goes to windows of title
+    // memory instead (`shadow::window_mapped_for`), which then keep out of
+    // that memory.
+    if crate::residency::shared_tight(memory) {
+        crate::residency::SHARED_GUARD[0].fetch_add(1, Relaxed);
+        return false;
+    }
     let limit = texture_budget_limit();
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
@@ -2158,6 +2168,11 @@ fn first_upload_allowance_mb() -> u64 {
 /// the old strict line.
 #[cfg(windows)]
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    // (`VICTORY_SHARED_GUARD`: no allowance past the line either, as [`room`].)
+    if crate::residency::shared_tight(memory) {
+        crate::residency::SHARED_GUARD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     // One look at the free part of the texture heaps: the same bytes are

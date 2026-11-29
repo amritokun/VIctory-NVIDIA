@@ -806,8 +806,15 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+    // Four fifths of the card's budget; with the PC's memory the card may use
+    // near its own budget (`VICTORY_SHARED_GUARD`), all but a margin: a
+    // window here takes nothing of that memory, one made with a CPU side
+    // there (`buffer_sides`) takes its whole size.
+    let memory = host.video_memory();
+    let tight = crate::residency::shared_tight(memory);
+    let past = memory.is_some_and(|[budget, used, ..]| used + size > budget / 10 * 8);
+    if let Some([budget, used, ..]) = memory
+        && used + size > crate::residency::window_mapped_line(budget, tight)
     {
         return None;
     }
@@ -818,6 +825,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    } else if past {
+        crate::residency::SHARED_GUARD[1].fetch_add(1, Ordering::Relaxed);
+        crate::residency::SHARED_GUARD[2].fetch_add(size, Ordering::Relaxed);
     }
     made
 }
