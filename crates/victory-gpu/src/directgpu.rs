@@ -166,3 +166,19 @@ pub(crate) fn register_guest(guest: u64, resource: ID3D12Resource, size: u64) {
     let b = std::sync::Arc::new(DirectGpuBacking { resource, cpu: guest as *mut u8, gpu, size, offset: 0, guest });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(guest, b);
 }
+
+/// Heap census (default-off `VICTORY_DIRECT_GPU_ALLOC_CENSUS=1`): every title
+/// heap by kind (DEFAULT=1 / others) and size class, to see whether dedicated
+/// CPU-write/GPU-read heaps exist that a whole-heap GPU_UPLOAD backing could
+/// represent. [created count, total bytes, DEFAULT-heap count, DEFAULT bytes,
+/// >1MiB count, >64MiB count].
+pub(crate) fn heap_census(kind: u32, size: u64) {
+    if !census_on() { return; }
+    CENSUS_H[0].fetch_add(1, Relaxed);
+    CENSUS_H[1].fetch_add(size, Relaxed);
+    if kind == 1 { CENSUS_H[2].fetch_add(1, Relaxed); CENSUS_H[3].fetch_add(size, Relaxed); }
+    if size > (1 << 20) { CENSUS_H[4].fetch_add(1, Relaxed); }
+    if size > (64 << 20) { CENSUS_H[5].fetch_add(1, Relaxed); }
+}
+pub(crate) static CENSUS_H: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) fn take_heap_census() -> [u64; 6] { std::array::from_fn(|i| CENSUS_H[i].swap(0, Relaxed)) }

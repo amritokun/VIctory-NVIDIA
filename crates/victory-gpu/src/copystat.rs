@@ -1338,6 +1338,16 @@ pub(crate) fn log(frames: f64) {
         }
     }
     {
+        let hc = crate::directgpu::take_heap_census();
+        if hc[0] > 0 {
+            tracing::info!(
+                "DIRECT_GPU_ALLOC heap census per frame: {} heaps {} MB (DEFAULT {} / {} MB), {} >1MiB, {} >64MiB                  [VICTORY_DIRECT_GPU_ALLOC_CENSUS=1]",
+                hc[0] as f64 / frames, hc[1] as f64 / 1e6 / frames, hc[2] as f64 / frames, hc[3] as f64 / 1e6 / frames,
+                hc[4] as f64 / frames, hc[5] as f64 / frames,
+            );
+        }
+    }
+    {
         let dg = crate::directgpu::take_diag();
         if dg[0] > 0 || dg[1] > 0 {
             tracing::info!(

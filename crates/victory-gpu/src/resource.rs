@@ -1218,6 +1218,8 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
+    #[cfg(feature = "diagnostics")]
+    crate::directgpu::heap_census(desc.properties.kind, desc.size);
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
