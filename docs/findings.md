@@ -247,6 +247,25 @@ read 1-3 fps, because the fast windows were moments the layer had got out from u
 Sampling the title's counter over minutes, and reporting p10 as well as the median, is what tells
 the two apart.
 
+## Additive, and here the card is the larger half
+
+The frame line's three columns are additive - `preparing + on the GPU + copying back` is the frame,
+which is worth saying because it makes the split unambiguous. One Series S line, frame generation
+off: `60.9 preparing ... 18.7 on the GPU; 23.4 copying back 1.0 MB` against 99.9 ms. Over 28 in-world
+windows the means are **34 ms preparing, 44 ms on the GPU, 24 ms copying back**, in a 104.5 ms frame.
+
+Two things follow that the earlier sections could not say:
+
+- **At Series S the card is the larger half**, not the CPU: 44 + 24 = 68 ms of the 104 ms frame is
+  time spent waiting for or around the card, against 34 ms of the submitting thread's work. The Series
+  X measurement above (28 preparing, 1 on the GPU) is the opposite shape, because there DLSS renders
+  1707x960 and here Series S renders far less: the frame is the same cost either way, and which half
+  wears it changes.
+- **24 ms to copy back 1.0 MB is not bandwidth**, it is the wait itself: 40 MB/s is a thousand times
+  off what a copy of that size costs anywhere else in this layer. Cutting it, rather than making it
+  faster, is what a 104 -> 80 ms frame (12.5 fps) needs - and it is the same settle the section above
+  found at 43.0 ms of preparing, seen from the other column.
+
 # What was learned on an RTX 5080 (2026-11-27)
 
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
