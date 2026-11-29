@@ -147,7 +147,8 @@ fn build() -> [u8; 32] {
         // only while it is on, as above.
         if victory_shader::emit::cbv_root() {
             tracing::info!("VICTORY_CBV_ROOT=1: constant buffers of descriptor tables are read through root SRVs");
-            bytes.extend_from_slice(b"VICTORY_CBV_ROOT=1");
+            // (v2: reads at offsets known when translated only, `max_end`.)
+            bytes.extend_from_slice(b"VICTORY_CBV_ROOT=1v2");
             bytes.push(0);
         }
         // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
@@ -547,7 +548,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     if !s.promoted_cbvs.is_empty() {
         word(&mut out, s.promoted_cbvs.len() as u32);
         for p in &s.promoted_cbvs {
-            for value in [u32::from(p.root_slot), u32::from(p.table_slot), p.table_offset_dwords, u32::from(p.exclusive)] {
+            for value in [u32::from(p.root_slot), u32::from(p.table_slot), p.table_offset_dwords, u32::from(p.exclusive), p.max_end] {
                 word(&mut out, value);
             }
         }
@@ -635,6 +636,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
                 table_slot: u8::try_from(r.word()?).ok()?,
                 table_offset_dwords: r.word()?,
                 exclusive: r.word()? != 0,
+                max_end: r.word()?,
             });
         }
     }
@@ -907,8 +909,8 @@ mod tests {
         let mut s = shader();
         let before = encode(&s);
         s.promoted_cbvs = vec![
-            PromotedCbv { root_slot: 240, table_slot: 3, table_offset_dwords: 16, exclusive: true },
-            PromotedCbv { root_slot: 241, table_slot: 5, table_offset_dwords: 0, exclusive: false },
+            PromotedCbv { root_slot: 240, table_slot: 3, table_offset_dwords: 16, exclusive: true, max_end: 256 },
+            PromotedCbv { root_slot: 241, table_slot: 5, table_offset_dwords: 0, exclusive: false, max_end: 64 },
         ];
         let bytes = encode(&s);
         assert_eq!(&bytes[..before.len()], before.as_slice());
