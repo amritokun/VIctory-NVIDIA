@@ -11943,6 +11943,8 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// Reusable cache-line-padded bitmasks for [`sift_spans`] (zero alloc).
+    sift_masks: Vec<PaddedMask>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12013,34 +12015,98 @@ fn front_sift() -> bool {
 
 const MANY_REFRESH_CHUNK: usize = 8;
 
-/// Sifts `spans` in parallel using lock-free [`crate::shadow::Shadow::nothing_new_with`],
-/// keeping only spans that may copy something, in their original order.
-fn sift_spans(
-    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    ahead_snap: &[(usize, usize)],
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let all = spans.len();
-    let keep: Vec<AtomicBool> = (0..all).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(all, MANY_REFRESH_CHUNK, &|lo, hi| {
-        for i in lo..hi {
-            let (shadow, from, to) = &spans[i];
-            if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                keep[i].store(true, Ordering::Relaxed);
+#[repr(align(64))]
+#[derive(Default)]
+struct PaddedMask(std::sync::atomic::AtomicU64);
+
+const _: () = assert!(std::mem::size_of::<PaddedMask>() == 64 && std::mem::align_of::<PaddedMask>() == 64);
+
+/// Sifts `items` in parallel into their original order using one
+/// cache-line-padded 64-bit mask per 64-element chunk (no false sharing,
+/// 8x fewer `scoped_rem` bounces than 8-item chunks, zero steady-state alloc
+/// via `masks`). Returns how many items were dropped.
+fn sift_with<T: Sync>(
+    items: &mut Vec<T>,
+    masks: &mut Vec<PaddedMask>,
+    keep: impl Fn(&T) -> bool + Sync,
+) -> usize {
+    let all = items.len();
+    if all == 0 {
+        return 0;
+    }
+    let num_chunks = all.div_ceil(64);
+    if masks.len() < num_chunks {
+        masks.resize_with(num_chunks, PaddedMask::default);
+    }
+    {
+        let slice: &[T] = items;
+        let mask_slice: &[PaddedMask] = &masks[..num_chunks];
+        crate::shadow::wide_each_scoped(num_chunks, 1, &|c_lo, c_hi| {
+            for c in c_lo..c_hi {
+                let lo = c * 64;
+                let hi = (lo + 64).min(all);
+                let mut mask = 0u64;
+                for (bit, item) in slice[lo..hi].iter().enumerate() {
+                    if keep(item) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask_slice[c].0.store(mask, Ordering::Relaxed);
             }
-        }
-    });
+        });
+    }
     let mut idx = 0usize;
-    spans.retain(|_| {
-        let k = keep[idx].load(Ordering::Relaxed);
+    items.retain(|_| {
+        let k = (masks[idx / 64].0.load(Ordering::Relaxed) >> (idx & 63)) & 1 != 0;
         idx += 1;
         k
     });
-    let skipped = (all - spans.len()) as u64;
+    all - items.len()
+}
+
+/// Sifts `spans` in parallel using lock-free [`crate::shadow::Shadow::nothing_new_with`],
+/// keeping only spans that may copy something, in their original order.
+fn sift_spans(
+    spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ahead_snap: &[(usize, usize)],
+    masks: &mut Vec<PaddedMask>,
+) {
+    let skipped = sift_with(spans, masks, |(shadow, from, to)| {
+        !shadow.nothing_new_with(ahead_snap, *from, *to - *from)
+    }) as u64;
     if skipped != 0 {
         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
     }
-    spans
+}
+
+#[test]
+fn sift_spans_bitmask_compaction_preserves_order_and_count() {
+    fn check(masks: &mut Vec<PaddedMask>, n: usize, pred: &(dyn Fn(&usize) -> bool + Sync)) {
+        let mut items: Vec<usize> = (0..n).collect();
+        let expected: Vec<usize> = items.iter().copied().filter(pred).collect();
+        let skipped = sift_with(&mut items, masks, pred);
+        assert_eq!(items, expected, "order/elements mismatch for n={n}");
+        assert_eq!(skipped, n - expected.len(), "skipped count mismatch for n={n}");
+        assert!(masks.iter().all(|m| (std::ptr::from_ref(m) as usize).is_multiple_of(64)));
+    }
+
+    let mut masks = Vec::new();
+    for &n in &[0, 1, 63, 64, 65, 128, 300] {
+        check(&mut masks, n, &|_| true);
+        check(&mut masks, n, &|_| false);
+        check(&mut masks, n, &|&i| i == 0 || i + 1 == n || i.is_multiple_of(64) || i % 64 == 63);
+        check(&mut masks, n, &|&i| (i * 7 + 3) % 5 < 2);
+    }
+
+    // Reusing `masks` after high-water mark (300 -> 5 chunks) must neither
+    // reallocate nor leak stale bits into smaller runs.
+    let ptr = masks.as_ptr();
+    let cap = masks.capacity();
+    for &n in &[300, 128, 65, 64, 63, 1, 0] {
+        check(&mut masks, n, &|&i| (i * 11 + 1).is_multiple_of(3));
+        assert_eq!(masks.as_ptr(), ptr, "unexpected reallocation for n={n}");
+        assert_eq!(masks.capacity(), cap, "unexpected capacity change for n={n}");
+    }
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12507,7 +12573,7 @@ impl Batch {
         if !batch && !check_inline {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             if spans.len() > FEW {
-                spans = sift_spans(spans, &self.ahead_snap);
+                sift_spans(&mut spans, &self.ahead_snap, &mut self.sift_masks);
             } else {
                 let all = spans.len();
                 let ahead_snap = &self.ahead_snap;
@@ -12729,7 +12795,7 @@ impl Batch {
         if sifted {
             let started = std::time::Instant::now();
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
+            sift_spans(&mut self.refreshes, &self.ahead_snap, &mut self.sift_masks);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
