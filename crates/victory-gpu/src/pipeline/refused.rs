@@ -189,6 +189,8 @@ struct Seen {
     untranslated: HashSet<String>,
     retried: u64,
     retry_made: u64,
+    /// Makes put off for memory, to be made again later (not failures).
+    put_off: u64,
     changed: bool,
 }
 
@@ -202,6 +204,7 @@ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
         untranslated: HashSet::new(),
         retried: 0,
         retry_made: 0,
+        put_off: 0,
         changed: false,
     }))
 }
@@ -225,6 +228,15 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // Put off for the PC's memory (by the compile gate, or the driver refused
+    // it twice): not a failure, the pipeline is made again later. The gate's
+    // own refusal carries E_OUTOFMEMORY, and was counted here as the
+    // driver's: 1,250 to 2,551 "host pipeline failed 0x8007000e" a run that
+    // no driver had refused.
+    if crate::memguard::deferred() {
+        seen(|s| s.put_off += 1);
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -284,7 +296,7 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    if !retry_on() || !lacks(code).is_empty() || crate::memguard::deferred() {
         return None;
     }
     let made = create();
@@ -311,16 +323,34 @@ pub(crate) fn summary(always: bool) {
         }
         s.changed = false;
         let reasons: Vec<String> = s.reasons.iter().map(|(r, n)| format!("{n} {r}")).collect();
-        Some((s.keys.len(), reasons.join("; "), s.untranslated.len(), s.retried, s.retry_made))
+        Some((s.keys.len(), reasons.join("; "), s.untranslated.len(), s.retried, s.retry_made, s.put_off))
     });
-    if let Some((failed, reasons, untranslated, retried, retry_made)) = line {
+    if let Some((failed, reasons, untranslated, retried, retry_made, put_off)) = line {
         tracing::warn!(
             failed,
             untranslated,
             retried,
             retry_made,
-            "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
+            put_off,
+            "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate; {put_off} makes put off for memory (made again later)",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A make the compile gate put off is not a failure: counted apart, and
+    /// its key is not recorded as refused.
+    #[test]
+    fn a_make_put_off_for_memory_is_not_a_failure() {
+        crate::memguard::take_deferred();
+        let before = super::seen(|s| (s.put_off, s.keys.contains("")));
+        crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+        super::failed("compute", &[], &crate::memguard::refusal(), &[]);
+        let after = super::seen(|s| (s.put_off, s.keys.contains("")));
+        assert!(after.0 > before.0, "counted as put off");
+        assert!(crate::memguard::take_deferred(), "and still told to the maker");
+        assert!(!after.1 || before.1, "not recorded as a refused key");
     }
 }

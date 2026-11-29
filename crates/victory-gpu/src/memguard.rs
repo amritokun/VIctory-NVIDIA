@@ -148,6 +148,35 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
     DEFERRED.set(true);
 }
 
+/// Pipelines the driver itself refused for want of memory, since the start,
+/// put off and made again later ([`put_off_for_driver`]).
+static DRIVER_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`DRIVER_REFUSED`].
+pub(crate) fn driver_refusals() -> u64 {
+    DRIVER_REFUSED.load(Ordering::Relaxed)
+}
+
+/// The driver refused a pipeline for want of memory (`E_OUTOFMEMORY`) after
+/// the spares were let go and it was asked again: told to the pipeline's
+/// maker as a compile put off ([`take_deferred`]), so the pipeline is made
+/// again later instead of being recorded as refused for the run.
+pub(crate) fn put_off_for_driver(what: &str) {
+    let n = DRIVER_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        let f = figures_now();
+        tracing::warn!(
+            what,
+            so_far = n,
+            free_physical_mb = f.map_or(0, |f| f.free_physical >> 20),
+            free_commit_mb = f.map_or(0, |f| f.free_commit >> 20),
+            "the driver refused a pipeline for want of memory: it is made again later (VICTORY_PIPELINE_OOM_RETRY)"
+        );
+    }
+    crate::compilemem::note_put_off();
+    DEFERRED.set(true);
+}
+
 /// Whether a compile on this thread was refused by the guard since the last
 /// call. A pipeline whose compile was refused so is not refused for good: it
 /// is made again later (`pipeline::make`).
@@ -225,6 +254,16 @@ mod tests {
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
+    }
+
+    #[test]
+    fn a_pipeline_the_driver_refused_for_memory_is_told_to_its_maker() {
+        super::take_deferred();
+        let before = super::driver_refusals();
+        super::put_off_for_driver("a test");
+        assert!(super::driver_refusals() > before);
+        assert!(super::take_deferred(), "put off, not refused for good");
+        assert!(!super::take_deferred());
     }
 
     #[test]

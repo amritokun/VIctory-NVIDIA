@@ -819,7 +819,7 @@ fn never_load() -> bool {
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
@@ -831,7 +831,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return create_or_put_off(name, &create);
     };
     let began = std::time::Instant::now();
     let (loaded, named, held, during_save) = if never_load() {
@@ -893,7 +893,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         let _call = call("make", name);
-        create()?
+        create_or_put_off(name, &create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -918,6 +918,88 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
+}
+
+/// `VICTORY_PIPELINE_OOM_RETRY`: a pipeline the driver refuses for want of
+/// memory is asked again once the spares are let go, and if it is refused
+/// again it is put off and made later, with a longer pause each time
+/// (`pipeline::make`), instead of being recorded as refused for the run.
+/// On by default; `0`: refused for the run, as before.
+fn oom_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_OOM_RETRY").is_none_or(|v| v != "0"))
+}
+
+/// Whether `code` says the host had no memory: `E_OUTOFMEMORY`, and the
+/// commit limit's (`ERROR_COMMITMENT_LIMIT`) and `ERROR_NOT_ENOUGH_MEMORY`
+/// as results.
+pub(crate) fn is_out_of_memory(code: windows::core::HRESULT) -> bool {
+    matches!(code.0 as u32, 0x8007_000E | 0x8007_05AF | 0x8007_0008)
+}
+
+/// What a create gave, after [`retry_out_of_memory`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retried {
+    /// Made at once, or failed for another reason: as it came.
+    First,
+    /// Made on the second ask, after the spares were let go.
+    Second,
+    /// Refused for memory both times: to be put off and made later.
+    PutOff,
+}
+
+/// Calls `create`; when it is refused for want of memory and `on`, lets the
+/// spares go (`free`), waits `pause` and calls it once more.
+pub(crate) fn retry_out_of_memory<T>(
+    on: bool,
+    create: impl Fn() -> windows::core::Result<T>,
+    free: impl FnOnce() -> u64,
+    pause: std::time::Duration,
+) -> (windows::core::Result<T>, Retried) {
+    let made = create();
+    match &made {
+        Err(e) if on && is_out_of_memory(e.code()) => {}
+        _ => return (made, Retried::First),
+    }
+    free();
+    std::thread::sleep(pause);
+    let again = create();
+    let how = match &again {
+        Ok(_) => Retried::Second,
+        Err(e) if is_out_of_memory(e.code()) => Retried::PutOff,
+        Err(_) => Retried::First,
+    };
+    (again, how)
+}
+
+/// The driver's create, with [`retry_out_of_memory`]: a pipeline refused for
+/// memory twice is told to its maker as put off (`memguard`).
+fn create_or_put_off(
+    name: &str,
+    create: &impl Fn() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    let (made, how) = retry_out_of_memory(
+        oom_retry(),
+        create,
+        crate::host::let_go_spares_for_pipeline,
+        std::time::Duration::from_millis(50),
+    );
+    match how {
+        Retried::First => {}
+        Retried::Second => {
+            let n = SECOND.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(
+                    name,
+                    so_far = n,
+                    "the driver made a pipeline on the second ask, once the spares were let go (VICTORY_PIPELINE_OOM_RETRY)"
+                );
+            }
+        }
+        Retried::PutOff => crate::memguard::put_off_for_driver(name),
+    }
+    made
 }
 
 /// Whether a load from the library is running on any thread.
@@ -1465,6 +1547,51 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A create refused for memory is asked again once the spares are let go;
+    /// refused twice it is put off; other errors and an off switch are as
+    /// they came, asked once.
+    #[test]
+    fn a_create_refused_for_memory_is_asked_again_after_the_spares_go() {
+        use std::cell::Cell;
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        let pause = std::time::Duration::ZERO;
+        let oom = || windows::core::Error::from(E_OUTOFMEMORY);
+        // Refused once, made on the second ask.
+        let (tries, freed) = (Cell::new(0), Cell::new(0));
+        let (made, how) = retry_out_of_memory(
+            true,
+            || {
+                tries.set(tries.get() + 1);
+                if tries.get() == 1 { Err(oom()) } else { Ok(7) }
+            },
+            || {
+                freed.set(freed.get() + 1);
+                64 << 20
+            },
+            pause,
+        );
+        assert_eq!((made.ok(), how, tries.get(), freed.get()), (Some(7), Retried::Second, 2, 1));
+        // Refused both times: put off.
+        let tries = Cell::new(0);
+        let (made, how) = retry_out_of_memory(true, || -> windows::core::Result<u8> {
+            tries.set(tries.get() + 1);
+            Err(oom())
+        }, || 0, pause);
+        assert_eq!((made.map_err(|e| e.code()), how, tries.get()), (Err(E_OUTOFMEMORY), Retried::PutOff, 2));
+        // The commit limit's error is memory too.
+        let limit = windows::core::HRESULT(0x8007_05AF_u32 as i32);
+        assert!(is_out_of_memory(limit) && is_out_of_memory(E_OUTOFMEMORY) && !is_out_of_memory(E_INVALIDARG));
+        // Another error, made at once, or the switch off: asked once.
+        for (on, first) in [(true, Err(E_INVALIDARG)), (true, Ok(())), (false, Err(E_OUTOFMEMORY))] {
+            let tries = Cell::new(0);
+            let (_, how) = retry_out_of_memory(on, || {
+                tries.set(tries.get() + 1);
+                first.map_err(windows::core::Error::from)
+            }, || 0, pause);
+            assert_eq!((how, tries.get()), (Retried::First, 1), "{on} {first:?}");
+        }
+    }
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
     #[test]
