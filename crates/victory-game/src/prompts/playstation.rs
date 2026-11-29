@@ -391,9 +391,10 @@ mod tests {
     use victory_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
     use super::super::fixtures::{icon_movie, known_icons};
-    use super::super::{Glyph, Refusal, controls};
+    use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Symbol, Twips, inset, playstation, polygon, rounded, symbol, triangle_corners, turning,
+        Redraw, Symbol, Twips, inset, playstation, polygon, redraw, rounded, symbol, touchpad,
+        triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -627,6 +628,78 @@ mod tests {
             );
         }
         assert_eq!(symbol(Symbol::Cross, [0.0; 2], 6.0).len(), 1);
+    }
+
+    #[test]
+    fn every_icon_becomes_a_symbol_a_label_or_keeps_its_picture() {
+        use PadControl as C;
+        for &(number, controls) in ICONS {
+            let expected = match controls {
+                [C::A] => Some(Redraw::Face(Symbol::Cross)),
+                [C::B] => Some(Redraw::Face(Symbol::Circle)),
+                [C::X] => Some(Redraw::Face(Symbol::Square)),
+                [C::Y] => Some(Redraw::Face(Symbol::Triangle)),
+                [C::LeftShoulder] => Some(Redraw::Bumper("L1")),
+                [C::RightShoulder] => Some(Redraw::Bumper("R1")),
+                [C::LeftTrigger] => Some(Redraw::Trigger("L2")),
+                [C::RightTrigger] => Some(Redraw::Trigger("R2")),
+                [C::View] => Some(Redraw::Touchpad),
+                // Menu's three lines are those of Options; the sticks and
+                // the direction pad look alike on both pads.
+                _ => None,
+            };
+            assert_eq!(redraw(controls), expected, "icon {number}");
+        }
+        let redrawn: Vec<u32> = ICONS
+            .iter()
+            .filter(|(_, controls)| redraw(controls).is_some())
+            .map(|&(number, _)| number)
+            .collect();
+        assert_eq!(redrawn, [30, 31, 32, 33, 34, 35, 36, 37, 39]);
+    }
+
+    #[test]
+    fn every_drawn_outline_is_closed_and_stays_in_the_cell() {
+        let in_cell = |point: Twips| point.iter().all(|&at| (0.0..=1280.0).contains(&at));
+        let mut outlines: Vec<Vec<Contour<Twips>>> = [
+            Symbol::Cross,
+            Symbol::Circle,
+            Symbol::Square,
+            Symbol::Triangle,
+        ]
+        .into_iter()
+        .map(|face| symbol(face, [640.0, 640.0], 640.0))
+        .collect();
+        outlines.push(vec![touchpad([640.0, 640.0], 864.0)]);
+        for contours in &outlines {
+            assert!(contours.iter().flat_map(Contour::points).all(in_cell));
+            for contour in rounded(contours) {
+                assert_eq!(contour.edges.last().unwrap().points()[1], contour.start);
+            }
+        }
+        // And every shape of a redrawn movie, curves' controls included.
+        let original = title_like();
+        let redrawn = playstation(&original, &square).unwrap();
+        for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
+            let after = after.unwrap();
+            if Some(after) != before {
+                assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
+                assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_movie_with_too_few_icons_is_left_as_it_is() {
+        // 19 known icons, the face buttons among them: some other movie.
+        let mut icons = known_icons();
+        icons.retain(|&(number, _)| number >= 21);
+        icons.truncate(19);
+
+        assert_eq!(
+            playstation(&icon_movie(&icons), &square),
+            Err(Refusal::NotIconMovie)
+        );
     }
 
     #[test]
