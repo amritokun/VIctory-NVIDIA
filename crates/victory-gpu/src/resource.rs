@@ -2578,7 +2578,7 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    let framegen_reserve = crate::asked_for!("VICTORY_FRAMEGEN_ROOM_RESERVE");
     room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
 }
 
