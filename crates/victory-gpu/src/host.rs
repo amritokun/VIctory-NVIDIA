@@ -13971,12 +13971,19 @@ impl Meter {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left + gpu_ro_left > 0.0 {
+            let card_bar_mb = crate::shadow::CARD_BAR_STATS[0].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let card_bar_ranges = crate::shadow::CARD_BAR_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            if passes + compares + wc_left + gpu_ro_left + card_bar_mb > 0.0 {
+                let bar_note = if card_bar_mb > 0.0 {
+                    format!("; {card_bar_mb:.1} MB in {card_bar_ranges:.0} ranges straight to ReBAR (VICTORY_CARD_BAR)")
+                } else {
+                    String::new()
+                };
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP){bar_note}",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

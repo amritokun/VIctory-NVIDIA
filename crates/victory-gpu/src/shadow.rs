@@ -203,6 +203,10 @@ struct Card {
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
     staging: CardCpu,
+    /// CPU write-combined mapping of `Shadow::buffer` when allocated in
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (`VICTORY_CARD_BAR=1`), or null.
+    /// Write-only from CPU: reads cross PCIe at ~0.10 GB/s.
+    bar: *mut u8,
     /// What the card's side held when the submission's shaders started, as
     /// a hash of each 64 KiB piece ([`card_hash_bytes`]: 16 bytes a piece,
     /// not the bytes themselves), in the card's memory too, with its cached
@@ -222,6 +226,16 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// Set when an in-order CPU copy (`send_copied`) queued a GPU-read-only
+    /// sub-range into `dirty` during the current submission; cleared when
+    /// `card_dirty` takes `dirty` and records `ro_sent_as`.
+    ro_queued: std::sync::atomic::AtomicBool,
+    /// With [`relay`], the send number of the last queued GPU-read-only upload.
+    /// Direct `bar` writes resume once `RELAY_FETCHED` reaches this number.
+    ro_sent_as: AtomicU64,
+    /// Latched if an explicit non-shader `gpu_writes` ever targets a
+    /// GPU-read-only sub-range, falling back to the queued dirty/hash path.
+    ro_gpu_written: std::sync::atomic::AtomicBool,
     /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
     /// [`TOUCHED`] when `touched` is set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
@@ -230,6 +244,30 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+}
+
+impl Card {
+    fn new(staging: CardCpu, size: u64, arena: Arena) -> Self {
+        Self::with_bar(staging, std::ptr::null_mut(), size, arena)
+    }
+
+    fn with_bar(staging: CardCpu, bar: *mut u8, size: u64, arena: Arena) -> Self {
+        Self {
+            staging,
+            bar,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            ro_queued: Default::default(),
+            ro_sent_as: AtomicU64::new(0),
+            ro_gpu_written: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            arena,
+        }
+    }
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -948,17 +986,7 @@ fn card_late_windows() {
         let gpu = unsafe { on_card.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
         shadow.window = true;
-        shadow.card = Some(Card {
-            staging: CardCpu::Shared(old.buffer.clone()),
-            before: std::sync::OnceLock::new(),
-            before_lock: Mutex::new(()),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-            touched: Default::default(),
-            me: std::sync::OnceLock::new(),
-            size: len,
-            arena: Arena::No,
-        });
+        shadow.card = Some(Card::new(CardCpu::Shared(old.buffer.clone()), len, Arena::No));
         for (to, from) in [
             (&shadow.used, &old.used),
             (&shadow.asked[0], &old.asked[0]),
@@ -1094,6 +1122,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                if c.ro_queued.swap(false, Ordering::AcqRel) && relay() {
+                    c.ro_sent_as.store(sent_as, Ordering::Release);
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1183,7 +1214,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
-            shadow.copy(a, b);
+            shadow.copy_queued(a, b);
         }
     }
 }
@@ -3705,11 +3736,13 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
         return;
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
     let mut next = Vec::with_capacity(all.len() + 1);
     for &(a, b) in all.iter() {
         if b <= start || a >= end {
             next.push((a, b));
         } else {
+            changed = true;
             if a < start {
                 next.push((a, start));
             }
@@ -3720,6 +3753,18 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     *all = next;
     update_gpu_ro_bounds(&all);
+    drop(all);
+    if changed {
+        for shadow in carded_copies() {
+            if shadow.card.as_ref().is_some_and(|c| !c.bar.is_null()) {
+                let (s_start, s_end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+                let (from, to) = (at.max(s_start), at.saturating_add(len).min(s_end));
+                if from < to {
+                    shadow.copy_queued(from, to);
+                }
+            }
+        }
+    }
 }
 
 /// Lock-free check whether any GPU-read-only interval extends past `at`.
@@ -3810,6 +3855,74 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
         out.push((cursor, end));
     }
     Some(out)
+}
+
+/// Splits title range `[from, to)` inside buffer `[buf_start, buf_end)` into:
+/// - `ro_runs`: sub-ranges whose enclosing 64 KiB hash pieces (`PIECE`) lie
+///   wholly inside `ro_intervals` (safe to write directly to `Card::bar`
+///   without touching `Card::staging`, `Card::dirty`, or `Card::before`), and
+/// - `rw_runs`: the remaining sub-ranges that must use the staged CPU mirror.
+///
+/// Returns `None` when `ro_runs` would be empty (fast path).
+fn split_gpu_ro_pieces_against(
+    buf_start: u64,
+    buf_end: u64,
+    from: usize,
+    to: usize,
+    ro_intervals: &[(u64, u64)],
+) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    if from >= to || ro_intervals.is_empty() {
+        return None;
+    }
+    let from_u = from as u64;
+    let to_u = to as u64;
+    let mut i = ro_intervals.partition_point(|&(_, b)| b <= from_u);
+    if ro_intervals.get(i).is_none_or(|&(a, _)| a >= to_u) {
+        return None;
+    }
+    let piece = PIECE as u64;
+    let mut ro_runs = Vec::new();
+    let mut rw_runs = Vec::new();
+    let mut cursor = from_u;
+    while let Some(&(a, b)) = ro_intervals.get(i) {
+        if a >= to_u {
+            break;
+        }
+        // Shrink `[a, b)` to whole 64 KiB hash pieces within `[buf_start, buf_end)`
+        // so a straddling piece shared with GPU-writable bytes stays on the staged path.
+        let ro_lo = if a <= buf_start { buf_start } else { a.next_multiple_of(piece) };
+        let ro_hi = if b >= buf_end { buf_end } else { b & !(piece - 1) };
+        let seg_lo = ro_lo.max(cursor);
+        let seg_hi = ro_hi.min(to_u);
+        if seg_lo < seg_hi {
+            if cursor < seg_lo {
+                rw_runs.push((cursor as usize, seg_lo as usize));
+            }
+            ro_runs.push((seg_lo as usize, seg_hi as usize));
+            cursor = seg_hi;
+        }
+        i += 1;
+    }
+    if ro_runs.is_empty() {
+        return None;
+    }
+    if cursor < to_u {
+        rw_runs.push((cursor as usize, to_u as usize));
+    }
+    Some((ro_runs, rw_runs))
+}
+
+/// [`split_gpu_ro_pieces_against`] against the live `GPU_READONLY` table, with a
+/// lock-free atomic bounds check fast path.
+fn split_gpu_ro_pieces(buf_start: u64, buf_end: u64, from: usize, to: usize) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    if from >= to
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= from as u64
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= to as u64
+    {
+        return None;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    split_gpu_ro_pieces_against(buf_start, buf_end, from, to, &all)
 }
 
 /// Whether what shaders write into copies in the card's memory of
@@ -3906,6 +4019,61 @@ fn ro_bar(len: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_RO_BAR").is_some_and(|v| v == "1"));
     on && gpu_ro_skip() && len >= card_limits().0
+}
+
+/// Since the last frame-rate line: bytes and ranges written directly to
+/// CPU-mapped card memory (`Card::bar`, `VICTORY_CARD_BAR=1`) for GPU-read-only
+/// sub-ranges of hybrid card buffers.
+pub(crate) static CARD_BAR_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn card_bar_allowed(raw: Option<&str>, gpu_ro_skip: bool, upcheck: bool, cards: bool, size: u64, min_bytes: u64) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+        && gpu_ro_skip
+        && !upcheck
+        && cards
+        && card_copy_size_allowed(size, min_bytes)
+}
+
+/// Whether hybrid `Card` buffers that overlap GPU-read-only memory (such as the
+/// 174 MiB 32-bit graphics heap whose 27 MiB prefix is CPU-written constants and
+/// whose 147 MiB tail is GPU-writable skinning/vertex memory) back `Shadow::buffer`
+/// with CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR VRAM) while keeping the
+/// RAM mirror for GPU-writable compare/readback (`VICTORY_CARD_BAR=1`; off by default).
+fn card_bar(size: u64) -> bool {
+    static RAW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var("VICTORY_CARD_BAR").ok());
+    card_bar_allowed(raw.as_deref(), gpu_ro_skip(), crate::host::upcheck::on(), cards(), size, card_limits().0)
+}
+
+/// Allocates a hybrid ReBAR `Card` buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`) plus its
+/// RAM mirror (`CardCpu`), subject to the same VRAM budget rules as [`card_room_for`].
+fn card_bar_sides(size: u64) -> Option<(ID3D12Resource, *mut u8, *mut u8, CardCpu)> {
+    if !card_bar(size) {
+        return None;
+    }
+    let (_, most) = card_limits();
+    let host = host()?;
+    if !host.card_ready() || !host.mapped_card_memory() {
+        return None;
+    }
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * hundredths
+    {
+        return None;
+    }
+    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
+        return None;
+    }
+    let Some((buffer, bar)) = host.mapped_card_buffer(size, true) else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    let Some((staging, data)) = CardCpu::allocate(size) else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    Some((buffer, data, bar, staging))
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -5400,6 +5568,21 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if let Some(card) = &self.card
+            && !card.bar.is_null()
+            && overlaps_gpu_readonly(address, len)
+        {
+            if !card.ro_gpu_written.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    write = format_args!("{address:#x}+{len:#x}"),
+                    "explicit gpu_writes overlapped GPU-read-only memory on a VICTORY_CARD_BAR buffer; falling back to staged uploads"
+                );
+            }
+            if len > 0 {
+                self.copy_queued(address as usize, (address + len) as usize);
+            }
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -6515,6 +6698,11 @@ fn say_not_watched(from: usize, to: usize) {
     );
 }
 
+fn refresh_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+}
+
 impl Shadow {
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
     /// refresh of `[from, to)` that trusted the write watch or the guards,
@@ -6526,8 +6714,7 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !refresh_check_on() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -6746,7 +6933,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    self.copy_staged(from, to);
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -6788,9 +6975,65 @@ impl Shadow {
         to - from
     }
 
+    /// Whether whole-64-KiB-piece GPU-read-only sub-ranges of this copy can be
+    /// written directly into its CPU-mapped ReBAR card buffer (`Card::bar`).
+    fn can_bar_ro(&self, card: &Card) -> bool {
+        !card.bar.is_null()
+            && gpu_ro_skip()
+            && !refresh_check_on()
+            && !self.changes_only.load(Ordering::Relaxed)
+            && !crate::host::upcheck::on()
+            && !card.ro_gpu_written.load(Ordering::Acquire)
+            && !card.ro_queued.load(Ordering::Acquire)
+            && card.ro_sent_as.load(Ordering::Acquire) <= RELAY_FETCHED.load(Ordering::Acquire)
+    }
+
+    /// Writes title memory `[from, to)` directly into the write-combined ReBAR
+    /// mapping (`Card::bar`), bypassing `Card::staging`, `Card::dirty`, GPU
+    /// `CopyBufferRegion`/`SCATTER`, and `Card::before` re-hashing.
+    fn copy_bar_ro(&self, card: &Card, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        let len = to - from;
+        // SAFETY: `card.bar` maps at least `self.len` bytes of live `GPU_UPLOAD`
+        // memory, and `[from - start, to - start)` lies within `self.len`.
+        // `copy_stale` holds `copy_lock` and `take_all` partitions runs disjointly.
+        let dst = unsafe { card.bar.add(from - start) };
+        crate::host::copy_mapped(dst, from as *const u8, len, false);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE `sfence` is architecturally guaranteed on x86_64 and flushes
+        // write-combining buffers for `GPU_UPLOAD` memory before submission.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        self.changed(from - start, to - start);
+        CARD_BAR_STATS[0].fetch_add(len as u64, Ordering::Relaxed);
+        CARD_BAR_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if let Some(card) = &self.card
+            && self.can_bar_ro(card)
+            && let Some((ro_runs, rw_runs)) = split_gpu_ro_pieces(self.start, self.start + self.len, from, to)
+        {
+            for (a, b) in ro_runs {
+                self.copy_bar_ro(card, a, b);
+            }
+            for (a, b) in rw_runs {
+                self.take_staged(a, b, known);
+            }
+            return to - from;
+        }
+        self.take_staged(from, to, known)
+    }
+
+    /// Staged path of [`Shadow::take`] (writes `self.data` and queues `card.dirty`).
+    fn take_staged(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -6799,7 +7042,7 @@ impl Shadow {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
-            return self.copy(from, to);
+            return self.copy_staged(from, to);
         };
         let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
@@ -6868,6 +7111,46 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        if let Some(card) = &self.card
+            && self.can_bar_ro(card)
+            && let Some((ro_runs, rw_runs)) = split_gpu_ro_pieces(self.start, self.start + self.len, from, to)
+        {
+            for (a, b) in ro_runs {
+                self.copy_bar_ro(card, a, b);
+            }
+            for (a, b) in rw_runs {
+                self.copy_staged(a, b);
+            }
+            return to - from;
+        }
+        self.copy_staged(from, to)
+    }
+
+    /// Copies title memory `[from, to)` through the queued CPU-mirror + `dirty`
+    /// path (used by `send_copied` / GPU-writable transitions to preserve GPU
+    /// submission order with respect to in-flight uploads).
+    fn copy_queued(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        if let Some(card) = &self.card
+            && !card.bar.is_null()
+            && overlaps_gpu_readonly(from as u64, (to - from) as u64)
+        {
+            card.ro_queued.store(true, Ordering::Release);
+        }
+        self.copy_staged(from, to)
+    }
+
+    /// Staged path of [`Shadow::copy`] (writes `self.data` and queues `card.dirty`).
+    fn copy_staged(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -7263,17 +7546,7 @@ impl Shadow {
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
-            shadow.card = Some(Card {
-                staging: CardCpu::Shared(none()),
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len.next_multiple_of(PIECE as u64),
-                arena: Arena::No,
-            });
+            shadow.card = Some(Card::new(CardCpu::Shared(none()), len.next_multiple_of(PIECE as u64), Arena::No));
         }
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
@@ -7425,7 +7698,6 @@ impl Shadow {
 #[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// Run this test alone, once with VICTORY_CARD_CPU_HEAP=0 and once with 1.
@@ -7467,17 +7739,7 @@ mod land_tests {
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
-        shadow.card = Some(Card {
-            staging: super::CardCpu::Shared(buffer),
-            before: std::sync::OnceLock::new(),
-            before_lock: Mutex::new(()),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-            size: len as u64,
-            arena: super::Arena::No,
-        });
+        shadow.card = Some(Card::new(super::CardCpu::Shared(buffer), len as u64, super::Arena::No));
         Some(shadow)
     }
 
@@ -7976,25 +8238,34 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
-        let card = cpu.map(|staging| {
-            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+        // Hybrid buffer overlapping GPU-read-only memory with `VICTORY_CARD_BAR=1`:
+        // GPU side in CPU-mapped ReBAR VRAM (`GPU_UPLOAD`) + RAM mirror for GPU-writable
+        // compare/readback. Whole-64-KiB GPU-read-only pieces write straight over ReBAR.
+        let (buffer, data, card) = if overlaps_gpu_readonly(key.0, len)
+            && let Some((buffer, data, bar, staging)) = card_bar_sides(size)
+        {
+            crate::host::name(&buffer, || format!("title hybrid buffer {:#x}+{len:#x} mapped on the card", key.0));
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
             }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
-            Card {
-                staging,
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size,
-                arena: Arena::No,
-            }
-        });
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a hybrid buffer's host copy is in CPU-mapped card memory (VICTORY_CARD_BAR=1)"
+            );
+            (buffer, data, Some(Card::with_bar(staging, bar, size, Arena::No)))
+        } else {
+            let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+            let card = cpu.map(|staging| {
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                if let Some(cpu) = staging.shared() {
+                    crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
+                }
+                tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+                Card::new(staging, size, Arena::No)
+            });
+            (buffer, data, card)
+        };
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -8391,17 +8662,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: std::sync::OnceLock::new(),
-        before_lock: Mutex::new(()),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        me: std::sync::OnceLock::new(),
-        size: len,
-        arena,
-    });
+    shadow.card = Some(Card::new(staging, len, arena));
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -8505,17 +8766,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         if let Some(cpu) = staging.shared() {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
         }
-        Card {
-            staging,
-            before: std::sync::OnceLock::new(),
-            before_lock: Mutex::new(()),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-            touched: Default::default(),
-            me: std::sync::OnceLock::new(),
-            size: len,
-            arena: Arena::No,
-        }
+        Card::new(staging, len, Arena::No)
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
     // SAFETY: a live buffer.
@@ -9279,6 +9530,138 @@ mod gpu_readonly_tests {
 
         gpu_readonly_freed(base + 0x1_0000, 0x4_0000);
         assert!(!is_gpu_readonly((base + 0x1_0000) as u64, 0x1_0000));
+    }
+
+    #[test]
+    fn card_bar_policy_gates_all_preconditions() {
+        use super::card_bar_allowed;
+        let min = 512 << 10;
+        assert!(!card_bar_allowed(None, true, false, true, min, min));
+        assert!(!card_bar_allowed(Some("0"), true, false, true, min, min));
+        assert!(!card_bar_allowed(Some("1"), false, false, true, min, min));
+        assert!(!card_bar_allowed(Some("1"), true, true, true, min, min));
+        assert!(!card_bar_allowed(Some("1"), true, false, false, min, min));
+        assert!(!card_bar_allowed(Some("1"), true, false, true, min - 1, min));
+        assert!(!card_bar_allowed(Some("1"), true, false, true, 1 << 30, min));
+        assert!(card_bar_allowed(Some("1"), true, false, true, min, min));
+        assert!(card_bar_allowed(Some(" 1 "), true, false, true, 182_452_224, min));
+    }
+
+    #[test]
+    fn split_gpu_ro_pieces_respects_64k_hash_piece_boundaries() {
+        use super::{PIECE, split_gpu_ro_pieces_against};
+        let buf_start = 0x0dc2_0000u64;
+        let buf_end = buf_start + 0x0ae0_0000; // 174 MiB
+        let ro_end = buf_start + 0x01b0_0000; // 27 MiB, 64 KiB aligned
+
+        // 4 KiB write inside 64 KiB-aligned RO prefix -> 100% direct BAR.
+        let p = (buf_start + 0x1000) as usize;
+        assert_eq!(
+            split_gpu_ro_pieces_against(buf_start, buf_end, p, p + 0x1000, &[(buf_start, ro_end)]),
+            Some((vec![(p, p + 0x1000)], vec![]))
+        );
+
+        // Write strictly inside RW tail -> None (fast path).
+        let rw = (ro_end + 0x2000) as usize;
+        assert_eq!(
+            split_gpu_ro_pieces_against(buf_start, buf_end, rw, rw + 0x4000, &[(buf_start, ro_end)]),
+            None
+        );
+
+        // Cross-boundary write -> splits cleanly at ro_end.
+        let cross_lo = (ro_end - 0x4000) as usize;
+        let cross_hi = (ro_end + 0x3000) as usize;
+        assert_eq!(
+            split_gpu_ro_pieces_against(buf_start, buf_end, cross_lo, cross_hi, &[(buf_start, ro_end)]),
+            Some((vec![(cross_lo, ro_end as usize)], vec![(ro_end as usize, cross_hi)]))
+        );
+
+        // Unaligned RO end (straddles a 64 KiB hash piece): the straddling piece
+        // stays on the staged RW path so GPU compare hashes stay exact.
+        let unaligned_end = buf_start + (PIECE as u64) * 2 + 0x4000;
+        let whole_hi = (buf_start + (PIECE as u64) * 2) as usize;
+        let span_hi = (buf_start + (PIECE as u64) * 3) as usize;
+        assert_eq!(
+            split_gpu_ro_pieces_against(buf_start, buf_end, buf_start as usize, span_hi, &[(buf_start, unaligned_end)]),
+            Some((vec![(buf_start as usize, whole_hi)], vec![(whole_hi, span_hi)]))
+        );
+
+        // Unaligned interior RO region smaller than one whole 64 KiB piece -> None.
+        let tiny_lo = buf_start + 0x2000;
+        let tiny_hi = buf_start + 0x8000;
+        assert_eq!(
+            split_gpu_ro_pieces_against(buf_start, buf_end, tiny_lo as usize, tiny_hi as usize, &[(tiny_lo, tiny_hi)]),
+            None
+        );
+    }
+
+    #[test]
+    fn hybrid_card_bar_routes_ro_to_bar_and_rw_to_staging() {
+        use super::{Arena, Card, CardCpu, Ordering, PIECE, RELAY_FETCHED, Shadow};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+        // Allocate a real committed title buffer (3 x 64 KiB) aligned to 64 KiB.
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = PIECE * 3;
+        // SAFETY: private committed test memory freed at the end of this test.
+        let title_ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!title_ptr.is_null());
+        let start = title_ptr as usize;
+        assert_eq!(start % PIECE, 0);
+
+        let mut staging = vec![0u8; len];
+        let mut bar = vec![0u8; len];
+        // SAFETY: dummy interface handle never called by these methods; shadow is forgotten.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), staging.as_mut_ptr(), 0, start as u64, len as u64);
+        shadow.card = Some(Card::with_bar(CardCpu::Shared(none()), bar.as_mut_ptr(), len as u64, Arena::No));
+        let shadow = std::sync::Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+
+        // Mark first 64 KiB piece as GPU-read-only; pieces 1..3 remain GPU-writable.
+        title_memory_gpu_readonly(start, PIECE);
+
+        // SAFETY: writing into our committed `len`-byte test buffer.
+        unsafe {
+            std::slice::from_raw_parts_mut(title_ptr, PIECE).fill(0xAA);
+            std::slice::from_raw_parts_mut(title_ptr.add(PIECE), PIECE * 2).fill(0x55);
+        }
+
+        // 1. Copy across the RO/RW boundary: piece 0 goes straight to `bar`, piece 1 goes to `staging` + `dirty`.
+        shadow.copy(start + 0x1000, start + PIECE + 0x2000);
+        assert!(bar[0x1000..PIECE].iter().all(|&b| b == 0xAA));
+        assert!(staging[0x1000..PIECE].iter().all(|&b| b == 0));
+        assert!(bar[PIECE..PIECE + 0x2000].iter().all(|&b| b == 0));
+        assert!(staging[PIECE..PIECE + 0x2000].iter().all(|&b| b == 0x55));
+        assert_eq!(shadow.take_dirty(), vec![(PIECE, PIECE + 0x2000)]);
+
+        // 2. Queued copy (`send_copied`) into RO sets `ro_queued` and routes via `staging` + `dirty`.
+        // SAFETY: inside our committed test buffer.
+        unsafe { std::slice::from_raw_parts_mut(title_ptr, 0x1000).fill(0xBB) };
+        shadow.copy_queued(start, start + 0x1000);
+        assert!(staging[..0x1000].iter().all(|&b| b == 0xBB));
+        assert!(bar[..0x1000].iter().all(|&b| b == 0));
+        assert_eq!(shadow.take_dirty(), vec![(0, 0x1000)]);
+
+        // While `ro_queued` is set, regular `copy` into RO also stays on the staged path.
+        // SAFETY: inside our committed test buffer.
+        unsafe { std::slice::from_raw_parts_mut(title_ptr.add(0x2000), 0x1000).fill(0xCC) };
+        shadow.copy(start + 0x2000, start + 0x3000);
+        assert!(staging[0x2000..0x3000].iter().all(|&b| b == 0xCC));
+        assert!(bar[0x2000..0x3000].iter().all(|&b| b == 0xAA));
+        assert_eq!(shadow.take_dirty(), vec![(0x2000, 0x3000)]);
+
+        // Clearing `ro_queued` + advancing `RELAY_FETCHED` restores direct BAR writes.
+        let card = shadow.card.as_ref().unwrap();
+        card.ro_queued.store(false, Ordering::Release);
+        card.ro_sent_as.store(RELAY_FETCHED.load(Ordering::Acquire), Ordering::Release);
+        shadow.copy(start + 0x3000, start + 0x4000);
+        assert!(bar[0x3000..0x4000].iter().all(|&b| b == 0xAA));
+        assert!(shadow.take_dirty().is_empty());
+
+        gpu_readonly_freed(start, PIECE);
+        // SAFETY: freeing our VirtualAlloc reservation.
+        unsafe { VirtualFree(title_ptr.cast(), 0, MEM_RELEASE) };
     }
 
     /// A zero-length `MEM_RELEASE` at a reservation's base (`title_memory_freed(base, 0)`)
