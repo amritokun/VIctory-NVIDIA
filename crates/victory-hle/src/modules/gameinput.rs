@@ -945,9 +945,9 @@ impl State {
         // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
-        let mouse = mouse.filter(|_| !pads_only);
         let look = self.look.pad(mouse, &LOOK);
-        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let device_mouse = mouse.filter(|_| !pads_only);
+        self.update(devices, MOUSE, device_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
         if one_pad {
@@ -1094,7 +1094,7 @@ fn pads_only_for(controls: Controls, mnk: bool) -> bool {
 
 /// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
 #[cfg(windows)]
-fn mnk_on() -> bool {
+pub(super) fn mnk_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
     *ON
 }
@@ -2810,7 +2810,7 @@ mod host {
             if slot == 0 {
                 use super::playstation::Mode;
                 // Mouse and keyboard owns the gameplay slot: no XInput pad there.
-                let mnk = super::mnk::enabled();
+                let mnk = super::mnk::enabled() || super::mnk_on();
                 let dualsense_only = controls() == Controls::DualSense;
                 let xinput = if dualsense_only || mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
@@ -2869,7 +2869,10 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
+            // When MOUSE AND KEYBOARD is on, keys must still be read to feed the stand-in pad
+            // even if CONTROLS is Gamepad or DualSense.
+            let mnk = super::mnk::enabled() || super::mnk_on();
+            if (matches!(controls(), Controls::Gamepad | Controls::DualSense) && !mnk)
                 || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Vec::new();
