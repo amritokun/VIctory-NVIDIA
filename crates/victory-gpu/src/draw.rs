@@ -3996,7 +3996,7 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4124,7 +4124,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && on_time >= 1024);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -7828,26 +7828,24 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 /// Effective per-frame texture pass cap in milliseconds from the configured
 /// `VICTORY_TEXSPK_PASS_MS` baseline.
 ///
-/// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
-/// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`on_time >= 1024`, `room`, not pressured) triples the baseline cap
-/// instead of being clamped back down to the calm-frame cap. Cards at
-/// `<= 12 GiB`, full cards (`!room`), or pressured host RAM keep the baseline
-/// cap.
+/// A backlog (`on_time >= 1024`) triples the baseline cap, also on a full
+/// card or with pressured host RAM: the cap is CPU time, and the byte budget
+/// (`residency::prefetch_limit`) and the room check hold back what needs
+/// memory. Both come together at a scene cut: on a 32 GB PC with a 16 GB
+/// card, 8 ms left up to 17,000 slots due for about 20 s, this up to 7,700.
+/// Calm frames on cards with > 12 GiB VRAM, room and free host RAM get twice
+/// the baseline cap. At most 1000 ms.
 fn texspk_cap_ms(
     base_cap_ms: u64,
     vram_budget: Option<u64>,
     room: bool,
     pressured: bool,
-    catchup_active: bool,
+    backlog: bool,
 ) -> u64 {
     const GIB: u64 = 1 << 30;
-    if !room || pressured {
-        return base_cap_ms;
-    }
-    let scaled = if catchup_active {
+    let scaled = if backlog {
         base_cap_ms.saturating_mul(3)
-    } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
+    } else if room && !pressured && vram_budget.is_some_and(|b| b > 12 * GIB) {
         base_cap_ms.saturating_mul(2)
     } else {
         base_cap_ms
@@ -8025,9 +8023,11 @@ mod tests {
         // >12 GiB (e.g. 16 GiB RTX 5080) with room doubles calm cap to 16 ms, 24 ms on catchup.
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
-        // Full card or host-RAM pressure never expands the cap.
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 8);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);
+        // A full card or host-RAM pressure keeps the calm cap; a backlog still triples it.
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, false), 8);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, false), 8);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 24);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 24);
         // Clamped at 1000 ms.
         assert_eq!(texspk_cap_ms(600, Some(16 * GIB), true, false, true), 1000);
     }
