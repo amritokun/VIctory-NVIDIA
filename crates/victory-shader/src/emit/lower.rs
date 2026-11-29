@@ -4125,35 +4125,44 @@ impl<'a> Lower<'a> {
     /// top bit when `signed`; widths from 32 on take every bit. A signed
     /// field that runs past bit 31 extends from bit 31, as the hardware
     /// does: the shift is arithmetic then.
-    fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+    ///
+    /// Lowers directly to DXIL `Ibfe` (51) / `Ubfe` (52). For signed `Ibfe`,
+    /// clamping `width` to `32 - (off & 31)` matches RDNA2 sign-extension from
+    /// bit 31 when `off + width > 32` (whereas raw DXIL `Ibfe` reads bit
+    /// `width - 1` of the shifted value).
+    fn bfe(&mut self, a: V, off: V, width: V, signed: bool, narrow_width: bool) -> V {
         let c = self.cur;
-        let (k31, k32, zero, one, ones) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(0),
-            self.s.m.i32(1),
-            self.s.m.i32(u32::MAX),
-        );
-        let off = self.s.m.bin(c, Bin::And, off, k31);
-        let shift = if signed { Bin::AShr } else { Bin::LShr };
-        let shifted = self.s.m.bin(c, shift, a, off);
-        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
-        let w = self.s.m.bin(c, Bin::And, width, k31);
-        let mask = self.s.m.bin(c, Bin::Shl, one, w);
-        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-        let mask = self.s.m.select(c, full, ones, mask);
-        let r = self.s.m.bin(c, Bin::And, shifted, mask);
-        if !signed {
-            return r;
+        let op = if signed { 51 } else { 52 };
+        let bfe_op = |l: &mut Self, w: V, o: V, v: V| {
+            l.s.op(c, "tertiary.i32", Attr::ReadNone, l.s.t.i32, op, &[w, o, v])
+        };
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        if narrow_width {
+            if !signed {
+                return bfe_op(self, width, off, a);
+            }
+            let o = self.s.m.bin(c, Bin::And, off, k31);
+            let w = self.s.m.bin(c, Bin::And, width, k31);
+            let room = self.s.m.bin(c, Bin::Sub, k32, o);
+            let fits = self.s.m.cmp(c, pred::IULE, w, room);
+            let w_eff = self.s.m.select(c, fits, w, room);
+            return bfe_op(self, w_eff, o, a);
         }
-        // Sign-extend a field narrower than 32 bits (none for width 0).
-        let left = self.s.m.bin(c, Bin::Sub, k32, w);
-        let left = self.s.m.bin(c, Bin::And, left, k31);
-        let t = self.s.m.bin(c, Bin::Shl, r, left);
-        let t = self.s.m.bin(c, Bin::AShr, t, left);
-        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
-        let keep = self.s.m.bin(c, Bin::Or, full, is0);
-        self.s.m.select(c, keep, r, t)
+        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        let o = self.s.m.bin(c, Bin::And, off, k31);
+        let shifted = self.s.m.bin(c, shift, a, o);
+        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
+        let extracted = if signed {
+            let room = self.s.m.bin(c, Bin::Sub, k32, o);
+            let w = self.s.m.bin(c, Bin::And, width, k31);
+            let fits = self.s.m.cmp(c, pred::IULE, w, room);
+            let w_eff = self.s.m.select(c, fits, w, room);
+            bfe_op(self, w_eff, o, a)
+        } else {
+            bfe_op(self, width, o, a)
+        };
+        self.s.m.select(c, full, shifted, extracted)
     }
 
     /// Holds a pixel float colour output to `[-65024, 65024]` (`VICTORY_HDR_CLAMP`).
@@ -7163,7 +7172,7 @@ impl<'a> Lower<'a> {
                 let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
                 let w = self.s.m.bin(c, Bin::LShr, b, k16);
                 let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                (self.bfe(a, b, w, name == "s_bfe_i32", false), None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -11076,8 +11085,7 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.bfe(a, off, w, name == "v_bfe_i32", true)
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
