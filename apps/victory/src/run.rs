@@ -180,7 +180,9 @@ const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
 /// package folder `dir`. One that is not there stops the run before the
 /// title does, naming it, unless `skip` is `1` or nothing is executed. The
 /// title would stop later, with nothing saying why. One of another size is
-/// only told: there may be packagings that run with it.
+/// only told: there may be packagings that run with it. One of the right
+/// size whose contents are damaged (a zeroed `.ttpf` from a resumed
+/// download, say) is named and stops the run the same way.
 #[cfg(any(windows, test))]
 fn check_package_files(
     build: &'static victory_game::KnownBuild,
@@ -202,16 +204,25 @@ fn check_package_files(
             file.size
         );
     }
-    if check.missing.is_empty() {
+    for (file, why) in &check.other_content {
+        println!("damaged files  {} is the right size but {why}", shown(file.path));
+    }
+    if check.missing.is_empty() && check.other_content.is_empty() {
         return Ok(());
     }
     let list: Vec<String> = check
         .missing
         .iter()
         .map(|f| format!("{} is not there: without it {}", shown(f.path), f.without))
+        .chain(
+            check
+                .other_content
+                .iter()
+                .map(|(f, why)| format!("{} is damaged: {why}", shown(f.path))),
+        )
         .collect();
     let message = format!(
-        "the game's files are incomplete, or from another packaging than this executable: {}. \
+        "the game's files are incomplete or damaged, or from another packaging than this executable: {}. \
          Verify the game's files, or copy them again",
         list.join("; ")
     );
@@ -1206,6 +1217,36 @@ mod package_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
         assert!(err.contains("ttdb_graphics.ttpf") && err.contains("VICTORY_SKIP_FILE_CHECK=1"), "{err}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+        assert!(check_package_files(build, &dir, false, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resumed download leaves a right-sized `.ttpf` whose blocks were
+    /// never written: zeroes. The run stops before the title, naming it.
+    #[test]
+    fn a_zeroed_required_file_stops_the_run_unless_skipped() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        let dir = std::env::temp_dir().join(format!("victory-package-zeroed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for file in build.required_files {
+            let path = file
+                .path
+                .split('/')
+                .fold(dir.clone(), |p, part| p.join(part));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(file.size)
+                .unwrap();
+        }
+        let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
+        assert!(
+            err.contains("ttdb_graphics.ttpf")
+                && err.contains("not RDS5 or ETPF")
+                && err.contains("VICTORY_SKIP_FILE_CHECK=1"),
+            "{err}"
+        );
         assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
         assert!(check_package_files(build, &dir, false, None).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
