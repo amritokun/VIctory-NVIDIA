@@ -604,6 +604,15 @@ pub(crate) fn presented() {
     make::presented();
 }
 
+/// Why [`host_pipeline`] gave nothing for `this` (one of `draw::WHY_*`).
+#[cfg(windows)]
+pub(crate) fn why_no_host(this: This) -> u8 {
+    if this.is_null() {
+        return crate::draw::WHY_NULL;
+    }
+    make::why(&pipeline(this).host)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

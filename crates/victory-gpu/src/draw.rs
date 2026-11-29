@@ -859,6 +859,58 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_all() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+
+/// Why a draw or dispatch was dropped ([`take_drop_causes`]), in the order
+/// of [`DROP_CAUSES`]: set where it fails, read where it is counted.
+pub(crate) const WHY_NULL: u8 = 0;
+pub(crate) const WHY_LEFT_OUT: u8 = 1;
+pub(crate) const WHY_MAKING: u8 = 2;
+pub(crate) const WHY_UNTRANSLATED: u8 = 3;
+pub(crate) const WHY_REFUSED: u8 = 4;
+const WHY_KIND: u8 = 5;
+const WHY_BIND: u8 = 6;
+const WHY_ROOT_SLOTS: u8 = 7;
+const WHY_INDEX: u8 = 8;
+const WHY_BUILDER: u8 = 9;
+const WHY_OTHER: u8 = 10;
+
+/// What each cause is called in the line.
+pub(crate) const DROP_CAUSES: [&str; 11] = [
+    "no pipeline bound",
+    "pipeline left out on purpose",
+    "pipeline being made",
+    "a shader that does not translate",
+    "pipeline refused by the host",
+    "pipeline of another kind",
+    "binding failed (tables, views, title memory)",
+    "no free slot for a root view",
+    "index buffer without a host copy",
+    "ray-tracing builder off",
+    "other (rectangles, mesh tests)",
+];
+
+static DROP_COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+thread_local! {
+    static WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(WHY_OTHER) };
+}
+
+/// Notes why the draw being prepared on this thread fails; `false`.
+fn why(cause: u8) -> bool {
+    WHY.set(cause);
+    false
+}
+
+/// Counts a dropped draw or dispatch, by the cause last noted on this thread.
+fn count_drop() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    DROP_COUNTS[usize::from(WHY.replace(WHY_OTHER))].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The dropped draws and dispatches by cause since the last call.
+pub(crate) fn take_drop_causes() -> [u64; 11] {
+    std::array::from_fn(|i| DROP_COUNTS[i].swap(0, Ordering::Relaxed))
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -2503,6 +2555,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        WHY.set(WHY_OTHER);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2515,11 +2568,11 @@ impl State {
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
-            return false;
+            return why(crate::pipeline::why_no_host(self.pipeline as This));
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return why(WHY_KIND);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2540,6 +2593,9 @@ impl State {
             }
         }
         if !self.bind(list, p, false) {
+            if WHY.get() == WHY_OTHER {
+                why(WHY_BIND);
+            }
             return false;
         }
         let l = &list.list;
@@ -2573,7 +2629,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return why(WHY_INDEX);
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -3077,7 +3133,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return why(WHY_ROOT_SLOTS);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
@@ -3153,7 +3209,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return why(WHY_ROOT_SLOTS);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
@@ -4690,13 +4746,15 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
+        WHY.set(WHY_OTHER);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(WHY_BUILDER);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4709,7 +4767,8 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(crate::pipeline::why_no_host(self.pipeline as This));
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4725,7 +4784,10 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            if WHY.get() == WHY_OTHER {
+                why(WHY_BIND);
+            }
+            count_drop();
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5456,7 +5518,7 @@ impl State {
             false
         };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6127,7 +6189,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6311,7 +6373,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7999,6 +8061,21 @@ mod tests {
         assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
         assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
         assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
+    }
+
+    /// Each drop counts under the cause noted last on its thread, and a
+    /// drop with none noted under "other". (Other tests may drop draws too:
+    /// at least these.)
+    #[test]
+    fn drops_are_counted_by_the_cause_noted_last() {
+        use super::{WHY_INDEX, WHY_OTHER, count_drop, take_drop_causes, why};
+        assert!(!why(WHY_INDEX));
+        count_drop();
+        count_drop();
+        let causes = take_drop_causes();
+        assert!(causes[usize::from(WHY_INDEX)] >= 1);
+        assert!(causes[usize::from(WHY_OTHER)] >= 1);
+        assert_eq!(super::DROP_CAUSES.len(), causes.len());
     }
 
     #[test]
