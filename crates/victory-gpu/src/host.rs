@@ -3198,6 +3198,41 @@ fn sweep_ahead() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
 }
 
+/// The sweep runs on a thread of its own below normal priority, never on the
+/// submitting thread, with or without flights in the air (`VICTORY_SWEEP_ASIDE=1`;
+/// off by default). In a profile of 29.11 it took 9.8 % of the submitting
+/// thread (some 65 ms once a second): `slot_evict`'s look over every slot
+/// of the heaps and `let_go_idle`'s over every texture. What it lets go it
+/// lets go through [`retire`] and only when no list holds it, as with
+/// [`sweep_ahead`].
+fn sweep_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASIDE").is_some_and(|v| v == "1"))
+}
+
+/// [`sweep`] on the thread `victory-sweep`, unless the last one is still going.
+fn sweep_on_side() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("victory-sweep".into()).spawn(|| {
+        // SAFETY: lowers this thread's own priority.
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+        sweep();
+        BUSY.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+        sweep();
+    }
+}
+
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -7113,7 +7148,14 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_aside() && !upcheck::on() {
+            // (`sweep` itself goes at most once a second; no thread is made
+            // for the submissions in between.)
+            if now_ms() >= SWEPT.load(Ordering::Relaxed) + 1000 {
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+                sweep_on_side();
+            }
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
