@@ -1303,6 +1303,10 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Coarse-view attempts, ready copies, queued uploads, protected mip-zero
+/// requests and descriptors published after the upload completes.
+pub(crate) static COARSE_TEXTURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -3982,6 +3986,9 @@ impl State {
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let coarse_at_pressure = !required && !baking && sync.is_none()
+            && crate::resource::coarse_at_pressure() && crate::descriptor::host::show_after();
+        let mut coarse_attempts = 0;
         let frame_pass = !required && !baking && sync.is_none();
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
@@ -4317,6 +4324,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut coarse = None;
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
@@ -4335,7 +4343,30 @@ impl State {
                         // while hundreds of MiB were still under the hard
                         // ceiling. The window bounds the total per 5 s.
                         && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                    if coarse_at_pressure && !first_upload
+                        && let Some(View::Placed(false, desc, view)) = &held
+                    {
+                        let first = crate::resource::first_mip(view);
+                        if first == 0 {
+                            COARSE_TEXTURES[3].fetch_add(1, Ordering::Relaxed);
+                        } else if coarse_attempts < 24 && partly.is_none()
+                            && rest(6, || crate::residency::admit_texture_pass(false))
+                            && let Some(handle) = heap.handle(index)
+                            && let Some((current, key)) = host.prepare_bake_slot(index, handle)
+                            && Some(&current) == held.as_ref()
+                        {
+                            coarse_attempts += 1;
+                            COARSE_TEXTURES[0].fetch_add(1, Ordering::Relaxed);
+                            let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+                            coarse = timed(5, || {
+                                let texture = crate::resource::texture_at(address, desc)?;
+                                let copy = crate::resource::prepare_coarse(texture, first)?;
+                                Some((texture, copy, handle, key, current))
+                            });
+                            COARSE_TEXTURES[1].fetch_add(u64::from(coarse.is_some()), Ordering::Relaxed);
+                        }
+                    }
+                    if !first_upload && coarse.is_none() {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4351,14 +4382,16 @@ impl State {
                         }
                         continue;
                     }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
+                    if first_upload {
+                        let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n.is_multiple_of(250) {
+                            tracing::info!(
+                                so_far = n,
+                                slot = index,
+                                bytes = reserve,
+                                "a first host texture was admitted just over the room line (black face fix)"
+                            );
+                        }
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4370,6 +4403,32 @@ impl State {
                         );
                     }
                 }
+            }
+            if let Some((texture, copy, handle, key, view)) = coarse {
+                let _bound = copy.bind();
+                let was_picking = crate::texture::PICKING.replace(there);
+                let was_staged = crate::texture::UPLOAD_STAGED.replace(false);
+                let _ = crate::residency::take_staging_deferred();
+                timed(3, || readable(list, sampled.kind, &view));
+                crate::texture::PICKING.set(was_picking);
+                let staged = crate::texture::UPLOAD_STAGED.replace(was_staged);
+                if crate::residency::upload_refused() {
+                    served = false;
+                    break;
+                }
+                if staged && !crate::residency::take_staging_deferred() {
+                    let bytes = rest(5, || crate::texture::unstage_coarse(texture, copy.serial));
+                    SPENT.fetch_add(bytes, Ordering::Relaxed);
+                    HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                    HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+                    COARSE_TEXTURES[2].fetch_add(1, Ordering::Relaxed);
+                    outcome(slot_outcome::LISTED);
+                    shown(1, || host.texture_slot_show_coarse(list, index, handle, key, copy));
+                }
+                // The record or its host copy can change before the list runs.
+                // Keep a retry queued until the completed copy is shown.
+                tells.tell(index, write, Told::Later(frame, most));
+                continue;
             }
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
@@ -4438,6 +4497,10 @@ impl State {
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if texture.is_none() && crate::resource::detail_retry(resource) {
+                tells.tell(index, write, Told::Later(frame, most));
+                continue;
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {

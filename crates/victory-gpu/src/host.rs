@@ -13959,6 +13959,12 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
+            if crate::resource::coarse_at_pressure() {
+                let [attempted, ready, queued, protected, published] = crate::draw::COARSE_TEXTURES.each_ref()
+                    .map(|count| count.load(Ordering::Relaxed));
+                tracing::info!(attempted, ready, queued, protected, published,
+                    "texture pressure fallback: coarse views from existing texture blocks and mip-zero requests held for normal admission");
+            }
             {
                 let [queued, due, away, partly, oldest, again] =
                     [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
