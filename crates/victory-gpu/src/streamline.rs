@@ -975,7 +975,7 @@ pub const SHADER_MODEL_NEEDED: (u32, u32) = (6, 6);
 /// The highest shader model `device` runs, as (major, minor). Asked from 6.9
 /// down: a runtime that does not know a model refuses the question.
 pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
-    (0x60..=0x69).rev().find_map(|v| {
+    (0x60..=0x69).rev().chain([0x51]).find_map(|v| {
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(v) };
         // SAFETY: writes `model` of the given size.
         let ok = unsafe {
@@ -985,38 +985,51 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
         let m = model.HighestShaderModel.0 as u32;
         ok.then_some((m >> 4, m & 0xF))
     })
-    .or(Some((5, 1)))
 }
 
-/// The highest shader model of the card the title's device is made on
-/// (`hardware_adapter`; else the first adapter), from a device made for the
-/// question; `None` without one. Windows' first adapter can be an integrated GPU
-/// (foxhound issue #14), whose answer is not the card's. Windows 10's own
-/// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
-/// beside the program, which victory.exe asks for) runs 6.6. Made in a process of
-/// its own (`victory shader-model`), since a process keeps the first runtime it loads.
-pub fn highest_shader_model() -> Option<(u32, u32)> {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    // The card the title's device is made on ([`game_adapter`]), not Windows' first adapter:
-    // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
-    // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
-    // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
-    let (adapter, _) = game_adapter()?;
-    // SAFETY: a plain D3D12 call with an owned result.
-    let device = unsafe {
-        let mut device: Option<ID3D12Device> = None;
-        // As the title's device (`host::create`): on the first adapter where
-        // the card takes none.
-        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
-            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
-        }
-        if device.is_none() {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-        }
-        device?
+pub struct StartupAdapter {
+    pub name: String,
+    pub dedicated_video_memory: usize,
+}
+
+pub struct StartupGpu {
+    pub adapter: Option<StartupAdapter>,
+    pub shader_model: Option<(u32, u32)>,
+    pub direct_heaps: bool,
+}
+
+pub enum StartupDevice {
+    Renderer,
+    Warp,
+}
+
+/// Check the renderer's D3D12 requirements before opening any title files.
+/// WARP provides a software comparison for the standalone diagnostic.
+pub fn probe_startup_gpu(selection: StartupDevice) -> anyhow::Result<StartupGpu> {
+    let device = match selection {
+        StartupDevice::Renderer => crate::host::create_device()?,
+        StartupDevice::Warp => crate::host::create_warp_device()?,
     };
-    device_shader_model(&device)
+    // The preferred adapter may have failed and Windows opened a fallback.
+    // Resolve the identity of the device that the checks actually use.
+    // SAFETY: DXGI writes the description of the device's adapter into an owned value.
+    let desc = unsafe {
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+    };
+    let adapter = desc.ok().map(|desc| {
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        StartupAdapter {
+            name: String::from_utf16_lossy(&desc.Description[..len]),
+            dedicated_video_memory: desc.DedicatedVideoMemory,
+        }
+    });
+    Ok(StartupGpu {
+        adapter,
+        shader_model: device_shader_model(&device),
+        direct_heaps: crate::host::root_with_direct_heaps(&device),
+    })
 }
 
 /// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`

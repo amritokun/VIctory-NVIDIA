@@ -34,6 +34,24 @@ in `crashes.log`), add your logs to that issue rather than opening a new one.
 
 ## Crashes at start
 
+### Check the active GPU and Direct3D 12 runtime
+
+Run `.\victory.exe gpu-check` from the folder containing `victory.exe`.
+It opens the same kind of Direct3D 12 device as the renderer and reports the
+adapter that actually opened, its dedicated video memory, the loaded runtime,
+the shader model and whether it can create a root signature with direct
+descriptor indexing. It exits with an error if device creation fails or if
+Shader Model 6.6 or direct descriptor indexing is unavailable.
+
+On a PC with several GPUs, run it again with `$env:VICTORY_ADAPTER = 'RTX 3060'`
+in PowerShell, using a distinctive part of the name of the card to check.
+Use that same setting when starting VIctory. The check needs only
+`victory.exe` and uses the Direct3D 12 runtime available to that copy of the
+program. It can run before you set up any game files or optional SDKs.
+
+To compare with the Microsoft software adapter, run
+`.\victory.exe gpu-check --warp`. This only changes the adapter for the check.
+
 ### `0x887E0003`, "The D3D12 SDK version configuration of the host exe is invalid"
 
 Often seen with `D3D12SerializeVersionedRootSignature` in the log. Windows
