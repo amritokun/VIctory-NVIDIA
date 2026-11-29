@@ -59,6 +59,8 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::backreads::journal_note(page);
         if self.sync_epochs {
             WRITTEN_EPOCHS.set(page, now);
         }
@@ -2529,6 +2531,13 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
+/// Whether `block`'s guard is clean (read-only, not written since a copy
+/// took it): for `VICTORY_BACK_READS`.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn guard_clean(block: usize) -> bool {
+    guards().clean.contains(block)
+}
+
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
@@ -3685,6 +3694,8 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::backreads::remapped(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3989,6 +4000,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if ours.is_none() {
+            crate::backreads::title_fault(at);
+        }
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
         // (`crate::heap_hooks`; its STRICT switch stops the process there).
