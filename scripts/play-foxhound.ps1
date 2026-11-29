@@ -110,11 +110,12 @@ if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['
 if ($menu.Contains('VICTORY_FORCE_MFG_RTX40')) { $ForceMfg = $menu['VICTORY_FORCE_MFG_RTX40'] -eq '1' }
 if ($ForceMfg -and $timesWanted -eq 2) { $timesWanted = 3 }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
-# Pipeline workers raise shader-build throughput but also increase the startup memory peak.
-# Use fewer on 16 GiB hosts; `-More` can still override this for a specific run.
+# Pipeline workers raise shader-build throughput but also increase the startup memory peak
+# and compete with the title on 6- and 8-core CPUs. `-More` can still override this.
 $physicalRam = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
-$pipelineWorkers = '8'
-if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else { '12' } }
+$cpuCap = [Math]::Min(12, [Math]::Max(4, [Environment]::ProcessorCount - 8))
+$pipelineWorkers = [string][Math]::Min(8, $cpuCap)
+if ($physicalRam) { $pipelineWorkers = if ($physicalRam -le 16GB) { '4' } else { [string]$cpuCap } }
 $settings = @{
     # Submission and copy machinery
     # Left off: VICTORY_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
@@ -145,8 +146,9 @@ $settings = @{
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
     # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `victory play`.
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing: an estimate of indirect light (stand-in reflections stay off by
+    # default, as in `victory play`: F1 REFLECTION ESTIMATE turns them on)
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。

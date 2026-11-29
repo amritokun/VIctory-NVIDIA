@@ -40,6 +40,14 @@ function Find-GameDir {
         $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
         if (Test-GameDir $d) { return $d }
     }
+    $toml = Join-Path $repo 'victory.toml'
+    if (Test-Path -LiteralPath $toml) {
+        foreach ($line in Get-Content -LiteralPath $toml -Encoding UTF8) {
+            if ($line -match '^\s*game_dir\s*=\s*[''"]([^''"]+)[''"]') {
+                if (Test-GameDir $Matches[1]) { return $Matches[1] }
+            }
+        }
+    }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
         $cands = @(Get-ChildItem -LiteralPath $drive.Root -Directory -ErrorAction SilentlyContinue)
         $cands += @($cands | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue })
@@ -76,7 +84,7 @@ function Test-DlssFrameGenCard([string]$name) {
     if ($u -match ' ADA|BLACKWELL|RTX PRO') { return $true }
     return [bool]($u -match 'RTX\s*(40|50)\d\d(?!\d)')
 }
-$gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
+$gpuName = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name } catch { $null }
 # Which frame generation is asked for: GTA6_FG_TYPE, then what was last chosen in the F1 menu, which wins
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
@@ -193,6 +201,7 @@ $cpus = [Environment]::ProcessorCount
 $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
+else { $more.VICTORY_THIN_THREADS = '4'; $more.VICTORY_UNDER_THREADS = '3'; $more.VICTORY_LAND_THREADS = '2' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
