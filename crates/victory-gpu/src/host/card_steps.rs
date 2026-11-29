@@ -1170,11 +1170,26 @@ mod late {
     const PAGE: usize = 4096;
 
     static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    #[cfg(test)]
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
     /// compared, found written again; fills put off to the card's turn, and
     /// the submissions with them ([`super::put_off`]).
     pub(super) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    #[cfg(test)]
+    pub(super) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_for_test() {
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for count in &COUNTS {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1465,6 +1480,8 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        #[cfg(test)]
+        let _late_test = late::test_lock();
         if let Some(back) = &self.own.back {
             late::landed(&self.sent, back);
         }
@@ -2105,6 +2122,8 @@ mod tests {
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        let _late = late::test_lock();
+        late::reset_for_test();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
@@ -2128,6 +2147,8 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        let _late = late::test_lock();
+        late::reset_for_test();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
