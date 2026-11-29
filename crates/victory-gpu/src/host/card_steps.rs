@@ -1263,6 +1263,19 @@ mod late {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(test)]
+    pub(super) fn forget_range(from: usize, to: usize) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pages) = pages.as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                pages.remove(&page);
+            }
+        }
+    }
 }
 
 /// Why a submission is refused for [`late`].
@@ -2105,9 +2118,11 @@ mod tests {
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        let _lock = late::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget_range(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2121,6 +2136,7 @@ mod tests {
         assert!(late::written(changed, changed + 240));
         // The whole page: another constant buffer in it waits too.
         assert!(late::written(page + 4096, page + 4096 + 16));
+        late::forget_range(page, page + 2 * 4096);
         drop(memory);
     }
 
@@ -2128,8 +2144,10 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        let _lock = late::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget_range(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
@@ -2140,6 +2158,7 @@ mod tests {
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
+        late::forget_range(page, page + 2 * 4096);
         drop((memory, upload));
     }
 
