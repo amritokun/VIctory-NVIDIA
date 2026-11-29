@@ -12,7 +12,8 @@ use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use victory_formats::gfx;
 use victory_loader::{LoadedImage, SlotError};
@@ -358,6 +359,9 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
+    // A movie loading the icon movie meanwhile waits for this redraw ([`wait_for_drawing`]); the
+    // guard ends the wait when this returns, after the copy is stored (or not drawn).
+    let _drawing = Drawing::begin(memory.tag, memory.address);
     // SAFETY: forwarded from the caller.
     let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
     let mut kept = kept();
@@ -376,6 +380,49 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
+/// The icon movies the store has handed over that are being redrawn now (tag, address), and the
+/// signal a redraw's end gives. A movie that loaded the icon movie while its copy was still being
+/// drawn used to get the original, gamepad pictures for the whole run, now and then at start: it
+/// waits for the copy instead, at most [`WAIT_FOR_DRAWING`] (a redraw takes about 0.1 s).
+static DRAWING: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+static DRAWING_DONE: Condvar = Condvar::new();
+const WAIT_FOR_DRAWING: Duration = Duration::from_secs(2);
+
+/// One redraw in [`DRAWING`] from [`Drawing::begin`] until dropped.
+struct Drawing((String, usize));
+
+impl Drawing {
+    fn begin(tag: &str, address: usize) -> Self {
+        let key = (tag.to_owned(), address);
+        DRAWING.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
+        Drawing(key)
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let mut drawing = DRAWING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = drawing.iter().position(|key| *key == self.0) {
+            drawing.remove(at);
+        }
+        drop(drawing);
+        DRAWING_DONE.notify_all();
+    }
+}
+
+/// Returns once no redraw of the movie at `tag`/`address` is under way, or after `most`.
+fn wait_for_drawing(tag: &str, address: usize, most: Duration) {
+    let until = Instant::now() + most;
+    let mut drawing = DRAWING.lock().unwrap_or_else(PoisonError::into_inner);
+    while drawing.iter().any(|(t, a)| t == tag && *a == address) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        drawing = DRAWING_DONE.wait_timeout(drawing, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
 /// The redrawn copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
     kept()
@@ -389,7 +436,10 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
 
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some(movie) = served(memory).or_else(|| {
+        wait_for_drawing(memory.tag, memory.address, WAIT_FOR_DRAWING);
+        served(memory)
+    }) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
@@ -444,6 +494,34 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 #[cfg(test)]
 mod tests {
+    /// A movie loading the icon movie while it is redrawn waits for the redraw, not longer than
+    /// asked, and does not wait when nothing is drawn.
+    #[test]
+    fn a_load_waits_for_the_redraw_under_way() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        super::wait_for_drawing("none", 1, Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_millis(200), "waited with nothing drawn");
+
+        let drawing = super::Drawing::begin("test-icons", 0x1000);
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(drawing);
+        });
+        let started = Instant::now();
+        super::wait_for_drawing("test-icons", 0x1000, Duration::from_secs(2));
+        let waited = started.elapsed();
+        ender.join().unwrap();
+        assert!(waited >= Duration::from_millis(100), "did not wait for the redraw: {waited:?}");
+        assert!(waited < Duration::from_secs(1), "waited past the redraw's end: {waited:?}");
+
+        let stuck = super::Drawing::begin("test-stuck", 0x2000);
+        let started = Instant::now();
+        super::wait_for_drawing("test-stuck", 0x2000, Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(1), "waited past its limit");
+        drop(stuck);
+    }
+
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
