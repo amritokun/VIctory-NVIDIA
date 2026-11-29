@@ -1359,6 +1359,10 @@ pub(crate) struct HostTexture {
     /// physical page footprint used to emit D3D12 aliasing barriers only on
     /// cross-resource write handoffs.
     pub(crate) aliased_rt: Option<crate::alias_rt::AliasFootprint>,
+    /// In the PC's memory, because the card had no room (`InPc`). The card
+    /// samples it over the bus. An aliasing barrier on it is refused.
+    /// (Ported from D:\VIctory-NVIDIA.)
+    pub(crate) in_pc: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -3943,6 +3947,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            in_pc: LAST_IN_PC.with(|made| made.replace(false)),
         }
     }
 
@@ -3970,6 +3975,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
+            in_pc: false,
         }
     }
 
@@ -3996,6 +4002,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            in_pc: false,
         }
     }
 }
@@ -4079,6 +4086,66 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
+/// Textures the card cannot hold are made in the PC's memory, and the card
+/// samples them over the bus. `VICTORY_TEXTURES_IN_PC=0`: they wait, as before.
+/// (Ported from D:\VIctory-NVIDIA.)
+#[cfg(windows)]
+pub(crate) fn textures_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_IN_PC").is_none_or(|v| v != "0"))
+}
+
+/// Whether the PC's memory that the card shares still has room for another
+/// such texture: under three quarters of that budget. No budget: no.
+#[cfg(any(windows, test))]
+pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+    let Some([_, _, budget, used]) = memory else {
+        return false;
+    };
+    budget > 0 && used.saturating_mul(4) < budget.saturating_mul(3)
+}
+
+thread_local! {
+    /// This thread is making a texture in the PC's memory ([`InPc`]).
+    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The texture [`host_texture_as`] just made is in that memory.
+    static LAST_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many such textures were made, and their bytes.
+#[cfg(windows)]
+static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether `texture` was made in the PC's memory. An aliasing barrier on
+/// such a texture is refused and the command list will not close.
+#[cfg(windows)]
+pub(crate) fn committed_in_pc(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live texture; the out pointer is ours.
+    unsafe { texture.GetHeapProperties(Some(&mut heap), None) }.is_ok()
+        && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0
+}
+
+/// While this lives, host textures made on this thread that the title fills
+/// go in the PC's memory.
+#[cfg(windows)]
+pub(crate) struct InPc(bool);
+
+#[cfg(windows)]
+impl InPc {
+    pub(crate) fn new() -> Self {
+        InPc(IN_PC.with(|slot| slot.replace(true)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InPc {
+    fn drop(&mut self) {
+        IN_PC.with(|slot| slot.set(self.0));
+    }
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 fn host_texture(
@@ -4148,14 +4215,35 @@ fn host_texture_as(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    LAST_IN_PC.with(|made| made.set(false));
+    // A texture the card has no room for: the PC's memory, which the card
+    // reads over the bus. Not a render target, a depth texture, or one with
+    // unordered access (those stay on the card, or wait). (D:\VIctory-NVIDIA)
+    let pc = IN_PC.with(|slot| slot.get())
+        && !reserved
+        && fills(desc)
+        && clear_value.is_none()
+        && d.flags == 0;
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
-    if !reserved
+    // One in the PC's memory is its own resource: the runtime refuses an
+    // aliasing barrier on it.
+    if !pc
+        && !reserved
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -4214,6 +4302,11 @@ fn host_texture_as(
             )
         }
     } else {
+        // The card is full and this texture does not qualify for the PC's
+        // memory (a target, depth, or unordered access). It waits.
+        if IN_PC.with(|slot| slot.get()) && !pc {
+            return None;
+        }
         // Never without zeros: unordered access (`VICTORY_NOT_ZEROED`).
         let level = if fills(desc) {
             1
@@ -4222,12 +4315,17 @@ fn host_texture_as(
         } else {
             0
         };
+        let flags = if pc {
+            crate::host::not_resident()
+        } else {
+            crate::host::fresh(level)
+        };
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::host::fresh(level),
+                flags,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(
                     crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
@@ -4251,10 +4349,32 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if pc {
+            use std::sync::atomic::Ordering::Relaxed;
+            LAST_IN_PC.with(|made| made.set(true));
+            // SAFETY: a plain query of the texture's size.
+            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
+            let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
+            IN_PC_MADE[1].fetch_add(bytes, Relaxed);
+            if n == 1 || n.is_multiple_of(1000) {
+                tracing::info!(
+                    so_far = n,
+                    mb = IN_PC_MADE[1].load(Relaxed) >> 20,
+                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
+                );
+            }
+        }
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            format!(
+                "texture {}x{} f{} flags {:#x}{}",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if pc { " (PC memory)" } else { "" }
+            )
         });
-        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        if !reserved && !pc && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
         }
     }
@@ -5169,6 +5289,15 @@ mod tests {
         }
         assert_eq!(unregister(device, keep), S_OK);
         assert_eq!(page_pools().live.len(), before);
+    }
+
+    #[test]
+    fn pc_memory_is_used_while_it_is_under_three_quarters() {
+        let mem = |budget: u64, used: u64| Some([0, 0, budget, used]);
+        assert!(pc_room(mem(8000, 5000)));
+        assert!(!pc_room(mem(8000, 6000)));
+        assert!(!pc_room(None));
+        assert!(!pc_room(mem(0, 0)));
     }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,

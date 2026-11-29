@@ -405,12 +405,34 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Series S when the card reports under 11 GiB of its own memory (an 8 GB
+/// card reports 8 GiB). Series X from there up: a 12 GB card reports about
+/// 12 GiB. No report: the menu, then the command line. (From D:\VIctory-NVIDIA.)
+fn series_s_for_card(local: Option<u64>, saved: Option<&str>, asked: bool) -> bool {
+    const X_FROM: u64 = 11 << 30;
+    match local {
+        Some(n) if n >= X_FROM => false,
+        Some(n) if n > 0 => true,
+        _ => saved.map(|c| c == "series-s").unwrap_or(asked),
+    }
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
+/// The card picks the console: Series S under 12 GB, Series X from 12 GB.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // Tests keep the menu. A live start asks the card.
+    let local = if cfg!(test) { None } else { victory_hle::streamline::adapter_local_bytes() };
+    let series_s = series_s_for_card(local, saved("VICTORY_MENU_CONSOLE"), o.series_s);
+    if let Some(bytes) = local {
+        println!(
+            "Card reports {} MB of its own memory: {} (Series S under 12 GB, Series X from 12 GB).",
+            bytes >> 20,
+            if series_s { "Series S" } else { "Series X" }
+        );
+    }
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
@@ -1688,6 +1710,21 @@ mod tests {
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
         // DLSS frame generation itself is fine with DLAA
         assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"));
+    }
+
+    #[test]
+    fn series_s_follows_the_cards_own_memory() {
+        const GIB: u64 = 1 << 30;
+        // Under 11 GiB → Series S even if the menu asked for Series X.
+        assert!(series_s_for_card(Some(8 * GIB), Some("series-x"), false));
+        assert!(series_s_for_card(Some(10 * GIB), None, false));
+        // From 11 GiB → Series X even if the menu asked for Series S / --series-s.
+        assert!(!series_s_for_card(Some(12 * GIB), Some("series-s"), true));
+        assert!(!series_s_for_card(Some(16 * GIB), Some("series-s"), true));
+        // No report: the menu, then the command line.
+        assert!(series_s_for_card(None, Some("series-s"), false));
+        assert!(!series_s_for_card(None, Some("series-x"), true));
+        assert!(series_s_for_card(None, None, true));
     }
 
     #[test]

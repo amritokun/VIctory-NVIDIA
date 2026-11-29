@@ -880,6 +880,21 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// The card's own memory, in bytes (`DedicatedVideoMemory`). The launcher
+/// picks Series S under 12 GB and Series X from there up (D:\VIctory-NVIDIA).
+pub fn adapter_local_bytes() -> Option<u64> {
+    if let Some((adapter, _, _)) = victory_shader::emit::host::hardware_adapter() {
+        // SAFETY: a plain DXGI query.
+        return unsafe { adapter.GetDesc1() }.ok().map(|d| d.DedicatedVideoMemory as u64);
+    }
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let desc = factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?;
+        Some(desc.DedicatedVideoMemory as u64)
+    }
+}
+
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce
 /// series of the same architecture (20 Turing, 30 Ampere, 40 Ada, 50
 /// Blackwell), and whether it is a workstation card. `None`: no RTX name.
