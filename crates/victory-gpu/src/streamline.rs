@@ -343,6 +343,27 @@ static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 /// and in all.
 static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static OVER_BUDGET_ALL: AtomicU64 = AtomicU64::new(0);
+/// Of the upscalings done by DLSS since the last frame-rate line: those whose
+/// jitter was zero, and the largest jitter given (render pixels, the bits of
+/// a positive `f32`, which order as the numbers do).
+///
+/// Why: DLSS makes detail finer than the render size out of the sub-pixel
+/// offsets the camera moves by from frame to frame; without them its output
+/// is the render size made larger, soft. The title's first upscale dispatch
+/// had a jitter of 0 in every run looked at (RTX 5070, 2026-11-29, a soft
+/// picture at 2560x1440 with DLSS Quality); whether that holds in play the
+/// frame-rate line now says.
+static NO_JITTER: AtomicU64 = AtomicU64::new(0);
+static JITTER_MOST: AtomicU32 = AtomicU32::new(0);
+
+/// The end of the DLSS line for [`NO_JITTER`] and [`JITTER_MOST`] over `done`
+/// upscalings: nothing without any.
+fn jitter_note(done: u64, without: u64, most: f32) -> String {
+    if done == 0 {
+        return String::new();
+    }
+    format!("; {without} of the {done} without jitter, the largest {most:.3} render pixels")
+}
 
 /// The driver's DLSS refused the evaluations Streamline gave it ("NGX
 /// evaluate feature failed", reported through [`log_message`]), and how
@@ -2108,6 +2129,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
+    let jitter = camera.jitter[0].abs().max(camera.jitter[1].abs());
+    if jitter.is_nan() || jitter == 0.0 {
+        NO_JITTER.fetch_add(1, Relaxed);
+    } else {
+        JITTER_MOST.fetch_max(jitter.to_bits(), Relaxed);
+    }
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if recorded.over_budget {
         OVER_BUDGET.fetch_add(1, Relaxed);
@@ -3714,14 +3741,16 @@ pub(crate) fn line(frames: f64) {
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown, over_budget] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
+    let (without, most) = (NO_JITTER.swap(0, Relaxed), f32::from_bits(JITTER_MOST.swap(0, Relaxed)));
     if plan.dlss || forwarded > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}{}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed),
-            past_budget(over_budget, frames)
+            past_budget(over_budget, frames),
+            jitter_note(done, without, most)
         );
     }
     if plan.framegen {
@@ -4073,6 +4102,15 @@ mod framegen_tests {
             "DLSS-G options back buffer count must match host swap chain buffer count"
         );
         assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn the_dlss_line_says_how_many_upscalings_had_no_jitter() {
+        assert_eq!(jitter_note(0, 0, 0.0), "");
+        assert_eq!(jitter_note(20, 20, 0.0), "; 20 of the 20 without jitter, the largest 0.000 render pixels");
+        assert_eq!(jitter_note(20, 0, 0.4375), "; 0 of the 20 without jitter, the largest 0.438 render pixels");
+        // Positive floats order as their bits do, which `fetch_max` relies on.
+        assert!(0.25f32.to_bits() < 0.5f32.to_bits() && 0.5f32.to_bits() < 1.0f32.to_bits());
     }
 
     #[test]
