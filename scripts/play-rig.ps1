@@ -39,8 +39,8 @@ param(
     # layer: the layer's own placement (its threads a frame waits for on the fast cores; the default).
     # pcores: the title's threads too, through the process's default CPU sets (a preference, not a hard mask).
     [ValidateSet('layer', 'pcores')][string]$Cores = 'layer',
-    [ValidateSet('auto', 'off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'auto',
-    [ValidateSet('auto', '1440', '1080to1440', '4k')][string]$Res = 'auto',
+       [ValidateSet('auto', 'off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'performance',
+    [ValidateSet('auto', '1440', '1080to1440', '4k')][string]$Res = '1080to1440',
     # Frames shown for each one rendered, 2 to 6 (0: off). Not given: 2 on an RTX 40 or 50 with GPU scheduling on.
     [ValidateRange(-1, 6)][int]$FrameGen = -1,
     [switch]$NoFrameGen,
