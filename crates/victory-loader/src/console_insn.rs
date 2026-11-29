@@ -385,6 +385,23 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Where code was replaced. A second thread that faulted on the old bytes while a first one
+/// replaced them reads the new ones in [`emulate`], which do not decode: it runs them again
+/// instead of ending the run. (Run of 2026-11-29 14:29, Proton, i9-11900H: `0xc000001d` at a
+/// patched `insertq`, its bytes already `e9 .. 90`, with four pipeline workers busy.)
+static PATCHED_AT: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn note_patched(at: usize) {
+    let mut sites = PATCHED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if !sites.contains(&at) {
+        sites.push(at);
+    }
+}
+
+fn was_patched(at: usize) -> bool {
+    PATCHED_AT.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -428,6 +445,9 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        if done {
+            note_patched(at);
+        }
         done
     }
 }
@@ -589,7 +609,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Replaced by another thread since this one faulted: the new bytes run.
+        return if was_patched(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -618,6 +641,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                     VirtualProtect(rip as *const _, len, old, &mut old);
                 }
             }
+            note_patched(rip);
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
@@ -815,6 +839,12 @@ mod tests {
                 run();
                 // A second thread that faulted at the same place meanwhile.
                 assert!(patch(at + 6, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
+                // ... and reads the replaced bytes in the handler: it runs them, not a crash.
+                context.Rip = (at + 6) as u64;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, (at + 6) as u64);
+                context.Rip = (at + 46 + 7) as u64; // never patched: still the crash it was
+                assert_eq!(emulate(&mut context), 0);
                 assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
             }
             assert_eq!(std::slice::from_raw_parts(page.add(46), 3), [0x0f, 0x01, 0xfa]);
