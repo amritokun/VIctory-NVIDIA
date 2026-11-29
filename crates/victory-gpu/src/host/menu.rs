@@ -276,6 +276,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_SAMPLED_EVICT", label: "EVICT IDLE SAMPLED TEXTURES", values: &[("", "DEFAULT"), ("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
@@ -444,6 +445,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
             "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
             "",
+        ],
+        "VICTORY_SAMPLED_EVICT" => [
+            "FREE IDLE TEXTURES USING SHADER SAMPLE MARKS. THIS CAN",
+            "REDUCE MEMORY PRESSURE BUT MAY MAKE FOLIAGE FLICKER.",
+            "CHANGES APPLY AFTER RESTART.",
         ],
         "VICTORY_TEXTURE_NO_WAIT" => [
             "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
@@ -1992,6 +1998,14 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
         assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
+
+        let evict = ITEMS.iter().position(|i| i.var == "VICTORY_SAMPLED_EVICT").unwrap();
+        assert!(!live(&ITEMS[evict]));
+        for value in ["1", "0", ""] {
+            menu.change_and_save(evict, 1);
+            let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+            assert!(text.lines().any(|l| l == format!("VICTORY_SAMPLED_EVICT={value}")));
+        }
 
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
