@@ -859,9 +859,9 @@ pub fn run(
     let size = image.info().size_of_image as usize;
     let parts = crate::pc_settings::Parts { rows: pc_settings.is_some(), native_output: native_output.map(|size| (size, scene)) };
     let rows = crate::pc_settings::apply(image.base(), size, parts)?;
-    // The layer reads what the rows commit (Window Mode, VSync) and keeps
-    // its vsync choice in the same file: only once the rows — and the
-    // game's adapterIndex consumers they neutralise — are in.
+    // The layer reads what the rows commit (Window Mode, Refresh Rate) and
+    // keeps the VSync row's choice in the same file: only once the rows —
+    // and the game's adapterIndex consumers they neutralise — are in.
     if rows && let Some(file) = pc_settings {
         victory_gpu::display_settings::bind_image_base(image.base(), file);
     }

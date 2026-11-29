@@ -102,6 +102,8 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+pub(crate) mod launcher_settings;
 pub mod list;
 pub mod object;
 #[cfg(windows)]

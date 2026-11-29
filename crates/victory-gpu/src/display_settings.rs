@@ -27,7 +27,7 @@
 //! | resolutionFullscreen | +0x204 | width, height (two u32)            |
 //! | tripleBuffered       | +0x20C | the swap chain's buffer count      |
 //! | frameRateLimit       | +0x210 |                                    |
-//! | vSync                | +0x214 |                                    |
+//! | vSync                | +0x214 | not read: the VSync row is ours    |
 //!
 //! S holds the last *committed* values (Accept -> apply); edits still in
 //! the UI are invisible, which is the semantics wanted here.
@@ -38,12 +38,13 @@
 //! behaviour.
 //!
 //! VIctory's own file, `<VIctory home>/pc-settings.txt`, holds `key=value`
-//! lines: `resolution=WxH` (the Resolution row's, `crate::pc_rows`) and
-//! `vsync=<n>` (the VSync rule's, see [`poll`]). [`saved_value`] and
-//! [`save_value`] are its only reader and writer.
+//! lines: `resolution=WxH` (the Resolution row's, `crate::pc_rows`),
+//! `vsync=<n>` (the VSync row's, [`vsync`]) and `triple=<0|1>` (the Triple
+//! Buffering row's, [`poll`]). [`saved_value`] and [`save_value`] are its
+//! only reader and writer.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// Offset of the holder pointer from the image base (`qword_14AAD3CE0`).
@@ -58,9 +59,8 @@ const OFF_WINDOW_MODE: usize = 0x1F4;
 const OFF_REFRESH: usize = 0x1FC;
 const OFF_RESOLUTION: usize = 0x204;
 const OFF_TRIPLE_BUFFERED: usize = 0x20C;
-const OFF_VSYNC: usize = 0x214;
 /// The bytes of S the fields lie in, checked once, when S is found.
-const FIELDS_END: usize = OFF_VSYNC + 4;
+const FIELDS_END: usize = OFF_TRIPLE_BUFFERED + 4;
 
 /// The retail executable this feature was verified against (BLAKE3, hex).
 pub const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -74,11 +74,19 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_S: AtomicUsize = AtomicUsize::new(0);
 /// VIctory's own settings file, named by [`bind_image_base`].
 static SETTINGS_FILE: OnceLock<PathBuf> = OnceLock::new();
-/// The rows the layer follows only once they were changed ([`RowRule`]): VSync, and Triple
-/// Buffering, whose default (off) would take the swap chain's eight buffers (`crate::host`'s
-/// `BUFFERS`) down to two for everyone who never opened the row.
-static VSYNC: Followed = Followed::new("VSync", "vsync", 2, "presents as before until then");
+/// The row the layer follows only once it was changed ([`RowRule`]): Triple
+/// Buffering, whose default (off) would take the swap chain's eight buffers
+/// (`crate::host`'s `BUFFERS`) down to two for everyone who never opened the
+/// row.
 static TRIPLE: Followed = Followed::new("Triple Buffering", "triple", 1, "the swap chain keeps its buffers until then");
+/// The VSync row's value the layer presents with ([`vsync`]): `vsync=` in
+/// VIctory's file at the first ask ([`saved_vsync`]), then each one chosen
+/// ([`set_vsync`]); [`NEVER_CHOSEN`] while there is none.
+static VSYNC: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(saved_vsync().unwrap_or(NEVER_CHOSEN)));
+/// [`VSYNC`] while the VSync row was never changed.
+const NEVER_CHOSEN: u32 = u32::MAX;
+/// The VSync row's largest value, every second refresh.
+const VSYNC_MOST: u32 = 2;
 /// `VICTORY_FULLSCREEN=1` (the F1 menu's FULLSCREEN (NO BORDER)), read at
 /// the start as the window's popup is: the Window Mode row is then not
 /// followed.
@@ -97,16 +105,14 @@ pub struct Snapshot {
     pub refresh_num: u32,
     pub refresh_den: u32,
     pub triple_buffered: u32,
-    /// vSync: 0 off, 1 every refresh, 2 every second refresh.
-    pub vsync: u32,
 }
 
-/// Points the reader at the mapped title image, and the VSync rule at
-/// VIctory's own settings file (`<VIctory home>/pc-settings.txt`, the
-/// launcher's home). Called once by the front end after the image is
-/// mapped and before the title runs, only with the feature on; nothing is
-/// read until the title's own init has made its settings service (the
-/// walk finds a null holder until then).
+/// Points the reader at the mapped title image, and the VSync and Triple
+/// Buffering choices at VIctory's own settings file
+/// (`<VIctory home>/pc-settings.txt`, the launcher's home). Called once by
+/// the front end after the image is mapped and before the title runs, only
+/// with the feature on; nothing is read until the title's own init has made
+/// its settings service (the walk finds a null holder until then).
 pub fn bind_image_base(base: usize, settings_file: PathBuf) {
     let _ = SETTINGS_FILE.set(settings_file);
     SETTINGS_S.store(0, Ordering::Relaxed);
@@ -217,7 +223,6 @@ unsafe fn read_fields(s: usize) -> Snapshot {
         refresh_num: field(OFF_REFRESH),
         refresh_den: field(OFF_REFRESH + 4),
         triple_buffered: field(OFF_TRIPLE_BUFFERED),
-        vsync: field(OFF_VSYNC),
     }
 }
 
@@ -265,9 +270,9 @@ fn followed_window(snapshot: &Snapshot) -> Option<Window> {
 pub struct Applied {
     /// What the title's window takes, as [`window`] says.
     pub window: Option<Window>,
-    /// The vSync to present with (0 the stock present, 1 every refresh, 2
-    /// every second refresh), or None: the stock presents, the row never
-    /// having been changed.
+    /// The vSync to present with as the VSync row chose it (0 the stock
+    /// present, 1 every refresh, 2 every second refresh: [`vsync`]), or
+    /// None: the stock presents, the row never having been changed.
     pub vsync: Option<u32>,
     /// The Triple Buffering row's value (0 off, 1 on) once it is followed
     /// ([`RowRule`]), which the swap chain's buffer count follows
@@ -277,10 +282,10 @@ pub struct Applied {
 }
 
 /// One look at the committed settings for the layer's present path (a few
-/// times a second): what the window takes, and the vSync to present with
-/// and the Triple Buffering row's value, each the row's value saved once it
-/// was changed ([`RowRule`]). None while the collection is not reachable
-/// (the feature off, or the title has not made it yet).
+/// times a second): what the window takes and the Triple Buffering row's
+/// value, saved once it was changed ([`RowRule`]), with the VSync row's
+/// choice ([`vsync`]). None while the collection is not reachable (the
+/// feature off, or the title has not made it yet).
 ///
 /// The first look of a session takes the session's first values: the polls
 /// start with the presents, after the title made its device from the
@@ -289,7 +294,7 @@ pub fn poll() -> Option<Applied> {
     let snapshot = snapshot()?;
     Some(Applied {
         window: followed_window(&snapshot),
-        vsync: VSYNC.look(snapshot.vsync),
+        vsync: vsync(),
         triple_buffered: TRIPLE.look(snapshot.triple_buffered),
     })
 }
@@ -301,14 +306,53 @@ pub fn triple_buffered() -> Option<u32> {
     TRIPLE.followed()
 }
 
-/// The rule for a row the layer follows only once it was changed. The game's
-/// saved default vSync is 2 (every second refresh): followed from the start,
-/// it would halve the frame rate of everyone who never opened the row; its
-/// default Triple Buffering is 0 (off), which would take the swap chain's
-/// eight buffers down to two. So the layer keeps its own until the user
-/// changes the row — in an earlier session (the row's key in VIctory's
-/// file) or in this one (the committed value moves off the session's first)
-/// — and follows it from then on, saving each value it takes.
+/// The VSync row's value the layer presents with (0 off, 1 every refresh, 2
+/// every second refresh), as chosen in this session ([`set_vsync`]) or an
+/// earlier one (`vsync=` in VIctory's file); None: never chosen, the stock
+/// presents, which are Off's. The row is the layer's alone
+/// (`crate::pc_rows`): the game's vSync is never written, as the game
+/// resets its graphics device for a committed one.
+pub fn vsync() -> Option<u32> {
+    let value = VSYNC.load(Ordering::Relaxed);
+    (value != NEVER_CHOSEN).then_some(value)
+}
+
+/// Makes `value` (past 2 taken as 2) the VSync the layer presents with from
+/// its next look ([`poll`]), and saves it as `vsync=`, so that later starts
+/// present with it from their first frame. Logged, not fatal, when the file
+/// cannot be written.
+pub fn set_vsync(value: u32) {
+    let value = value.min(VSYNC_MOST);
+    VSYNC.store(value, Ordering::Relaxed);
+    let Some(path) = SETTINGS_FILE.get() else {
+        return;
+    };
+    if let Err(error) = save_value(path, "vsync", &value.to_string()) {
+        tracing::warn!(%error, path = %path.display(), "display settings: the vsync choice was not saved");
+    }
+}
+
+/// `vsync=` in VIctory's file, read once, at the layer's first ask
+/// ([`VSYNC`]), and logged: the VSync row's value chosen in an earlier
+/// session, or None (never chosen, a value past the row's, or the feature
+/// off).
+fn saved_vsync() -> Option<u32> {
+    let saved = SETTINGS_FILE.get().and_then(|path| saved_value(path, "vsync")?.parse().ok()).filter(|v| *v <= VSYNC_MOST);
+    match saved {
+        Some(value) => tracing::info!(value, "display settings: VSync as the VSync row chose it in an earlier session"),
+        None => tracing::info!("display settings: the VSync row was never changed; presents as before until it is"),
+    }
+    saved
+}
+
+/// The rule for a row the layer follows only once it was changed (Triple
+/// Buffering). The game's saved default Triple Buffering is 0 (off):
+/// followed from the start, it would take the swap chain's eight buffers
+/// down to two for everyone who never opened the row. So the layer keeps
+/// its own until the user changes the row — in an earlier session (the
+/// row's key in VIctory's file) or in this one (the committed value moves
+/// off the session's first) — and follows it from then on, saving each
+/// value it takes.
 #[derive(Debug)]
 struct RowRule {
     /// The row's largest value: a value past it is taken as it.
@@ -672,56 +716,18 @@ mod tests {
         // SAFETY: inside `service`, u32-aligned.
         unsafe {
             ((s + OFF_WINDOW_MODE) as *mut u32).write(2);
-            ((s + OFF_VSYNC) as *mut u32).write(1);
+            ((s + OFF_TRIPLE_BUFFERED) as *mut u32).write(1);
             ((s + OFF_RESOLUTION) as *mut u32).write(2560);
             ((s + OFF_RESOLUTION + 4) as *mut u32).write(1440);
         }
         // SAFETY: `walk` found it; `service` outlives the read.
         let read = unsafe { read_fields(s) };
-        assert_eq!((read.window_mode, read.vsync, read.res_w, read.res_h), (2, 1, 2560, 1440));
-    }
-
-    #[test]
-    fn vsync_never_changed_keeps_the_stock_presents() {
-        let mut rule = RowRule::new(2);
-        for _ in 0..3 {
-            assert_eq!(rule.look(2, || None), RowStep { follow: None, save: None });
-        }
-    }
-
-    #[test]
-    fn vsync_changed_this_session_is_saved_and_followed() {
-        let mut rule = RowRule::new(2);
-        assert_eq!(rule.look(2, || None), RowStep { follow: None, save: None });
-        assert_eq!(rule.look(0, || unreachable!()), RowStep { follow: Some(0), save: Some(0) });
-        assert_eq!(rule.look(0, || unreachable!()), RowStep { follow: Some(0), save: None });
-        // Back at the session's first value: still followed, and saved.
-        assert_eq!(rule.look(2, || unreachable!()), RowStep { follow: Some(2), save: Some(2) });
-    }
-
-    #[test]
-    fn vsync_changed_in_an_earlier_session_is_followed_from_the_start() {
-        let mut rule = RowRule::new(2);
-        assert_eq!(rule.look(1, || Some(1)), RowStep { follow: Some(1), save: None });
-        // The file and the game's committed value differ: the game's is
-        // followed, and the file follows it.
-        let mut rule = RowRule::new(2);
-        assert_eq!(rule.look(2, || Some(0)), RowStep { follow: Some(2), save: Some(2) });
-        assert_eq!(rule.look(2, || unreachable!()), RowStep { follow: Some(2), save: None });
-    }
-
-    #[test]
-    fn vsync_beyond_the_row_is_every_second_refresh() {
-        let mut rule = RowRule::new(2);
-        assert_eq!(rule.look(7, || Some(2)), RowStep { follow: Some(2), save: None });
-        // A saved value past the row is none: the row was never changed.
-        let mut rule = RowRule::new(2);
-        assert_eq!(rule.look(2, || Some(9)), RowStep { follow: None, save: None });
+        assert_eq!((read.window_mode, read.triple_buffered, read.res_w, read.res_h), (2, 1, 2560, 1440));
     }
 
     /// The game's default Triple Buffering is off: untouched, the swap chain
     /// keeps its own buffers; changed (now, or saved before), the row is
-    /// followed and saved as VSync's is.
+    /// followed and each value it takes is saved.
     #[test]
     fn triple_buffering_is_followed_only_once_changed() {
         let mut rule = RowRule::new(1);
@@ -729,12 +735,21 @@ mod tests {
             assert_eq!(rule.look(0, || None), RowStep { follow: None, save: None });
         }
         assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: Some(1) });
+        assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: None });
+        // Back at the session's first value: still followed, and saved.
         assert_eq!(rule.look(0, || unreachable!()), RowStep { follow: Some(0), save: Some(0) });
         let mut rule = RowRule::new(1);
         assert_eq!(rule.look(0, || Some(0)), RowStep { follow: Some(0), save: None });
-        // Any value but 0 is on.
+        // The file and the game's committed value differ: the game's is
+        // followed, and the file follows it.
+        let mut rule = RowRule::new(1);
+        assert_eq!(rule.look(1, || Some(0)), RowStep { follow: Some(1), save: Some(1) });
+        assert_eq!(rule.look(1, || unreachable!()), RowStep { follow: Some(1), save: None });
+        // Any value but 0 is on; a saved value past the row is none.
         let mut rule = RowRule::new(1);
         assert_eq!(rule.look(7, || Some(1)), RowStep { follow: Some(1), save: None });
+        let mut rule = RowRule::new(1);
+        assert_eq!(rule.look(0, || Some(9)), RowStep { follow: None, save: None });
     }
 
     #[test]

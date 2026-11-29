@@ -30,11 +30,12 @@
   your card runs, and why not if it can't, at the top of the picture for the
   first 30 seconds (and in the console window). Turned on while playing, the
   F1 menu's lines under FRAME GENERATION say what runs, or why not.
-- **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  turns it on, changes it and turns it off while playing when it was on at the
-  start or made ready (`-FrameGenReady`, `victory.exe play --framegen-ready`);
-  otherwise from the next start.
+- **F1 menu, FRAME GEN TYPE** (the game's Settings > DISPLAY, Frame Generation
+  Type): AUTO (DLSS where the card has it, else FSR 3), DLSS, or FSR 3 (also on
+  an RTX 40/50, if you prefer it). FRAME GENERATION (there, DLSS Frame
+  Generation) turns it on, changes it and turns it off while playing when it
+  was on at the start or made ready (`-FrameGenReady`, `victory.exe play
+  --framegen-ready`); otherwise from the next start.
 - FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
   other than 1280x720; with DLSS off the start says what was turned off).
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
@@ -549,7 +550,7 @@ fork has always had; its options:
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-FrameGenReady` | frame generation made ready but off, so F1 turns it on, changes it and turns it off while playing (off, nothing of it runs); without it, turning it on there takes effect at the next start |
+| `-FrameGenReady` | frame generation made ready but off, so F1 and the game's Settings turn it on, change it and turn it off while playing (off, nothing of it runs); without it, turning it on there takes effect at the next start |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |

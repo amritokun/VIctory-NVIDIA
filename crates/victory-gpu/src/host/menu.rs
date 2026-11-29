@@ -630,14 +630,9 @@ fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-/// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
-/// however the game was started (a script, another launcher), the one `victory play` reads at
-/// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
+/// Where the menu saves ([`crate::launcher_settings::settings_file`]).
 fn settings_file() -> Option<std::path::PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    set("VICTORY_MENU_FILE")
-        .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
-        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
+    crate::launcher_settings::settings_file()
 }
 
 /// The first start of a new victory.exe: the seconds it plays before it starts
@@ -1240,34 +1235,24 @@ impl Menu {
         }
     }
 
-    /// Writes the changed values over those in the settings file.
+    /// Writes the changed values over those in the settings file
+    /// ([`crate::launcher_settings::save`]), and makes the ones the game's
+    /// Settings rows share with this menu ([`crate::launcher_settings`])
+    /// what this menu holds from now on.
     fn save(&mut self) -> bool {
-        let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
-            return false;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
+        let changed: Vec<(&'static str, String)> = ITEMS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.values[*i] != self.started[*i])
+            .map(|(i, item)| (item.var, self.values[i].clone()))
             .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
-                continue;
+        for (var, value) in &changed {
+            if crate::launcher_settings::SHARED.contains(var) {
+                crate::launcher_settings::set(var, value);
             }
-            kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
         }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
-        match std::fs::write(&path, text) {
-            Ok(()) => {
+        match crate::launcher_settings::save(&changed) {
+            Ok(Some(path)) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
                 self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
@@ -1279,6 +1264,10 @@ impl Menu {
                 }
                 .to_owned();
                 true
+            }
+            Ok(None) => {
+                self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+                false
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: not saved");
@@ -1444,10 +1433,17 @@ impl Menu {
         }
     }
 
-    /// Removes the settings file: the launcher's own settings at the next start.
+    /// Removes the settings file: the launcher's own settings at the next
+    /// start. The settings the game's rows share go back to what this start
+    /// has them as, which is what they hold without a file.
     fn reset(&mut self) {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
+        }
+        for (i, item) in ITEMS.iter().enumerate() {
+            if crate::launcher_settings::SHARED.contains(&item.var) {
+                crate::launcher_settings::set(item.var, &self.started[i]);
+            }
         }
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
@@ -1464,6 +1460,7 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        self.refresh_shared();
         // What came of a change of frame generation shows as soon as it is known.
         if Self::open() {
             let status = crate::streamline::framegen_status();
@@ -1629,6 +1626,19 @@ impl Menu {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
+    }
+
+    /// The settings the game's Settings rows share with this menu
+    /// ([`crate::launcher_settings`]), as this process holds them now: what
+    /// this menu shows for them, so a row saved in the game's menu shows
+    /// here at once (and the row shows what this menu saves).
+    fn refresh_shared(&mut self) {
+        for (i, item) in ITEMS.iter().enumerate() {
+            if crate::launcher_settings::SHARED.contains(&item.var) && !crate::launcher_settings::holds(item.var, &self.values[i]) {
+                self.values[i] = crate::launcher_settings::value(item.var);
+                self.changed = true;
+            }
+        }
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).

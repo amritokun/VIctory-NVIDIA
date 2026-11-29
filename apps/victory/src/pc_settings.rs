@@ -1,12 +1,14 @@
 //! The game-side half of the PC Settings > DISPLAY rows: the data patches
 //! that move the video rows onto the Display tab and make the adapterIndex
-//! row Window Mode's, the near-page caves that hide the Monitor row, make
-//! Accept apply the graphics and video rows and register the ninth
-//! (Graphics) tab, and the two patches that keep the game itself from
-//! acting on adapterIndex. The Resolution, Refresh Rate, Window Mode and
-//! VSync rows are the title's u32 stepper with VIctory's vtables: C1 lets
-//! the widget factory build one for the two struct members, C2 swaps the
-//! vtables in (and the plain Stepper template) as the u32 builder
+//! row Window Mode's, the near-page caves that make Accept apply the
+//! graphics and video rows, register the ninth (Graphics) tab and build
+//! uiOverlay's row as a stepper (BOOL_GATE), and the two patches that keep
+//! the game itself from acting on adapterIndex. The Resolution, Refresh
+//! Rate, Window Mode, VSync, DLSS Frame Generation, Frame Generation Type
+//! and DLSS Model rows are the title's u32 stepper with VIctory's
+//! vtables: C1 lets the widget factory build one for the two struct
+//! members, BOOL_GATE for the bool whose row is the DLSS Model's, C2 swaps
+//! the vtables in (and the plain Stepper template) as the u32 builder
 //! finishes, and their count, get and set slots are value stubs calling
 //! `victory_gpu::pc_rows`. The stepper shows its Value looked up as a text
 //! key, so the stubs step through the keys of the row's value names. The
@@ -23,9 +25,10 @@
 //! title runs.
 //!
 //! The menu's revert (NO to keeping its changes) and close (leaving it)
-//! are hooked too, so that the Resolution row's choice, kept host-side
-//! where the output does not change live, follows the menu
-//! (`victory_gpu::pc_rows`): saved when the menu is left, dropped by a NO.
+//! are hooked too, so that the choices the rows keep host-side follow the
+//! menu (`victory_gpu::pc_rows`): the Resolution row's where the output
+//! does not change live, the VSync row's and the launcher rows', saved
+//! when the menu is left and dropped by a NO.
 //!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
@@ -45,12 +48,12 @@ use crate::run::native_1440p::{self, Scene};
 
 /// VIctory's own settings file in its home folder: `key=value` lines,
 /// `resolution=WxH` (the Resolution row's, `victory_gpu::pc_rows`) and the
-/// layer's `vsync=` (`victory_gpu::display_settings`).
+/// VSync row's `vsync=` (`victory_gpu::display_settings`).
 pub(crate) const FILE: &str = "pc-settings.txt";
 
 /// The Resolution and Refresh Rate rows (C1, their conditions, Refresh
 /// Rate's kind). Off, those two stay hidden as the console has them; the
-/// Window Mode and VSync rows are VIctory's either way.
+/// Window Mode, VSync and launcher rows are VIctory's either way.
 const STRUCT_ROWS: bool = true;
 
 /// The legacy UI size the settings-store stub keeps writing (Series S's
@@ -65,12 +68,28 @@ const ADAPTER_SETTER: u32 = 0x0224_34d6;
 /// `0x1E0FB30`'s copy of the packed adapterIndex|outputIndex qword into
 /// the device settings (`mov rax, [rcx+0x1F4]`, stored at DS+0x170).
 const ADAPTER_COPY: u32 = 0x01e0_fb3c;
-/// outputIndex's attribute Get (`0x3E33230`), its tail: `cmovz rax, rcx;
-/// ret; int3`, the flags from `cmp [rtflag typeId], edx`.
-const MONITOR_GET_TAIL: u32 = 0x03e3_326f;
-/// The cond attribute's typeId global, which a Get answers with its row's
-/// cond instance (resolutionFullscreen's Get does, `0x3E33110`).
-const COND_TYPE_ID: u32 = 0x098c_bba0;
+/// The widget factory's (`0x23A1050`) default path — the parser types it
+/// builds no widget class for, bools among them: `test eax, eax; jnz` the
+/// NULL return (`eax` the type). uiOverlay (the DLSS Model row's member)
+/// is sent to the u32 widget builder instead, as C1 sends the two struct
+/// members; every other bool is built as the toggle it was. Past the test
+/// is the toggle's build (`0x23A12E0`).
+const BOOL_GATE_SITE: u32 = 0x023a_12d8;
+const BOOL_GATE_NEXT: u32 = 0x023a_12e0;
+/// The tab component values of frameRateLimit (the Frame Generation Type
+/// row's member) and uiOverlay (the DLSS Model row's): joaat_cs "Internal"
+/// `0x8ad58210`, the tab that is never registered — the rows' members
+/// belong to the video group, which the VIDEO_TAB patch already moves.
+const FG_TYPE_TAB: u32 = 0x06c5_a2e0;
+const MODEL_TAB: u32 = 0x06c5_a24c;
+/// outputIndex's label and description attribute values (VID_MONITOR,
+/// VID_MONITOR_DESC), which become the DLSS Frame Generation row's keys,
+/// and frameRateLimit's (VID_FRAMERATE_LIMIT, ..._DESC), the Frame
+/// Generation Type row's — as adapterIndex's became Window Mode's.
+const FRAMEGEN_LABEL: u32 = 0x06c5_a268;
+const FRAMEGEN_DESC: u32 = 0x06c5_a270;
+const FG_TYPE_LABEL: u32 = 0x06c5_a2d0;
+const FG_TYPE_DESC: u32 = 0x06c5_a2d8;
 /// Accept (`0x23A66D0`): the load of the settings service before its
 /// SetSettings call (19 bytes, four instructions), and the call itself.
 const ACCEPT_SITE: u32 = 0x023a_6e90;
@@ -196,8 +215,7 @@ const NOP9: [u8; 9] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 
 // Cave offsets inside the page.
 const C1: usize = 0x000; // widget factory's type-12 name gate
-const C4: usize = 0x040; // outputIndex Get tail: the Monitor row hidden
-const HIDDEN: usize = 0x060; // the always-hidden cond instance C4 answers
+const BOOL_GATE: usize = 0x040; // factory default path: uiOverlay built as a u32
 const ACCEPT: usize = 0x080; // Accept applies the graphics and video rows
 const SETTINGS: usize = 0x0e0; // settings-store stub (native output path)
 const TAB: usize = 0x120; // ninth (Graphics) tab registration
@@ -229,11 +247,8 @@ const PAGE_LEN: usize = 0x1000;
 /// A cond instance `[b0, b1, b2, b3]` (the visibility eval `0x23A36D0`)
 /// hides its row unless `query(b2) == b3`, and disables it unless
 /// `query(b0) == b1`. The query (`0x2243190`) answers 1 for 1 and 0 for 0
-/// whatever else holds, so this one shows its row, enabled...
+/// whatever else holds, so this one shows its row, enabled.
 const SHOWN_COND: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
-/// ... and this one never does. The title has no such instance of its own
-/// to point at: this one lives in the page.
-const HIDDEN_COND: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// One patch site: its RVA, and the stock length and BLAKE3 checked before
 /// anything is written.
@@ -248,12 +263,18 @@ struct Stock {
 const ROWS: &[Stock] = &[
     Stock { rva: ADAPTER_SETTER, len: 6, hash: "7343c6bafeebbcadeb43f544119bd10bb08682ecd0ccb3897c6787337feb1ace" },
     Stock { rva: ADAPTER_COPY, len: 7, hash: "53ac74fabb2f2f6173e730a1063300763d83474b8143b6415a8694699a888590" },
-    Stock { rva: MONITOR_GET_TAIL, len: 6, hash: "49ca6d7bd70e72478fc188817509a32b1129a35429eff109fde01adf0153f969" },
+    Stock { rva: BOOL_GATE_SITE, len: 8, hash: "52b31290b024a725c3f9a069f0d1b3a6bcba67c848af34f8cbedaf8de4f66e8d" },
     Stock { rva: ACCEPT_SITE, len: 19, hash: "d41644dc1dbd9893c6ce734035b22585b16ca04cbf19845e4ba3efcd2bcbfbba" },
     Stock { rva: TAB_SITE, len: 5, hash: "78e9aa857f5b24c85338482043dc070076c7e399bc30a8129be88f1825ea669c" },
     Stock { rva: VIDEO_TAB, len: 4, hash: "d01d70e328a7b2faa5c7cea1d7f52f0ff6f52f9bcddf44606ab623b30d4eee09" },
     Stock { rva: WINDOW_MODE_LABEL, len: 4, hash: "f6637ce0b5e92c292ab749b0ab6d3d73cf7a61e3e4a1b85e7368460ebc48235b" },
     Stock { rva: WINDOW_MODE_DESC, len: 4, hash: "d41e0fd8920cc4cf367b08df85c0aec10aed3dc0e5cc07ce7b474c52915f8230" },
+    Stock { rva: FRAMEGEN_LABEL, len: 4, hash: "0c65d6d22b9c20a64fb9d6b9ec567b9c9c1b3ade291f15c3c01f569695cc0db4" },
+    Stock { rva: FRAMEGEN_DESC, len: 4, hash: "eea5215c2ca7380dfcd14901897f49b6f135e8d0fe221de7e4f3b99a5f19a5ba" },
+    Stock { rva: FG_TYPE_LABEL, len: 4, hash: "bcd09516eceb3e05120cb219f136ad7cb8acc5a0eee4d6fa228909e53e09c28a" },
+    Stock { rva: FG_TYPE_DESC, len: 4, hash: "10d7cd22d6aa104056a83d8fc055b6d608dca7b3f8ad1648636cb6ba06b16dc7" },
+    Stock { rva: FG_TYPE_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
+    Stock { rva: MODEL_TAB, len: 4, hash: "05713ad653af7e072dfc47f8c3664a1e81eeb1ea7d36047f5539b8ac823995d5" },
     Stock { rva: BUILDER_EXIT, len: 5, hash: "413090130a3576dd0d7686ecfa0d3cde1a04dc2328154cb06276d736e86ebb0b" },
     Stock { rva: WIDGET_CTOR_TAIL, len: 9, hash: "e04be83d35ccc460435e5ce851d7ad9a5f5568d6126f95c37f4d41fcc67a0c59" },
     Stock {
@@ -536,28 +557,39 @@ fn cave_c1(image_base: usize, cave: usize) -> Vec<u8> {
     c
 }
 
-/// C4: the outputIndex Get tail (`cmovz rax, rcx; ret` replaced, the flags
-/// still those of the site's `cmp`). Asked for the cond typeId, which the
-/// stock Get does not know (`rax` is 0 then), it answers the always-hidden
-/// cond instance at `hidden`, so the Monitor row never shows; everything
-/// else is answered as before.
-fn cave_c4(image_base: usize, cave: usize, hidden: usize) -> Vec<u8> {
+/// BOOL_GATE: the widget factory's default path, at the `test eax, eax`
+/// that ends it (`eax` the parser type, `rsi` the factory's argument,
+/// `rdi` 0 for the NULL return; the flags of the site's test are dead —
+/// the cave makes its own). uiOverlay — the DLSS Model row's member —
+/// goes to the u32 widget builder (`U32_BUILDER`, as C1 sends the two
+/// struct members there), so its row is the stepper the row stubs serve;
+/// everything else is built as it was, the type saved in `r11d` for the
+/// replay (dead at both places the gate jumps to). Clobbers `rax` and the
+/// flags, which the paths it jumps to do not read.
+fn cave_bool_gate(image_base: usize, cave: usize) -> Vec<u8> {
     let mut c = vec![
-        0x48, 0x0f, 0x44, 0xc1, // cmovz rax, rcx  (the rtflag answer)
+        0x44, 0x89, 0xc3, // mov r11d, eax     ; the parser type, for the replay
+        0x48, 0x8b, 0x06, // mov rax, [rsi]    ; parMember
         0x48, 0x85, 0xc0, // test rax, rax
     ];
-    let jnz = c.len();
-    c.extend([0x75, 0x00]); // jnz .ret
-    c.extend([0x39, 0x15]); // cmp [rip+condTypeId], edx
-    c.extend(rel32(cave + c.len() + 4, image_base + COND_TYPE_ID as usize).expect("cave out of rel32 reach"));
-    let jne = c.len();
-    c.extend([0x75, 0x00]); // jne .ret  (rax is 0: no such attribute)
-    c.extend([0x48, 0x8d, 0x05]); // lea rax, [rip+hidden]
-    c.extend(rel32(cave + c.len() + 4, hidden).expect("cave out of rel32 reach"));
-    let ret = c.len();
-    c.push(0xc3); // ret
-    short(&mut c, jnz, ret);
-    short(&mut c, jne, ret);
+    let jz = c.len();
+    c.extend([0x74, 0x00]); // jz .replay
+    c.extend([
+        0x48, 0x8b, 0x40, 0x08, // mov rax, [rax+8]   ; its data record
+        0x8b, 0x40, 0x18, // mov eax, [rax+0x18]       ; name hash
+        0x3d, // cmp eax, uiOverlay
+    ]);
+    c.extend(pc_rows::DLSS_MODEL.to_le_bytes());
+    let je = c.len();
+    c.extend([0x74, 0x00]); // je .build
+    let replay = c.len();
+    c.extend([0x45, 0x85, 0xdb, 0x0f, 0x85]); // test r11d, r11d; jnz .null
+    c.extend(rel32(cave + replay + 9, image_base + FACTORY_RETURN as usize).expect("cave out of rel32 reach"));
+    c.extend(jmp(cave + c.len(), image_base + BOOL_GATE_NEXT as usize).expect("cave out of rel32 reach"));
+    let build = c.len();
+    c.extend(jmp(cave + build, image_base + U32_BUILDER as usize).expect("cave out of rel32 reach"));
+    short(&mut c, jz, replay);
+    short(&mut c, je, build);
     c
 }
 
@@ -646,8 +678,18 @@ fn cave_tab(image_base: usize, cave: usize) -> Vec<u8> {
 }
 
 /// The rows C2 finishes, by their members' name hashes: Resolution and
-/// Refresh Rate (built through C1), Window Mode (adapterIndex) and VSync.
-const WIDGET_ROWS: [u32; 4] = [pc_rows::RESOLUTION, pc_rows::REFRESH_RATE, pc_rows::WINDOW_MODE, pc_rows::VSYNC];
+/// Refresh Rate (built through C1), Window Mode (adapterIndex), VSync, and
+/// the launcher's — DLSS Frame Generation (outputIndex), Frame Generation
+/// Type (frameRateLimit) and DLSS Model (uiOverlay, through BOOL_GATE).
+const WIDGET_ROWS: [u32; 7] = [
+    pc_rows::RESOLUTION,
+    pc_rows::REFRESH_RATE,
+    pc_rows::WINDOW_MODE,
+    pc_rows::VSYNC,
+    pc_rows::FRAMEGEN,
+    pc_rows::FG_TYPE,
+    pc_rows::DLSS_MODEL,
+];
 
 /// C2: the u32 builder's exit (`jmp` to the factory's return of `rdi`, the
 /// finished widget). The rows' widgets ([`WIDGET_ROWS`]) get the page's
@@ -985,8 +1027,7 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
     let hook = |rva: u32, cave: usize, len: usize| (rva, jump_patch(image_base + rva as usize, page + cave, len));
     if let Some(rows) = rows {
         let text_site = image_base + pc_text::TEXT_SITE_RVA as usize;
-        put(&mut caves, C4, &cave_c4(image_base, page + C4, page + HIDDEN));
-        put(&mut caves, HIDDEN, &HIDDEN_COND);
+        put(&mut caves, BOOL_GATE, &cave_bool_gate(image_base, page + BOOL_GATE));
         put(&mut caves, ACCEPT, &cave_accept(image_base, page + ACCEPT));
         put(&mut caves, TAB, &cave_tab(image_base, page + TAB));
         put(&mut caves, C2, &cave_c2(image_base, page + C2, page + VTABLES));
@@ -1002,25 +1043,36 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         patches.extend([
             // The game must not act on the Window Mode value: the
             // apply-time setter becomes `xor ecx, ecx`, the packed
-            // adapter|output copy `xor rax, rax` (output 0 too — the
-            // Monitor row is hidden).
+            // adapter|output copy `xor rax, rax` (output 0 too — the row
+            // that member carries now, DLSS Frame Generation, never writes
+            // it).
             (ADAPTER_SETTER, vec![0x31, 0xc9, 0x90, 0x90, 0x90, 0x90]),
             (ADAPTER_COPY, vec![0x48, 0x31, 0xc0, 0x90, 0x90, 0x90, 0x90]),
-            // The rows' text, and their widgets (Window Mode's and VSync's
-            // are built as the u32s they are; the rows built without a
-            // label get keys of VIctory's).
+            // The rows' text, and their widgets (Window Mode's, VSync's and
+            // the launcher rows' u32 members are built as the u32s they are,
+            // uiOverlay through the gate; the rows built without a label get
+            // keys of VIctory's).
             hook(pc_text::TEXT_SITE_RVA, TEXT, pc_text::TEXT_SITE_STOCK.len()),
             hook(BUILDER_EXIT, C2, 5),
+            hook(BOOL_GATE_SITE, BOOL_GATE, 8),
             hook(WIDGET_CTOR_TAIL, LABELS, 9),
-            hook(MONITOR_GET_TAIL, C4, 6),
             hook(ACCEPT_SITE, ACCEPT, 19),
             hook(TAB_SITE, TAB, 5),
             // The video rows onto the Display tab (joaat_cs "Display");
             // adapterIndex's label and description become Window Mode's
-            // (joaat "vid_window_mode", "vid_window_mode_desc").
+            // (joaat "vid_window_mode", "vid_window_mode_desc"), outputIndex's
+            // and frameRateLimit's the DLSS Frame Generation and Frame
+            // Generation Type rows', and frameRateLimit's and uiOverlay's tab
+            // the Display tab, where the video group already is.
             (VIDEO_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
-            (WINDOW_MODE_LABEL, 0xe445_328c_u32.to_le_bytes().to_vec()),
-            (WINDOW_MODE_DESC, 0xa1c7_1d90_u32.to_le_bytes().to_vec()),
+            (WINDOW_MODE_LABEL, pc_text::joaat("vid_window_mode").to_le_bytes().to_vec()),
+            (WINDOW_MODE_DESC, pc_text::joaat("vid_window_mode_desc").to_le_bytes().to_vec()),
+            (FRAMEGEN_LABEL, pc_text::joaat("vid_framegen").to_le_bytes().to_vec()),
+            (FRAMEGEN_DESC, pc_text::joaat("vid_framegen_desc").to_le_bytes().to_vec()),
+            (FG_TYPE_LABEL, pc_text::joaat("vid_fg_type").to_le_bytes().to_vec()),
+            (FG_TYPE_DESC, pc_text::joaat("vid_fg_type_desc").to_le_bytes().to_vec()),
+            (FG_TYPE_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
+            (MODEL_TAB, 0x8cb1_18f1_u32.to_le_bytes().to_vec()),
             // The choices the rows keep host-side follow the menu's revert
             // and close.
             hook(MENU_REVERT, REVERT, 9),
@@ -1179,7 +1231,11 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         anyhow::ensure!(write_site(image_base + *rva as usize, bytes), "pc settings: site {rva:#x} could not be written");
     }
     if let Some(rows) = &rows {
-        let names = if rows.struct_rows { "Resolution, Refresh Rate, Window Mode, VSync" } else { "Window Mode, VSync" };
+        let names = if rows.struct_rows {
+            "Resolution, Refresh Rate, Window Mode, VSync, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+        } else {
+            "Window Mode, VSync, DLSS Frame Generation, Frame Generation Type, DLSS Model"
+        };
         println!("pc settings    Display rows ({names}) and their text, Graphics tab (caves at {page:#x})");
     }
     if let Some(((w, h), _)) = parts.native_output {
@@ -1358,14 +1414,18 @@ mod tests {
         assert_eq!([short_target(&c1, 20), short_target(&c1, 27)], [c1.len() - 10, c1.len() - 5]);
         assert_eq!(branch_target(&c1, c1.len() - 10, TEST_PAGE + C1), at(U32_BUILDER));
         assert_eq!(branch_target(&c1, c1.len() - 5, TEST_PAGE + C1), at(FACTORY_RETURN));
-        assert!(c1.len() <= C4 - C1);
+        assert!(c1.len() <= BOOL_GATE - C1);
 
-        let c4 = cave_c4(base, TEST_PAGE + C4, TEST_PAGE + HIDDEN);
-        assert_eq!(&c4[9..11], &[0x39, 0x15]);
-        assert_eq!(rel_target(&c4, 11, 15, TEST_PAGE + C4), at(COND_TYPE_ID));
-        assert_eq!(&c4[17..20], &[0x48, 0x8d, 0x05]);
-        assert_eq!(rel_target(&c4, 20, 24, TEST_PAGE + C4), TEST_PAGE + HIDDEN);
-        assert!(c4.len() <= HIDDEN - C4);
+        let gate = cave_bool_gate(base, TEST_PAGE + BOOL_GATE);
+        assert_eq!(&gate[..9], &[0x44, 0x89, 0xc3, 0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0], "the type saved, then the name hash read");
+        assert_eq!(&gate[11..18], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
+        assert_eq!((gate[18], &gate[19..23]), (0x3d, &pc_rows::DLSS_MODEL.to_le_bytes()[..]));
+        assert_eq!([short_target(&gate, 9), short_target(&gate, 23)], [25, gate.len() - 5], "NULL parMember replays; uiOverlay builds");
+        assert_eq!(&gate[25..30], &[0x45, 0x85, 0xdb, 0x0f, 0x85], "the replayed test, then jnz");
+        assert_eq!(rel_target(&gate, 30, 34, TEST_PAGE + BOOL_GATE), at(FACTORY_RETURN), "a non-zero type: the NULL return");
+        assert_eq!(branch_target(&gate, 34, TEST_PAGE + BOOL_GATE), at(BOOL_GATE_NEXT), "the toggle's build goes on");
+        assert_eq!(branch_target(&gate, gate.len() - 5, TEST_PAGE + BOOL_GATE), at(U32_BUILDER), "uiOverlay: the u32 widget builder");
+        assert!(gate.len() <= ACCEPT - BOOL_GATE);
 
         let t = cave_tab(base, TEST_PAGE + TAB);
         let call_at = 34; // 3+5+6+6+6+8 bytes before it
@@ -1379,14 +1439,23 @@ mod tests {
         assert_eq!(&c2[..7], &[0x48, 0x8b, 0x47, 0x40, 0x48, 0x85, 0xc0]);
         assert_eq!((c2[7], short_target(&c2, 7)), (0x74, done), "NULL parMember: left as built");
         assert_eq!(&c2[9..16], &[0x48, 0x8b, 0x40, 0x08, 0x8b, 0x40, 0x18], "the name hash is in the data record");
-        let compares = [(16, pc_rows::RESOLUTION), (23, pc_rows::REFRESH_RATE), (30, pc_rows::WINDOW_MODE), (37, pc_rows::VSYNC)];
+        let compares = [
+            (16, pc_rows::RESOLUTION),
+            (23, pc_rows::REFRESH_RATE),
+            (30, pc_rows::WINDOW_MODE),
+            (37, pc_rows::VSYNC),
+            (44, pc_rows::FRAMEGEN),
+            (51, pc_rows::FG_TYPE),
+            (58, pc_rows::DLSS_MODEL),
+        ];
         for (cmp, hash) in compares {
             assert_eq!((c2[cmp], &c2[cmp + 1..cmp + 5]), (0x3d, &hash.to_le_bytes()[..]));
         }
-        let swap = 44;
-        assert_eq!([c2[21], c2[28], c2[35], c2[42]], [0x74, 0x74, 0x74, 0x75]);
-        let targets = [21, 28, 35, 42].map(|at| short_target(&c2, at));
-        assert_eq!(targets, [swap, swap, swap, done]);
+        let swap = 65;
+        assert_eq!([c2[21], c2[28], c2[35], c2[42], c2[49], c2[56]], [0x74; 6]);
+        assert_eq!(c2[63], 0x75, "the last row's je is the jne out");
+        let targets = [21, 28, 35, 42, 49, 56, 63].map(|at| short_target(&c2, at));
+        assert_eq!(targets, [swap, swap, swap, swap, swap, swap, done]);
         assert_eq!(&c2[swap..swap + 3], &[0x48, 0x8d, 0x05]);
         assert_eq!(rel_target(&c2, swap + 3, swap + 7, TEST_PAGE + C2), TEST_PAGE + VTABLES);
         assert_eq!(&c2[swap + 7..swap + 13], &[0x48, 0x89, 0x07, 0x48, 0x8d, 0x05], "the main vtable stored");
@@ -1546,17 +1615,16 @@ mod tests {
     }
 
     /// Under the visibility eval's rule, with the query answering 1 for 1
-    /// and 0 for 0, the struct rows' cond shows them enabled and the
-    /// Monitor row's hides it; the patches write those.
+    /// and 0 for 0, the struct rows' cond shows them enabled; the patches
+    /// write it.
     #[test]
-    fn conds_show_and_hide_their_rows() {
+    fn conds_show_their_rows() {
         // The widget's state: 0 shown, 1 disabled, 2 hidden.
         let state = |[b0, b1, b2, b3]: [u8; 4]| {
             let query = |b: u8| u8::from(b == 1);
             if query(b2) != b3 { 2 } else { u8::from(query(b0) != b1) }
         };
         assert_eq!(state(SHOWN_COND), 0);
-        assert_eq!(state(HIDDEN_COND), 2);
         let (_, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None);
         for rva in [RESOLUTION_COND, REFRESH_COND] {
             assert!(patches.contains(&(rva, SHOWN_COND.to_vec())), "cond {rva:#x}");
@@ -1658,14 +1726,12 @@ mod tests {
         assert_eq!(OUTPUT % 8 + SCALE % 4, 0, "the words are aligned for the atomics that write them");
     }
 
-    /// The page's caves sit where the hooks jump, and the hidden cond is
-    /// the never-visible instance.
+    /// The page's caves sit where the hooks jump.
     #[test]
     fn hooks_jump_into_their_caves() {
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(true)));
-        assert_eq!(caves[HIDDEN..HIDDEN + 4], HIDDEN_COND);
         for (rva, cave) in [
-            (MONITOR_GET_TAIL, C4),
+            (BOOL_GATE_SITE, BOOL_GATE),
             (ACCEPT_SITE, ACCEPT),
             (TAB_SITE, TAB),
             (SETTINGS_STORE_SITE, SETTINGS),
@@ -1713,7 +1779,8 @@ mod tests {
             for site in STRUCT_ROW_SITES {
                 assert_eq!(patches.iter().any(|(rva, _)| *rva == site.rva), struct_rows, "site {:#x}", site.rva);
             }
-            assert_eq!(caves[C1..C4].iter().any(|b| *b != 0xcc), struct_rows);
+            assert_eq!(caves[C1..BOOL_GATE].iter().any(|b| *b != 0xcc), struct_rows);
+            assert_ne!(caves[BOOL_GATE], 0xcc, "the uiOverlay gate is written either way");
             for rva in [BUILDER_EXIT, WIDGET_CTOR_TAIL, pc_text::TEXT_SITE_RVA] {
                 assert!(patches.iter().any(|(r, _)| *r == rva), "site {rva:#x}");
             }

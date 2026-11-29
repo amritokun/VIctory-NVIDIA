@@ -36,9 +36,9 @@ param(
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
     # driver how many this card does and gives no more).
     [ValidateRange(2, 6)][int]$FrameGenX = 2,
-    # Frame generation made ready but off at the start, so that the F1 menu turns it on, changes it and turns it
-    # off while playing. Off, it stays dormant: not loaded in Streamline, our own swap chain, nothing of it in the
-    # presents. Not by default.
+    # Frame generation made ready but off at the start, so that the F1 menu and the game's Settings turn it on,
+    # change it and turn it off while playing. Off, it stays dormant: not loaded in Streamline, our own swap chain,
+    # nothing of it in the presents. Not by default.
     [switch]$FrameGenReady,
     # (The default now; still taken.)
     [switch]$NoFrameGenReady,

@@ -268,6 +268,27 @@ struct Plan {
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
+/// The DLSS model asked now (`sl::DLSSPreset`, or [`plan::AUTO`]: one per
+/// mode, [`plan::resolve`]): the start's (`VICTORY_DLSS_PRESET`), then
+/// whatever changed it while the title runs — the game's Settings > DISPLAY
+/// DLSS Model row. [`record`] names it in every `slDLSSSetOptions`, and
+/// Streamline takes the new model from the next upscaling on (it recreates
+/// the feature when the options change).
+static DLSS_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Makes `preset` the DLSS model from the next upscaling on; `0` is the
+/// default, [`plan::AUTO`] one per mode. The Settings > DISPLAY row saves
+/// this with its value (`VICTORY_DLSS_PRESET`), so the next start runs it too.
+pub(crate) fn set_dlss_preset(preset: u32) {
+    let was = DLSS_PRESET.swap(preset, Relaxed);
+    if was != preset {
+        tracing::info!(
+            preset = plan::preset_name(preset),
+            was = plan::preset_name(was),
+            "DLSS: the model is changed; Streamline takes it from the next upscaling on"
+        );
+    }
+}
 
 /// The per-feature functions, once the device is set.
 #[derive(Default)]
@@ -817,6 +838,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         preset = plan::preset_name(asked.preset),
         "Streamline loaded (manual hooking, no downloads)"
     );
+    DLSS_PRESET.store(asked.preset, Relaxed);
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
     Ok(InitOutcome { available: Available { dlss, framegen, fsr_framegen: false }, no_dlss, no_dlss_fg })
 }
@@ -1912,7 +1934,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan::preset_name(plan::resolve(plan.asked.preset, recorded.mode)),
+            preset = plan::preset_name(plan::resolve(DLSS_PRESET.load(Relaxed), recorded.mode)),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -2025,7 +2047,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
+        let options = abi::DlssOptions::new(mode, output, plan::resolve(DLSS_PRESET.load(Relaxed), mode));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -2093,7 +2115,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
+    let preset = DLSS_PRESET.load(Relaxed);
+    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(preset, mode));
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
@@ -2105,7 +2128,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.

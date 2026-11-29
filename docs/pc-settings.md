@@ -10,23 +10,35 @@ own Settings: the **Graphics** tab, added after the console's tabs, and a
   settings are saved (see below).
 - **Refresh Rate** — 60 Hz plus the host monitor's higher rates;
   Fullscreen switches the monitor to the chosen rate (see below).
-- **VSync** — Off / Every Refresh / Every Second Refresh, applied to how
-  frames are presented once the row has been changed (see below).
+- **VSync** — Off / Every Refresh / Every Second Refresh, VIctory's own:
+  applied to how frames are presented when the menu is left, with no
+  device reset of the game's (see below).
 - **Triple Buffering** — on, the eight swap chain buffers every swap
-  chain has; off, two, as before multi-frame generation; followed, as
-  VSync is, once the row has been changed (see below).
+  chain has; off, two, as before multi-frame generation; followed once
+  the row has been changed (see below).
 - **Window Mode** — Windowed / Borderless / Fullscreen, applied live to
   the title's window.
+- **DLSS Frame Generation**, **Frame Generation Type** and **DLSS Model**
+  — the launcher's own choices of the same names, whose values come from
+  and go to `victory-settings.txt`, the file the F1 menu saves (see
+  [The launcher's rows](#the-launchers-rows)).
 
-The Monitor row the console build has in that section is hidden. The
+Three more members of the console build's video settings carry the
+launcher's rows: the Monitor row's (`outputIndex`) is DLSS Frame
+Generation's, `frameRateLimit`'s (on the console's Internal tab, never
+shown) Frame Generation Type's, and `uiOverlay`'s (likewise) DLSS Model's
+— built as a stepper through a gate at the widget factory's bool path.
+Their values are kept by VIctory and written to the launcher's file, never
+to the game's settings; the members are left as the game has them. The
 console build has no text for any of it: VIctory supplies the labels,
 descriptions and value names, in English (see [Text](#text)).
 
-Window Mode, Refresh Rate, VSync and Triple Buffering are read back from
-the game's own committed settings (what Accept saved), a few times a
+Window Mode, Refresh Rate and Triple Buffering are read back from the
+game's own committed settings (what the menu applied), a few times a
 second. The feature only runs on the retail build it was verified
 against; on any other build, or with `VICTORY_PC_SETTINGS=0`, nothing
-changes. Nothing of it is in VIctory's F1 menu.
+changes. Of the rows here, only the launcher's three are in VIctory's F1
+menu as well (FRAME GENERATION, FRAME GEN TYPE and DLSS MODEL there).
 
 VIctory keeps the choices the game cannot keep for it in
 `pc-settings.txt` in its home folder (`VICTORY_HOME`, else
@@ -39,12 +51,14 @@ The console menu has no key that saves: it applies its working copy and
 saves its settings when it is left, asking SAVE SETTINGS? first after a
 change that needs the device reset (the graphics and video settings).
 YES applies and saves; NO puts the old settings back. The rows follow
-that. Window Mode, Refresh Rate, VSync and Triple Buffering are the
-game's own settings and are applied with the rest. A Resolution pick is
-the game's own resolutionFullscreen setting where the output follows the
-row live (see [Resolution](#resolution)). Elsewhere VIctory keeps it:
-saved when the menu is left, dropped by that NO, through hooks at the
-menu's close (`0x23A59A0`) and revert (`0x23A7180`).
+that. Window Mode, Refresh Rate and Triple Buffering are the game's own
+settings and are applied with the rest. A Resolution pick is the game's
+own resolutionFullscreen setting where the output follows the row live
+(see [Resolution](#resolution)). Elsewhere VIctory keeps it: saved when
+the menu is left, dropped by that NO, through hooks at the menu's close
+(`0x23A59A0`) and revert (`0x23A7180`). The VSync row and the launcher's
+rows keep their choices the same way (see [VSync](#vsync) and
+[The launcher's rows](#the-launchers-rows)).
 
 ## Text
 
@@ -63,8 +77,11 @@ to the game's own dictionaries, as before. VIctory answers:
   below);
 - the Video section's header, and the labels and descriptions of its rows;
 - the names of the Resolution (`2560 x 1440`), Refresh Rate (`120 Hz`),
-  Window Mode (`Windowed`, `Borderless`, `Fullscreen`) and VSync (`Off`,
-  `Every Refresh`, `Every Second Refresh`) values.
+  Window Mode (`Windowed`, `Borderless`, `Fullscreen`), VSync (`Off`,
+  `Every Refresh`, `Every Second Refresh`), DLSS Frame Generation (`Off`,
+  `2X` to `6X`), Frame Generation Type (`Auto`, `DLSS`, `FSR 3`,
+  `FSR 4 (Experimental)`) and DLSS Model (`Default`, `Auto`, `K`, `J`, `M`,
+  `L`) values.
 
 The game knows these rows only by hashes: their label and description
 keys and the names of the settings they change. A row's English is
@@ -86,10 +103,10 @@ Water Reflection Width and Water Reflection Height. The seventh, right
 after Pedestrian Texture Quality, is of a setting no name tried matches
 (`0xB44951E0`) and stays blank.
 
-The Resolution, Refresh Rate, Window Mode and VSync rows are the game's
-stepper, which shows its value looked up as a text key, as the quality
-rows show "High". VIctory's rows step through keys of their own — a
-row's first key plus the value's index (`pc_text::value_key`) — under
+The Resolution, Refresh Rate, Window Mode, VSync and launcher rows are the
+game's stepper, which shows its value looked up as a text key, as the
+quality rows show "High". VIctory's rows step through keys of their own —
+a row's first key plus the value's index (`pc_text::value_key`) — under
 which the values' names are registered the first time a row is built.
 
 ## Window Mode
@@ -110,12 +127,12 @@ console build), so VIctory applies the row's value to the title's window:
   nothing over borderless, and it would fight frame generation and
   tearing.
 
-A change applies within a quarter of a second of Accept. The present
-thread only notices it and posts it to the window's own thread, which
-does the restyle and any refresh-rate change. The swap chain's buffers
-keep the game's output size whatever the window's size: Windows scales
-the picture to the window, so no buffers are made again and frame
-generation runs on across a change.
+A change applies within a quarter of a second of the game applying it.
+The present thread only notices it and posts it to the window's own
+thread, which does the restyle and any refresh-rate change. The swap
+chain's buffers keep the game's output size whatever the window's size:
+Windows scales the picture to the window, so no buffers are made again
+and frame generation runs on across a change.
 At the start, a borderless or fullscreen row saved earlier is taken when
 the title makes its window if the game's settings are there by then,
 else with the first frames. A value past the row's three leaves the
@@ -128,18 +145,25 @@ is then not followed.
 
 ## VSync
 
-The game's saved default VSync is "every second refresh": followed from
-the start, it would halve the frame rate of everyone who never opened
-the row. So VIctory presents as it always did (at once, tearing where the
-swap chain allows it) until the row is changed — in this session, or in
-an earlier one (`vsync=` in `pc-settings.txt`). From then on the row is
-followed, and each value it takes is saved:
+The VSync row is VIctory's alone: it never writes the game's vSync
+setting. A committed vSync makes the game reset its graphics device, and
+two such resets at 3840x2160, both to VSync off, never ended
+(2026-11-29); VIctory's presents are all the row sets. Its choice is kept
+as the Resolution row's is (see
+[When a change applies](#when-a-change-applies)): left with it, the menu
+saves it as `vsync=` in `pc-settings.txt`, and the presents take it
+within a quarter of a second; NO drops it.
 
 | VSync row | present |
 |-----------|---------|
-| off (0) | as before: at once, tearing where allowed |
-| every refresh (1) | `Present(1)` |
-| every second refresh (2) | `Present(2)` |
+| Off (0) | as before: at once, tearing where allowed |
+| Every Refresh (1) | `Present(1)` |
+| Every Second Refresh (2) | `Present(2)` |
+
+Until the row is changed — in this session, or in an earlier one —
+VIctory presents as it always did, which is Off, and the row shows Off,
+whatever the game's own setting holds (its saved default is "every
+second refresh", which would halve everyone's frame rate).
 
 Through DLSS Frame Generation's swap chain, which takes no more than
 `Present(1)`, every second refresh is every refresh, and VSync runs only
@@ -164,7 +188,7 @@ copy as the other rows' picks do (the game's own resolutionFullscreen
 setting), so the menu counts it as a change:
 SAVE SETTINGS? YES when the menu is left applies it, and NO puts the
 size back. The game then resets its graphics device, as it does for a
-VSync or Refresh Rate change, and makes its output at the new size: the
+Refresh Rate change, and makes its output at the new size: the
 output targets, the UI's and the scene's. VIctory's swap chain takes the
 size of what the game presents, and in Windowed and Borderless the
 window follows it. The log says `settings rows: Resolution WxH saved; the
@@ -244,7 +268,7 @@ The row offers 60 Hz plus the host monitor's higher rates
 (`refresh_rates()`), plus `VICTORY_DISPLAY_REFRESH=<hz>` (61–240) when
 set, each named `N Hz`. It shows the offered rate nearest the game's
 refresh-rate setting. A pick is written into that setting as `{N, 1}`,
-and Accept commits it with the other rows.
+and applied with the menu's other settings.
 
 In Fullscreen, VIctory switches the window's monitor to the rate the row
 shows, at the monitor's current resolution
@@ -278,8 +302,8 @@ every refresh is every refresh at the new rate.
 
 Every swap chain has eight buffers (`BUFFERS` in
 `crates/victory-gpu/src/host.rs`), which multi-frame generation needs
-(#1233). The game's saved default for its Triple Buffering row is off, so,
-as with VSync, VIctory's own swap chain keeps those eight until the row is
+(#1233). The game's saved default for its Triple Buffering row is off, so
+VIctory's own swap chain keeps those eight until the row is
 changed — in this session, or in an earlier one (`triple=` in
 `pc-settings.txt`). From then on the row is followed, and each value it
 takes is saved: eight with it on, and two with it off, as every swap
@@ -290,10 +314,10 @@ the stock presents (shown at once) it changes little. The title's own
 output buffers stay two with the Series X profile (see
 [Resolution](#resolution)).
 
-A change is made within a quarter of a second of Accept, by the path a
-change of the output's size takes: the presents sent ahead are waited
-for, then `ResizeBuffers` runs with the new count and the same size,
-format and flags. The log says
+A change is made within a quarter of a second of the game applying it,
+by the path a change of the output's size takes: the presents sent ahead
+are waited for, then `ResizeBuffers` runs with the new count and the
+same size, format and flags. The log says
 `display settings: the swap chain has N buffers (Triple Buffering on)`
 (or `off`). A swap chain made once the row is followed, and off, is made
 with two (`presenting to a window ... buffers=2`); otherwise it has
@@ -305,6 +329,63 @@ Frame generation's swap chain keeps its buffers: DLSS Frame Generation's,
 whose options name the eight, and FSR 3's frame interpolation swap chain,
 which keeps its own. The row is then not followed, which is logged once
 (`display settings: the Triple Buffering row is not followed: ...`).
+
+## The launcher's rows
+
+The three rows at the end of the section's list above are the launcher's
+own choices, shown where the player changes the rest of the picture's
+settings:
+
+| row | member | values |
+|-----|--------|--------|
+| DLSS Frame Generation | `outputIndex` | Off, 2X, 3X, 4X, 5X, 6X |
+| Frame Generation Type | `frameRateLimit` | Auto, DLSS, FSR 3, FSR 4 (Experimental) |
+| DLSS Model | `uiOverlay` | Default, Auto, K, J, M, L |
+
+Their values are the launcher's (`VICTORY_MENU_FRAMEGEN`,
+`VICTORY_MENU_FG_TYPE`, `VICTORY_DLSS_PRESET` in `victory-settings.txt`),
+the same ones the F1 menu shows and saves: a value changed in either menu
+is written to that file, and both menus show it from then on (the F1 menu
+looks at every frame; `crates/victory-gpu/src/launcher_settings.rs` keeps
+the values for the process). The values the launcher set at the start
+are what the rows show first; a run started another way (no launcher)
+shows each row's first value until a choice is made.
+
+A choice is pending until the menu is left, and the menu's NO drops it,
+as it does the Resolution row's (see
+[When a change applies](#when-a-change-applies)). Left with the choice,
+the menu writes it to `victory-settings.txt`, which the next start
+applies, and asks the run for what it can take at once:
+
+- **Frame generation**, both rows together (its level with its type), is
+  asked of the next present: a level change on the kind that runs is only
+  that present's options, while turning it on or off, or changing the
+  kind, makes the swap chain again between two frames. A start with frame
+  generation on, or made ready for it (`victory play --framegen-ready`,
+  `play-foxhound.ps1 -FrameGenReady`), can turn it on while playing; ready
+  and off it stays dormant: DLSS-G unloaded in Streamline, our own swap
+  chain, Reflex off, nothing of it running. Other starts have none of it
+  loaded, and the rows' choice then holds for the next start (the log says
+  why). Turning it on first holds the textures under 80% of the card's
+  memory and waits up to five seconds for that room (or 2 GiB free); a
+  card that cannot give it is told so and runs as it did, and the value
+  holds for the next start. DLSS gives at most what the card generates (a
+  3X asked can land as what it gives), and FSR 3 shows 2X whatever the
+  level says; the launchers load frame generation only with DLSS on. See
+  [dlss.md](dlss.md#turning-frame-generation-on-and-off-while-playing) for
+  the machinery. Experimental FSR 4 (AMD's frame generation with its PC
+  upscaler in DLSS's place) changes the type only at the next start: picked,
+  or in a run of it, the level goes on with the kind that runs.
+- **The DLSS model** is named in every `slDLSSSetOptions` from the next
+  upscaling on (`streamline::set_dlss_preset`; Auto names one per DLSS mode:
+  M at Performance, L at Ultra Performance, K at the rest); Streamline makes
+  its DLSS feature again when the options change. A run without DLSS cannot
+  take it: the value holds for the next start.
+
+The members are never written: the game's own settings keep them as they
+are (an output index, a frame-rate limit, a UI flag; Restore Defaults
+resets them in the menu's working copy as it always did, and the rows do
+not read them back).
 
 ## Switches
 

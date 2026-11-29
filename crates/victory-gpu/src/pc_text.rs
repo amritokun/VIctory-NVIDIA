@@ -5,9 +5,11 @@
 //! lowercase name, through one function: `0x14375D280` (key -> NUL-terminated
 //! UTF-8, or null when none of its loaded dictionaries has the key). The rows
 //! VIctory shows (`apps/victory/src/pc_settings.rs`: the Graphics tab, the
-//! Video section on the Display tab, Window Mode in adapterIndex's place) name
-//! keys that the console dictionaries lack, so their labels, descriptions and
-//! headers would be blank. The patch at that function's first instruction
+//! Video section on the Display tab, Window Mode in adapterIndex's place,
+//! the launcher rows in outputIndex's, frameRateLimit's and uiOverlay's)
+//! name keys that the console dictionaries lack, so their labels,
+//! descriptions and headers would be blank. The patch at that function's
+//! first instruction
 //! enters [`text_cave`], which asks [`victory_text`] first and returns its
 //! answer as the title's own. When VIctory has no text for the key, the cave
 //! runs the title's lookup as before.
@@ -18,8 +20,9 @@
 //!   built at compile time.
 //! - The rows register the names of their values the first time they are
 //!   built, one per [`value_key`] ([`register`]): every resolution, refresh
-//!   rate, window mode and vSync. The rows' steppers show their value
-//!   looked up as a text key, and their values are those keys.
+//!   rate, window mode and vSync, and the launcher rows' values (frame
+//!   generation levels and types, DLSS models). The rows' steppers show
+//!   their value looked up as a text key, and their values are those keys.
 //!
 //! Every text lookup of the title passes through the hook, the game's own
 //! texts included, and most of them are misses here. So a lookup takes no lock
@@ -72,8 +75,9 @@ impl Joaat {
     }
 }
 
-/// The text-key hash of `key`.
-const fn joaat(key: &str) -> u32 {
+/// The text-key hash of `key`: joaat over its lowercased bytes, as the
+/// title hashes its text keys.
+pub const fn joaat(key: &str) -> u32 {
     Joaat::new().feed(key.as_bytes()).finish()
 }
 
@@ -107,8 +111,8 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("pm_scr_advanced_graphics"), c"Advanced Graphics"),
     // The video rows' section, which `pc_settings` moves to the Display tab.
     (joaat("pm_pane_vid"), c"Video"),
-    // The video rows. adapterIndex's row shows the Window Mode label;
-    // Monitor is hidden, and Frame Rate Limit is on the Internal tab.
+    // The video rows. adapterIndex's row shows the Window Mode label, and
+    // outputIndex's and frameRateLimit's the launcher's rows below.
     (joaat("vid_window_mode"), c"Window Mode"),
     (
         joaat("vid_window_mode_desc"),
@@ -138,8 +142,23 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
     (joaat("vid_framerate_limit_desc"), c"The highest frame rate the game runs at."),
     (joaat("vid_adapter"), c"Adapter"),
     (joaat("vid_adapter_desc"), c"The graphics adapter the game runs on."),
-    (joaat("vid_monitor"), c"Monitor"),
-    (joaat("vid_monitor_desc"), c"The display the game is shown on."),
+    // The launcher's own rows: outputIndex's (the Monitor row's member,
+    // relabelled), frameRateLimit's and uiOverlay's.
+    (joaat("vid_framegen"), c"DLSS Frame Generation"),
+    (
+        joaat("vid_framegen_desc"),
+        c"Generates extra frames between the game's own. Off, or how many frames are shown for each one the game renders; which kind runs is the Frame Generation Type row's. Applies when Settings is left: at once where frame generation was on or made ready at the start, else at the next start.",
+    ),
+    (joaat("vid_fg_type"), c"Frame Generation Type"),
+    (
+        joaat("vid_fg_type_desc"),
+        c"Which frame generation runs: Auto picks DLSS where the graphics card has it and AMD FSR 3 where it does not; FSR 3 shows 2X whatever the level is. Applies as the DLSS Frame Generation row does; experimental FSR 4, which uses AMD's own upscaler in place of DLSS, at the next start.",
+    ),
+    (joaat("vid_dlss_model"), c"DLSS Model"),
+    (
+        joaat("vid_dlss_model_desc"),
+        c"The DLSS upscaler's model: Default leaves the choice to the driver; Auto picks it by the DLSS mode (M for Performance, L for Ultra Performance, K for the rest); K, J, M and L name one. Applies when Settings is left, at once while DLSS runs, else at the next start.",
+    ),
     // The Graphics section's rows, in the title's order (by member name).
     (0x6896_de76, c"Ambient Lighting Quality"), // ambientLightingQuality
     (0x0651_dd7e, c"The quality of the soft light that fills areas in shade."),
@@ -302,16 +321,18 @@ static TEXT: &[(u32, &CStr)] = &by_hash([
 
 /// The settings rows the title builds without a label or description: the
 /// Advanced Graphics members whose attributes name none (`sharpenEnabled`
-/// has no attributes at all). `apps/victory/src/pc_settings.rs` gives their
-/// widgets these keys as they are made. Each is `(member name hash, label
-/// key, description key)`; the keys are VIctory's own, answered by `TEXT`.
-pub const LABELS: [(u32, u32, u32); 6] = [
+/// has no attributes at all), and uiOverlay, the DLSS Model row's member.
+/// `apps/victory/src/pc_settings.rs` gives their widgets these keys as they
+/// are made. Each is `(member name hash, label key, description key)`; the
+/// keys are VIctory's own, answered by `TEXT`.
+pub const LABELS: [(u32, u32, u32); 7] = [
     (0xf4e9_3d4c, joaat("vx_texture_streaming_quality"), joaat("vx_texture_streaming_quality_desc")), // textureStreamingQuality
     (0x0af3_377d, joaat("vx_lens_flare_resolution"), joaat("vx_lens_flare_resolution_desc")), // lensFlaresScreenResDivExponent
     (0xa8d2_e681, joaat("vx_ped_max_texture_quality"), joaat("vx_ped_max_texture_quality_desc")), // pedMaxTextureQuality
     (0x9f90_65ee, joaat("vx_sharpen"), joaat("vx_sharpen_desc")), // sharpenEnabled
     (0xe63a_6729, joaat("vx_water_reflection_width"), joaat("vx_water_reflection_width_desc")), // waterReflectionResX
     (0xe071_5b97, joaat("vx_water_reflection_height"), joaat("vx_water_reflection_height_desc")), // waterReflectionResY
+    (0x091f_9f90, joaat("vid_dlss_model"), joaat("vid_dlss_model_desc")), // uiOverlay
 ];
 
 /// `TEXT`'s text for `hash`.
@@ -579,7 +600,7 @@ mod tests {
     }
 
     /// A row's value keys follow each other from its first, which its name
-    /// hashes to. The keys of the four rows' values are told apart, are
+    /// hashes to. The keys of the seven rows' values are told apart, are
     /// never 0, never shadow a table key and stay below `0x8000_0000`.
     #[test]
     fn value_keys_follow_each_other_per_row() {
@@ -587,7 +608,7 @@ mod tests {
         assert_eq!(value_key(0xd556_d2ea, 0), first);
         assert_eq!(value_key(0xd556_d2ea, 3), first + 3);
         let mut keys = std::collections::HashSet::new();
-        for row in [0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25] {
+        for row in [0xd556_d2ea, 0xf4df_495e, 0x7c9e_4cac, 0xe9e6_7b25, 0xe666_7002, 0x72a4_5e99, 0x091f_9f90] {
             for index in 0..ROW_VALUES {
                 let key = value_key(row, index);
                 assert!((0x4000_0000..0x8000_0000).contains(&key), "{row:#x} {index}");

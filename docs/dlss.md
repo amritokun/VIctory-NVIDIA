@@ -8,8 +8,8 @@ Two switches, both off by default:
   list.
 - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation on our present (2x to 6x), from
   the depth and motion vectors of the last upscaling submitted before the
-  present. `VICTORY_FRAMEGEN_X=0` makes it ready but off: the F1 menu turns it
-  on, changes it and turns it off while playing
+  present. `VICTORY_FRAMEGEN_X=0` makes it ready but off: the F1 menu and the
+  game's Settings rows turn it on, change it and turn it off while playing
   ([below](#turning-frame-generation-on-and-off-while-playing)); off, nothing of
   it runs. The launchers make it ready with `--framegen-ready` (`-FrameGenReady`).
 
@@ -83,7 +83,7 @@ the logs and what to include.
 | `VICTORY_MENU_FG_TYPE` | `auto`, `dlss`, `fsr`, `fsr4` | `auto` | which frame generation the start runs (the launchers set it from FRAME GEN TYPE): auto, DLSS Frame Generation where it runs, else AMD FSR 3 ([README](../README.md#frame-generation-what-your-card-supports)); `fsr4`, experimental FSR 4 with the PC FidelityFX upscaler in DLSS's place (`VICTORY_PC_FSR=1`, from the start only) |
 | `VICTORY_FRAMEGEN_SCRIPT` | `<seconds>:<times>[:<type>],...` | none | a check with nobody at the keys: that many seconds after the first present, frame generation is asked as a settings menu asks it, e.g. `250:2,330:4,410:0,470:2:fsr` |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
-| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default. The game's Settings > DISPLAY DLSS Model row changes it while playing ([pc-settings.md](pc-settings.md#the-launchers-rows)) |
 | `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -212,9 +212,11 @@ holds for `VICTORY_FSR_PATH=1`. Use both switches on Series X.
 
 ## Turning frame generation on and off while playing
 
-The F1 menu's FRAME GENERATION and FRAME GEN TYPE and `VICTORY_FRAMEGEN_SCRIPT`
-ask the same thing, `crate::streamline::request_framegen(times, kind)`, which
-never waits:
+The F1 menu's FRAME GENERATION and FRAME GEN TYPE, the game's own Settings >
+DISPLAY rows DLSS Frame Generation and Frame Generation Type
+([pc-settings.md](pc-settings.md#the-launchers-rows)) and
+`VICTORY_FRAMEGEN_SCRIPT` all ask the same thing,
+`crate::streamline::request_framegen(times, kind)`, which never waits:
 `framegen_status()` then says `Pending`, `Applied` (the amount the card gives,
 the kind that runs, or off) or `Failed` with a reason, and the F1 menu's lines
 under the two settings show it. A start can take it while playing when frame
