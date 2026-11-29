@@ -418,7 +418,14 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!("prompts: the title loads the icon movie with key caps");
+        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+            Style::KeyCaps => {
+                tracing::info!("prompts: the title loads the icon movie with key caps");
+            }
+            Style::PlayStation => {
+                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+            }
+        }
     }
 }
 
