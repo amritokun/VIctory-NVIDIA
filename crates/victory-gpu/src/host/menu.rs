@@ -2754,9 +2754,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), None).unwrap();
         for lang in [Lang::En, Lang::De] {
-            for at in 0..crate::game_settings::SPECS.len() + 3 {
+            for at in 0..crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
                 page.at = at;
-                fits(lang, at < crate::game_settings::SPECS.len(), page.range_notes().len(), page.help());
+                let value = at < crate::game_settings::SPECS.len() || (at > crate::game_settings::SPECS.len() && at <= crate::game_settings::SPECS.len() + crate::game_settings::ADVANCED.len());
+                let [de, en] = page.help();
+                fits(lang, value, page.range_notes().len(), [&de, &en]);
                 for note in ["", "AT MOST 6 DECIMALS"] {
                     let lines = page.lines(lang, true, note, ROWS);
                     assert_eq!(lines.len() + 1, TALL as usize);
@@ -2791,7 +2793,8 @@ mod tests {
             ABOUT_PRELOAD, ABOUT_CLEAR, ABOUT_SAVE_PROFILE, ABOUT_LOAD_PROFILE, ABOUT_EXPORT, ABOUT_IMPORT, ABOUT_PICK,
             ABOUT_FORCE_MFG, ABOUT_MFG, ABOUT_NO_DLSS, ABOUT_FRAMEGEN_RESTART, ABOUT_S_RES, ABOUT_SHADOW_LIFT,
             ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
-            game::ABOUT_PERSISTENT, game::ABOUT_BACK,
+            game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
+            game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED,
         ]);
         all
     }
@@ -2850,7 +2853,7 @@ mod tests {
         // Not the menu's: the start's notice (`warmup_notice`, the stats panel's), a file's key
         // and an environment variable's name.
         let skip = [
-            REPO, "PERSISTENT", "LOCALAPPDATA", "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP",
+            REPO, "PERSISTENT", "LOCALAPPDATA", "</{ROOT}>", "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP",
             "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)", "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:",
             "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS",
         ];
@@ -2953,7 +2956,7 @@ mod tests {
         // GAME SETTINGS: every option, typing and every refusal.
         let dir = tempfile::tempdir().unwrap();
         let mut page = game::Page::of(dir.path().join("settings.xml"), every_game_option(), Some(dir.path().join("kept.txt"))).unwrap();
-        for at in 0..crate::game_settings::SPECS.len() + 3 {
+        for at in 0..crate::game_settings::SPECS.len() + 1 + crate::game_settings::ADVANCED.len() + 4 {
             page.at = at;
             for help in [false, true] {
                 seen.extend(page.lines(Lang::De, help, "", ROWS));

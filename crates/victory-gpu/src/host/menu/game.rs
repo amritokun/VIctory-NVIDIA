@@ -6,6 +6,11 @@
 //! start); PERSISTENT keeps them and has the launcher write them again at every start
 //! (`game_settings::start`), since the game writes the whole file when its own settings are
 //! saved. Changes not saved are dropped on leaving (a second Esc or Enter on BACK).
+//!
+//! ADVANCED, after the file's options: the title's quality settings its file does not hold
+//! (`game_settings::ADVANCED`), as named levels. One not in the file shows the title's default;
+//! SAVE adds only those changed, each in its group, as the file writes values; RESET ADVANCED takes
+//! every one out again. Whether the title reads them from the file is not tested.
 
 use std::path::PathBuf;
 
@@ -15,13 +20,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::i18n::{self, Lang, tr};
-use crate::game_settings::{self as gs, Doc, Kept, Kind, Spec};
+use crate::game_settings::{self as gs, Advanced, Doc, Kept, Kind, Spec};
 
 /// The lines after the options.
 const SAVE: usize = 0;
 const PERSISTENT: usize = 1;
-const BACK: usize = 2;
-const ACTIONS: [&str; 3] = ["SAVE TO SETTINGS.XML (NEXT START)", "PERSISTENT (EVERY START)", "BACK TO THE SETTINGS"];
+const RESET_ADVANCED: usize = 2;
+const BACK: usize = 3;
+const ACTIONS: [&str; 4] = ["SAVE TO SETTINGS.XML (NEXT START)", "PERSISTENT (EVERY START)", "RESET ADVANCED", "BACK TO THE SETTINGS"];
+/// The line before the ADVANCED settings: shown so in both languages.
+pub(super) const ADVANCED: &str = "ADVANCED";
+/// The mark of an ADVANCED setting the file does not hold.
+const NOT_IN_FILE: &str = "NOT IN SETTINGS.XML - THE GAME'S DEFAULT";
 pub(super) const TITLE: &str = "GAME SETTINGS (THE GAME'S OWN)            ESC GOES BACK";
 pub(super) const KEYS: &str = "UP/DOWN PICK  LEFT/RIGHT SLIDER  ENTER TYPES OR DOES IT";
 /// The note while nothing else is said.
@@ -41,6 +51,19 @@ const HELP_PERSISTENT: [&str; 2] = [
     "AN: die Werte, die SPEICHERN schrieb, werden bei jedem Start erneut in die Datei geschrieben, so kann das Spielmenü sie nicht dauerhaft ändern, wie ein Thermostat, das jeden Morgen die Temperatur zurückstellt. AUS: SPEICHERN schreibt einmal, das Spiel darf sie später ändern.",
     "ON: the values SAVE wrote are written into the file again at every start, so the game's own menu cannot undo them for good, like a thermostat that sets the temperature back every morning. OFF: SAVE writes once, and the game may change them later."];
 #[rustfmt::skip]
+const HELP_ADVANCED: [&str; 2] = [
+    "Qualitätseinstellungen, die das Spiel hat, die aber nicht in seiner settings.xml stehen. SPEICHERN fügt nur geänderte ein, in die richtige Gruppe; ADVANCED ZURÜCKSETZEN nimmt sie wieder heraus, wie Klebezettel, die man wieder abzieht. Ob das Spiel sie von dort übernimmt, ist nicht getestet.",
+    "Quality settings the game has but its settings.xml does not hold. SAVE adds only those changed, into the right group; RESET ADVANCED takes them out again, like sticky notes you peel off. Whether the game takes them from there is not tested."];
+#[rustfmt::skip]
+const HELP_RESET_ADVANCED: [&str; 2] = [
+    "Nimmt jede ADVANCED-Einstellung aus settings.xml und aus den dauerhaften Werten. Der Rest der Datei bleibt Byte für Byte. Hilft, wenn das Spiel danach Probleme macht; sonst bleibt die Sicherung settings.xml.victory-backup.",
+    "Takes every ADVANCED setting out of settings.xml and out of the kept values. The rest of the file stays byte for byte. Helps if the game has trouble after them; else there is the backup settings.xml.victory-backup."];
+/// What each ADVANCED setting's note says after its own sentence.
+#[rustfmt::skip]
+const HELP_ADVANCED_ROW: [&str; 2] = [
+    "Nicht in settings.xml; ob das Spiel es von dort liest, ist nicht getestet. Bei Problemen ADVANCED ZURÜCKSETZEN oder die Sicherung settings.xml.victory-backup. BENUTZERDEFINIERT und SPEZIAL sind nicht dokumentiert: zuerst ULTRA, die beiden auf eigenes Risiko.",
+    "Not in settings.xml; whether the game reads it from there is not tested. If there is trouble, RESET ADVANCED or the backup settings.xml.victory-backup. CUSTOM and SPECIAL are not documented: try ULTRA first, those two at your own risk."];
+#[rustfmt::skip]
 const HELP_BACK: [&str; 2] = [
     "Zurück zu den VIctory-Einstellungen. Nicht gespeicherte Änderungen gehen verloren (ein zweites Zurück bestätigt das). Hier fehlt, was der Launcher selbst setzt, etwa Ausgabe- und Oberflächengröße und der FSR-Modus.",
     "Back to the VIctory settings. Changes not saved are dropped (a second Back confirms it). Not offered here: what the launcher sets itself, such as the output and interface size and the FSR mode."];
@@ -54,6 +77,26 @@ pub(super) const ABOUT_PERSISTENT: [&str; 3] = [
     "ON: WHAT SAVE WROTE IS WRITTEN AGAIN AT EVERY START, SO",
     "THE GAME'S OWN MENU CANNOT UNDO IT FOR GOOD. OFF: SAVE",
     "WRITES IT ONCE AND THE GAME MAY CHANGE IT LATER.",
+];
+pub(super) const ABOUT_ADVANCED: [&str; 3] = [
+    "QUALITY SETTINGS THE GAME HAS, BUT NOT ITS SETTINGS.XML.",
+    "SAVE ADDS ONLY THOSE CHANGED; RESET ADVANCED TAKES THEM",
+    "OUT. NOT TESTED WHETHER THE GAME READS THEM THERE.",
+];
+pub(super) const ABOUT_ADVANCED_DEFAULT: [&str; 3] = [
+    "NOT IN SETTINGS.XML: THE GAME'S DEFAULT IS SHOWN.",
+    "LEFT/RIGHT OR ENTER CHANGES THE LEVEL; SAVE ADDS IT TO",
+    "THE FILE. NOT TESTED WHETHER THE GAME READS IT THERE.",
+];
+pub(super) const ABOUT_ADVANCED_IN_FILE: [&str; 3] = [
+    "IN SETTINGS.XML, ADDED BY SAVE. LEFT/RIGHT OR ENTER",
+    "CHANGES THE LEVEL. RESET ADVANCED TAKES IT OUT. NOT",
+    "TESTED WHETHER THE GAME READS IT THERE.",
+];
+pub(super) const ABOUT_RESET_ADVANCED: [&str; 3] = [
+    "TAKES EVERY ADVANCED SETTING OUT OF SETTINGS.XML AND OUT",
+    "OF THE KEPT VALUES. THE REST OF THE FILE STAYS AS IT IS.",
+    "",
 ];
 pub(super) const ABOUT_BACK: [&str; 3] = [
     "BACK TO THE VICTORY SETTINGS. CHANGES NOT SAVED ARE",
@@ -88,6 +131,10 @@ pub(super) struct Page {
     input: Option<String>,
     kept: Option<PathBuf>,
     persistent: bool,
+    /// The ADVANCED settings' levels as the file holds them (None: not in it), and as now (None:
+    /// not in it and not changed: the title's default is shown).
+    adv_read: Vec<Option<u8>>,
+    adv_now: Vec<Option<u8>>,
     /// BACK was asked with changes not saved: the next one leaves.
     warned: bool,
 }
@@ -142,25 +189,62 @@ impl Page {
         let specs: Vec<&'static Spec> = gs::SPECS.iter().filter(|s| doc.get(s.key).is_some()).collect();
         let read: Vec<String> = specs.iter().map(|s| doc.get(s.key).unwrap_or_default().to_owned()).collect();
         let persistent = kept.as_deref().is_some_and(|k| Kept::read(k).on);
-        Ok(Page { path, doc, specs, values: read.clone(), read, at: 0, input: None, kept, persistent, warned: false })
+        let adv_read = Self::levels_in(&doc);
+        Ok(Page { path, doc, specs, values: read.clone(), read, at: 0, input: None, kept, persistent, warned: false, adv_now: adv_read.clone(), adv_read })
+    }
+
+    /// The ADVANCED settings' levels `doc` holds.
+    fn levels_in(doc: &Doc) -> Vec<Option<u8>> {
+        gs::ADVANCED.iter().map(|a| doc.get(a.key).and_then(|v| v.parse().ok())).collect()
     }
 
     fn rows(&self) -> usize {
-        self.specs.len() + ACTIONS.len()
+        self.specs.len() + 1 + gs::ADVANCED.len() + ACTIONS.len()
+    }
+
+    /// The row of the ADVANCED line.
+    fn header(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// The ADVANCED setting of row `row`, by its place.
+    fn adv_of(&self, row: usize) -> Option<usize> {
+        row.checked_sub(self.header() + 1).filter(|i| *i < gs::ADVANCED.len())
+    }
+
+    fn adv(&self) -> Option<usize> {
+        self.adv_of(self.at)
     }
 
     fn action(&self) -> Option<usize> {
-        self.at.checked_sub(self.specs.len())
+        self.at.checked_sub(self.header() + 1 + gs::ADVANCED.len())
     }
 
-    /// The changed values, by path.
+    /// The level shown for ADVANCED setting `i`: the one set, else the title's default.
+    fn level(&self, i: usize) -> u8 {
+        self.adv_now[i].unwrap_or(gs::ADVANCED[i].default)
+    }
+
+    /// The changed values, by path (ADVANCED ones as their level's number).
     fn changes(&self) -> Vec<(String, String)> {
-        self.specs
+        let options = self
+            .specs
             .iter()
             .zip(self.values.iter().zip(&self.read))
             .filter(|(_, (now, was))| now != was)
-            .map(|(s, (now, _))| (s.key.to_owned(), now.clone()))
-            .collect()
+            .map(|(s, (now, _))| (s.key.to_owned(), now.clone()));
+        let advanced = gs::ADVANCED
+            .iter()
+            .zip(self.adv_now.iter().zip(&self.adv_read))
+            .filter_map(|(a, (now, was))| now.filter(|_| now != was).map(|l| (a.key.to_owned(), l.to_string())));
+        options.chain(advanced).collect()
+    }
+
+    /// ADVANCED setting `i` a level `step` (+1 / -1) on, round the ends of those offered.
+    fn step_level(&mut self, i: usize, step: isize) {
+        let levels = gs::ADVANCED[i].levels();
+        let now = levels.iter().position(|l| *l == self.level(i)).unwrap_or(0) as isize;
+        self.adv_now[i] = Some(levels[(now + step).rem_euclid(levels.len() as isize) as usize]);
     }
 
     /// A key pressed while the page is shown.
@@ -213,11 +297,17 @@ impl Page {
             }
             VK_LEFT | VK_RIGHT | VK_RETURN if self.action() == Some(PERSISTENT) => return self.toggle_persistent(),
             VK_RETURN if self.action() == Some(SAVE) => return self.save(),
-            VK_LEFT | VK_RIGHT if self.action().is_none() => {
+            VK_RETURN if self.action() == Some(RESET_ADVANCED) => return self.reset_advanced(),
+            VK_LEFT | VK_RIGHT | VK_RETURN if self.adv().is_some() => {
+                let i = self.adv().unwrap_or_default();
+                self.step_level(i, if vk == VK_LEFT { -1 } else { 1 });
+                self.warned = false;
+            }
+            VK_LEFT | VK_RIGHT if self.at < self.header() => {
                 let kind = self.specs[self.at].kind;
                 self.values[self.at] = gs::stepped(kind, &self.values[self.at], if vk == VK_LEFT { -1 } else { 1 });
             }
-            VK_RETURN if self.action().is_none() => {
+            VK_RETURN if self.at < self.header() => {
                 let kind = self.specs[self.at].kind;
                 if kind == Kind::Bool {
                     self.values[self.at] = gs::stepped(kind, &self.values[self.at], 1);
@@ -239,7 +329,11 @@ impl Page {
             return Done::say("NOTHING CHANGED");
         }
         for (k, v) in &changes {
-            self.doc.set(k, v);
+            if gs::advanced(k).is_some() && self.doc.get(k).is_none() {
+                self.doc.insert(k, v);
+            } else {
+                self.doc.set(k, v);
+            }
         }
         if let Err(e) = gs::write_xml(&self.path, self.doc.text()) {
             tracing::warn!(error = %e, path = %self.path.display(), "game settings: not saved");
@@ -247,6 +341,8 @@ impl Page {
         }
         tracing::info!(changed = changes.len(), path = %self.path.display(), "game settings: saved");
         self.read = self.values.clone();
+        self.adv_read = Self::levels_in(&self.doc);
+        self.adv_now = self.adv_read.clone();
         self.warned = false;
         let kept = self.kept.as_deref().map(|path| {
             let mut kept = Kept::read(path);
@@ -258,6 +354,37 @@ impl Page {
             return Done::say("SAVED, BUT THE KEPT VALUES COULD NOT BE WRITTEN");
         }
         Done::say(format!("{} SAVED. APPLIES AT THE NEXT START OF THE GAME", changes.len()))
+    }
+
+    /// RESET ADVANCED: every ADVANCED setting out of the file (a backup first the first time) and
+    /// out of the kept values; the rest of the file as it was.
+    fn reset_advanced(&mut self) -> Done {
+        let held: Vec<&str> = gs::ADVANCED.iter().map(|a| a.key).filter(|k| self.doc.get(k).is_some()).collect();
+        let mut removed = 0;
+        for key in &held {
+            removed += usize::from(self.doc.remove(key));
+        }
+        if removed > 0
+            && let Err(e) = gs::write_xml(&self.path, self.doc.text())
+        {
+            tracing::warn!(error = %e, path = %self.path.display(), "game settings: advanced not removed");
+            return Done::say("COULD NOT WRITE SETTINGS.XML");
+        }
+        if let Some(path) = self.kept.as_deref() {
+            let mut kept = Kept::read(path);
+            let before = kept.values.len();
+            kept.values.retain(|(k, _)| gs::advanced(k).is_none());
+            if kept.values.len() != before && kept.write(path).is_err() {
+                return Done::say("COULD NOT WRITE VICTORY-GAME-SETTINGS.TXT");
+            }
+        }
+        self.adv_read = Self::levels_in(&self.doc);
+        self.adv_now = self.adv_read.clone();
+        if removed == 0 {
+            return Done::say("NO ADVANCED SETTING IN SETTINGS.XML");
+        }
+        tracing::info!(removed, path = %self.path.display(), "game settings: advanced removed");
+        Done::say(format!("{removed} ADVANCED SETTINGS TAKEN OUT OF SETTINGS.XML"))
     }
 
     fn toggle_persistent(&mut self) -> Done {
@@ -279,8 +406,17 @@ impl Page {
     /// Each row's line, in `lang`.
     pub(super) fn row(&self, lang: Lang, row: usize) -> String {
         let cursor = if row == self.at { '>' } else { ' ' };
+        if row == self.header() {
+            return format!("{cursor} {ADVANCED}");
+        }
+        if let Some(i) = self.adv_of(row) {
+            let a: &Advanced = &gs::ADVANCED[i];
+            let mark = if self.adv_now[i] != self.adv_read[i] { " *" } else { "" };
+            let default = if self.adv_now[i].is_none() { tr(lang, " (DEFAULT)") } else { String::new() };
+            return format!("{cursor} {:<LABEL$} < {} >{mark}{default}", tr(lang, a.label), tr(lang, gs::LEVELS[usize::from(self.level(i))]));
+        }
         let Some(spec) = self.specs.get(row) else {
-            let a = row - self.specs.len();
+            let a = row - self.header() - 1 - gs::ADVANCED.len();
             return if a == PERSISTENT {
                 format!("{cursor} {:<LABEL$}   < {} >", tr(lang, ACTIONS[a]), tr(lang, if self.persistent { "ON" } else { "OFF" }))
             } else {
@@ -306,6 +442,21 @@ impl Page {
     /// What is known of the range of the option picked (`game_settings::Bound`), in English: where it
     /// comes from, then what is not certain of it. None for a switch.
     pub(super) fn range_notes(&self) -> Vec<String> {
+        if let Some(i) = self.adv() {
+            let a = &gs::ADVANCED[i];
+            let mut out = Vec::new();
+            if self.adv_now[i].is_none() {
+                out.push(NOT_IN_FILE.to_owned());
+            }
+            if a.guessed {
+                out.push("NAME GUESSED (ITS HASH MATCHES)".to_owned());
+            }
+            out.push(match a.max {
+                Some(max) => format!("LEVELS AS THE GAME'S PROGRAM DEFINES THEM: {} TO {}", gs::LEVELS[usize::from(a.min)], gs::LEVELS[usize::from(max)]),
+                None => "THE GAME'S PROGRAM GIVES NO LEVELS: ALL SIX OFFERED".to_owned(),
+            });
+            return out;
+        }
         let Some(spec) = self.specs.get(self.at) else { return Vec::new() };
         let Some((min, max)) = spec.kind.range().filter(|_| spec.kind != Kind::Bool) else { return Vec::new() };
         let b = spec.bound;
@@ -331,23 +482,37 @@ impl Page {
         out
     }
 
-    /// The bilingual note of the line picked.
-    pub(super) fn help(&self) -> [&'static str; 2] {
-        match self.action() {
+    /// The bilingual note of the line picked (an ADVANCED setting's: its own sentence, then what
+    /// all of them say).
+    pub(super) fn help(&self) -> [std::borrow::Cow<'static, str>; 2] {
+        use std::borrow::Cow;
+        if let Some(i) = self.adv() {
+            let [de, en] = gs::ADVANCED[i].help;
+            return [Cow::Owned(format!("{de} {}", HELP_ADVANCED_ROW[0])), Cow::Owned(format!("{en} {}", HELP_ADVANCED_ROW[1]))];
+        }
+        let fixed = match self.action() {
+            None if self.at == self.header() => HELP_ADVANCED,
             None => self.specs[self.at].help,
             Some(SAVE) => HELP_SAVE,
             Some(PERSISTENT) => HELP_PERSISTENT,
+            Some(RESET_ADVANCED) => HELP_RESET_ADVANCED,
             Some(_) => HELP_BACK,
-        }
+        };
+        fixed.map(Cow::Borrowed)
     }
 
     /// The three English lines under the list: the range and how to change it.
     fn about(&self) -> [String; 3] {
         let fixed = |a: [&str; 3]| a.map(str::to_owned);
+        if let Some(i) = self.adv() {
+            return fixed(if self.adv_now[i].is_none() { ABOUT_ADVANCED_DEFAULT } else { ABOUT_ADVANCED_IN_FILE });
+        }
         match self.action() {
             Some(SAVE) => fixed(ABOUT_SAVE),
             Some(PERSISTENT) => fixed(ABOUT_PERSISTENT),
+            Some(RESET_ADVANCED) => fixed(ABOUT_RESET_ADVANCED),
             Some(_) => fixed(ABOUT_BACK),
+            None if self.at == self.header() => fixed(ABOUT_ADVANCED),
             None => {
                 let spec = self.specs[self.at];
                 match spec.kind {
@@ -381,12 +546,14 @@ impl Page {
         out.push(String::new());
         if help {
             // The title's own default and the value now, then what is known of the range.
-            let value = self.specs.get(self.at).map(|spec| {
-                let shown = |v: &str| tr(lang, shown(spec.kind, v));
-                tr(lang, &format!("DEFAULT: {}  NOW: {}", shown(spec.default), shown(&self.values[self.at]))).chars().take(super::COLUMNS as usize).collect()
-            });
+            let value = match self.adv() {
+                Some(i) => Some(format!("DEFAULT: {}  NOW: {}", gs::LEVELS[usize::from(gs::ADVANCED[i].default)], gs::LEVELS[usize::from(self.level(i))])),
+                None => self.specs.get(self.at).map(|spec| format!("DEFAULT: {}  NOW: {}", shown(spec.kind, spec.default), shown(spec.kind, &self.values[self.at]))),
+            }
+            .map(|l| tr(lang, &l).chars().take(super::COLUMNS as usize).collect());
             let notes: Vec<String> = self.range_notes().iter().map(|l| tr(lang, l).chars().take(super::COLUMNS as usize).collect()).collect();
-            out.extend(super::help::area(lang, value, Some(notes), self.help()));
+            let [de, en] = self.help();
+            out.extend(super::help::area(lang, value, Some(notes), [&de, &en]));
         } else {
             let about = self.about();
             out.extend(i18n::about(lang, &about.each_ref().map(String::as_str)));
@@ -451,6 +618,45 @@ pub(super) mod tests {
         assert!(lines.iter().any(|l| l == "STANDARD: AN  JETZT: AN") && !lines.iter().any(|l| l.starts_with("BEREICH")), "{lines:?}");
     }
 
+    /// ADVANCED: a setting not in the file shows the title's default; SAVE writes only the one
+    /// changed, into its group; PERSISTENT keeps it; RESET ADVANCED takes it out of the file and
+    /// the kept values, and the file is as before.
+    #[test]
+    fn advanced_settings_are_added_only_when_changed_and_reset_takes_them_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = page(dir.path());
+        let texture = gs::ADVANCED.iter().position(|a| a.key == "graphics/textureQuality").unwrap();
+        p.at = p.header() + 1 + texture;
+        assert!(p.row(Lang::En, p.at).starts_with("> TEXTURE QUALITY") && p.row(Lang::En, p.at).ends_with("< LOW > (DEFAULT)"), "{}", p.row(Lang::En, p.at));
+        assert!(p.row(Lang::De, p.at).ends_with("< NIEDRIG > (STANDARD)"), "{}", p.row(Lang::De, p.at));
+        assert_eq!(p.row(Lang::En, p.header()), "  ADVANCED");
+        assert!(p.lines(Lang::En, true, "", 20).iter().any(|l| l == NOT_IN_FILE));
+        // Ultra: a level on from Low, Low, Medium, High, Ultra.
+        for _ in 0..3 {
+            p.key(VK_RIGHT);
+        }
+        assert!(p.row(Lang::En, p.at).ends_with("< ULTRA > *"), "{}", p.row(Lang::En, p.at));
+        p.at = p.header() + 1 + gs::ADVANCED.len() + PERSISTENT;
+        p.key(VK_RETURN);
+        p.at = p.header() + 1 + gs::ADVANCED.len() + SAVE;
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("1 SAVED. APPLIES AT THE NEXT START OF THE GAME"));
+        let saved = std::fs::read_to_string(dir.path().join("settings.xml")).unwrap();
+        assert_eq!(saved, FILE.replace("    <gamma value=\"15\" />\r\n", "    <gamma value=\"15\" />\r\n    <textureQuality value=\"3\" />\r\n"));
+        // Only the one changed: no other ADVANCED setting in the file.
+        assert!(gs::ADVANCED.iter().filter(|a| saved.contains(&format!("<{} ", a.key.rsplit('/').next().unwrap()))).count() == 1);
+        assert!(Kept::read(&dir.path().join(gs::KEPT)).values.contains(&("graphics/textureQuality".to_owned(), "3".to_owned())));
+        p.at = p.header() + 1 + texture;
+        assert!(p.row(Lang::En, p.at).ends_with("< ULTRA >"), "{}", p.row(Lang::En, p.at));
+        // RESET ADVANCED: the file as it was, the kept value gone.
+        p.at = p.header() + 1 + gs::ADVANCED.len() + RESET_ADVANCED;
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("1 ADVANCED SETTINGS TAKEN OUT OF SETTINGS.XML"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.xml")).unwrap(), FILE);
+        assert!(Kept::read(&dir.path().join(gs::KEPT)).values.iter().all(|(k, _)| gs::advanced(k).is_none()));
+        assert_eq!(p.key(VK_RETURN).note.as_deref(), Some("NO ADVANCED SETTING IN SETTINGS.XML"));
+        p.at = p.header() + 1 + texture;
+        assert!(p.row(Lang::En, p.at).ends_with("< LOW > (DEFAULT)"));
+    }
+
     #[test]
     fn the_launchers_values_are_not_offered() {
         let dir = tempfile::tempdir().unwrap();
@@ -495,9 +701,9 @@ pub(super) mod tests {
         p.key(VK_RETURN);
         assert_eq!(p.values[gamma], "20");
         // Leaving unsaved asks once.
-        p.at = p.specs.len() + BACK;
+        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + BACK;
         assert_eq!(p.key(VK_RETURN).note.as_deref(), Some(LEAVE));
-        p.at = p.specs.len() + SAVE;
+        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + SAVE;
         let note = p.key(VK_RETURN).note.unwrap();
         assert_eq!(note, "4 SAVED. APPLIES AT THE NEXT START OF THE GAME");
         let want = FILE
@@ -511,7 +717,7 @@ pub(super) mod tests {
         let kept = Kept::read(&dir.path().join(gs::KEPT));
         assert!(!kept.on);
         assert_eq!(kept.values.len(), 4);
-        p.at = p.specs.len() + PERSISTENT;
+        p.at = p.specs.len() + 1 + gs::ADVANCED.len() + PERSISTENT;
         p.key(VK_RIGHT);
         assert!(Kept::read(&dir.path().join(gs::KEPT)).on);
         assert!(p.row(Lang::En, p.at).ends_with("< ON >"));

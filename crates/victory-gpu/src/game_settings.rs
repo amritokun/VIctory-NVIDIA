@@ -334,6 +334,93 @@ pub fn spec(key: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.key == key)
 }
 
+/// The title's quality levels (its settings' enum of six: 0 to 5), as the menu names them; the
+/// file holds the number.
+pub const LEVELS: [&str; 6] = ["LOW", "MEDIUM", "HIGH", "ULTRA", "CUSTOM", "SPECIAL"];
+
+/// A quality setting the title has but its `settings.xml` does not hold (GAME SETTINGS, ADVANCED):
+/// its path, its line in the menu, the title's default and the levels its own limits allow
+/// (`max` None: none given), whether its name is only guessed (its hash matches a likely name),
+/// and its note in German and English. Numbers only, as the title gives them.
+pub struct Advanced {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub default: u8,
+    pub min: u8,
+    pub max: Option<u8>,
+    pub guessed: bool,
+    pub help: [&'static str; 2],
+}
+
+impl Advanced {
+    /// The levels offered: the title's own range, then CUSTOM and SPECIAL (4, 5) where it stops
+    /// below them, which exist in its enum but are no option's maximum; all six where it gives none.
+    pub fn levels(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = (self.min..=self.max.unwrap_or(5)).collect();
+        for extra in [4, 5] {
+            if !out.contains(&extra) {
+                out.push(extra);
+            }
+        }
+        out
+    }
+}
+
+const fn adv(key: &'static str, label: &'static str, default: u8, min: u8, max: u8, help: [&'static str; 2]) -> Advanced {
+    Advanced { key, label, default, min, max: Some(max), guessed: false, help }
+}
+const fn guessed(key: &'static str, label: &'static str, default: u8, min: u8, max: Option<u8>, help: [&'static str; 2]) -> Advanced {
+    Advanced { key, label, default, min, max, guessed: true, help }
+}
+
+/// Every ADVANCED setting, in the title's order: only those with a name (the rest of its quality
+/// settings are known by their hash only and left out; so is `ai/motion`, a guess whose meaning is
+/// open). The six guessed names say so in the menu.
+#[rustfmt::skip]
+pub const ADVANCED: &[Advanced] = &[
+    guessed("graphics/ambientLightingQuality", "AMBIENT LIGHTING", 1, 0, Some(3), ["Qualität des Umgebungslichts in Schatten und Räumen.", "Quality of the ambient light in shade and rooms."]),
+    guessed("graphics/directionalShadowQuality", "SUN SHADOWS", 0, 0, Some(3), ["Qualität der Schatten von Sonne und Mond.", "Quality of the shadows of sun and moon."]),
+    adv("graphics/globalIlluminationQuality", "GLOBAL ILLUMINATION", 0, 0, 3, ["Wie Licht von Flächen weiter in den Raum strahlt.", "How light bounces on from surfaces into the room."]),
+    adv("graphics/hairQuality", "HAIR", 0, 0, 3, ["Darstellung von Haaren.", "How hair is drawn."]),
+    adv("graphics/lightingQuality", "LIGHTING", 0, 0, 3, ["Qualität der Beleuchtung im Ganzen.", "Quality of the lighting as a whole."]),
+    adv("graphics/localShadowQuality", "LOCAL SHADOWS", 0, 0, 3, ["Schatten von Lampen und anderen nahen Lichtern.", "Shadows of lamps and other near lights."]),
+    adv("graphics/mirrorQuality", "MIRRORS", 0, 0, 3, ["Qualität von Spiegeln.", "Quality of mirrors."]),
+    adv("graphics/particleQuality", "PARTICLES", 0, 0, 3, ["Rauch, Funken, Staub und ähnliche Teilchen.", "Smoke, sparks, dust and such particles."]),
+    adv("graphics/reflectionQuality", "REFLECTIONS", 0, 0, 3, ["Qualität von Spiegelungen.", "Quality of reflections."]),
+    adv("graphics/taa", "TAA (EDGE SMOOTHING)", 1, 0, 2, ["Kantenglättung über mehrere Bilder (TAA).", "Edge smoothing over several frames (TAA)."]),
+    adv("graphics/tessellation", "TESSELLATION", 0, 0, 3, ["Feiner unterteilte Formen.", "Finer-cut shapes."]),
+    adv("graphics/textureQuality", "TEXTURE QUALITY", 0, 0, 3, ["Schärfe der Texturen; höher braucht mehr Grafikspeicher.", "Sharpness of textures; higher needs more graphics memory."]),
+    adv("graphics/volumetricsQuality", "VOLUMETRICS", 0, 0, 3, ["Nebel, Dunst und Lichtstrahlen in der Luft.", "Fog, haze and light shafts in the air."]),
+    adv("graphics/waterQuality", "WATER", 0, 0, 2, ["Qualität des Wassers im Ganzen.", "Quality of the water as a whole."]),
+    adv("advancedGraphics/decalQuality", "DECALS", 2, 0, 3, ["Aufkleber, Schmutz und Spuren auf Flächen.", "Decals, dirt and marks on surfaces."]),
+    adv("advancedGraphics/furDisplayQuality", "FUR", 1, 1, 2, ["Darstellung von Fell.", "How fur is drawn."]),
+    guessed("advancedGraphics/hairSimulationQuality", "HAIR SIMULATION", 0, 0, Some(3), ["Wie genau sich Haare bewegen.", "How exactly hair moves."]),
+    adv("advancedGraphics/textureStreamingQuality", "TEXTURE STREAMING", 3, 0, 3, ["Wie Texturen nachgeladen werden.", "How textures are streamed in."]),
+    adv("advancedGraphics/particleLightingQuality", "PARTICLE LIGHTING", 0, 0, 3, ["Wie Teilchen von Licht beleuchtet werden.", "How particles are lit."]),
+    adv("advancedGraphics/scatteringVolumeQuality", "LIGHT SCATTERING", 1, 0, 3, ["Streuung des Lichts in der Luft.", "Scattering of light in the air."]),
+    adv("advancedGraphics/shadowGrassShadows", "GRASS SHADOWS", 1, 0, 2, ["Schatten von Gras.", "Shadows of grass."]),
+    adv("advancedGraphics/shadowSoftShadows", "SOFT SHADOWS", 0, 0, 3, ["Weiche Schattenränder.", "Soft shadow edges."]),
+    guessed("advancedGraphics/terrainQuality", "TERRAIN", 0, 0, Some(3), ["Qualität des Geländes.", "Quality of the terrain."]),
+    adv("advancedGraphics/terrainShadowQuality", "TERRAIN SHADOW QUALITY", 1, 0, 3, ["Schatten des Geländes.", "Shadows of the terrain."]),
+    adv("advancedGraphics/treeQuality", "TREES", 0, 0, 3, ["Qualität der Bäume.", "Quality of the trees."]),
+    guessed("advancedGraphics/imposterQuality", "IMPOSTERS (FAR OBJECTS)", 1, 0, None, ["Flache Ersatzbilder für ferne Dinge; das Programm nennt keine Grenzen.", "Flat stand-ins for far things; the program gives no limits."]),
+    adv("advancedGraphics/volumetricsLightingQuality", "VOLUMETRIC LIGHTING", 1, 0, 3, ["Licht in Nebel und Dunst.", "Light in fog and haze."]),
+    adv("advancedGraphics/volumetricsRaymarchQuality", "VOLUMETRIC RAYMARCH", 1, 0, 3, ["Wie genau Nebel und Dunst berechnet werden.", "How exactly fog and haze are worked out."]),
+    adv("advancedGraphics/waterLightingQuality", "WATER LIGHTING", 0, 0, 3, ["Beleuchtung des Wassers.", "Lighting of the water."]),
+    adv("advancedGraphics/waterReflectionQuality", "WATER REFLECTIONS", 1, 0, 2, ["Spiegelungen auf dem Wasser.", "Reflections on the water."]),
+    adv("advancedGraphics/waterRefractionQuality", "WATER REFRACTION", 1, 0, 2, ["Lichtbrechung im Wasser.", "Refraction in the water."]),
+    adv("advancedGraphics/waterSimulationQuality", "WATER SIMULATION", 2, 0, 3, ["Wie genau sich Wasser bewegt.", "How exactly water moves."]),
+    guessed("advancedGraphics/waterTessellationQuality", "WATER TESSELLATION", 2, 0, Some(2), ["Feiner unterteilte Wasserfläche.", "Finer-cut water surface."]),
+    adv("population/pedDensity", "PEOPLE DENSITY", 2, 0, 3, ["Wie viele Menschen unterwegs sind; mehr braucht Prozessor.", "How many people are about; more costs CPU."]),
+    adv("population/vehicleDensity", "TRAFFIC DENSITY", 2, 0, 3, ["Wie viele Fahrzeuge unterwegs sind; mehr braucht Prozessor.", "How many vehicles are about; more costs CPU."]),
+    adv("physics/quality", "PHYSICS", 2, 0, 3, ["Genauigkeit der Physik.", "Accuracy of the physics."]),
+];
+
+/// The ADVANCED setting of `key`, if the menu offers it.
+pub fn advanced(key: &str) -> Option<&'static Advanced> {
+    ADVANCED.iter().find(|a| a.key == key)
+}
+
 fn bad(text: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.into())
 }
@@ -413,6 +500,101 @@ impl Doc {
     /// The value of `key`, as written.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.iter().find(|(k, _)| k == key).map(|(_, r)| &self.text[r.clone()])
+    }
+
+    /// The line end the file uses.
+    fn eol(&self) -> &'static str {
+        if self.text.contains("\r\n") { "\r\n" } else { "\n" }
+    }
+
+    /// The whitespace from the start of the line `at` is on to `at`, if that is all there is.
+    fn indent_before(&self, at: usize) -> Option<&str> {
+        let line = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &self.text[line..at];
+        indent.chars().all(|c| c == ' ' || c == '\t').then_some(indent)
+    }
+
+    /// Adds `<name value="value" />` for `key` (`group/name`, a group under the root) at the end
+    /// of its group, on a line of its own with its siblings' indent, written as the file writes
+    /// its values; a group the file lacks is added before the root closes. Every other byte stays
+    /// as it was. False: the key is there already, its value would end the attribute, or the file
+    /// is not laid out a line per element there.
+    pub fn insert(&mut self, key: &str, value: &str) -> bool {
+        let Some((group, name)) = key.split_once('/').filter(|(g, n)| !g.is_empty() && !n.contains('/')) else { return false };
+        if value.contains(['"', '<', '>', '&']) || self.get(key).is_some() {
+            return false;
+        }
+        let eol = self.eol();
+        let tail = if self.text.contains("\" />") || !self.text.contains("\"/>") { " />" } else { "/>" };
+        let close = format!("</{group}>");
+        let sibling = self.values.iter().find(|(k, _)| k.split_once('/').is_some_and(|(g, _)| g == group));
+        let (at, added) = match (self.text.find(&close), sibling) {
+            (Some(at), Some((_, range))) => {
+                let Some(group_indent) = self.indent_before(at) else { return false };
+                let start = self.text[..range.start].rfind('<').unwrap_or(range.start);
+                let child = self.indent_before(start).map_or_else(|| format!("{group_indent}  "), str::to_owned);
+                (at - group_indent.len(), format!("{child}<{name} value=\"{value}\"{tail}{eol}"))
+            }
+            (Some(_), None) => return false,
+            (None, _) => {
+                let Some(at) = self.text.rfind(&format!("</{ROOT}>")) else { return false };
+                let Some(root_indent) = self.indent_before(at) else { return false };
+                let one = self.values.first().map_or("  ".to_owned(), |(k, range)| {
+                    let start = self.text[..range.start].rfind('<').unwrap_or(range.start);
+                    let depth = k.matches('/').count() + 1;
+                    let indent = self.indent_before(start).unwrap_or("  ");
+                    indent[..indent.len() / depth].to_owned()
+                });
+                let i = format!("{root_indent}{one}");
+                (at - root_indent.len(), format!("{i}<{group}>{eol}{i}{one}<{name} value=\"{value}\"{tail}{eol}{i}</{group}>{eol}"))
+            }
+        };
+        let mut text = std::mem::take(&mut self.text);
+        text.insert_str(at, &added);
+        match Doc::parse(text) {
+            Ok(doc) => {
+                *self = doc;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Takes the line of `key`'s element out (`<name value="..." />` alone on its line), and its
+    /// group's lines with it when that leaves the group empty and `key` is an ADVANCED setting's
+    /// (a group [`Doc::insert`] may have added). Every other byte stays as it was. False: no such
+    /// line.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let Some((_, range)) = self.values.iter().find(|(k, _)| k == key).cloned() else { return false };
+        let Some(start) = self.text[..range.start].rfind('<') else { return false };
+        let Some(end) = self.text[range.end..].find('>').map(|i| range.end + i + 1) else { return false };
+        let Some(indent) = self.indent_before(start).map(str::len) else { return false };
+        let eol = self.eol();
+        if !self.text[end..].starts_with(eol) {
+            return false;
+        }
+        let mut text = std::mem::take(&mut self.text);
+        text.replace_range(start - indent..end + eol.len(), "");
+        if let Some((group, _)) = key.split_once('/').filter(|_| advanced(key).is_some()) {
+            let open = format!("<{group}>{eol}");
+            let close = format!("</{group}>{eol}");
+            if let Some(o) = text.find(&open)
+                && let Some(c) = text[o + open.len()..].find(&close).map(|c| o + open.len() + c)
+                && text[o + open.len()..c].chars().all(|ch| ch == ' ' || ch == '\t')
+            {
+                let line = text[..o].rfind('\n').map_or(0, |i| i + 1);
+                if text[line..o].chars().all(|ch| ch == ' ' || ch == '\t') {
+                    text.replace_range(line..c + close.len(), "");
+                }
+            }
+        }
+        match Doc::parse(text) {
+            Ok(doc) => {
+                *self = doc;
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Writes `value` between the quotes of `key` (every one of that path), leaving every other
@@ -626,7 +808,7 @@ impl Kept {
             let (k, v) = (k.trim(), v.trim());
             if k == PERSISTENT {
                 kept.on = v == "1";
-            } else if spec(k).is_some() {
+            } else if spec(k).is_some() || advanced(k).is_some() {
                 kept.values.retain(|(old, _)| old != k);
                 kept.values.push((k.to_owned(), v.to_owned()));
             }
@@ -658,10 +840,21 @@ impl Kept {
 
 /// Puts the kept `values` into `doc`: only paths the menu offers ([`SPECS`]: never one the
 /// launcher sets), only values it would write itself, only where the file already has that
-/// value (nothing is added). The number of values changed.
+/// value; an ADVANCED setting, which the file lacks, is added ([`Doc::insert`]) when its level is
+/// one the menu offers. The number of values changed.
 pub fn apply(doc: &mut Doc, values: &[(String, String)]) -> usize {
     let mut changed = 0;
     for (key, value) in values {
+        if let Some(a) = advanced(key) {
+            let level = value.parse::<u8>().ok().filter(|l| a.levels().contains(l));
+            if level.is_none() || doc.get(key) == Some(value.as_str()) {
+                continue;
+            }
+            if (doc.get(key).is_some() && doc.set(key, value)) || doc.insert(key, value) {
+                changed += 1;
+            }
+            continue;
+        }
         let Some(spec) = spec(key) else { continue };
         if !valid(spec.kind, value) || doc.get(key).is_none_or(|now| now == value) {
             continue;
@@ -718,6 +911,49 @@ mod tests {
 
     /// The file's shape, as the game writes it (CRLF, two spaces a level), with a few values.
     const FILE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\r\n<rage__fwSystemSettingsCollection>\r\n  <versionMajor value=\"6\" />\r\n  <graphics>\r\n    <hdr value=\"false\" />\r\n    <gamma value=\"15\" />\r\n  </graphics>\r\n  <advancedGraphics>\r\n    <lodScale value=\"1.000000\" />\r\n    <manualMipBias value=\"0.000000\" />\r\n  </advancedGraphics>\r\n  <video>\r\n    <uiOverlay value=\"false\" />\r\n    <uiResolution>\r\n      <width value=\"0\" />\r\n      <height value=\"0\" />\r\n    </uiResolution>\r\n    <frameRateLimit value=\"30\" />\r\n  </video>\r\n  <videoCardDescription>Xbox Series X</videoCardDescription>\r\n</rage__fwSystemSettingsCollection>\r\n";
+
+    /// An ADVANCED setting goes at the end of its group, with its siblings' indent and the file's
+    /// line ends and form; a group the file lacks is added before the root closes. Taken out again,
+    /// the file is the same, byte for byte.
+    #[test]
+    fn advanced_settings_are_inserted_in_their_group_and_removed_again() {
+        let mut doc = Doc::parse(FILE.to_owned()).unwrap();
+        assert!(doc.insert("graphics/textureQuality", "3"));
+        assert!(doc.text().contains("    <gamma value=\"15\" />\r\n    <textureQuality value=\"3\" />\r\n  </graphics>\r\n"), "{}", doc.text());
+        assert_eq!(doc.get("graphics/textureQuality"), Some("3"));
+        assert!(doc.insert("population/pedDensity", "1"));
+        assert!(doc.text().ends_with("  <videoCardDescription>Xbox Series X</videoCardDescription>\r\n  <population>\r\n    <pedDensity value=\"1\" />\r\n  </population>\r\n</rage__fwSystemSettingsCollection>\r\n"), "{}", doc.text());
+        // Not twice, not a value that would end the attribute.
+        assert!(!doc.insert("graphics/textureQuality", "2") && !doc.insert("graphics/taa", "1\""));
+        assert!(doc.remove("graphics/textureQuality") && doc.remove("population/pedDensity"));
+        assert_eq!(doc.text(), FILE);
+        assert!(!doc.remove("graphics/textureQuality"));
+        // Every ADVANCED setting: a name and group, levels in the enum, its default among them.
+        for (i, a) in ADVANCED.iter().enumerate() {
+            assert!(a.key.split_once('/').is_some_and(|(g, n)| ["graphics", "advancedGraphics", "population", "physics"].contains(&g) && !n.is_empty()), "{}", a.key);
+            assert!(spec(a.key).is_none() && ADVANCED[..i].iter().all(|o| o.key != a.key), "{}", a.key);
+            assert!(a.label.len() <= 24 && a.levels().contains(&a.default) && a.levels().iter().all(|l| usize::from(*l) < LEVELS.len()), "{}", a.key);
+        }
+        assert_eq!(ADVANCED.iter().filter(|a| a.guessed).count(), 6);
+        assert_eq!(advanced("graphics/waterQuality").unwrap().levels(), [0, 1, 2, 4, 5]);
+        assert_eq!(advanced("advancedGraphics/imposterQuality").unwrap().levels(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(LEVELS, ["LOW", "MEDIUM", "HIGH", "ULTRA", "CUSTOM", "SPECIAL"]);
+    }
+
+    /// PERSISTENT keeps ADVANCED settings too, and puts one the file lacks back in at the start.
+    #[test]
+    fn kept_advanced_settings_are_added_at_the_start() {
+        let mut doc = Doc::parse(FILE.to_owned()).unwrap();
+        let kept = [("graphics/textureQuality".to_owned(), "3".to_owned()), ("graphics/taa".to_owned(), "9".to_owned())];
+        assert_eq!(apply(&mut doc, &kept), 1);
+        assert_eq!(doc.get("graphics/textureQuality"), Some("3"));
+        assert!(doc.get("graphics/taa").is_none());
+        assert_eq!(apply(&mut doc, &kept), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEPT);
+        std::fs::write(&path, "PERSISTENT=1\r\ngraphics/textureQuality=3\r\nvideo/uiOverlay=true\r\n").unwrap();
+        assert_eq!(Kept::read(&path).values, [("graphics/textureQuality".to_owned(), "3".to_owned())]);
+    }
 
     #[test]
     fn reads_the_values_by_their_paths_and_keeps_every_byte() {
