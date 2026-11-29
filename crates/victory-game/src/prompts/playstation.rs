@@ -94,7 +94,9 @@ enum Redraw {
     Trigger(&'static str),
     /// The back shape becomes a plain disc in the frame's colour, as large
     /// as the disc of the sticks' own icons, and the front shape the
-    /// lettering on it; the shapes between (a hold ring) stay.
+    /// lettering on it; the shapes between (the click's arrow tabs) go. A
+    /// hold ring is not one of them: the title draws one around some of
+    /// the prompts that use this icon and not around others.
     Stick(&'static str),
     /// The back shape becomes the touchpad, in the frame's colour; the
     /// others go.
@@ -507,14 +509,16 @@ fn redrawn(
             let disc = stick_disc.unwrap_or(across);
             let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
             let room = [x - width, y - height, x + width, y + height];
-            vec![
+            let mut bodies = vec![
                 gfx::shape(
                     back,
                     frame_rgba,
                     &rounded(&[circle([x, y], disc / 2.0, true)]),
                 )?,
                 drawn(&lettering(text, glyphs, room)?.concat())?,
-            ]
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
         }
         Redraw::Touchpad => {
             let silhouette = [touchpad(middle(frame), across)];
@@ -854,8 +858,9 @@ mod tests {
         // of the disc) of its room, around the disc's middle.
         assert_eq!((label.low.x, label.high.x), (186, 1094));
         assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        // The shape between (a hold ring) stays.
-        assert_eq!(look(&redrawn, click - 1), look(&original, click - 1));
+        // The shape between (the click's arrow tabs) goes.
+        let tabs = look(&redrawn, click - 1).unwrap();
+        assert_eq!((tabs.low, tabs.high), (point(0, 0), point(0, 0)));
     }
 
     #[test]

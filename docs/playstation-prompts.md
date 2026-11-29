@@ -67,7 +67,9 @@ a shape, give it a colour and empty it, but not add one.
 - A stick click's frame becomes a plain disc in the frame's colour, as
   large as the disc of the sticks' own icons (the L and R), with L3 or R3
   on it in the same font, 71% of the disc wide and 46% tall, in the
-  letters' colour. The shapes between (a hold ring) stay.
+  letters' colour. The shapes between (the click's arrow tabs) go; a
+  hold ring the title draws around some of these prompts is not part of
+  the icon, and stays.
 - View's frame and letters go, and its back shape becomes the touchpad in
   the frame's colour: 1.2 frames wide at the top, one at the bottom, half
   a frame tall, the bottom edge bowing down a little.
