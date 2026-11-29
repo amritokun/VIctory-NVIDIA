@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use opus_pure::OpusDecoder;
+use opus_pure::{OpusDecoder, packet::samples_48k};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -117,6 +117,24 @@ pub struct ApuResult {
     input: *const u8,
 }
 
+impl ApuResult {
+    fn new(id: CommandId) -> Self {
+        Self {
+            id,
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        }
+    }
+}
+
 // SAFETY: the raw pointers are title addresses carried through, never
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
@@ -132,6 +150,9 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// One PCM buffer for all streams, since processing holds this state lock.
+    /// `VICTORY_OPUS_REUSE_PCM=0` allocates the buffer per command.
+    pcm: Option<Vec<f32>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -206,6 +227,9 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            pcm: std::env::var_os("VICTORY_OPUS_REUSE_PCM")
+                .is_none_or(|value| value != "0")
+                .then(Vec::new),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -256,20 +280,9 @@ pub extern "system" fn XApuEnqueueCommand(
     if state.queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
-    let mut result = ApuResult {
-        id,
-        state: 0,
-        state_data: 0,
-        usec: 0,
-        error: S_OK,
-        frames: 0,
-        output_length: 0,
-        output: std::ptr::null_mut(),
-        pitch: 1.0,
-        input_length: 0,
-        input: std::ptr::null(),
-    };
-    let decoder = &mut state.streams[stream];
+    let mut result = ApuResult::new(id);
+    let State { streams, pcm, .. } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -300,7 +313,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, connection.options, &command, &mut result, pcm.as_mut()),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -322,7 +335,13 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    scratch: Option<&mut Vec<f32>>,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -335,8 +354,22 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let samples = MAX_FRAMES * channels;
+    let mut fresh;
+    let pcm = if let Some(scratch) = scratch {
+        if scratch.len() < samples {
+            scratch.resize(samples, 0.0);
+        }
+        // opus-pure limits its output accesses to the packet's own duration.
+        // Give it the same initial zeros there, including on a bad packet.
+        let frames = samples_48k(packet).unwrap_or(MAX_FRAMES);
+        scratch[..frames * channels].fill(0.0);
+        &mut scratch[..samples]
+    } else {
+        fresh = vec![0.0; samples];
+        fresh.as_mut_slice()
+    };
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -416,9 +449,12 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod test_packets;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use opus_pure::{Application, OpusEncoder};
+    use opus_pure::{Application, OpusEncoder, Repacketizer};
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
@@ -427,6 +463,132 @@ mod tests {
             sequence: 7,
             options: 0,
             context: 0x1234,
+        }
+    }
+
+    fn run_packet(
+        decoder: &mut OpusDecoder,
+        scratch: Option<&mut Vec<f32>>,
+        packet: &[u8],
+        output: &mut [u8],
+        options: u32,
+        frames: std::ops::Range<u32>,
+    ) -> (HRESULT, u32, u32) {
+        let command = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: frames.start,
+            frame_count: frames.end - frames.start,
+            input_length: packet.len() as u32,
+            input: packet.as_ptr(),
+            output_length: output.len() as u32,
+            output: output.as_mut_ptr(),
+        };
+        let mut result = ApuResult::new(command.id);
+        process(decoder, options, &command, &mut result, scratch);
+        (result.error, result.frames, result.output_length)
+    }
+
+    #[test]
+    fn reused_buffer_keeps_pcm_and_results() {
+        let mut scratch = Vec::new();
+        for (name, channels, packets) in test_packets::STREAMS {
+            let mut fresh = OpusDecoder::new(48_000, channels).unwrap();
+            let mut reuse = OpusDecoder::new(48_000, channels).unwrap();
+            let mut repacketizer = Repacketizer::new();
+            for _ in 0..MAX_FRAMES / samples_48k(packets[0]).unwrap() {
+                repacketizer.cat(packets[0]).unwrap();
+            }
+            let long = repacketizer.out().unwrap();
+            // An invalid arbitrary-packing header followed by the next packet.
+            let bad = &[0x03, 0][..];
+            let sequence = [packets[0], packets[1], bad, packets[2], packets[3], &long];
+            for (i, packet) in sequence.into_iter().enumerate() {
+                let size = if i == 5 {
+                    MAX_FRAMES * channels * 4 + 1
+                } else {
+                    1041
+                };
+                let mut before = vec![0xa5; size];
+                let mut after = before.clone();
+                let frames = match i {
+                    0 => 0..240,
+                    1 => 3..3, // Decode a packet whose samples the title will discard.
+                    5 => 0..MAX_FRAMES as u32,
+                    _ => 17..517,
+                };
+                let options = if i == 0 { 0 } else { DEINTERLEAVED_OUTPUT };
+                let old = run_packet(
+                    &mut fresh,
+                    None,
+                    packet,
+                    &mut before[1..],
+                    options,
+                    frames.clone(),
+                );
+                let new = run_packet(
+                    &mut reuse,
+                    Some(&mut scratch),
+                    packet,
+                    &mut after[1..],
+                    options,
+                    frames,
+                );
+                assert_eq!(old, new, "{name}, packet {i}");
+                assert_eq!(old.0, if i == 2 { BAD_PACKET } else { S_OK });
+                if matches!(i, 0 | 3 | 4) {
+                    assert!(new.1 > 0);
+                }
+                if i == 5 {
+                    assert_eq!(new.1 as usize, MAX_FRAMES);
+                }
+                assert_eq!(before, after, "{name}, packet {i}");
+            }
+        }
+    }
+
+    /// `cargo test --release -p victory-hle opus_packet_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn opus_packet_throughput() {
+        const PASSES: usize = 1200;
+        for (name, channels, packets) in test_packets::STREAMS {
+            let time = |reuse: bool| {
+                let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+                let mut scratch = Vec::new();
+                let mut output = vec![0; MAX_FRAMES * channels * 4];
+                let started = std::time::Instant::now();
+                for _ in 0..PASSES {
+                    for &packet in packets {
+                        let result = run_packet(
+                            &mut decoder,
+                            reuse.then_some(&mut scratch),
+                            std::hint::black_box(packet),
+                            &mut output,
+                            0,
+                            0..MAX_FRAMES as u32,
+                        );
+                        assert_eq!(result.0, S_OK);
+                        std::hint::black_box(&output[..result.2 as usize]);
+                    }
+                }
+                started.elapsed().as_secs_f64() * 1e6 / (PASSES * packets.len()) as f64
+            };
+            let mut times = [[0.0; 5]; 2];
+            for trial in 0..5 {
+                for i in [trial % 2, 1 - trial % 2] {
+                    times[i][trial] = time(i == 1);
+                }
+            }
+            let [old, reuse] = times.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                times[2]
+            });
+            println!(
+                "{name}: {old:.2} -> {reuse:.2} us/packet, {:.2}x",
+                old / reuse
+            );
         }
     }
 
