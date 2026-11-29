@@ -10943,7 +10943,6 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    drop(presenter);
                     return self.present_planes(texture, state_u32, None, frame, video);
                 }
             }
@@ -10986,7 +10985,6 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    drop(presenter);
                     return self.present_planes(texture, state_u32, None, frame, video);
                 }
             }
@@ -11046,7 +11044,6 @@ impl Host {
                     ) {
                         copy.close();
                         drop(back);
-                        drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
                         return self.present_planes(texture, state_u32, None, frame, video);
                     }
@@ -11152,9 +11149,7 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             // FSR 3 frame generation: this frame's prepare dispatch, last in
-            // the list before the Present (its own descriptor heaps). `video`
-            // is the class decided at this title present, not one sampled
-            // again here or by the async present worker.
+            // the list before the Present (its own descriptor heaps).
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
@@ -11163,7 +11158,6 @@ impl Host {
                 format,
                 (texture, state_u32),
                 composed && overlay.is_some(),
-                video,
             );
             copy.close();
             let flown = match slot {

@@ -5050,20 +5050,25 @@ mod tests {
         // the protection, so the memory is still read-only. As `open_unlocked`
         // does, tell the other view as written and mark both views beside a
         // guard, clearing PUBLISHED, before queuing the entry.
-        assert!(!OPENING.swap_on(block(two)));
-        TOLD.set(block(one));
-        BESIDE.set(block(one));
-        BESIDE.set(block(two));
-        PUBLISHED.clear(block(one));
-        PUBLISHED.clear(block(two));
         {
-            let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
-            TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
+            // Do not let another test settle this synthetic fault before the
+            // pre-settlement assertions have observed it.
+            let _g = guards();
+            assert!(!OPENING.swap_on(block(two)));
+            TOLD.set(block(one));
+            BESIDE.set(block(one));
+            BESIDE.set(block(two));
+            PUBLISHED.clear(block(one));
+            PUBLISHED.clear(block(two));
+            {
+                let mut opened = OPENED.lock().unwrap();
+                opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
+                TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
+            }
+            assert!(unsettled(block(one), block(one) + 1));
+            assert!(unsettled(block(two), block(two) + 1));
+            assert!(!writable(two));
         }
-        assert!(unsettled(block(one), block(one) + 1));
-        assert!(unsettled(block(two), block(two) + 1));
-        assert!(!writable(two));
         {
             // Whoever takes the lock next settles it: only this entry's bits
             // go; the guard taken since keeps its notes at both views.

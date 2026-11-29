@@ -530,7 +530,6 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
-    _video: bool,
 ) {
     // Always generate: no movie retire, no held-off presents.
     let video = false;
