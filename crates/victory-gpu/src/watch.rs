@@ -1572,7 +1572,11 @@ thread_local! { static GDIAG_WAITER: std::cell::Cell<(usize, usize)> = const { s
 /// HOLDER_RANGE[2], set by the holder just after it acquired), [3]=waiter range
 /// first block, [4]=waiter range last block. Only the single longest is kept.
 #[cfg(feature = "diagnostics")]
-pub(crate) static GDIAG_TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(crate) static GDIAG_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// The submitting thread's tid (diag, set at submit entry) so a stall can say
+/// whether it delayed submission.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SUBMIT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether the one longest GUARDS stall is traced.
 #[cfg(feature = "diagnostics")]
 fn guard_trace() -> bool {
@@ -1943,6 +1947,8 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
                     GDIAG_TRACE[2].store(holder, Relaxed);
                     GDIAG_TRACE[3].store(wf as u64, Relaxed);
                     GDIAG_TRACE[4].store(wl as u64, Relaxed);
+                    let wt = tid();
+                    GDIAG_TRACE[5].store(u64::from(wt == SUBMIT_TID.load(Relaxed)), Relaxed);
                 }
             }
             g

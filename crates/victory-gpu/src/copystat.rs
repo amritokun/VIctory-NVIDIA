@@ -1289,11 +1289,11 @@ pub(crate) fn log(frames: f64) {
              [disjoint high => sharding helps; overlap high => real dependency, sharding won't]",
             ovt as f64 / frames, ov[0] as f64 / frames, 100.0 * ov[0] as f64 / ovt as f64, ov[1] as f64 / frames,
         );
-        let tr: [u64; 5] = std::array::from_fn(|i| crate::watch::GDIAG_TRACE[i].swap(0, Relaxed));
+        let tr: [u64; 6] = std::array::from_fn(|i| crate::watch::GDIAG_TRACE[i].swap(0, Relaxed));
         if tr[0] > 0 {
             tracing::info!(
-                "GUARDS longest stall: {:.2} ms waited by tid={} for holder tid={}, waiter range blocks [{}, {}) [VICTORY_GUARD_TRACE=1]",
-                tr[0] as f64 / 1e6, tr[1], tr[2], tr[3], tr[4],
+                "GUARDS longest stall: {:.2} ms waited by tid={} for holder tid={}, waiter range blocks [{}, {}) on_submit_path={} [VICTORY_GUARD_TRACE=1]",
+                tr[0] as f64 / 1e6, tr[1], tr[2], tr[3], tr[4], tr[5],
             );
         }
         let md: [u64; 5] = std::array::from_fn(|i| crate::watch::MIRROR_DIAG[i].swap(0, Relaxed));

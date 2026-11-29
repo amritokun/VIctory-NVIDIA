@@ -5954,6 +5954,8 @@ impl Host {
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
+        crate::watch::SUBMIT_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() as u64 }, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
