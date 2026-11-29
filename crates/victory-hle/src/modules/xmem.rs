@@ -3596,6 +3596,7 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {
         note_gpu_protection(address as usize, size, protect);
+        victory_gpu::memattrs::protected(address as usize, size, protect);
     }
     ok
 }

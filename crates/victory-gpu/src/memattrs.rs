@@ -70,10 +70,18 @@ pub fn on() -> bool {
 }
 
 /// The key of `XMemAlloc` `attributes`: its fields that say what the memory
-/// is, without the allocator id and the rest.
+/// is, without the allocator id and the rest; for Direct3D's allocations
+/// (allocator id 128) its object type and id too, which tell a static
+/// resource from a dynamic, staging or tiled one (GDKX "Direct3D 12
+/// XMemAlloc object types").
 pub fn alloc_key(attributes: u64) -> u64 {
-    attributes & ALLOC_FIELDS
+    let d3d = attributes & D3D_ID_MASK == D3D_ID;
+    attributes & (ALLOC_FIELDS | if d3d { D3D_ID_MASK | 0x3fff } else { 0 })
 }
+
+/// `XALLOC_ATTRIBUTES.AllocatorId` (8 bits at 16) of Direct3D.
+const D3D_ID_MASK: u64 = 0xff << 16;
+const D3D_ID: u64 = 128 << 16;
 
 /// The key of an `XMemVirtualAlloc`: its `protect` as asked, the page size
 /// from its `kind` (2 MiB, 64 KiB, else 4 KiB), whether it commits (else a
@@ -82,6 +90,15 @@ pub fn virtual_key(protect: u32, pages_2m: bool, pages_64k: bool, committed: boo
     let pages = if pages_64k { 2 } else { u64::from(pages_2m) };
     let state = if committed { 0 } else if pages_64k { 2 } else { 1 };
     VIRTUAL | u64::from(low) << 44 | state << 42 | pages << 40 | u64::from(protect)
+}
+
+/// The title's `VirtualProtect` set `protect` on `[at, at + len)`. Pages mapped
+/// by `XMemMapPhysicalPages` take their reservation's protection (GDKX docs),
+/// and a test at 77427629 (PR #2334) found 71 % of host copies under a
+/// `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` placeholder: what the title asks of
+/// such memory shows here.
+pub fn protected(at: usize, len: usize, protect: u32) {
+    allocated(at, len, VIRTUAL | 3 << 42 | 3 << 40 | u64::from(protect));
 }
 
 /// A key as words.
@@ -103,9 +120,43 @@ pub(crate) fn describe(key: u64) -> String {
             "graphics shader noncoherent",
             "graphics executable write-combined",
         ];
+        // Direct3D's GPU object types 0-24 (GDKX "Direct3D 12 XMemAlloc object types").
+        const OBJECTS: [&str; 25] = [
+            "unspecified",
+            "command buffer",
+            "writeback",
+            "ring temporary",
+            "resource",
+            "dynamic resource",
+            "staging resource",
+            "multimedia local",
+            "multimedia local pinned",
+            "multimedia local CPU access",
+            "multimedia local CPU access pinned",
+            "multimedia staging",
+            "multimedia staging pinned",
+            "multimedia invisible",
+            "multimedia invisible pinned",
+            "shader",
+            "page directory entries",
+            "page table entries",
+            "unmap info",
+            "presentable",
+            "cached garlic resource",
+            "system heap",
+            "tiled resource",
+            "low 4 GB cached coherent",
+            "low 4 GB write-combined",
+        ];
         let kind = (key >> 29 & 0xf) as usize;
+        let object = (key & 0x3fff) as usize;
+        let d3d = if key & D3D_ID_MASK == D3D_ID {
+            format!(" D3D object {object} ({})", OBJECTS.get(object).unwrap_or(&"CPU object"))
+        } else {
+            String::new()
+        };
         return format!(
-            "XMemAlloc type {kind} ({}) page {} align {}{}",
+            "XMemAlloc type {kind} ({}) page {} align {}{}{d3d}",
             TYPES.get(kind).unwrap_or(&"?"),
             ["4K", "64K", "2M", "?"][(key >> 14 & 3) as usize],
             1u64 << (key >> 24 & 0x1f),
@@ -120,8 +171,8 @@ pub(crate) fn describe(key: u64) -> String {
         if protect & 0x200 != 0 { " nocache" } else { "" },
         if protect & 0x400 != 0 { " writecombine" } else { "" },
         protect & !0x7ff,
-        ["4K", "2M", "64K", "?"][(key >> 40 & 3) as usize],
-        ["committed", "reserved", "placeholder", "?"][(key >> 42 & 3) as usize],
+        ["4K", "2M", "64K", "as before"][(key >> 40 & 3) as usize],
+        ["committed", "reserved", "placeholder", "set by VirtualProtect"][(key >> 42 & 3) as usize],
         if key >> 44 & 1 != 0 { " 32-bit" } else { "" }
     )
 }
@@ -376,6 +427,31 @@ mod tests {
             "XMemVirtualAlloc protect 0x204 (host 0x4 nocache, graphics 0x0) pages 2M committed 32-bit"
         );
         assert_ne!(virtual_key(4, false, false, true, false), virtual_key(4, false, false, false, false));
+    }
+
+    /// Direct3D's allocations keep their object type, others do not.
+    #[test]
+    fn d3d_allocations_keep_their_object_type() {
+        let dynamic = 128 << 16 | 5 | 1 << 29;
+        assert_eq!(alloc_key(dynamic), dynamic);
+        assert_eq!(describe(alloc_key(dynamic)), "XMemAlloc type 1 (graphics write-combined) page 4K align 1 D3D object 5 (dynamic resource)");
+        assert_ne!(alloc_key(dynamic), alloc_key(128 << 16 | 4 | 1 << 29), "static and dynamic resources apart");
+        assert_eq!(alloc_key(7 << 16 | 5 | 1 << 29), 1 << 29, "another allocator: no object type");
+    }
+
+    /// `VirtualProtect` over part of a placeholder moves those bytes to a
+    /// class of their own, said as such.
+    #[test]
+    fn a_protection_set_later_repaints_its_range() {
+        let t = Table::new();
+        t.allocated(0x100000, 0x40000, virtual_key(0x801, false, true, false, false));
+        let placeholder = t.class_at(0x100000);
+        let key = VIRTUAL | 3 << 42 | 3 << 40 | 0x2004;
+        t.allocated(0x110000, 0x10000, key);
+        let set = t.class_at(0x110000);
+        assert_ne!(set, placeholder);
+        assert_eq!((t.get(placeholder, Stat::Live), t.get(set, Stat::Live)), (0x30000, 0x10000));
+        assert_eq!(describe(key), "XMemVirtualAlloc protect 0x2004 (host 0x4, graphics 0x2000) pages as before set by VirtualProtect");
     }
 
     #[test]
