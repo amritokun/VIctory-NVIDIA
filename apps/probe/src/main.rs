@@ -135,6 +135,37 @@ unsafe fn file_mapping_heap(dev: &ID3D12Device) {
     let _=MEMORY_MAPPED_VIEW_ADDRESS::default(); let _=FILE_MAP_WRITE;
 }
 
+
+unsafe fn pocb_record(dev: &ID3D12Device) {
+    // PoC B封存记录: heap flags / ALLOW_CROSS_ADAPTER / debug layer 能否给出原因.
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_SHARED;
+    // Debug layer on (needs DXGIGetDebugInterface1) - report availability + try enabling.
+    #[link(name="dxgi")] extern "system" { fn DXGIGetDebugInterface1(flags:u32, riid:*const windows::core::GUID, out:*mut *mut std::ffi::c_void)->i32; }
+    let mut dbg: Option<ID3D12Debug> = None;
+    let hr = DXGIGetDebugInterface1(0, &ID3D12Debug::IID, &mut dbg as *mut _ as *mut _);
+    if hr==0 { if let Some(d)=&dbg { d.EnableDebugLayer(); println!("[pocb] debug layer: available+enabled"); } } else { println!("[pocb] debug layer: NOT available hr=0x{hr:08x}"); }
+    let dev3: Result<ID3D12Device3,_> = dev.cast();
+    let Ok(d3)=dev3 else {println!("no dev3");return;};
+    let p = VirtualAlloc(None, 1<<20, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
+    let h: Result<ID3D12Heap,_> = d3.OpenExistingHeapFromAddress(p);
+    let Ok(hh)=h else {println!("[pocb] heap open fail");return;};
+    // GetDesc on the heap to see its flags/type.
+    let hd = hh.GetDesc();
+    println!("[pocb] heap desc: Type={:?} Flags=0x{:x} Size={}", hd.Properties.Type, hd.Flags.0, hd.SizeInBytes);
+    // Try placed buffer with D3D12_HEAP_FLAG_NONE on it; also report debug-layer message.
+    for (tag,flags) in [("NONE", D3D12_RESOURCE_FLAG_NONE)] {
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width:1<<20,
+            Height:1,DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT_UNKNOWN,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Alignment:0,
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags:flags };
+        let mut res:Option<ID3D12Resource>=None;
+        let r=dev.CreatePlacedResource(&hh,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut res as *mut _ as *mut _);
+        println!("[pocb/{tag}] CreatePlacedResource flags={:?} -> {:?}", flags, r.map(|_|0).map_err(|e|(e.code().0, e.message().to_string())));
+    }
+    // ALLOW_CROSS_ADAPTER heap: not shared heap; just note the constant exists (needs cross-adapter device).
+    println!("[pocb] D3D12_HEAP_FLAG_SHARED=0x{:x} (existing heap does not allow SHARED per spec)", D3D12_HEAP_FLAG_SHARED.0);
+}
+
 fn main() {
     println!("=== D3D12 zero-copy probe ===");
     unsafe {
@@ -145,5 +176,6 @@ fn main() {
         open_heap_from_addr(&dev);
         open_heap_variants(&dev);
         file_mapping_heap(&dev);
+        pocb_record(&dev);
     }
 }
