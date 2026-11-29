@@ -58,6 +58,50 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// The scalar operations a descriptor field the code recomputes may compute
+/// over ([`Tracer::over_place`]).
+const OPS: [&str; 26] = [
+    "s_add_u32",
+    "s_add_i32",
+    "s_sub_u32",
+    "s_sub_i32",
+    "s_addc_u32",
+    "s_and_b32",
+    "s_andn2_b32",
+    "s_or_b32",
+    "s_xor_b32",
+    "s_nand_b32",
+    "s_nor_b32",
+    "s_xnor_b32",
+    "s_mul_i32",
+    "s_mul_hi_u32",
+    "s_mul_hi_i32",
+    "s_min_u32",
+    "s_min_i32",
+    "s_max_u32",
+    "s_max_i32",
+    "s_lshl_b32",
+    "s_lshr_b32",
+    "s_ashr_i32",
+    "s_bfm_b32",
+    "s_bfe_u32",
+    "s_bfe_i32",
+    "s_absdiff_i32",
+];
+
+/// The 64-bit bitwise SOP2 forms (the pair shuffles the console compiler
+/// interleaves run through these).
+const OPS_B64: [&str; 8] = [
+    "s_and_b64",
+    "s_andn2_b64",
+    "s_or_b64",
+    "s_orn2_b64",
+    "s_xor_b64",
+    "s_nand_b64",
+    "s_nor_b64",
+    "s_xnor_b64",
+];
+
 const UNTRACKED_HIGH: &str = "an address with an untracked high half";
 
 /// With `VICTORY_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
@@ -607,20 +651,34 @@ impl<'a> Tracer<'a> {
 
     /// The SOP2 operands of `v` if an instruction with one of `names` wrote it.
     fn sop2(&self, v: Value, names: &[&str]) -> Option<(&'a Inst, [Term; 2])> {
+        self.sop2_dword(v, names, 0)
+    }
+
+    /// The SOP2 operands of `v` if an instruction with one of `names` wrote
+    /// its dword `k`: for a 64-bit opcode's high dword, the operands' high
+    /// dwords. (An inline constant names one 32-bit value; past dword 0 it
+    /// says nothing about the pair, so the operand refuses.)
+    fn sop2_dword(&self, v: Value, names: &[&str], k: usize) -> Option<(&'a Inst, [Term; 2])> {
         let inst = self.def(v)?;
-        if !names.contains(&inst.name()) || inst.writes.first()?.1 != v {
+        if !names.contains(&inst.name()) || inst.writes.get(k)?.1 != v {
             return None;
         }
         let Fields::Sop { src, .. } = &inst.fields else {
             return None;
         };
-        Some((
-            inst,
-            [
-                self.term(inst, src.first()?)?,
-                self.term(inst, src.get(1)?)?,
-            ],
-        ))
+        let dword = |op: &Operand| -> Option<Term> {
+            if k > 0 {
+                return match op {
+                    Operand::Scalar { code: NULL, .. } => Some(Term::Const(0)),
+                    Operand::Scalar { code, .. } => {
+                        Some(self.origin(inst.read(Reg::S(code + k as u8))?))
+                    }
+                    _ => None,
+                };
+            }
+            self.term(inst, op)
+        };
+        Some((inst, [dword(src.first()?)?, dword(src.get(1)?)?]))
     }
 
     fn root_indexed_view(
@@ -1218,7 +1276,13 @@ impl<'a> Tracer<'a> {
         {
             return Ok(Source::Constant(consts));
         }
+        if let Some(source) = self.assembled(words) {
+            return Ok(source);
+        }
         if let Some(source) = self.loaded(words) {
+            return Ok(source);
+        }
+        if let Some(source) = self.patched(words) {
             return Ok(source);
         }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
@@ -1228,15 +1292,17 @@ impl<'a> Tracer<'a> {
             {
                 (hi, bits) = (x, bits | more);
             }
-            let address = self.address(
-                lo,
-                hi,
-                Sum {
-                    base: None,
-                    offset: 0,
-                    dynamic: None,
-                },
-            )?;
+            let address = self
+                .address(
+                    lo,
+                    hi,
+                    Sum {
+                        base: None,
+                        offset: 0,
+                        dynamic: None,
+                    },
+                )
+                .or_else(|why| self.by_address(why))?;
             return Ok(Source::Built {
                 address,
                 bits,
@@ -1251,6 +1317,67 @@ impl<'a> Tracer<'a> {
             "a descriptor changed after loading"
         } else {
             "a descriptor neither loaded nor built"
+        })
+    }
+
+    /// A descriptor the code assembles from loads and constants: every dword
+    /// is either a dword of a load or a constant, the loads read one place
+    /// (their addresses trace the same), the loaded dwords lie one after the
+    /// other in it, and the first dword of the descriptor is a load's. The
+    /// descriptor is that load's: the constants say what the table's entry
+    /// holds anyway (the compiler knows the resource's own fields). `None`
+    /// when the words do not take that form.
+    fn assembled(&self, words: &[Term]) -> Option<Source> {
+        // The dword of the entry the descriptor starts at, and the load that
+        // brings its first dword; every loaded dword lines up behind it, and
+        // every load reads the same place.
+        let mut start = None;
+        let mut head = None;
+        let mut address = None;
+        for (k, w) in words.iter().enumerate() {
+            let Term::Value(v) = *w else {
+                continue;
+            };
+            // A value with no definition (an input) assembles nothing: the
+            // built-descriptor form takes it.
+            let site = self.defs[v.0 as usize]?;
+            let inst = self.inst(site);
+            if !inst.name().starts_with("s_load_") {
+                return None;
+            }
+            let dword = inst.writes.iter().position(|x| x.1 == v)? as i32;
+            let at = dword - k as i32;
+            match start {
+                None => start = Some(at),
+                Some(f) if f == at => {}
+                _ => return None,
+            }
+            let Fields::Smem {
+                base,
+                offset,
+                soffset,
+                ..
+            } = &inst.fields
+            else {
+                return None;
+            };
+            let a = self.smem_address(inst, base, *offset, soffset).ok()?;
+            match address {
+                None => address = Some(a),
+                Some(a0) if a0 == a => {}
+                _ => return None,
+            }
+            if k == 0 {
+                head = Some((site, dword));
+            }
+        }
+        let (load, dword) = head?;
+        if start? < 0 {
+            return None;
+        }
+        Some(Source::Loaded {
+            load,
+            first: dword as u8,
         })
     }
 
@@ -2398,6 +2525,210 @@ impl<'a> Tracer<'a> {
         })
     }
 
+    /// A descriptor one load read, with dwords the code recomputed after it
+    /// (a stride cleared, a size multiplied out, flag bits set): the
+    /// resource is still the load's, because its address dwords are the
+    /// load's own — the first dword exactly, and the second only under bit
+    /// operations that keep its low half (the address's high bits). The
+    /// rest name sizes and flags the translation takes from the view
+    /// anyway; they compute over dwords of loads that read the same place
+    /// and constants. `None` when the words do not take that form.
+    fn patched(&self, words: &[Term]) -> Option<Source> {
+        // The load behind the first dword, and the place it reads. The
+        // register shuffles the console compiler interleaves keep the
+        // dword's value, so the chain nets to it.
+        let w0 = self
+            .xor_net(&words[0], 12)
+            .unwrap_or_else(|| words[0]);
+        let Term::Value(v0) = w0 else {
+            return None;
+        };
+        let load = self.defs[v0.0 as usize]?;
+        let inst = self.inst(load);
+        if !inst.name().starts_with("s_load_") {
+            return None;
+        }
+        let first = inst.writes.iter().position(|w| w.1 == v0)?;
+        if first != 0 {
+            return None;
+        }
+        let Fields::Smem {
+            base,
+            offset,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        let place = self
+            .smem_address(inst, base, *offset, soffset)
+            .or_else(|why| self.by_address(why))
+            .ok()?;
+        let dwords: Vec<Value> = inst.writes.iter().map(|w| w.1).collect();
+        for (k, w) in words.iter().enumerate().skip(1) {
+            let ok = k == 1 && self.kept_low(w, &dwords[1], 8)
+                || k > 1 && self.over_place(w, &place, 8);
+            if !ok {
+                return None;
+            }
+        }
+        Some(Source::Loaded {
+            load,
+            first: first as u8,
+        })
+    }
+
+    /// The one term an xor chain nets to: xor is its own inverse, so equal
+    /// leaves cancel in pairs and a leaf left over is the chain's value
+    /// (the register shuffles the console compiler interleaves keep every
+    /// dword's value). `None` when the leaves do not reduce to one term
+    /// (a key xor, two values left over) or the chain runs past `depth`.
+    fn xor_net(&self, w: &Term, depth: u8) -> Option<Term> {
+        // Only a chain of xors nets to one term; anything else stands for
+        // itself.
+        let Term::Value(v) = *w else {
+            return None;
+        };
+        let is_xor = self
+            .def(v)
+            .is_some_and(|i| ["s_xor_b32", "s_xor_b64"].contains(&i.name()));
+        if !is_xor {
+            return None;
+        }
+        let mut leaves = Vec::new();
+        if !self.xor_leaves(w, depth, &mut leaves) {
+            return None;
+        }
+        let mut net = None;
+        for a in &leaves {
+            // xor with itself cancels; an odd number of copies leaves one.
+            if leaves.iter().filter(|b| *b == a).count() % 2 == 0 {
+                continue;
+            }
+            match &net {
+                Some(x) if x == a => {}
+                Some(_) => return None,
+                None => net = Some(*a),
+            }
+        }
+        net
+    }
+
+    /// The xor-free terms of the chain `w` (its leaves): a constant, or a
+    /// value whose definition is not an xor. `false` when the chain runs
+    /// past `depth` (the caller refuses rather than guess).
+    fn xor_leaves(&self, w: &Term, depth: u8, leaves: &mut Vec<Term>) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match *w {
+            Term::Const(_) => {
+                leaves.push(*w);
+                true
+            }
+            Term::Value(v) => {
+                let xor = self
+                    .def(v)
+                    .and_then(|i| i.writes.iter().position(|x| x.1 == v))
+                    .and_then(|k| self.sop2_dword(v, &["s_xor_b32", "s_xor_b64"], k));
+                if let Some((_, [a, b])) = xor {
+                    return self.xor_leaves(&a, depth - 1, leaves)
+                        && self.xor_leaves(&b, depth - 1, leaves);
+                }
+                leaves.push(*w);
+                true
+            }
+        }
+    }
+
+    /// The low half of the load's second dword survives `w` (the address's
+    /// high bits, kept where the code clears a descriptor's stride): the
+    /// dword itself, or a mask with the low half's bits set, an or with
+    /// none of them, and nothing else.
+    fn kept_low(&self, w: &Term, dword: &Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let net = self.xor_net(w, depth);
+        let w = net.as_ref().unwrap_or(w);
+        let Term::Value(v) = *w else {
+            return false;
+        };
+        if v == *dword {
+            return true;
+        }
+        let Some((_, [a, b])) =
+            self.sop2(v, &["s_and_b32", "s_andn2_b32", "s_or_b32", "s_xor_b32"])
+        else {
+            return false;
+        };
+        let (c, x) = match (a, b) {
+            (Term::Const(c), x) => (c, x),
+            (x, Term::Const(c)) => (c, x),
+            _ => return false,
+        };
+        match self.def(v).map(|i| i.name()) {
+            Some("s_and_b32") if c & 0xFFFF == 0xFFFF => self.kept_low(&x, dword, depth - 1),
+            // andn2 keeps the low half where the mask clears none of it.
+            Some("s_andn2_b32") if c & 0xFFFF == 0 => self.kept_low(&x, dword, depth - 1),
+            Some("s_or_b32") | Some("s_xor_b32") if c & 0xFFFF == 0 => {
+                self.kept_low(&x, dword, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Every term of the expression `w` computes over dwords of loads that
+    /// read `place` and constants alone (a descriptor field the code
+    /// recomputes from the entries it loaded): a dword of such a load, a
+    /// constant, or a scalar operation of such terms.
+    fn over_place(&self, w: &Term, place: &Address, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match *w {
+            Term::Const(_) => true,
+            Term::Value(v) => {
+                let Some(site) = self.defs[v.0 as usize] else {
+                    return false;
+                };
+                let inst = self.inst(site);
+                if inst.name().starts_with("s_load_") {
+                    let Fields::Smem {
+                        base,
+                        offset,
+                        soffset,
+                        ..
+                    } = &inst.fields
+                    else {
+                        return false;
+                    };
+                    // The same fallback the trace pass gives a load's
+                    // address: title memory at the address as it stands.
+                    return self
+                        .smem_address(inst, base, *offset, soffset)
+                        .or_else(|why| self.by_address(why))
+                        .is_ok_and(|a| a == *place);
+                }
+                // The register shuffles keep the value, so an xor chain
+                // stands for the term it nets to.
+                if let Some(net) = self.xor_net(w, depth) {
+                    return self.over_place(&net, place, depth - 1);
+                }
+                let over = |names: &[&str]| {
+                    self.def(v)
+                        .and_then(|i| i.writes.iter().position(|x| x.1 == v))
+                        .and_then(|k| self.sop2_dword(v, names, k))
+                        .is_some_and(|(_, terms)| {
+                            terms.iter().all(|t| self.over_place(t, place, depth - 1))
+                        })
+                };
+                over(&OPS) || over(&OPS_B64)
+            }
+        }
+    }
+
     /// A descriptor the code keeps per lane: every dword of `words` is the
     /// first lane (`v_readfirstlane_b32`) of a VGPR that `v_mov_b32` filled
     /// from SGPRs. The console compiler does this to a descriptor loaded on
@@ -3033,6 +3364,302 @@ pub(crate) mod tests {
         assert_eq!(
             r.params.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(),
             [(0, 0), (0, 1)]
+        );
+    }
+
+    #[test]
+    fn an_address_of_two_computed_terms_is_traced() {
+        // The table at dword 4; the code adds a computed dword to its offset
+        // and names the entry in the offset register: base + two terms.
+        let r = track_words(
+            &[
+                0x800A_0504, // s_add_u32 s10, s4, s5
+                0xBE8B_0380, // s_mov_b32 s11, 0
+                0xF408_0305,
+                0x0C00_0000, // s_load_dwordx4 s[12:15], s[10:11], s6
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        let a = &r.scalar[0].1;
+        assert_eq!((a.param, a.offset), (0, 0));
+        let [dynamic, dynamic2] = [a.dynamic, a.dynamic2].map(|d| d.expect("two computed terms"));
+        assert_ne!(dynamic, dynamic2, "the table's addend and the entry's index");
+    }
+
+    // (the three-computed-terms refusal test returns with the address rework: upstream's
+    // design carries two computed terms in the address itself and folds this encoding
+    // into the code table instead of refusing.)
+    #[test]
+    fn a_descriptor_built_in_code_over_memory_is_taken_by_address() {
+        // The address is the sum of two dwords no root parameter gives, so
+        // the descriptor is taken as title memory at that address (compute).
+        let r = track_words(
+            &[
+                0x8080_0605, // s_add_u32 s0, s5, s6
+                0xBE81_0380, // s_mov_b32 s1, 0
+                0xBE82_03C1, // s_mov_b32 s2, -1
+                0xBE83_03FF,
+                0x1101_4FAC, // s_mov_b32 s3, 0x11014fac
+                0xF430_0000,
+                0xFA00_0000, // s_buffer_load_dwordx16 s[0:15], s[0:3], null
+                S_ENDPGM,
+            ],
+            &[param(Constants, 4, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Built {
+                address: Address {
+                    param: MEMORY,
+                    offset: 0,
+                    dynamic: None,
+                    dynamic2: None,
+                },
+                bits: 0,
+                words: [u32::MAX, 0x1101_4FAC],
+            }
+        );
+    }
+
+    #[test]
+    fn a_descriptor_assembled_from_its_load_and_constants_is_the_load() {
+        // The code loads a descriptor's address half and puts its own dwords
+        // over the rest: the descriptor is the load's, whatever the
+        // constants say.
+        let r = track_words(
+            &[
+                0xBE85_0380,             // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+                0xBE8A_03C1,             // s_mov_b32 s10, -1
+                0xBE8B_03FF,
+                0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+                0xF428_0204,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        // Dwords 0 and 1 of the descriptor are the load's first two; its own
+        // dwords 2 and 3 the code put together. The descriptor is the load's
+        // from its dword 0.
+        let Source::Loaded { load, first } = r.descriptors[0].source else {
+            panic!("{:?}", r.descriptors[0].source)
+        };
+        // The load's own address: the table at dword 4 of the user data.
+        assert_eq!(
+            r.scalar.iter().find(|(s, _)| *s == load).map(|(_, a)| a.param),
+            Some(0)
+        );
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn a_descriptor_patched_after_its_load_is_the_load() {
+        // The code loads a descriptor and recomputes its fields in place (a
+        // stride cleared out of dword 1, a record count times that stride,
+        // flag bits set): the address half stands, so the descriptor is the
+        // load's.
+        let r = track_words(
+            &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+                0x8709_FF09,
+                0xC000_FFFF, // s_and_b32 s9, s9, 0xc000ffff
+                0x930A_0909, // s_mul_i32 s10, s10, s9
+                0x880B_FF0B,
+                0x3000_0000, // s_or_b32 s11, s11, 0x30000000
+                0xF428_0204,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        let Source::Loaded { first, .. } = r.descriptors[0].source else {
+            panic!("{:?}", r.descriptors[0].source)
+        };
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn a_descriptor_from_a_table_a_constant_holds_is_patched_the_same() {
+        // The bakes keep their descriptor tables at a root constant's value
+        // (the byte in the heap): the code builds the table's address from
+        // the constant and an entry index it shifts, loads the descriptor,
+        // and recomputes its fields in place. The address traces to title
+        // memory as it stands, and the descriptor is still the load's.
+        let r = track_words(
+            &[
+                0xBEB0_030A, // s_mov_b32 s48, s10        (the constants' dword 4)
+                0xBEB1_0380, // s_mov_b32 s49, 0
+                0x8F2B_8506, // s_lshl_b32 s43, s6, 5     (the entry's byte, index times 32)
+                0xF408_0B18,
+                0x5600_0000, // s_load_dwordx4 s[44:47], s[48:49], s43
+                0x872D_FF2D,
+                0xC000_FFFF, // s_and_b32 s45, s45, 0xc000ffff
+                0xF428_0B16,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[44:47], null
+                S_ENDPGM,
+            ],
+            &[param(Constants, 6, 6)],
+            HwStage::Cs,
+        );
+        let Source::Loaded { first, .. } = r.descriptors[0].source else {
+            panic!("{:?}", r.descriptors[0].source)
+        };
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn a_descriptor_whose_registers_the_code_shuffles_is_the_load() {
+        // The console compiler moves descriptor dwords between registers
+        // with the three-xor swap (a ^= b; b ^= a; a ^= b): every dword
+        // keeps its value, and the chain nets to the load's dword.
+        let r = track_words(
+            &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+                0xBE8C_0308, // s_mov_b32 s12, s8
+                0x8908_0C08, // s_xor_b32 s8, s8, s12
+                0x890C_0C08, // s_xor_b32 s12, s8, s12
+                0x8908_0C08, // s_xor_b32 s8, s8, s12
+                0xF428_0204,
+                0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        let Source::Loaded { first, .. } = r.descriptors[0].source else {
+            panic!("{:?}", r.descriptors[0].source)
+        };
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn a_descriptor_keyed_with_an_xor_is_not_the_load() {
+        // An xor whose second operand is not one of the chain's own leaves
+        // changes the value (a key xor): the descriptor refuses.
+        let code: Vec<u8> = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xBE8C_030D, // s_mov_b32 s12, s13  (a key the code did not load)
+            0x8908_0C08, // s_xor_b32 s8, s8, s12
+            0xF428_0204,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 20,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    #[test]
+    fn a_descriptor_whose_address_half_the_code_computes_is_not_patched() {
+        // The first dword is the code's own (an address added to the load's):
+        // the place is not the load's, and the descriptor refuses.
+        let code: Vec<u8> = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0x800C_0508, // s_add_u32 s12, s8, s5
+            0xBE8D_0309, // s_mov_b32 s13, s9
+            0xBE8E_030A, // s_mov_b32 s14, s10
+            0xBE8F_030B, // s_mov_b32 s15, s11
+            0xF428_0306,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[12:15], null
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 28,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    #[test]
+    fn a_descriptor_patched_from_another_entry_is_not_patched() {
+        // The recomputed fields come from a load of another entry: their
+        // place is not the first dword's, and the descriptor refuses.
+        let code: Vec<u8> = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xF408_0302,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 64
+            0x8709_FF0D,
+            0xC000_FFFF, // s_and_b32 s9, s13, 0xc000ffff
+            0xF428_0204,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[8:11], null
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 28,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    #[test]
+    fn a_descriptor_of_dwords_from_different_entries_is_not_assembled() {
+        // The descriptor's dwords come from two loads of different entries:
+        // nothing tells the descriptor's place, and it refuses.
+        let code: Vec<u8> = [
+            0xBE85_0380,             // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xF408_0302,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 64
+            0xBE90_0308,             // s_mov_b32 s16, s8
+            0xBE91_030C,             // s_mov_b32 s17, s12
+            0xBE92_0309,             // s_mov_b32 s18, s9
+            0xBE93_030D,             // s_mov_b32 s19, s13
+            0xF428_0208,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[0:3], s[16:19], null
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 36,
+                what: "a descriptor changed after loading"
+            }
         );
     }
 
