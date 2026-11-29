@@ -381,6 +381,23 @@ impl Host {
     }
 
     /// A compute pipeline; user data is root parameter 0.
+    /// Whether this device runs native 16-bit operations (D3D12
+    /// `Native16BitShaderOpsSupported`): what [`super::set_host_native16`]
+    /// tells the translator.
+    pub fn native16(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: the query writes the structure of the given size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.Native16BitShaderOpsSupported.as_bool()
+    }
+
     pub fn compute_pipeline(
         &self,
         cs: &HostShader,

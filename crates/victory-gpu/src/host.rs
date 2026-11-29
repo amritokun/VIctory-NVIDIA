@@ -1428,6 +1428,16 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // The console's f16 arithmetic in native `half` where the card runs 16-bit operations
+        // (`victory_shader::emit::set_host_native16`); `VICTORY_F16_IN_F32=1` keeps it in f32.
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native16 = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+            && !std::env::var_os("VICTORY_F16_IN_F32").is_some_and(|v| v == "1");
+        tracing::info!(native16, "host native 16-bit float operations");
+        victory_shader::emit::set_host_native16(native16);
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {
