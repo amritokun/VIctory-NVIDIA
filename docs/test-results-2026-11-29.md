@@ -257,3 +257,41 @@ mémoire sont dans `docs/logs/`.
   donc ni les fps, ni la mémoire de la carte, ni la file des textures. Il faut l'adapter.
 - Le privé monte jusqu'à 21,5 Go malgré `VICTORY_WINDOW_KB=1024`, et la RAM libre tombe à 152 Mo. Le paging reste la limite sur un PC
   de 16 Go.
+
+## Protocole des parties suivantes (I et après)
+
+Repris de G et H. **Une seule chose change d'une partie à l'autre** : l'exe ou un réglage, celui que donne le manager.
+
+1. **Avant** : le oui de l'utilisateur dans le chat. Aucune compilation en cours (`Get-Process cargo, rustc, link -ErrorAction
+   SilentlyContinue` ne renvoie rien). Fermer navigateurs, Discord, launchers, éditeurs, tout ce qui garde de la RAM (G contre F :
+   p10 de 3,8 à 10,8 fps rien qu'en dégageant le PC). Pas de `victory.exe` déjà ouvert.
+2. **Relevé mémoire**, dans un PowerShell à part, lancé avant le jeu (il attend `victory.exe` et s'arrête 30 s après la fin) :
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\mem-watch.ps1
+   ```
+
+3. **Commande** (celle de H, relevée dans l'en-tête de son log ; `<exe>` est celui que donne le manager, le F1 menu n'y ajoute
+   que `VICTORY_MENU_FRAMEGEN=2`, déjà demandé) :
+
+   ```powershell
+   & <exe> play D:\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe --series-s --res 1440 --dlss quality --framegen 2 --fg-type auto --fps 1000 --set VICTORY_LAZY_COMPARE_MB=64 --set VICTORY_LAZY_NARROW=1 --set VICTORY_SUBMIT_PRIORITY=2 --set VICTORY_REFRESH_AT_SUBMIT=2 --set VICTORY_REFRESH_THREADS=4 --set VICTORY_REFRESH_WHOLE=1 --set VICTORY_REFRESH_GUARDED=1 --set VICTORY_REFRESH_CHECK=1 --set VICTORY_BURY_ASIDE=1 --set VICTORY_WAIT_RESIDENT_UPLOADS=0 --set VICTORY_TEXTURE_ROOM_MARGIN_MB=768
+   ```
+
+   Le seul réglage changé s'ajoute en un `--set` de plus (ou en retire un). Pour la release seule, mêmes options.
+   Le premier lancement d'un exe peut redémarrer une fois (préchauffage) : c'est normal.
+4. **Parcours** : la même sauvegarde, le même trajet que G et H, à pied puis en voiture dans la ville, sans menus ni pause.
+   **Durée : 10 min dans le monde**, comptées depuis l'arrivée dans le monde (G : 7:31, H : 12:17). Noter l'heure des freezes,
+   des textures floues ou manquantes et des objets absents.
+5. **Fin** : fermer la fenêtre du jeu (croix ou Alt+F4), pas le Gestionnaire des tâches, pour que le log se termine par `end =
+   closed` et garde ses lignes de fin. Attendre que `mem-watch.ps1` affiche son résumé (privé max, RAM libre min).
+6. **Fichiers** : le dernier `victory-nvidia-play-*.log` et le dernier `victory-mem-*.csv` de `%LOCALAPPDATA%\victory\logs`,
+   copiés dans `docs/logs/` (le log en `.gz`, sous 640 Kio), et `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` si la partie a
+   planté. Comparer avec G et H :
+
+   ```powershell
+   python -I scripts\bench.py <log G> <log H> <log de la partie>
+   ```
+
+   Rapport : fps médiane / p10, thread d'envoi (dont remises à jour), manques de VRAM, privé max et RAM libre min, textures dues,
+   freezes observés.
