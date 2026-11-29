@@ -4975,6 +4975,7 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         const DRAW: u32 = 0;
+        const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         let Some(fb) = &p.fallback else {
             return false;
@@ -5011,7 +5012,14 @@ impl State {
         };
         let group_bytes = u64::from(fb.group_bytes.max(4));
         let most = (crate::host::MESH_OUT_BYTES / group_bytes).clamp(1, 65_535) as u32;
-        let made = crate::indirect::mesh_fallback_args(list, &bounded, (stride, max), count_arg, most, 3 * fb.primitives);
+        let batched = crate::host::mesh_batch();
+        let made = crate::indirect::mesh_fallback_args(
+            list,
+            &bounded,
+            (stride, max),
+            count_arg,
+            (most, 3 * fb.primitives, batched),
+        );
         // (The clamp and the argument pass bound pipelines of their own.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
@@ -5021,16 +5029,17 @@ impl State {
         let Some(buffer) = list.mesh_out(u64::from(most) * group_bytes) else {
             return false;
         };
-        let (Some(batch), Some(draw)) = (mesh_batch_signature(fb), host_signature(DRAW, 16)) else {
+        let dispatch = if batched {
+            mesh_batch_signature(fb)
+        } else {
+            host_signature(DISPATCH, 16)
+        };
+        let (Some(dispatch), Some(draw)) = (dispatch, host_signature(DRAW, 16)) else {
             once!("no mesh fallback command signatures: indirect mesh draws dropped");
             return false;
         };
         // SAFETY: a live buffer.
         let out = unsafe { buffer.GetGPUVirtualAddress() };
-        // Every record at once: one dispatch call writing each record's
-        // groups at its own place in the buffer, one barrier, one draw call
-        // (a call per record and a barrier between each stalled the GPU for
-        // seconds on draws of thousands of records).
         list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         self.mesh_out = out;
         self.mesh_compute = true;
@@ -5044,25 +5053,59 @@ impl State {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, 0, word) };
             }
-            // SAFETY: an open list with everything set; the signature is of
-            // the bound root signature; the list keeps the argument buffer,
-            // which is readable as indirect arguments.
-            unsafe { list.list.ExecuteIndirect(batch, max, &records, 0, None::<&ID3D12Resource>, 0) };
-            // The signature set a root constant: bind again from scratch.
-            self.host_roots[1] = 0;
-            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            if self.prepare_for(list, false, true) {
-                self.mesh_scissor(list, true);
-                // SAFETY: as above; the draw records follow the dispatch ones.
-                unsafe {
-                    list.list
-                        .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    list.list.ExecuteIndirect(draw, max, &records, u64::from(max) * 16, None::<&ID3D12Resource>, 0);
+            if batched {
+                // Every record at once: one dispatch call writing each
+                // record's groups at its own place in the buffer, one
+                // barrier, one draw call.
+                // SAFETY: an open list with everything set; the signature is
+                // of the bound root signature; the list keeps the argument
+                // buffer, which is readable as indirect arguments.
+                unsafe { list.list.ExecuteIndirect(dispatch, max, &records, 0, None::<&ID3D12Resource>, 0) };
+                // The signature set a root constant: bind again from scratch.
+                self.host_roots[1] = 0;
+                list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if self.prepare_for(list, false, true) {
+                    self.mesh_scissor(list, true);
+                    // SAFETY: as above; the draw records follow the dispatch ones.
+                    unsafe {
+                        list.list.IASetPrimitiveTopology(
+                            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                        );
+                        list.list.ExecuteIndirect(draw, max, &records, u64::from(max) * 16, None::<&ID3D12Resource>, 0);
+                    }
+                    self.mesh_scissor(list, false);
+                    drew = true;
                 }
-                self.mesh_scissor(list, false);
-                drew = true;
+            } else {
+                // One record after the other, the buffer from its start for
+                // each: both halves bound once, then per record only the
+                // pipeline, the barriers and the two calls.
+                if self.prepare_for(list, false, true) {
+                    self.mesh_scissor(list, true);
+                    // SAFETY: an open list; both halves' root arguments are
+                    // set, each pipeline is of its bound root signature; the
+                    // list keeps the argument buffer, readable as indirect
+                    // arguments (a record's dispatch at 4 bytes into its 16).
+                    unsafe {
+                        list.list.IASetPrimitiveTopology(
+                            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                        );
+                        for r in 0..u64::from(max) {
+                            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            list.list.SetPipelineState(&fb.compute.pso);
+                            list.list.ExecuteIndirect(dispatch, 1, &records, r * 16 + 4, None::<&ID3D12Resource>, 0);
+                            list.mesh_out_state(&buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            list.list.SetPipelineState(&p.pso);
+                            list.list.ExecuteIndirect(draw, 1, &records, (u64::from(max) + r) * 16, None::<&ID3D12Resource>, 0);
+                        }
+                    }
+                    self.mesh_scissor(list, false);
+                    drew = true;
+                }
             }
         }
+        // The pipelines were set here behind the cache's back.
+        self.host_pipeline = 0;
         self.mesh_out = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);

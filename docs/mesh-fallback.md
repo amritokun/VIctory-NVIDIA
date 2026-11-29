@@ -24,13 +24,17 @@ pipeline, so buildings, terrain, characters and vehicles were missing
   with the mesh stage's root arguments, then draws `groups × 3 × primitive
   slots` vertices. Dispatches of more groups than the list's buffer holds
   (32 MiB) go in parts, each told its first group (`USER_MESH_FIRST_GROUP`).
-- Indirect mesh dispatches are clamped as before, then a small pass gives
-  every record its place in the buffer (a scan of the records' group
-  counts) and turns it into a dispatch and a draw
-  (`crate::indirect::mesh_fallback_args`). All records then run as one
-  indirect dispatch call (each record sets `USER_MESH_RECORD_BASE`, where
-  its groups write), one barrier and one indirect draw call. Records past
-  what the buffer holds are dropped.
+- Indirect mesh dispatches are clamped as before, then a small pass turns
+  every record into a dispatch and a draw
+  (`crate::indirect::mesh_fallback_args`). By default the records run one
+  after the other: both halves are bound once, then each record is the
+  compute pipeline, a barrier, its indirect dispatch, a barrier, the
+  graphics pipeline and its indirect draw. With `VICTORY_MESH_BATCH=1` the
+  pass also gives every record its place in the buffer (a scan of the
+  records' group counts) and all records run as one indirect dispatch call
+  (each record sets `USER_MESH_RECORD_BASE`, where its groups write), one
+  barrier and one indirect draw call; records past what the buffer holds
+  are dropped.
 
 ## Switch
 
@@ -39,6 +43,11 @@ pipeline, so buildings, terrain, characters and vehicles were missing
 | unset | on when the card has no mesh shaders |
 | `1` | always on (to compare with the mesh path on a card that has them) |
 | `0` | off: mesh pipelines are refused on such cards, as before |
+
+| `VICTORY_MESH_BATCH` | |
+|---|---|
+| unset | indirect mesh records one after the other |
+| `1` | all records of an indirect mesh draw in one dispatch call and one draw call |
 
 ## Limits
 

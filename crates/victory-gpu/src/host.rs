@@ -4707,6 +4707,19 @@ pub(crate) const MESH_OUT_BYTES: u64 = 32 << 20;
 /// series, RX 5000 and older), or always with `VICTORY_MESH_FALLBACK=1`
 /// (to compare the two on a card that has them). `VICTORY_MESH_FALLBACK=0`
 /// leaves mesh pipelines refused on such a host, as before. Logged once.
+/// Whether the mesh fallback runs all records of an indirect mesh draw in
+/// one dispatch call and one draw call (`VICTORY_MESH_BATCH=1`), each
+/// record writing at its own place in the output buffer; else (the
+/// default) one record after the other, a dispatch and a draw each.
+pub(crate) fn mesh_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_BATCH").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "mesh fallback: indirect mesh records in one call (VICTORY_MESH_BATCH)");
+        on
+    })
+}
+
 pub(crate) fn mesh_fallback() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
