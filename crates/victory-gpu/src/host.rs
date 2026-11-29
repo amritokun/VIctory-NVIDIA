@@ -543,11 +543,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    let memory = host().and_then(|h| h.video_memory());
     if crate::residency::pressured() {
         trim_spare_uploads();
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::ahead::trim(memory);
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -2577,13 +2579,14 @@ fn trim_spare_uploads() {
 /// 5-minute session). With memory short they all go, as before: on a
 /// 16 GB PC keeping them cost some 40 ms a frame of waits for flights
 /// (PR #57).
-fn keeps_under_pressure() -> bool {
+pub(crate) fn keeps_under_pressure() -> bool {
     crate::residency::physical_free() >= 8 << 30
 }
 
 /// [`trim_spare_chunks`] for a hard flush (F7).
 pub(crate) fn drop_spare_chunks() {
     trim_spare_chunks();
+    crate::ahead::drop_all();
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
@@ -10042,6 +10045,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -11656,6 +11660,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -11788,6 +11793,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
