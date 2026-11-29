@@ -751,14 +751,30 @@ fn compute_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
-/// Makes `p` on this thread if it is not made yet (waiting for a worker
-/// that is making it); whether it has a host pipeline.
-pub(crate) fn now(p: &Arc<Pending>) -> bool {
+pub(super) enum BuilderPipeline {
+    Ready,
+    Pending,
+    Refused,
+}
+
+/// Prepare a builder stage on the first check. After a deferral, workers
+/// retry it when its cooldown ends without holding up the recording thread.
+pub(super) fn prepare_builder(p: &Arc<Pending>, inline: bool) -> BuilderPipeline {
     if p.left_out.is_some() {
-        return false;
+        return BuilderPipeline::Refused;
     }
-    p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    if p.made.get().is_none() {
+        if inline && !p.retry_waits() {
+            p.make();
+        } else {
+            start(p, REQUESTED);
+        }
+    }
+    match p.made.get() {
+        Some(Some(_)) => BuilderPipeline::Ready,
+        Some(None) => BuilderPipeline::Refused,
+        None => BuilderPipeline::Pending,
+    }
 }
 
 /// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
@@ -1909,6 +1925,7 @@ mod tests {
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it again");
         assert!(p.retry_waits(), "but not at once");
         assert!(!crate::memguard::deferred(), "the thread's flag is taken");
+        assert!(matches!(prepare_builder(&p, true), BuilderPipeline::Pending));
         // Not queued during the pause, and a draw does not wait for it.
         start(&p, REQUESTED);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
@@ -1925,6 +1942,7 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+        assert!(matches!(prepare_builder(&p, false), BuilderPipeline::Refused));
     }
 
     /// A panic after a compile was put off on the thread is a failure of its
@@ -1986,7 +2004,7 @@ mod tests {
         let before = LEFT_OUT.load(Ordering::Relaxed);
         assert!(ready(&p).is_none());
         assert!(ready(&p).is_none());
-        assert!(!now(&p));
+        assert!(matches!(prepare_builder(&p, true), BuilderPipeline::Refused));
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         assert!(p.made.get().is_none());
         assert!(LEFT_OUT.load(Ordering::Relaxed) >= before + 2);
