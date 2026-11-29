@@ -517,6 +517,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // Keep the launcher preset with the arbiter off. Its opt-in uses the
+    // raised automatic threshold unless a saved or explicit setting owns it.
+    if s.get("VICTORY_VRAM_ARBITER").is_some_and(|v| v == "1")
+        && !menu.iter().any(|(k, _)| k == "VICTORY_LEVELS_ON_DEMAND")
+        && !o.more.iter().filter_map(|m| m.split_once('=')).any(|(k, _)| k.trim() == "VICTORY_LEVELS_ON_DEMAND")
+    {
+        s.insert("VICTORY_LEVELS_ON_DEMAND".to_owned(), "auto".to_owned());
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -1567,6 +1575,17 @@ mod tests {
         }
         assert!(stale_switch("VICTORY_PRELOAD"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
+    }
+
+    #[test]
+    fn the_arbiter_uses_auto_unless_levels_are_explicit() {
+        let mut o = options();
+        o.more.push("VICTORY_VRAM_ARBITER=1".to_owned());
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s["VICTORY_LEVELS_ON_DEMAND"], "auto");
+        o.more.push("VICTORY_LEVELS_ON_DEMAND=0".to_owned());
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s["VICTORY_LEVELS_ON_DEMAND"], "0");
     }
 
     #[test]

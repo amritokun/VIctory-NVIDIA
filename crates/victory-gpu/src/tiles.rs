@@ -72,9 +72,17 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+fn levels_wanted(requested: Option<&str>, budget: Option<u64>, arbiter: bool) -> bool {
+    match requested {
+        Some("1") => true,
+        Some("auto") | None => budget.is_some_and(|budget| budget <= (if arbiter { 12 } else { 8 }) << 30),
+        Some(_) => false,
+    }
+}
+
 /// Whether textures are made this way: automatic for adapters with a DXGI
 /// budget up to 8 GiB, unless `VICTORY_LEVELS_ON_DEMAND=0`; `=1` opts in on
-/// larger adapters too. Requires a card that reads zeros from, and drops
+/// larger adapters too. The VRAM arbiter extends auto to 12 GiB. Requires a card that reads zeros from, and drops
 /// writes to, levels without memory (tiled resources tier 2).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -83,15 +91,11 @@ pub(crate) fn wanted() -> bool {
             return false;
         };
         let requested = std::env::var("VICTORY_LEVELS_ON_DEMAND").ok();
-        let wanted = match requested.as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            Some("auto") | None => host
-                .video_memory()
-                .is_some_and(|[budget, ..]| budget <= (8u64 << 30)),
-            Some(_) => false,
+        let budget = match requested.as_deref() {
+            Some("auto") | None => host.video_memory().map(|[budget, ..]| budget),
+            Some(_) => None,
         };
-        if !wanted {
+        if !levels_wanted(requested.as_deref(), budget, crate::asked_for!("VICTORY_VRAM_ARBITER")) {
             return false;
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
@@ -749,6 +753,24 @@ mod tests {
 
     use super::*;
     use crate::host::{compile, transition, warp_adapter};
+
+    #[test]
+    fn levels_follow_the_budget_only_in_auto() {
+        for (budget, old_auto, arbiter_auto) in [
+            (Some(8 << 30), true, true),
+            (Some((103u64 << 30) / 10), false, true),
+            (Some(12 << 30), false, true),
+            (Some((12 << 30) + 1), false, false),
+            (Some(16 << 30), false, false),
+            (None, false, false),
+        ] {
+            for (arbiter, auto) in [(false, old_auto), (true, arbiter_auto)] {
+                for (request, expected) in [(None, auto), (Some("auto"), auto), (Some("0"), false), (Some("1"), true)] {
+                    assert_eq!(levels_wanted(request, budget, arbiter), expected, "{request:?} {budget:?} {arbiter}");
+                }
+            }
+        }
+    }
 
     const SIDE: u32 = 1024;
     const LEVELS: u16 = 11;
