@@ -5,10 +5,18 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
+};
 use windows::core::Interface;
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -58,13 +66,75 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// The nits of SDR white in HDR: `VICTORY_HDR_PAPER_WHITE`, BT.2408's 203 by
-/// default.
+/// The nits of SDR white in HDR: `VICTORY_HDR_PAPER_WHITE`, else the SDR
+/// content brightness that Windows has for the primary display, else
+/// BT.2408's 203. Read once.
 pub(crate) fn paper_white() -> f32 {
-    std::env::var("VICTORY_HDR_PAPER_WHITE")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(203.0)
-        .clamp(80.0, 1000.0)
+    static NITS: OnceLock<f32> = OnceLock::new();
+    *NITS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_HDR_PAPER_WHITE")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite());
+        // SAFETY: plain queries of the system's displays, into our own buffers.
+        let windows = || unsafe {
+            let mut monitor = MONITORINFOEXW::default();
+            monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            GetMonitorInfoW(primary, &mut monitor.monitorInfo)
+                .as_bool()
+                .then_some(())?;
+            let (mut paths, mut modes) = (0, 0);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes)
+                .ok()
+                .ok()?;
+            let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+            let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths,
+                path.as_mut_ptr(),
+                &mut modes,
+                mode.as_mut_ptr(),
+                None,
+            )
+            .ok()
+            .ok()?;
+            path[..paths as usize].iter().find_map(|p| {
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: p.sourceInfo.adapterId,
+                        id: p.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                (DisplayConfigGetDeviceInfo(&mut source.header) == 0
+                    && source.viewGdiDeviceName == monitor.szDevice)
+                    .then_some(())?;
+                // In thousandths of 80 nits.
+                let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                        size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                        adapterId: p.targetInfo.adapterId,
+                        id: p.targetInfo.id,
+                    },
+                    SDRWhiteLevel: 0,
+                };
+                (DisplayConfigGetDeviceInfo(&mut white.header) == 0)
+                    .then_some(white.SDRWhiteLevel as f32 * 0.08)
+            })
+        };
+        let (nits, from) = match asked {
+            Some(nits) => (nits, "VICTORY_HDR_PAPER_WHITE"),
+            None => windows().map_or((203.0, "BT.2408"), |nits| {
+                (nits, "the SDR content brightness in Windows")
+            }),
+        };
+        let nits = nits.clamp(80.0, 1000.0);
+        tracing::info!(nits, from, "HDR: paper white");
+        nits
+    })
 }
