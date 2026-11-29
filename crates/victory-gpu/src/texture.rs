@@ -106,10 +106,11 @@ pub(crate) struct Staging {
 /// A texture's detiling on the card ([`Staging::gpu`]).
 struct Gpu {
     /// Device-local, laid out as `footprints`; in the common state between
-    /// submissions.
-    linear: ID3D12Resource,
-    /// Its pool size ([`linear_buffer`]; 0: not pooled).
-    pooled: u64,
+    /// submissions. With [`detile_lease`], only while a list that copies
+    /// from it is held.
+    linear: Mutex<Linear>,
+    /// Its bytes.
+    total: u64,
     raw: crate::gpudetile::Raw,
     jobs: Vec<crate::gpudetile::Job>,
     /// The submission whose prelude last recorded the detiling (one
@@ -128,6 +129,53 @@ const LINEAR_POOL_MOST: u64 = 256 << 20;
 struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
 unsafe impl Send for SpareLinear {}
+
+struct Linear {
+    buffer: Option<ID3D12Resource>,
+    /// Its pool size ([`linear_buffer`]; 0: not pooled).
+    pooled: u64,
+    /// The lists holding it ([`LinearLease`]).
+    leases: u32,
+}
+
+/// A texture's [`Gpu::linear`] made when a list first copies from it and
+/// given back to the pool once no list that does is held, rather than kept
+/// as long as the staging buffer (`VICTORY_DETILE_LEASE=1`; off by default).
+/// The card detiles it anew in every submission that copies from it.
+fn detile_lease() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DETILE_LEASE"))
+}
+
+/// A list's hold on a texture's [`Gpu::linear`] ([`detile_lease`]), given up
+/// when the list is reset.
+pub(crate) struct LinearLease(Arc<Staging>);
+
+impl Drop for LinearLease {
+    fn drop(&mut self) {
+        let Some(gpu) = &self.0.gpu else {
+            return;
+        };
+        let mut linear = gpu.linear.lock().unwrap_or_else(|e| e.into_inner());
+        linear.leases -= 1;
+        if linear.leases == 0
+            && let Some(buffer) = linear.buffer.take()
+        {
+            give_linear(buffer, linear.pooled);
+        }
+    }
+}
+
+fn give_linear(buffer: ID3D12Resource, pooled: u64) {
+    if pooled == 0 {
+        return;
+    }
+    let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+    if all.1 + pooled <= LINEAR_POOL_MOST {
+        all.1 += pooled;
+        all.0.entry(pooled).or_default().push(SpareLinear(buffer));
+    }
+}
 
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
@@ -705,13 +753,10 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
-        if let Some(gpu) = &self.gpu
-            && gpu.pooled != 0
-        {
-            let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
-                all.1 += gpu.pooled;
-                all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
+        if let Some(gpu) = &mut self.gpu {
+            let linear = gpu.linear.get_mut().unwrap_or_else(|e| e.into_inner());
+            if let Some(buffer) = linear.buffer.take() {
+                give_linear(buffer, linear.pooled);
             }
         }
     }
@@ -1232,6 +1277,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+        if !staging.lease(list) {
+            list.defer_texture(staging);
+            return;
+        }
         list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize });
         return;
     }
@@ -1256,7 +1305,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, staging.copy_source(), staging.copy_base());
+    if !staging.lease(list) {
+        list.defer_texture(staging);
+        return;
+    }
+    record_upload(list, resource, texture, &staging, &staging.copy_source(), staging.copy_base());
     // On the card's way: the list's prelude detiles the staging buffer into
     // the buffer the copies above read, at submission.
     if staging.gpu.is_some() {
@@ -1439,6 +1492,7 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
+        let source = self.staging.copy_source();
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1452,7 +1506,7 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
+                pResource: unsafe { std::mem::transmute_copy(&source) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -2452,8 +2506,37 @@ impl Staging {
     }
 
     /// The buffer the list copies the texture's subresources from.
-    fn copy_source(&self) -> &ID3D12Resource {
-        self.gpu.as_ref().map_or(&self.buffer, |g| &g.linear)
+    fn copy_source(&self) -> ID3D12Resource {
+        match &self.gpu {
+            Some(gpu) => {
+                let linear = gpu.linear.lock().unwrap_or_else(|e| e.into_inner());
+                linear.buffer.clone().expect("a held linear buffer")
+            }
+            None => self.buffer.clone(),
+        }
+    }
+
+    /// Before a list records copies from [`Staging::copy_source`], with
+    /// [`detile_lease`]: holds its buffer for the list, making it if no list
+    /// does. False if it could not be made (the list copies nothing).
+    fn lease(self: &Arc<Self>, list: &HostList) -> bool {
+        let Some(gpu) = self.gpu.as_ref().filter(|_| detile_lease()) else {
+            return true;
+        };
+        {
+            let mut linear = gpu.linear.lock().unwrap_or_else(|e| e.into_inner());
+            if linear.buffer.is_none() {
+                let Some((buffer, pooled)) = host().and_then(|h| linear_buffer(h, gpu.total)) else {
+                    return false;
+                };
+                linear.buffer = Some(buffer);
+                linear.pooled = pooled;
+                gpu.recorded.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            linear.leases += 1;
+        }
+        list.hold_linear(LinearLease(self.clone()));
+        true
     }
 
     /// Offset in [`Staging::copy_source`] where the footprints begin.
@@ -2470,10 +2553,14 @@ impl Staging {
         let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
             return false;
         };
+        let linear = gpu.linear.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = &linear.buffer else {
+            return false;
+        };
         if gpu.recorded.swap(submission, Relaxed) == submission {
             return false;
         }
-        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        crate::gpudetile::record(list, detiler, &self.buffer, target, &gpu.jobs);
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
         true
@@ -3035,11 +3122,16 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let gpu = if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
         let raw = crate::gpudetile::raw_layout(&layout);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw);
-        let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
+        let linear = match &jobs {
+            Some(_) if detile_lease() => Some((None, 0)),
+            Some(_) => linear_buffer(host, total).map(|(b, pooled)| (Some(b), pooled)),
+            None => None,
+        };
         match (jobs, linear) {
-            (Some(jobs), Some((linear, pooled))) => {
+            (Some(jobs), Some((buffer, pooled))) => {
                 crate::gpudetile::STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
+                let linear = Mutex::new(Linear { buffer, pooled, leases: 0 });
+                Some(Gpu { linear, total, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
             }
             _ => {
                 crate::gpudetile::STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

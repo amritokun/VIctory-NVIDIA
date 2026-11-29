@@ -3781,6 +3781,8 @@ struct Deferred {
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// The detiled copies the list's copies read (`VICTORY_DETILE_LEASE`).
+    linear: Vec<crate::texture::LinearLease>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -3892,6 +3894,7 @@ impl Deferred {
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
         self.detiles.clear();
+        self.linear.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
     }
@@ -11310,6 +11313,11 @@ impl HostList {
     /// records the detiling at submission.
     pub(crate) fn detile_first(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().detiles.push(staging);
+    }
+
+    /// Holds a texture's detiled copy until the list is reset.
+    pub(crate) fn hold_linear(&self, lease: crate::texture::LinearLease) {
+        self.deferred().linear.push(lease);
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
