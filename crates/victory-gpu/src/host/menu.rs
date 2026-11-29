@@ -323,6 +323,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
             "YOUR CARD RUNS.",
         ],
+        UPSCALER => [
+            "WHICH UPSCALER DRAWS THE PICTURE SMALLER THEN MAKES IT",
+            "THE DISPLAY SIZE. AUTO PICKS DLSS WHEN IT IS AVAILABLE.",
+            "TITLE USES THE GAME UPSCALING.",
+        ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
             "IN THE WORLD THE GAME WORKS ON A MOVIE NEARLY EVERY FRAME,",
@@ -749,10 +754,12 @@ pub trait GraphicsChoice: Choice {
             requested
         };
 
-        let mut edits = vec![(Self::KEY, value)];
-        if Self::KEY == CONSOLE && value == "series-s" {
+        let series_s_dlss = (Self::KEY == CONSOLE && value == "series-s").then(|| {
             let current_dlss = shared.restart_value(DLSS);
-            let dlss = if current_dlss == "dlaa" { "quality" } else { current_dlss.as_str() };
+            if current_dlss == "dlaa" { "quality".to_owned() } else { current_dlss }
+        });
+        let mut edits = vec![(Self::KEY, value)];
+        if let Some(dlss) = series_s_dlss.as_deref() {
             edits.push((DLSS, dlss));
             edits.push((S_RES, series_s_size(dlss)));
         } else if current_console == "series-s"
@@ -1422,7 +1429,7 @@ pub(super) struct Menu {
     binds: Option<binds::Binds>,
 }
 
-impl Menu { frame_generation_activity: FrameGenerationActivity::Unprepared,
+impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         watch_keys();
@@ -1644,10 +1651,14 @@ impl Menu { frame_generation_activity: FrameGenerationActivity::Unprepared,
     /// Stages the next choice. Saving and live updates are done by the caller.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let item = &ITEMS[i];
         let values = if item.var == FRAMEGEN { frame_generation_options() } else { item.values() };
         let n = values.len() as isize;
-        let now = values.iter().position(|(value, _)| *value == self.values[i]).map_or(-1, |x| x as isize);
+        let now = if item.var == FRAMEGEN {
+            values.iter().position(|(value, _)| *value == self.values[i])
+        } else {
+            index_of(item, &self.values[i])
+        }
+        .map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         // No DLAA on Series S: the title stops at the native 1080p scene size.
         if item.var == DLSS && values[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
@@ -1661,8 +1672,6 @@ impl Menu { frame_generation_activity: FrameGenerationActivity::Unprepared,
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
-        self.match_series_s(item.var);
-        self.note.clear();
         self.match_series_s(item.var);
     }
 
@@ -1689,7 +1698,7 @@ impl Menu { frame_generation_activity: FrameGenerationActivity::Unprepared,
             && !(off && self.values[res] == "720")
             && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
         {
-            value.clone_into(&mut self.values[index]);
+            (*mode).clone_into(&mut self.values[dlss]);
         }
     }
 
@@ -2782,13 +2791,16 @@ mod tests {
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
+        menu.at = x;
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
         menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
+        menu.at = s;
         assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
+        menu.at = console;
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
         // the size and DLSS's mode follow each other on Series S

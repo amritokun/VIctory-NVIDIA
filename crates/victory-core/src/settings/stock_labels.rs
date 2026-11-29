@@ -749,8 +749,8 @@ mod tests {
     #[test]
     fn stock_ids_never_collide_with_our_own() {
         let ours = [
-            super::super::graphics::GRAPHICS_TAB.id(),
-            super::super::graphics::UPSCALING_GROUP.id(),
+            Text::title(0x9a46_cdb1, "Graphics").id(),
+            Text::own("victory_combined_graphics", "VIctory").id(),
         ];
         assert!(
             EN.iter()

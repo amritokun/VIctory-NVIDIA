@@ -288,3 +288,4 @@ pub mod graphics_settings {
         SeriesSResolution, SeriesXResolution,
         frame_generation_option_count, frame_generation_provider_ready, frame_generation_state, log_graphics_memory, request_frame_generation,
     };
+}
