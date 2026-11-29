@@ -614,6 +614,9 @@ fn make_swap_chain(
             return None;
         }
         tracing::info!("FSR 4 frame generation: FidelityFX confirmed swap-chain provider 4.0.0");
+    } else {
+        // Only measured on the FSR 3.x swap chain; FSR 4's 4.0.0 provider keeps its own pacing.
+        pacing(ffx, &mut context);
     }
     camera::clear();
     // Prevent DXGI's exclusive fullscreen Alt+Enter transition, which freezes
@@ -641,6 +644,67 @@ fn make_swap_chain(
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
+}
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12` (ffx_api_framegeneration_dx12.h).
+#[repr(C)]
+struct SwapChainKeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (ffx_framegeneration_api_types.h).
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
+
+/// How the frame interpolation swap chain's presenter waits
+/// (`VICTORY_FSR_PACING`, a list of `hybrid` and `fence`, both if unset;
+/// `spin`: FidelityFX's defaults). By default FidelityFX spins, for the time
+/// to the next present and for the card's fence: in a world timeline (Series
+/// S profile, RTX 3070, i5-11600K, 2026-11-28) its presenter thread ran
+/// 31-40 ms of every 35 ms frame, a whole processor of the twelve, beside the
+/// four list threads (27-36 ms each) and the submitting thread (33-40 ms) the
+/// frame waits for. `hybrid`: it sleeps and spins only the last two timer
+/// ticks (the timer runs at 1 ms, victory-hle's timeBeginPeriod); `fence`: it
+/// waits for the fence with `WaitForSingleObject`. Measured (30 s of thread
+/// times in the world, same machine): presenter 61 % -> 19.5 % of a
+/// processor, interpolation thread 46 % -> under 14 %, the process 853 % ->
+/// 765 %; 20.45 -> 20.90 fps (another pair: 21.15 against 20.89, within the
+/// ±0.5 fps between runs). Only the FSR 3.x swap chain is configured.
+fn pacing(ffx: &Ffx, context: &mut Context) {
+    let asked = std::env::var("VICTORY_FSR_PACING").map_or_else(|_| "hybrid,fence".into(), |v| v.to_ascii_lowercase());
+    let has = |word: &str| asked.split([',', ' ', '+']).any(|w| w.trim() == word);
+    let (hybrid, fence) = (has("hybrid"), has("fence"));
+    if !hybrid && !fence {
+        return;
+    }
+    let mut tuning = PacingTuning {
+        safety_margin_ms: 0.1,
+        variance_factor: 0.1,
+        allow_hybrid_spin: hybrid,
+        hybrid_spin_time: 2,
+        allow_wait_for_single_object_on_fence: fence,
+    };
+    let desc = SwapChainKeyValue {
+        header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+        key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+        u64: 0,
+        ptr: (&raw mut tuning).cast(),
+    };
+    // SAFETY: the swap chain context just made, and a description that lives through the call.
+    let code = unsafe { (ffx.configure)(context, (&raw const desc).cast()) };
+    tracing::info!(code, hybrid, fence, "FSR 3 frame generation: the presenter's pacing (VICTORY_FSR_PACING)");
 }
 
 /// The swap chain's buffers are about to be made again (everything sent has
@@ -1208,6 +1272,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+        assert_eq!(size_of::<SwapChainKeyValue>(), 40);
+        assert_eq!(size_of::<PacingTuning>(), 20);
+        assert_eq!(std::mem::offset_of!(PacingTuning, hybrid_spin_time), 12);
+        assert_eq!(std::mem::offset_of!(PacingTuning, allow_wait_for_single_object_on_fence), 16);
     }
 
     fn facts(dlss: bool, dlss_fg_supported: bool, fsr_loaded: bool, _series_s: bool) -> super::super::Facts {
