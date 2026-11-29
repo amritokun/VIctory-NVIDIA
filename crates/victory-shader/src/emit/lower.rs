@@ -11990,12 +11990,15 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
+            // shortcut: stores are taken to write a float format (the console
+            // converts by the view's format). One channel goes into a view
+            // the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            if !counter && *dmask == 0 {
+                return Err("an image store of no channels");
+            }
+            if !counter && *dmask != 0xF && self.is_counter(src) {
+                return Err("an image store of some channels into a view the program counts in");
             }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -12033,14 +12036,23 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // The console writes the channels the mask leaves out as zero, not
+            // their old values, so no read of the texel is needed and no other
+            // lane's write is lost. Enabled channels sit in consecutive VGPRs
+            // (d16: two per register, low half first), `n` counts them.
             let mut vals = Vec::new();
+            let mut n = 0u8;
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                if (*dmask >> k) & 1 == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
+                let r = if *d16 { n / 2 } else { n };
                 let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
+                n += 1;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if !(n - 1).is_multiple_of(2) {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -13127,15 +13139,19 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // shortcut: typed stores are taken to write a float format.
+                if *offen || *offset != 0 {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                // The console writes channels past the instruction's last as zero;
+                // the view drops those it lacks.
+                for _ in count..4 {
+                    args.push(self.s.m.f32(0));
                 }
                 (69, "bufferStore.f32")
             } else {
