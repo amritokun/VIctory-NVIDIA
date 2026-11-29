@@ -711,7 +711,7 @@ fn waited_line(frames: f64) {
     }
     if !parts.is_empty() {
         tracing::info!(
-            "new memory waited for per frame, by the threads that waited (VICTORY_WAIT_RESIDENT_UPLOADS=0 makes upload memory              resident at once): {}",
+            "new memory waited for per frame, by the threads that waited (VICTORY_WAIT_RESIDENT_UPLOADS=0 makes upload memory resident at once): {}",
             parts.join("; ")
         );
     }
@@ -11723,6 +11723,50 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// heaps' records with the slots after it (15), the lists sent (5).
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Since the last frame-rate line, of the submission's refreshes on all the
+/// threads that do them: copies looked at to find nothing new and the
+/// microseconds of that; copies refreshed and theirs (where none of them is
+/// found new, nothing at all is copied either way).
+static REFRESH_WORK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Adds `n` of `which` (0 looking, 1 refreshing) and the time since `from`.
+fn refresh_work(which: usize, n: u64, from: std::time::Instant) {
+    REFRESH_WORK[2 * which].fetch_add(n, Ordering::Relaxed);
+    REFRESH_WORK[2 * which + 1].fetch_add(from.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// `shadow`'s [`crate::shadow::Shadow::nothing_new`] of `[from, to)`, counted
+/// in [`REFRESH_WORK`].
+fn looked(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+    let started = std::time::Instant::now();
+    let same = shadow.nothing_new(from, to - from);
+    refresh_work(0, 1, started);
+    same
+}
+
+/// For the frame-rate line: where the submission's refreshes go, summed over
+/// the threads (the "refreshes" of the submitting thread's line is the time
+/// it waits for them).
+fn refresh_work_line(frames: f64) {
+    let w: [f64; 4] = std::array::from_fn(|i| REFRESH_WORK[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if w[0] + w[2] > 0.0 {
+        let live = crate::shadow::live_bytes();
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "the submission's refreshes per frame, on all the threads that do them: {:.0} copies looked at for something new in {:.1} ms, {:.0} refreshed in {:.1} ms; host copies of title memory now: {} copies, {} MB in the PC's memory ({} MB of it snapshots to compare with), {} MB on the card ({} MB of it hashes to compare with)",
+            w[0],
+            w[1] / 1000.0,
+            w[2],
+            w[3] / 1000.0,
+            live.copies,
+            mb(live.ram),
+            mb(live.ram_compare),
+            mb(live.card),
+            mb(live.card_compare),
+        );
+    }
+}
+
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -12138,7 +12182,7 @@ fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>)
     let (s, k) = (spans.clone(), keep.clone());
     crate::shadow::wide_each(spans.len(), move |i| {
         let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
+        if !looked(shadow, *from, *to) {
             k[i].store(true, Ordering::Relaxed);
         }
     });
@@ -12527,6 +12571,7 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        refresh_work(1, 1, started);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -12611,10 +12656,12 @@ impl Batch {
         } else {
             let all = spans.len();
             if batch {
+                let checking = std::time::Instant::now();
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
+                refresh_work(0, all as u64, checking);
             } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                spans.retain(|(shadow, from, to)| !looked(shadow, *from, *to));
             }
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
@@ -12793,10 +12840,12 @@ impl Batch {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
+                let checking = std::time::Instant::now();
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
+                refresh_work(0, all as u64, checking);
             } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                self.refreshes.retain(|(shadow, from, to)| !looked(shadow, *from, *to));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -12848,7 +12897,7 @@ impl Batch {
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new(*from, *to - *from) {
+                        if check_noop && looked(shadow, *from, *to) {
                             noops += 1;
                             continue;
                         }
@@ -12901,7 +12950,7 @@ fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, 
     let (r, k) = (refreshes.clone(), keep.clone());
     crate::shadow::wide_each(refreshes.len(), move |i| {
         let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
+        if !looked(shadow, *from, *to) {
             k[i].store(true, Ordering::Relaxed);
         }
     });
@@ -13967,6 +14016,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         early_refresh::line(frames);
+        refresh_work_line(frames);
         waited_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);

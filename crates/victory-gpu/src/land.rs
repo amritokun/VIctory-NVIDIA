@@ -159,7 +159,7 @@ pub(crate) fn log(frames: f64) {
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2} (of it letting go of what finished submissions held          {:.2}; VICTORY_BURY_ASIDE=1 does that on a thread of its own)",
+         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2} (of it letting go of what finished submissions held {:.2}; VICTORY_BURY_ASIDE=1 does that on a thread of its own)",
         u8::from(on()),
         threads(),
         ms(stat::GATHER),

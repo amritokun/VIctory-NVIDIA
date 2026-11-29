@@ -3575,6 +3575,8 @@ pub(crate) enum NotAhead {
     Guarded,
     /// Not write-watched, or not known yet.
     Unwatched,
+    /// A window of title memory outside buffers.
+    Window,
 }
 
 /// Whether a refresh looks if what counts as written is only what a landing
@@ -4521,6 +4523,47 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Bytes of the snapshots copies in the PC's memory hold now (the copy's
+/// bytes from before shaders write it, to compare with once they have).
+static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The memory host copies of title memory take, in bytes ([`live_bytes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveBytes {
+    /// Host copies alive.
+    pub(crate) copies: u64,
+    /// In the PC's memory: the copies' own bytes (for copies in the card's
+    /// memory, their CPU side), but windows mapped from the card.
+    pub(crate) ram: u64,
+    /// Of the PC's memory, what only serves to compare: snapshots in use,
+    /// and the snapshot buffers kept for reuse.
+    pub(crate) ram_compare: u64,
+    /// In the card's memory: copies' card sides (and windows and
+    /// write-combined copies mapped from it).
+    pub(crate) card: u64,
+    /// Of the card's memory, what only serves to compare: the hashes of
+    /// pieces of copies there.
+    pub(crate) card_compare: u64,
+}
+
+/// The memory host copies of title memory take now: in the PC's memory,
+/// on the card, and of each what only serves to compare. Counters, and one
+/// short lock over the snapshot buffers kept.
+///
+/// shortcut: a write-combined copy mapped from the card (`VICTORY_WC_BAR`)
+/// counts in `ram` as well as in `card`; a counter of its own if they matter.
+pub(crate) fn live_bytes() -> LiveBytes {
+    let pool: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let ram_compare = SNAPSHOT_BYTES.load(Ordering::Relaxed) + pool;
+    LiveBytes {
+        copies: LIVE[0].load(Ordering::Relaxed),
+        ram: LIVE[1].load(Ordering::Relaxed).saturating_sub(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)) + ram_compare,
+        ram_compare,
+        card: CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        card_compare: CARD_BYTES[1].load(Ordering::Relaxed),
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -4530,6 +4573,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5524,6 +5570,9 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_none() {
+            SNAPSHOT_BYTES.fetch_add(self.len, Ordering::Relaxed);
+        }
         let snapshot = before.get_or_insert_with(|| pooled(total));
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
@@ -5871,6 +5920,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
             give_back(bytes);
         }
     }
@@ -6279,6 +6329,9 @@ impl Shadow {
         if self.place.is_some() || self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed) {
             return Some(NotAhead::Written);
         }
+        if self.window && !crate::host::early_refresh::windows() {
+            return Some(NotAhead::Window);
+        }
         if let Some(card) = &self.card {
             if !cards || crate::host::upcheck::on() {
                 return Some(NotAhead::Card);
@@ -6546,8 +6599,16 @@ impl Shadow {
             return;
         }
         const SAMPLE: usize = 256;
-        // Blocks found differing: how many refreshes in a row.
-        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+        // Blocks found differing: how many refreshes in a row, and at the
+        // last of them the copy, and hashes of its sample and title memory's.
+        type Seen = (u32, u64, u64, u64);
+        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, Seen>>> = Mutex::new(None);
+        let hash = |bytes: &[u8]| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        };
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
         let mut title = [0u8; SAMPLE];
@@ -6563,9 +6624,16 @@ impl Shadow {
                 if copy == &title[..n] {
                     map.remove(&at);
                 } else {
-                    let times = map.entry(at).or_insert(0);
-                    *times += 1;
-                    if *times == 3 {
+                    let (copy_hash, title_hash) = (hash(copy), hash(&title[..n]));
+                    let seen = map.entry(at).or_insert((0, self.id, copy_hash, title_hash));
+                    // Which side moved since the last refresh that found it so
+                    // (of the same copy): the copy (something wrote it that is
+                    // no refresh: the card, in place or through an undeclared
+                    // view) or title memory (a write nothing told of).
+                    let (same_copy, copy_moved, title_moved) = (seen.1 == self.id, seen.2 != copy_hash, seen.3 != title_hash);
+                    *seen = (seen.0 + 1, self.id, copy_hash, title_hash);
+                    let times = seen.0;
+                    if times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
                             tracing::warn!(
@@ -6585,6 +6653,9 @@ impl Shadow {
                                 ahead_refreshes = self.ahead_refreshes.load(Ordering::Relaxed),
                                 this_one_ahead = self.last_ahead.load(Ordering::Relaxed),
                                 thread = std::thread::current().name().unwrap_or("?"),
+                                same_copy,
+                                copy_moved,
+                                title_moved,
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
