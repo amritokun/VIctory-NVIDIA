@@ -36,6 +36,16 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
+/// Paths whose long runs of `0x` literals are names, not data, with the reason.
+/// Only the literal-run rule is lifted: the file type, size, text and magic
+/// checks still apply, and so does the hex/base64 run rule.
+const LITERAL_RUN_EXCEPTIONS: &[(&str, &str)] = &[(
+    "crates/victory-loader/src/heap_sites/frame_users.rs",
+    "the frame allocator's site table: a row names its window by its offset in the image, its \
+     length and a BLAKE3-64 tag, and the title's bytes are not in it (see the module docs and \
+     docs/asset-policy.md)",
+)];
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -176,7 +186,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         && run > MAX_ENCODED_RUN
     {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
-    } else {
+    } else if !LITERAL_RUN_EXCEPTIONS.iter().any(|(p, _)| *p == path) {
         let digits = longest_hex_literal_run(content);
         if digits > MAX_ENCODED_RUN {
             problems.push(format!(
@@ -250,6 +260,44 @@ mod tests {
         assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
     }
 
+    /// The frame allocator's site table is image offsets and tags, not the
+    /// title's bytes: its literal run is allowed, every other rule still applies
+    /// to that path, and the same run under any other name is still refused.
+    #[test]
+    fn the_site_tables_literal_run_is_allowed_and_nothing_else_is() {
+        let path = "crates/victory-loader/src/heap_sites/frame_users.rs";
+        let table = format!(
+            "const ROWS: &[u32] = &[{}];\n",
+            (0..600)
+                .map(|i| format!("0x{:08x},", i * 7))
+                .collect::<String>()
+        );
+        assert!(
+            check(path, table.as_bytes()).is_empty(),
+            "the offsets and tags are allowed"
+        );
+        assert!(
+            !check(
+                "crates/victory-loader/src/heap_sites/pool_users.rs",
+                table.as_bytes()
+            )
+            .is_empty(),
+            "the same run anywhere else is still data"
+        );
+        assert!(
+            check(path, b"MZ\x90\0")
+                .iter()
+                .any(|p| p.contains("executable")),
+            "a format's magic is still refused"
+        );
+        assert!(
+            check(path, &vec![b'a'; 1100 * 1024])
+                .iter()
+                .any(|p| p.contains("limit")),
+            "the size limit still applies"
+        );
+    }
+
     #[test]
     fn rejects_game_like_files() {
         assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
@@ -270,8 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_data_smuggled_into_text() {
-        let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
+    fn rejects_data_smuggled_into_text() {        let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
         assert!(!check("src/blob.rs", blob.as_bytes()).is_empty());
     }
 
