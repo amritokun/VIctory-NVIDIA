@@ -9,12 +9,10 @@ use victory_core::settings::Text;
 use victory_loader::{LoadedImage, read_memory};
 
 use super::native_list::NativeList;
-use super::stock_catalogue;
 use super::settings_list::{ADVANCED, DISPLAY, ListSetting};
 use crate::title_pattern::find_once;
 
 pub(super) const GRAPHICS_TAB: Text = Text::title(0x9a46_cdb1, "Graphics");
-const COMBINED_GROUP: Text = Text::own("victory_combined_graphics", "VIctory");
 const DISPLAY_GROUP: Text = Text::own("victory_graphics_display", "Display");
 const ADVANCED_GROUP: Text = Text::own("victory_graphics_advanced", "Advanced");
 const GROUPS: [(Text, &[ListSetting]); 2] =
@@ -64,7 +62,7 @@ impl UpscalingSection {
 
     /// Every text the section shows, for the menu's text table.
     pub(super) fn texts() -> Vec<Text> {
-        let mut texts = vec![GRAPHICS_TAB, COMBINED_GROUP];
+        let mut texts = vec![GRAPHICS_TAB];
         for (heading, rows) in GROUPS {
             texts.push(heading);
             for setting in rows {
@@ -72,10 +70,6 @@ impl UpscalingSection {
                 texts.extend_from_slice(setting.helps());
                 texts.extend(setting.labels());
             }
-        }
-        if let Some((_, captions)) = stock_catalogue::page() {
-            texts.extend([stock_catalogue::HEADING, stock_catalogue::HELP]);
-            texts.extend_from_slice(captions);
         }
         texts
     }
@@ -93,16 +87,30 @@ impl UpscalingSection {
         super::menu_text::provide(image_base, &texts) == texts.len()
     }
 
+    /// Adds the two missing native subsection titles before the larger stock catalogue.
+    /// Their availability must not depend on whether every unrelated stock string fits.
+    pub(super) fn provide_stock_headings(&self, image_base: usize) -> bool {
+        use victory_core::settings::stock_labels::headings_for_locale;
+        let locale = std::env::var("VICTORY_LOCALE").unwrap_or_default();
+        let texts: Vec<_> = headings_for_locale(&locale)
+            .iter()
+            .map(|entry| (entry.heading.id(), entry.heading.english()))
+            .collect();
+        super::menu_text::provide(image_base, &texts) == texts.len()
+    }
+
+    /// Adds stock row names and help text. The subsection titles are inserted separately first.
     pub(super) fn provide_stock_text(&self, image_base: usize) -> bool {
         use victory_core::settings::stock_labels as stock;
         let locale = std::env::var("VICTORY_LOCALE").unwrap_or_default();
         let texts: Vec<_> = stock::for_locale(&locale).iter().flat_map(|label| label.texts())
             .chain(stock::unnamed_for_locale(&locale).iter().flat_map(|row| [row.name, row.help]))
             .chain(stock::extra_help_for_locale(&locale).iter().map(|entry| entry.help))
-            .chain(stock::headings_for_locale(&locale).iter().map(|entry| entry.heading))
             .map(|text| (text.id(), text.english()))
             .collect();
-        super::menu_text::provide(image_base, &texts) == texts.len()
+        let held = super::menu_text::provide(image_base, &texts);
+        tracing::info!(target: "menu_trace", held, total = texts.len(), "stock Graphics text entries provided");
+        held == texts.len()
     }
 
     /// Appends the section to the live Settings contents.
@@ -119,31 +127,25 @@ impl UpscalingSection {
             // SAFETY: the owner is live on the menu thread, as required by append.
             unsafe { self.append_group(owner, &key, rows) };
         }
-        if let Some((number, captions)) = stock_catalogue::page() {
-            let key = GroupKey {
-                label: stock_catalogue::HEADING.id(),
-                order: GROUP_ORDER - GROUPS.len() as u32,
-            };
-            // SAFETY: same live owner as the VIctory groups above.
-            let group = unsafe { (self.group)(owner, &key) };
-            if group != 0 {
-                for caption in captions {
-                    // SAFETY: the title owns this group. A zero action creates
-                    // a presentation row with no setting or stock setter.
-                    unsafe { (self.button)(group, 0, 0, caption.id(), stock_catalogue::HELP.id()) };
-                }
-                tracing::info!(target: "menu_trace", page = number, rows = captions.len(),
-                    "appended read-only stock Graphics captions");
-            }
-        }
     }
 
-    /// Appends all VIctory controls in one group alongside the original rows.
-    pub(super) unsafe fn append_combined(&self, owner: usize) {
-        let rows = GROUPS.into_iter().flat_map(|(_, rows)| rows);
-        let key = GroupKey { label: COMBINED_GROUP.id(), order: GROUP_ORDER };
-        // SAFETY: the caller supplies the live Graphics owner before finalization.
-        unsafe { self.append_group(owner, &key, rows) };
+    /// Appends VIctory's Display and Advanced controls to the matching native
+    /// stock groups. It never creates a second group or changes the native order.
+    ///
+    /// # Safety
+    /// owner is the live Graphics owner on the menu thread, before finalization.
+    pub(super) unsafe fn append_stock_groups(&self, owner: usize) {
+        use victory_core::settings::stock_labels::headings_for_locale;
+        let locale = std::env::var("VICTORY_LOCALE").unwrap_or_default();
+        for (heading, (_, rows)) in headings_for_locale(&locale).iter().zip(GROUPS) {
+            if let Some(group) = stock_group(owner, heading.holds) {
+                // SAFETY: the group is owned by this live menu and was found by a member row.
+                unsafe { self.append_rows(group, rows) };
+            } else {
+                tracing::warn!(target: "menu_trace", holds = heading.holds,
+                    "native stock Graphics group not found; VIctory rows not merged");
+            }
+        }
     }
 
     pub(super) fn combined_row_count() -> u32 {
@@ -159,6 +161,19 @@ impl UpscalingSection {
         // SAFETY: the caller's live menu owner on its own thread; the title
         // reads the key at once and owns the returned group.
         let group = unsafe { (self.group)(owner, key) };
+        // SAFETY: the title owns this group for the duration of the menu visit.
+        unsafe { self.append_rows(group, rows) };
+    }
+
+    /// Appends custom rows to an already existing native group.
+    ///
+    /// # Safety
+    /// group is a live group owned by the title on the menu thread.
+    unsafe fn append_rows(
+        &self,
+        group: usize,
+        rows: impl IntoIterator<Item = &'static ListSetting>,
+    ) {
         if group == 0 {
             return;
         }
@@ -187,39 +202,56 @@ impl UpscalingSection {
                 added += 1;
             }
         }
-        tracing::info!(target: "menu_trace", rows = added, group = key.label, "appended VIctory Graphics group");
+        tracing::info!(target: "menu_trace", rows = added, group, "appended VIctory Graphics rows to group");
     }
 }
 
-/// Supplies missing stock group titles based on a known member.
+/// Finds the native group containing a row that identifies one stock subsection.
+fn stock_group(owner: usize, holds: u32) -> Option<usize> {
+    const MAX_GROUPS: usize = 128;
+    const MAX_ROWS: usize = 128;
+    let vector = read_memory(owner + 0x218, 16)?;
+    let (groups, count) = group_vector(&vector, MAX_GROUPS)?;
+    let records = read_memory(groups, count * 0x20)?;
+    for (index, group) in records.chunks_exact(0x20).enumerate() {
+        let Some((rows, row_count)) = group_vector(group, MAX_ROWS) else { continue };
+        if row_count == 0 {
+            continue;
+        }
+        let Some(row_bytes) = read_memory(rows, row_count * size_of::<usize>()) else { continue };
+        let contains = row_bytes.as_chunks::<8>().0.iter().any(|row| {
+            let row = usize::from_le_bytes(*row);
+            row.checked_add(0x1c)
+                .and_then(|at| read_memory(at, 4))
+                .is_some_and(|bytes| u32::from_le_bytes(bytes[..4].try_into().unwrap()) == holds)
+        });
+        if contains {
+            return Some(groups + index * 0x20);
+        }
+    }
+    None
+}
+
+/// Supplies missing stock group titles based on a known member. The title's
+/// group label starts at zero; it is not inferred from the group's position.
 pub(super) fn name_stock_groups(owner: usize) {
     use victory_core::settings::stock_labels::headings_for_locale;
     let locale = std::env::var("VICTORY_LOCALE").unwrap_or_default();
-    let Some(vector) = read_memory(owner + 0x218, 16) else { return };
-    let Some((groups, count)) = group_vector(&vector, 128) else { return };
-    let Some(records) = read_memory(groups, count * 0x20) else { return };
-    for (index, group) in records.chunks_exact(0x20).enumerate() {
-        let label = u32::from_le_bytes(group[0x10..0x14].try_into().unwrap());
-        let Some((rows, count)) = group_vector(group, 128) else { continue };
-        let Some(rows) = read_memory(rows, count * size_of::<usize>()) else { continue };
-        let names = rows.as_chunks::<8>().0.iter().filter_map(|row| {
-            let at = usize::from_le_bytes(*row).checked_add(0x1c)?;
-            Some(u32::from_le_bytes(read_memory(at, 4)?.try_into().ok()?))
-        });
-        if let Some(heading) = names.filter_map(|name| {
-            headings_for_locale(&locale).iter().find(|heading| heading.holds == name)
-        }).next() {
-            if label != 0 && super::menu_text::contains_known(label) != Some(false) {
-                continue;
-            }
-            let replacement = heading.heading.id();
-            if super::menu_text::contains_known(replacement) != Some(true) {
-                continue;
-            }
-            // SAFETY: the caller's live owner, before the title finalizes its groups.
-            unsafe { std::ptr::write_unaligned((groups + index * 0x20 + 0x10) as *mut u32, replacement) };
-            tracing::debug!(target: "menu_trace", label, replacement, "bound missing stock Graphics title");
+    for heading in headings_for_locale(&locale) {
+        let Some(group) = stock_group(owner, heading.holds) else { continue };
+        let Some(bytes) = read_memory(group + 0x10, 4) else { continue };
+        let label = u32::from_le_bytes(bytes.try_into().unwrap());
+        if label != 0 && super::menu_text::contains_known(label) != Some(false) {
+            continue;
         }
+        let replacement = heading.heading.id();
+        if super::menu_text::contains_known(replacement) != Some(true) {
+            continue;
+        }
+        // SAFETY: the caller's live owner, before the title finalizes its groups.
+        unsafe { std::ptr::write_unaligned((group + 0x10) as *mut u32, replacement) };
+        tracing::debug!(target: "menu_trace", holds = heading.holds, label, replacement,
+                        "bound missing stock Graphics title");
     }
 }
 
@@ -321,6 +353,16 @@ mod tests {
                 .iter()
                 .all(|t| !t.english().is_empty())
         );
+    }
+
+    #[test]
+    fn stock_headings_match_the_custom_groups_in_native_order() {
+        use victory_core::settings::stock_labels::EN_HEADINGS;
+        assert_eq!(EN_HEADINGS.len(), GROUPS.len());
+        for (stock, (custom, rows)) in EN_HEADINGS.iter().zip(GROUPS) {
+            assert_eq!(stock.heading.english(), custom.english());
+            assert!(!rows.is_empty());
+        }
     }
 
 }

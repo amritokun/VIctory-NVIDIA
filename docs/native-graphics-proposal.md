@@ -53,9 +53,9 @@ monitor-output selection remain separate concepts.
 
 When a setting is unavailable, VIctory publishes its availability to the native row. The game can then show its own lock icon and greyed-out label. Availability is checked again when a choice is saved, so a disabled row cannot be bypassed by sending a commit directly.
 
-The stock Graphics row factory is blocked for this tab. This keeps the tab's edit, save, and reset paths under VIctory's control rather than accidentally invoking the title's stock setting callbacks.
+The native stock Graphics rows are retained and their missing name/help IDs are patched in place. Their setting callbacks are disabled: stock rows are visible and read-only until each setter's save and reset behavior is verified. VIctory's own Display and Advanced controls are appended to the matching native groups rather than creating duplicate subsection groups.
 
-A separate read-only catalogue can show 77 stock Graphics captions for reference. Those captions have no stock setting descriptor, value, setter, or action attached. Optional paging uses `VICTORY_MENU_STOCK_PAGE`, with at most 12 captions per page; it is not a stock Graphics editor.
+The stock rows are the game's original native controls with VIctory-supplied text IDs. Their edit callbacks remain disabled until the native setter contract is verified.
 
 ## Display behavior
 

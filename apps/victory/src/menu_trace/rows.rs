@@ -113,6 +113,17 @@ impl VisitState {
     }
 }
 
+/// Stock rows are included by default; explicit values retain diagnostic modes.
+fn stock_probe_mode(probe: Option<&std::ffi::OsStr>) -> (bool, bool) {
+    match probe {
+        None => (true, true),
+        Some(value) if value == std::ffi::OsStr::new("combined") => (true, true),
+        Some(value) if value == std::ffi::OsStr::new("1") => (true, false),
+        Some(value) if value == std::ffi::OsStr::new("0") => (false, false),
+        _ => (false, false),
+    }
+}
+
 thread_local! {
     static VISIT: Cell<VisitState> = const { Cell::new(VisitState::new(0)) };
 }
@@ -139,10 +150,14 @@ pub(super) fn install(image: &LoadedImage, trace_groups: bool) -> Result<bool> {
     let Some(upscaling) = UpscalingSection::locate(image) else {
         return Ok(false);
     };
+    // Stock Graphics rows are included with their text IDs patched by default.
+    // "1" is stock-only; "0" is VIctory-only; "combined" is the default.
     let probe = std::env::var_os("VICTORY_MENU_STOCK_PROBE");
-    let stock_probe = probe.as_deref().is_some_and(|value| value == "1" || value == "combined");
-    let combined_probe = probe.as_deref().is_some_and(|value| value == "combined")
-        && install_row_pool(image)?;
+    let (stock_probe, combined) = stock_probe_mode(probe.as_deref());
+    let combined_probe = combined && install_row_pool(image)?;
+    if combined && !combined_probe {
+        eprintln!("VIctory: shared stock Graphics row pool could not be expanded; custom rows were not appended");
+    }
     let image_base = image.base();
     // SAFETY: both original callees and the argument setup at their call sites
     // were identified above. The loaded image is live for the title's lifetime.
@@ -353,15 +368,21 @@ extern "win64" fn visit_rows(source: usize, visitor: usize, after: usize) {
         .unwrap_or_default() as u32;
     // The title has released all previous groups before visiting the new tab.
     hooks.upscaling.clear_rows();
+    // Insert the missing subsection titles first: failure to fit an unrelated
+    // stock caption must never suppress Display and Advanced.
+    let has_stock_headings = hooks.stock_probe
+        && hooks.upscaling.provide_stock_headings(hooks.image_base);
+    if hooks.stock_probe {
+        let _ = hooks.upscaling.provide_stock_text(hooks.image_base);
+    }
     let has_text = hooks.upscaling.provide_text(hooks.image_base);
-    let has_stock_text = hooks.stock_probe && hooks.upscaling.provide_stock_text(hooks.image_base);
     let previous = VISIT.replace(VisitState::new(label));
     (hooks.visit)(source, visitor, after);
     let current = VISIT.replace(previous);
     if let Some(owner) = context.as_deref().and_then(|bytes| usize_at(bytes, 0x18))
         && owner != 0
     {
-        if label == GRAPHICS_LABEL && has_stock_text {
+        if label == GRAPHICS_LABEL && has_stock_headings {
             super::upscaling::name_stock_groups(owner);
         }
         let trace = hooks.trace_groups && matches!(label, DISPLAY_LABEL | GRAPHICS_LABEL);
@@ -375,7 +396,7 @@ extern "win64" fn visit_rows(source: usize, visitor: usize, after: usize) {
             // traversal and before the title sorts or publishes the groups.
             unsafe {
                 if combined {
-                    hooks.upscaling.append_combined(owner);
+                    hooks.upscaling.append_stock_groups(owner);
                 } else {
                     hooks.upscaling.append(owner);
                 }
@@ -397,6 +418,7 @@ extern "win64" fn make_row(descriptor: usize) -> usize {
     let row = state.build_row(hooks.stock_probe, || (hooks.make)(descriptor));
     if row != 0 && state.label == GRAPHICS_LABEL && hooks.stock_probe {
         name_unnamed_row(row, &mut state);
+        make_stock_row_read_only(row);
     }
     if matches!(state.label, DISPLAY_LABEL | GRAPHICS_LABEL) {
         VISIT.set(state);
@@ -422,6 +444,15 @@ fn record_row(hooks: &Hooks, state: VisitState, row: usize) {
     tracing::info!(target: "menu_trace", tab = %format_args!("{:08x}", state.label),
                    number = state.made, vtable = %format_args!("title+{vtable_rva:#x}"),
                    metadata = %format_args!("{fields:08x?}"), "native settings row metadata");
+}
+
+/// Prevents stock Graphics callbacks from reaching the title's unverified
+/// save path. The rows remain visible; only VIctory-owned rows are editable.
+fn make_stock_row_read_only(row: usize) {
+    const EDITABLE: usize = 0x3a;
+    // SAFETY: the title's fresh row is on the menu thread. This is the same
+    // base-row flag NativeList::adopt sets for VIctory-owned rows.
+    unsafe { std::ptr::write_unaligned((row + EDITABLE) as *mut u8, 0) };
 }
 
 /// Gives a stock Graphics row that has no name ID (so no text can be found
@@ -494,6 +525,14 @@ fn usize_at(bytes: &[u8], offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_rows_and_custom_rows_are_the_default() {
+        assert_eq!(stock_probe_mode(None), (true, true));
+        assert_eq!(stock_probe_mode(Some(std::ffi::OsStr::new("combined"))), (true, true));
+        assert_eq!(stock_probe_mode(Some(std::ffi::OsStr::new("1"))), (true, false));
+        assert_eq!(stock_probe_mode(Some(std::ffi::OsStr::new("0"))), (false, false));
+    }
 
     #[test]
     fn native_graphics_skips_the_stock_factory() {

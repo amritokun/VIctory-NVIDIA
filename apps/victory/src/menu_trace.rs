@@ -10,7 +10,6 @@ mod native_list;
 mod option_labels;
 mod rows;
 mod settings_list;
-mod stock_catalogue;
 mod upscaling;
 
 use crate::title_pattern::find_once;
