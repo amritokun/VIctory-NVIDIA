@@ -635,7 +635,13 @@ fn main() -> Result<()> {
             // Other mods, each in its own place: after MFG's slot, before the title runs.
             play::load_mods();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+            let result = run::run(&ready.exe, Unimplemented::Trap, false, true, console);
+            if let Err(error) = &result
+                && let Err(log_error) = ready.log_run_error(error)
+            {
+                eprintln!("Could not save the startup error: {log_error:#}");
+            }
+            result
         });
         if let Err(e) = &done
             && bare
