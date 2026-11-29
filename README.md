@@ -368,8 +368,9 @@ RenoDX DLSS 5 consumer 8.5.0-rc10. It works with the script launcher
 4. **Home (Pos1)** opens the ReShade/RenoDX overlay with the DLSS 5 options.
 
 What to expect: in our tests the DLSS 5 pass was active once, not in every
-run, and nothing is promised beyond that. There is no Ray Reconstruction. If
-the feeder's files are missing, the start stops and says which one.
+run, and nothing is promised beyond that. Ray Reconstruction is a separate
+switch (see **DLSS Ray Reconstruction** below).
+If the feeder's files are missing, the start stops and says which one.
 
 **FAST INPUT**
 
@@ -397,6 +398,102 @@ on through Streamline, also without DLSS or frame generation. Both launchers
 start with ON; with DLSS frame generation on, OFF is kept at ON, as frame
 generation needs Reflex. It applies after a restart. We have not measured
 its effect on latency in the game yet.
+
+**DLSS Ray Reconstruction (F1 > RAY RECONSTRUCTION)**
+
+DLSS Ray Reconstruction (RR) takes the place of DLSS Super Resolution and also
+replaces the game's own denoising, from the game's G-buffer (albedo, normals,
+roughness, specular). It is off by default (`VICTORY_RR=1` or **F1 > RAY
+RECONSTRUCTION > ON**, applies after a restart) and needs DLSS on. Whenever a
+guide is missing or refused, that frame is upscaled by DLSS SR as before and
+the log says why; RR never leaves a frame without upscaling. It is not proven
+in the game yet: until the log says `first upscaling recorded in place of DLSS
+SR`, DLSS SR does the work.
+
+RR needs two more NVIDIA files from the same official Streamline 2.14.16
+archive. They are fetched and signature-checked like the others:
+
+```powershell
+.\Get-NVIDIA-DLSS.cmd -RayReconstruction
+```
+
+| File | Folder | Put there by |
+| --- | --- | --- |
+| `sl.dlss_d.dll` (2.14.16) | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd -RayReconstruction` |
+| `nvngx_dlssd.dll` (310.9.16) | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd -RayReconstruction` |
+
+The same folder as `sl.interposer.dll` and `nvngx_dlss.dll`; another folder
+can be named with `VICTORY_STREAMLINE_DIR`. Both are taken only with a valid
+NVIDIA signature. Not next to `game_scarlett_master.exe`, and never in this
+repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
+`%LOCALAPPDATA%\victory\rr-probe\` (how the G-buffer was found);
+`VICTORY_RR_GBUFFER` names another mapping (see [docs/dlss.md](docs/dlss.md)).
+
+**F1 > GAME SETTINGS, the view lines at the top**
+
+- **FIELD OF VIEW (FOV)**, 0.70 to 1.50 (`VICTORY_FOV`), live: widens or
+  narrows every camera of the picture's shape, the frame before's view too
+  (TAA and DLSS stay consistent), mirrors and other derived views left alone.
+- **LENS FLARES** off (`VICTORY_LENS_FLARE=0`), live: the game's own
+  `PhotoMode_LensFlaresMin` modifier, applied every frame.
+- **VIGNETTE** off (`VICTORY_VIGNETTE=0`), live: every vignette reaches the
+  card with strength 0 (weather, time of day, aiming, effects). The dark
+  gradient at the top and bottom stays.
+- **DEPTH OF FIELD (DOF)** off (`VICTORY_DOF=0`), at the next start: the game
+  sets up no depth of field, cutscenes and scopes included.
+- **UNLOCK HIDDEN SETTINGS** (`VICTORY_HIDDEN_SETTINGS=1`): the 21 rows the
+  console build hides in the game's own settings menu are shown (Camera >
+  first person: field of view on foot and in vehicles, auto level, head bob,
+  first person when knocked down, in cover, in vehicles, hood camera,
+  underwater; Controller > first person aim and look). The game keeps their
+  values itself; nothing of ours is written into its settings. The camera
+  rows have no names in the game:
+- **SHOW MENU NAMES** shows them as a numbered list at the right edge of the
+  screen, in the F1 menu's language, while the game's menu stays usable; F1
+  brings the F1 menu back.
+
+All of these change the running game in memory only; no game file is
+touched. Each checks the bytes it changes first and shows NOT ACTIVE instead
+when they differ (another build of the title).
+
+### New in this special version, in short
+
+1. **DLSS 5 render path** through ReShade, DLSS5-Feeder and RenoDX
+   (F1 > RENDER PATH, overlay on Home/Pos1), with `Get-DLSS5-Feeder.cmd`.
+2. **FAST INPUT**: the controller read every 2 ms instead of 8 ms.
+3. **ALIASED RENDER TARGETS** off by default, against frame generation
+   flicker (F1 switch).
+4. **SWAP CHAIN BUFFERS** 2 to 8 in F1.
+5. **NVIDIA REFLEX** off / on / boost, also without DLSS or frame generation.
+6. **DLSS Ray Reconstruction** with a G-buffer probe (F1 > RAY RECONSTRUCTION).
+7. **F1 LANGUAGE**: the whole F1 menu in ENGLISH or DEUTSCH.
+8. **F1 HELP** on/off: a longer plain-language explanation of every line,
+   with its default and current value.
+9. **LOGGING** on/off, plus **RESHADE DEBUG LOG** and **RENODX DEBUG LOG**.
+10. **GAME SETTINGS**: the game's `settings.xml` in F1, with sliders and typed
+    input (a point, no comma), the title's own ranges, steps and defaults,
+    SAVE and PERSISTENT.
+11. **Quality levels** including 4 = CUSTOM and 5 = SPECIAL.
+12. **ADVANCED**: about 50 further quality settings of the title with their
+    defaults.
+13. **GPU CHANGE DETECTION** (`VICTORY_GPU_DIRTY`): finding changed memory on
+    the card with D3D12 compute instead of on the CPU.
+14. **FIELD OF VIEW (FOV)** slider, live.
+15. **LENS FLARES** off, live.
+16. **VIGNETTE** off, live.
+17. **DEPTH OF FIELD** off, at the next start.
+18. **UNLOCK HIDDEN SETTINGS**: the game menu's hidden first person rows.
+19. **SHOW MENU NAMES**: their names at the right edge of the screen.
+20. **X3D OPTION**: every Ryzen X3D model, AUTO or a manual CPU list; on two-CCD
+    models the hot threads go to the CCD with 3D V-Cache (no effect on one-CCD
+    models such as the 5800X3D, and the page says so).
+21. **VRAM PRESETS**: NVIDIA and AMD tiles, a list of cards with their memory
+    (the installed one detected), presets for 6 to 32 GB.
+22. **VRAM MANUAL (EXPERT)**: a BIOS-style page with 19 memory switches, each
+    explained with examples for 8, 10, 12, 16 and 32 GB (measured values
+    marked, the rest marked as starting points).
+23. **Launcher**: the feeder's copy of `victory.exe` is never stale.
+24. **Diagnostics builds** compile again (`--features diagnostics`).
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
