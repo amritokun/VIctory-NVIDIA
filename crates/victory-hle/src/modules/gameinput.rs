@@ -121,7 +121,13 @@ const DEVICES: usize = PADS + 3;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
-const POLL: Duration = Duration::from_millis(8);
+/// How long the polling thread sleeps between reads of the host's input: 8 ms, or 2 ms with
+/// `VICTORY_FAST_INPUT=1` (FAST INPUT in the F1 menu; scripts\play-foxhound.ps1 turns it on),
+/// for less delay between a press and the reading the title gets, at a little more CPU time.
+/// Read once, when the hub starts.
+fn poll_interval(fast: Option<&str>) -> Duration {
+    Duration::from_millis(if fast == Some("1") { 2 } else { 8 })
+}
 
 /// The keyboard's stand-in gamepad (key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
@@ -736,9 +742,10 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
+        let poll = poll_interval(std::env::var("VICTORY_FAST_INPUT").ok().as_deref());
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll);
                 hub.poll();
             }
         });
@@ -4161,5 +4168,13 @@ mod raw {
         assert!(!raw_report(std::ptr::null(), &mut report));
         assert!(report.is_null());
         assert!(!raw_report(std::ptr::null(), std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn fast_input_poll_is_opt_in() {
+        assert_eq!(poll_interval(None), Duration::from_millis(8));
+        assert_eq!(poll_interval(Some("0")), Duration::from_millis(8));
+        assert_eq!(poll_interval(Some("")), Duration::from_millis(8));
+        assert_eq!(poll_interval(Some("1")), Duration::from_millis(2));
     }
 }
