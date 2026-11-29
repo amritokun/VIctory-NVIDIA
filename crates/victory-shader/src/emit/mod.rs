@@ -1390,6 +1390,13 @@ pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) ->
     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
 }
 
+/// `VICTORY_WAVE_FOLDED_LANES=1`: a folded program takes its branches on lane masks per lane
+/// where it can (see `folded`), as before 2026-11-29.
+fn folded_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED_LANES").is_some_and(|v| v == "1"))
+}
+
 /// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
 /// `s_mov_b64 exec, -1`): lanes that left come back.
 fn widens_exec(native: &NativeProgram) -> bool {
@@ -1488,13 +1495,56 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
             e => e,
         }
     };
+    // Every branch on a lane mask (EXEC, VCC, SCC of a mask operation) is the console wave's,
+    // and one host wave is one console wave: taken wave-wide, the folded program is the
+    // console's. Taken per lane, a host lane whose two console lanes are both outside EXEC
+    // leaves the region: a scalar the region writes (`v_readlane`, `v_readfirstlane`, any
+    // scalar instruction) keeps its old value there after the join, where the console wave
+    // ran the region and every lane reads the new one; a lane read inside the region of a lane
+    // whose host lane left reads nothing; a loop left on the SCC of a mask operation
+    // (`s_andn2_b64` + `s_cbranch_scc0`) stops counting rounds in the lanes that left. Wrong
+    // wherever lanes of both halves are out of EXEC at once (alternate lanes, one lane of the
+    // upper half). Where that structure fails, or with `VICTORY_WAVE_FOLDED_LANES=1`, the
+    // forms below take what they can per lane, as before.
+    let all_wide = if folded_lanes() {
+        None
+    } else {
+        let mask_branches = |st: &structure::Structured| -> std::collections::HashSet<usize> {
+            (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+        };
+        let wide = structure::structure_wide(&p, &exec_branches).and_then(|st| {
+            let more = mask_branches(&st);
+            if more.is_subset(&exec_branches) {
+                Ok(st)
+            } else {
+                let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                structure::structure_wide(&p, &all)
+            }
+        });
+        match wide {
+            Ok(st) => {
+                if why {
+                    eprintln!("WAVE64-FOLD every lane-mask branch taken wave-wide");
+                }
+                Some(st)
+            }
+            Err(e) => {
+                if why {
+                    eprintln!("WAVE64-FOLD lane-mask branches wave-wide: {e}; per lane where allowed");
+                }
+                None
+            }
+        }
+    };
     // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
     // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
     // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
     // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
     // branches wave-wide. So does one whose lanes would decide them on conditions over both
     // halves' compares too large to follow.
-    let st = if widens_exec(native) {
+    let st = if let Some(st) = all_wide {
+        Ok(st)
+    } else if widens_exec(native) {
         wide_exec("EXEC set to every lane again")
     } else {
         match structure::structure(&p) {

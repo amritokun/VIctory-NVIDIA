@@ -1072,3 +1072,104 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// Lane masks with lanes of both halves outside EXEC at once (alternate lanes, one lane of the
+/// upper half...) and the masks around them, as root constants s0 (lanes 0..31) and s1.
+const MASKS_BOTH_HALVES: [(u32, u32); 7] = [
+    (0x5555_5555, 0x5555_5555),
+    (0, 1 << 8),
+    (0x0010_8001, 0x8000_0400),
+    (u32::MAX, 0),
+    (0, u32::MAX),
+    (u32::MAX, u32::MAX),
+    (0, 0),
+];
+
+/// A lane read (`v_readlane_b32 s12, v1, s2`) and a scalar add inside a branch on EXEC
+/// (`s_and_saveexec_b64` + `s_cbranch_execz`), both read by every lane after the join. The
+/// console wave runs the branch when any lane is in EXEC, so every lane reads the new
+/// scalars; a host lane whose two console lanes were both outside EXEC used to keep the old
+/// ones (it left the region per lane). gfx1036 in wave64 gives these values for the same
+/// code (`v_readlane` at lanes 0 and 32, alternate lanes and lane 40 alone, hw_oracle).
+#[test]
+fn scalars_written_in_a_branch_on_exec_are_the_waves_after_the_join() {
+    let words = [
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x1602_0083, // v_mul_u32_u24 v1, 3, v0
+        0x4A02_0285, // v_add_nc_u32 v1, 5, v1
+        0xD700_0002, 0x0000_0100, // v_lshrrev_b64 v[2:3], v0, s[0:1]
+        0x3604_0481, // v_and_b32 v2, 1, v2
+        0x7D8A_0480, // v_cmp_ne_u32 vcc, 0, v2
+        0xBE8C_03FF, 0x0000_5555, // s_mov_b32 s12, 0x5555
+        0xBE8D_0383, // s_mov_b32 s13, 3
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0003, // s_cbranch_execz .Lskip
+        0xD760_000C, 0x0000_0501, // v_readlane_b32 s12, v1, s2
+        0x800D_840D, // s_add_u32 s13, s13, 4
+        0x88FE_0E7E, // .Lskip: s_or_b64 exec, exec, s[14:15]
+        0x340A_0083, // v_lshlrev_b32 v5, 3, v0
+        0x7E08_020C, // v_mov_b32 v4, s12
+        0xE070_1000, 0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0 offen
+        0x7E08_020D, // v_mov_b32 v4, s13
+        0xE070_1004, 0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0 offen offset:4
+    ];
+    let shader = folded_as_translated(&native(&words, 64, 0));
+    for (lo, hi) in MASKS_BOTH_HALVES {
+        for lane in [0u32, 32, 63] {
+            let Some(out) = run(&shader, &[lo, hi, lane], 64 * 2) else { return };
+            let any = lo | hi != 0;
+            check(
+                &out,
+                64,
+                2,
+                |_, j| match (j, any) {
+                    (0, true) => 3 * lane + 5,
+                    (0, false) => 0x5555,
+                    (_, true) => 7,
+                    (_, false) => 3,
+                },
+                &["v_readlane in the branch", "s_add in the branch"],
+            );
+        }
+    }
+}
+
+/// Lanes leave a loop one by one inside a branch on EXEC: `v_cmpx_ge_u32` of the round
+/// against the lane's count ((t & 7) + 1), `s_andn2_b64` of the loop's mask, `s_cbranch_scc0`
+/// out when no lane is left. The console wave goes round until its last lane leaves, so the
+/// round counter every lane reads afterwards is the largest count in the mask; per lane, a
+/// host lane stopped counting at its own. gfx1036 in wave64 gives 8, 7, 1 and 0x99 (153) for
+/// every lane of all lanes, alternate lanes, lane 40 alone and no lane (hw_oracle).
+#[test]
+fn a_loop_left_on_the_scc_of_a_mask_operation_counts_the_waves_rounds() {
+    let words = [
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x360C_0087, // v_and_b32 v6, 7, v0
+        0x4A0C_0C81, // v_add_nc_u32 v6, 1, v6
+        0xD700_0002, 0x0000_0100, // v_lshrrev_b64 v[2:3], v0, s[0:1]
+        0x3604_0481, // v_and_b32 v2, 1, v2
+        0x7D8A_0480, // v_cmp_ne_u32 vcc, 0, v2
+        0xBE90_03FF, 0x0000_0099, // s_mov_b32 s16, 0x99
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0008, // s_cbranch_execz .Lskip
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0x8110_8110, // .Lloop: s_add_i32 s16, s16, 1
+        0x7DAC_0C10, // v_cmpx_ge_u32 s16, v6
+        0x8A92_7E12, // s_andn2_b64 s[18:19], s[18:19], exec
+        0xBF84_0002, // s_cbranch_scc0 .Lskip
+        0xBEFE_0412, // s_mov_b64 exec, s[18:19]
+        0xBF82_FFFA, // s_branch .Lloop
+        0x88FE_0E7E, // .Lskip: s_or_b64 exec, exec, s[14:15]
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0x7E08_0210, // v_mov_b32 v4, s16
+        0xE070_1000, 0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0 offen
+    ];
+    let shader = folded_as_translated(&native(&words, 64, 0));
+    for (lo, hi) in MASKS_BOTH_HALVES {
+        let Some(out) = run(&shader, &[lo, hi], 64) else { return };
+        let mask = u64::from(hi) << 32 | u64::from(lo);
+        let rounds = (0..64u32).filter(|&t| mask >> t & 1 == 1).map(|t| (t & 7) + 1).max().unwrap_or(0x99);
+        check(&out, 64, 1, |_, _| rounds, &["rounds"]);
+    }
+}
