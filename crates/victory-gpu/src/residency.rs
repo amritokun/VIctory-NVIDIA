@@ -28,7 +28,7 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
 /// grow by ([`commit_growth`]).
-fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
@@ -263,6 +263,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // A shader compile was just put off for commit: new staging would take
+    // what it waits for (`crate::memguard::compile_starved`).
+    if crate::memguard::compile_starved() {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 
@@ -367,7 +372,7 @@ pub(crate) fn host_room_low() -> bool {
     host_texture_idle_ms().is_some()
 }
 
-fn total_physical() -> u64 {
+pub(crate) fn total_physical() -> u64 {
     static TOTAL: OnceLock<u64> = OnceLock::new();
     *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
 }

@@ -3531,7 +3531,21 @@ mod tests {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{dlss_framegen_card, rtx_model};
+    use super::{dlss_framegen_card, rtx_generation, rtx_model};
+
+    /// The RTX 3070 Ti is a 30-series card: DLSS Super Resolution, no DLSS
+    /// Frame Generation (that is the 40 series on), so frame generation on it
+    /// is AMD's FSR 3, never reported as DLSS's. The 3070 Ti 8 GB and its
+    /// laptop variant read the same, and the 40/50 series stay as they were.
+    #[test]
+    fn the_rtx_3070_ti_is_ampere_and_has_no_dlss_frame_generation() {
+        for name in ["NVIDIA GeForce RTX 3070 Ti", "NVIDIA GeForce RTX\u{2122} 3070 Ti", "NVIDIA GeForce RTX 3070 Ti Laptop GPU"] {
+            assert_eq!(rtx_model(name), Some(3070), "{name:?}");
+            assert_eq!(rtx_generation(name), Some((30, false)), "{name:?}");
+            assert!(!dlss_framegen_card(name), "{name:?}");
+        }
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX 4070 Ti") && dlss_framegen_card("NVIDIA GeForce RTX 5070 Ti"));
+    }
 
     /// A card's model number is read past signs in its name that the
     /// notice's font leaves out, so an RTX 5080 named with one is still
