@@ -404,30 +404,53 @@ fn cached(
     };
     let key = CacheKey::new(&converter, &input);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
-        if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
+    if let Some(shader) = read_cached(&path, false) {
+        return Ok(shader);
+    }
+
+    #[cfg(test)]
+    tests::notice_cache_miss();
+    let mut convert = |locked| {
+        // A waiter must validate the entry again, not merely find a file.
+        if let Some(shader) = read_cached(&path, locked) {
+            return Ok(shader);
+        }
+        let published = cache.convert_and_store(&key, &converter, &input);
+        if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            match published {
+                Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
+                Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
+            }
+            return Ok(shader);
+        }
+        Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
+    };
+    // The gate is best-effort when the cache root is unavailable, just as
+    // publication is: a successful translation must still reach the caller.
+    match cache.with_key_gate(&key, || convert(true)) {
+        Ok(result) => result,
+        Err(_) => convert(false),
+    }
+}
+
+fn read_cached(path: &std::path::Path, discard_rejected: bool) -> Option<HostShader> {
+    let shader = decode(&std::fs::read(path).ok()?)?;
+    if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
+        // Only discard on the miss recheck, never on the unlocked fast path:
+        // another caller may have replaced the rejected entry meanwhile.
+        if discard_rejected {
             tracing::debug!(
                 path = %path.display(),
                 "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
             );
-            let _ = std::fs::remove_file(&path);
-        } else {
-            HITS.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader from the cache");
-            return Ok(shader);
+            let _ = std::fs::remove_file(path);
         }
+        return None;
     }
-
-    let published = cache.convert_and_store(&key, &converter, &input);
-    if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-        MISSES.fetch_add(1, Ordering::Relaxed);
-        match published {
-            Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
-            Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
-        }
-        return Ok(shader);
-    }
-    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
+    HITS.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(path = %path.display(), "shader from the cache");
+    Some(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -626,6 +649,23 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Signal the exact miss boundary, not merely the start of a worker.
+    // Per-thread and one-shot so other cache tests cannot consume the notice.
+    thread_local! {
+        static MISS_NOTICE: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn notice_cache_miss() {
+        MISS_NOTICE.with(|notice| {
+            if let Some(tx) = notice.borrow_mut().take() {
+                tx.send(()).unwrap();
+            }
+        });
+    }
 
     fn shader() -> HostShader {
         HostShader {
@@ -762,6 +802,71 @@ mod tests {
         assert!(cached(&cache, &build, b"other", fail).is_err());
     }
 
+    fn overlapping_misses(second: &[u8]) -> u64 {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7; 32];
+        let first = b"synthetic shader A".as_slice();
+        let runs = AtomicU64::new(0);
+        let output = |input: &[u8]| {
+            let mut value = shader();
+            value.dxil.extend_from_slice(input);
+            value
+        };
+        std::thread::scope(|scope| {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let (miss_tx, miss_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (cache, runs) = (&cache, &runs);
+            let a = scope.spawn(move || cached(cache, &build, first, |input| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                entered_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv_timeout(WAIT * 2).expect("release first translation");
+                Ok(output(input))
+            }));
+            entered_rx.recv_timeout(WAIT).expect("first translation entered");
+            let b = scope.spawn(move || {
+                MISS_NOTICE.with(|notice| *notice.borrow_mut() = Some(miss_tx));
+                let result = cached(cache, &build, second, |input| {
+                    runs.fetch_add(1, Ordering::Relaxed);
+                    Ok(output(input))
+                });
+                done_tx.send(()).unwrap();
+                result
+            });
+            // Both callers have now observed a cold entry, before A can
+            // publish. This is independent of which worker runs next.
+            miss_rx.recv_timeout(WAIT).expect("second caller observed its miss");
+            if first != second {
+                // A distinct key must finish while A still holds its turn.
+                done_rx.recv_timeout(WAIT / 2).expect("distinct key finishes independently");
+            }
+            release_tx.send(()).unwrap();
+            assert_eq!(a.join().unwrap(), Ok(output(first)));
+            assert_eq!(b.join().unwrap(), Ok(output(second)));
+        });
+        // Both returned and persisted exactly the expected shader, and a
+        // subsequent warm lookup must not translate again.
+        for input in [first, second] {
+            assert_eq!(cached(&cache, &build, input, |_| panic!("expected cache hit")), Ok(output(input)));
+        }
+        assert_eq!(walk(dir.path()).len(), if first == second { 1 } else { 2 });
+        runs.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn concurrent_shader_cache_misses_share_one_translation() {
+        assert_eq!(overlapping_misses(b"synthetic shader A"), 1, "one translation for the same key");
+    }
+
+    #[test]
+    fn concurrent_shader_cache_distinct_keys_translate_independently() {
+        assert_eq!(overlapping_misses(b"synthetic shader B"), 2);
+    }
+
     /// No more than the limit translate at once, and every one gets a turn.
     #[test]
     fn turns_hold_the_limit() {
@@ -803,6 +908,18 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert!(path.is_dir());
         assert!(walk(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn missing_cache_root_still_yields_the_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let build = [7; 32];
+        let container = b"synthetic shader";
+        assert_eq!(cached(&cache, &build, container, |_| Ok(shader())), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, |_| panic!("expected cache hit")), Ok(shader()));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
