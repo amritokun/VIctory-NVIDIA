@@ -225,6 +225,29 @@ const MENU_CLOSE_NEXT: u32 = 0x023a_5a90;
 const MENU_APPLY: u32 = 0x023a_5a50;
 const CTRL_WORKING: u8 = 0x10;
 
+// The page's own places.
+/// The settings page's per-tab build (`0x239D470`, the tab's owner in
+/// `rsi`): after its descriptor visit returns and before it counts the
+/// tab's rows, the call to `0x239E0A0` with `rcx` the owner — where the
+/// page's untitled groups get VIctory's heading keys (GROUPS). Past it the
+/// call's return value is all that is read.
+const GROUPS_SITE: u32 = 0x0239_d631;
+const GROUPS_NEXT: u32 = 0x0239_d636;
+/// The settings row pool's creation (`0x5B03840`): the call to its
+/// constructor (`0x16CBE00`, `rcx` the pool, `edx` the capacity the
+/// 0xB74AE5DD tunable gave, `r8d` the 0x90 slot size), 5 bytes. Only the
+/// call is taken: the instruction after it (`0x5B038BF`) is where the
+/// function's `je` lands when the pool's allocation failed, so it stays as
+/// it is. POOL adds [`POOL_EXTRA`] rows to the capacity.
+const POOL_SITE: u32 = 0x05b0_38ba;
+const POOL_SITE_LEN: usize = 5;
+const POOL_NEXT: u32 = POOL_SITE + POOL_SITE_LEN as u32;
+const POOL_TARGET: u32 = 0x016c_be00;
+/// The rows POOL adds to the widget pool's capacity: the rows VIctory's
+/// members make beyond the stock page's (the relabelled and the new ones,
+/// with room to spare).
+const POOL_EXTRA: u32 = 16;
+
 // The live output's places (the native output path with the rows).
 /// Past the menu's apply's prologue (`MENU_APPLY`: `push rsi; push rdi;
 /// sub rsp, 0x28`, 6 bytes). The apply — the menu's close calls it when the
@@ -274,20 +297,14 @@ const STUB_COUNT: usize = 0x220; // the rows' count slot
 const STUB_GET: usize = 0x290; // their get slot
 const STUB_SET: usize = 0x360; // their set slot
 const VTABLES: usize = 0x3b0; // their vtables: the u32 widget's, with the stubs
-const LABELS: usize = 0x420; // widget ctor tail: keys for the rows without a label
-const LABEL_TABLE: usize = 0x480; // its table: member name hash, label key, description key
 /// One entry of [`LABEL_TABLE`], three dwords; a zero name hash ends it.
 const LABEL_ENTRY: usize = 12;
-/// The entries [`LABEL_TABLE`] has room for, the ending one of zeros aside:
-/// what `pc_text::LABELS` holds and room for more rows' keys. A multiple of
-/// four less one, so the room ends on a 16-byte boundary.
-const LABEL_ROOM: usize = 23;
+/// One entry of [`HELP_TABLE`], two dwords; a zero label key ends it.
+const HELP_ENTRY: usize = 8;
 /// The table as [`label_table`] writes it: [`pc_text::LABELS`], then the
 /// entry of zeros.
 const LABEL_TABLE_END: usize = LABEL_TABLE + (pc_text::LABELS.len() + 1) * LABEL_ENTRY;
-/// The table's room, written or not: where the menu's caves start.
-const LABEL_TABLE_ROOM: usize = LABEL_TABLE + (LABEL_ROOM + 1) * LABEL_ENTRY;
-const REVERT: usize = LABEL_TABLE_ROOM; // the menu's revert: the choices dropped
+const REVERT: usize = 0x5a0; // the menu's revert: the choices dropped
 const CLOSE: usize = 0x5d0; // the menu's close: a choice still pending saved
 // The live output's part of the page, clear of the rows' above.
 const OUTPUT: usize = 0x600; // a qword: the output size every settings store writes (w | h << 32)
@@ -311,14 +328,25 @@ const GUARD: usize = 0x720;
 /// The menu's apply's guard, the rows' with them too: the host's look at
 /// what the apply hands SetSettings, the working copy in place.
 const APPLY_GUARD: usize = 0x760;
-const PAGE_USED: usize = APPLY_GUARD + 0x60;
+/// The text and pool part of the page, after the guards' room: LABELS'
+/// slot holds the widget-ctor tail's two caves (the label keys, then the
+/// extra help it falls through to), GROUPS and POOL the page's own, and the
+/// two tables after them.
+const LABELS_CAVE: usize = 0x8b0;
+const HELP: usize = 0x920;
+const GROUPS: usize = 0x960;
+const POOL: usize = 0x9a0;
+const LABEL_TABLE: usize = 0x9e0;
+const HELP_TABLE: usize = 0xab0;
+const PAGE_USED: usize = HELP_TABLE + 0x30;
 const _: () = assert!(TARGETS + 0x40 <= ROW_TABLE, "the output targets cave runs into the rows' table");
 const _: () = assert!(GUARD + 0x40 <= APPLY_GUARD, "the Accept's guard runs into the apply's");
 const _: () = assert!(ROW_TABLE + (ROW_ROOM + 1) * ROW_ENTRY <= ENUM_GATE, "the rows' table runs into the enum gate");
 const _: () = assert!(WIDGET_ROWS.len() <= ROW_ROOM, "the rows' table has no room for every row");
 const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live output's");
-const _: () = assert!(LABEL_TABLE_END <= REVERT, "the label table runs into the menu's revert and close caves");
-const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS, "the rows' vtables run into the labels cave");
+const _: () = assert!(LABEL_TABLE_END <= HELP_TABLE, "the label table runs into the help table");
+const _: () = assert!(VTABLES + VT_SLOTS * 8 <= LABELS_CAVE, "the rows' vtables run into the labels cave");
+const _: () = assert!(POOL + 0x40 <= LABEL_TABLE && HELP_TABLE + 0x30 <= PAGE_USED, "the text caves run past the page");
 const PAGE_LEN: usize = 0x1000;
 
 /// A cond instance `[b0, b1, b2, b3]` (the visibility eval `0x23A36D0`)
@@ -375,6 +403,8 @@ const ROWS: &[Stock] = &[
     },
     Stock { rva: MENU_REVERT, len: 9, hash: "d38a245da1555c686a0e497fce4506c1046419aa125fc9ee2bc5f004506746ab" },
     Stock { rva: MENU_CLOSE_TAIL, len: 5, hash: "482868dbf3990dbd48100bc7f5d8a03d96ef791747aefc2463300857a237bf11" },
+    Stock { rva: GROUPS_SITE, len: 5, hash: "41a7db404d14b337af5666dea704ac2e804bda1b41e92936063915295c0c9b19" },
+    Stock { rva: POOL_SITE, len: POOL_SITE_LEN, hash: "c95b73460333649f4c3de99d6fd3111f0a878b8c109d70d649987353eef24a01" },
 ];
 
 /// The Resolution and Refresh Rate rows' sites ([`STRUCT_ROWS`]).
@@ -479,6 +509,8 @@ struct Host {
     /// The menu's apply's guard:
     /// `victory_gpu::settings_accept::victory_settings_apply`.
     settings_apply: usize,
+    /// The untitled groups' headings: `victory_stock_groups`.
+    settings_groups: usize,
 }
 
 impl Host {
@@ -494,6 +526,7 @@ impl Host {
             settings_closed: pc_rows::victory_settings_closed as *const () as usize,
             settings_accept: settings_accept::victory_settings_accept as *const () as usize,
             settings_apply: settings_accept::victory_settings_apply as *const () as usize,
+            settings_groups: victory_stock_groups as *const () as usize,
         }
     }
 }
@@ -577,6 +610,72 @@ unsafe extern "win64" fn victory_output_apply(settings: *mut u8) {
     live.scale.store(live.scene.scale(size.0, size.1).to_bits(), Ordering::Relaxed);
     live.output.store(asked, Ordering::Relaxed);
     pc_rows::output_applied(size);
+}
+
+/// Names the stock groups that carry no title of their own: those whose
+/// rows are the ones [`pc_text::HEADINGS`] names (a row holding one of a
+/// heading's row label key is its group — the Display group's scale and
+/// preset rows, the Advanced group's frame generation and v-sync rows) get
+/// the heading's key in their label field (`+0x10`), which the page then
+/// draws as the group's title. A group already titled — the label key set
+/// to text the game's `victory_text` answers — is left as it is; so is a
+/// group whose rows no heading names. As #1382's `name_stock_groups` does,
+/// for the GROUPS cave on the menu thread.
+///
+/// # Safety
+/// `owner` is the settings page's owner object, as the GROUPS site's `rcx`:
+/// its groups are the counted vector at `+0x218` (capacity, count, items —
+/// `+0x21c` and `+0x220`), each a `0x20`-byte record of rows (a counted
+/// vector of row pointers at `+0`, label key `+0x10`) and a row's label key
+/// is at the row `+0x1c`. Only walked, never grown; a count that does not
+/// fit its capacity is skipped, and the label keys written are ones the
+/// page's text answers.
+unsafe extern "win64" fn victory_stock_groups(owner: *mut u8) {
+    use victory_core::settings::stock_labels::headings_for_locale;
+    let headings = headings_for_locale("");
+    if headings.is_empty() {
+        return;
+    }
+    // SAFETY: the caller's promise — the owner is the built page's. A
+    // counted vector is `{capacity u32, count u32, items *const T}`; a
+    // count over its capacity (or a bound) is not one to walk.
+    unsafe {
+        let capacity = owner.add(0x218).cast::<u32>().read_unaligned() as usize;
+        let count = owner.add(0x21c).cast::<u32>().read_unaligned() as usize;
+        let items = owner.add(0x220).cast::<*mut u8>().read_unaligned();
+        if count > capacity || count > 128 || (count != 0 && items.is_null()) {
+            return;
+        }
+        for group in 0..count {
+            let group = items.add(group * 0x20);
+            let label = group.add(0x10).cast::<u32>().read_unaligned();
+            if label != 0 && !pc_text::victory_text(label).is_null() {
+                continue;
+            }
+            let row_capacity = group.cast::<u32>().read_unaligned() as usize;
+            let row_count = group.add(4).cast::<u32>().read_unaligned() as usize;
+            let rows = group.add(8).cast::<*const *const u8>().read_unaligned();
+            if row_count > row_capacity || row_count > 128 || (row_count != 0 && rows.is_null()) {
+                continue;
+            }
+            'rows: for row in 0..row_count {
+                let row = rows.add(row).read_unaligned();
+                if row.is_null() {
+                    continue;
+                }
+                let row_label = row.add(0x1c).cast::<u32>().read_unaligned();
+                if row_label == 0 {
+                    continue;
+                }
+                for heading in headings {
+                    if heading.holds == row_label {
+                        group.add(0x10).cast::<u32>().write_unaligned(heading.heading.id());
+                        break 'rows;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The resolution chosen in the game's Settings > DISPLAY rows
@@ -1106,10 +1205,12 @@ fn row_vtables(stock: &[u64; VT_SLOTS], page: usize) -> Vec<u8> {
 /// LABELS: the widget ctor's tail. A widget whose member's attributes name
 /// no label (`+0x1C` still 0) and whose member's name hash is in the table
 /// at `table` ([`label_table`]) gets that entry's label and description
-/// keys; then the tail the jump displaced, which returns the widget.
-/// `rsi` is the widget; only the volatile `rax`, `rcx`, `rdx` and the flags
-/// change, which the ctor's callers do not read past its return.
-fn cave_labels(cave: usize, table: usize) -> Vec<u8> {
+/// keys, then falls through to HELP (the extra help for the rows whose
+/// attributes name no description); HELP ends in the tail the jump
+/// displaced, which returns the widget. `rsi` is the widget; only the
+/// volatile `rax`, `rcx`, `rdx` and the flags change, which the ctor's
+/// callers do not read past its return.
+fn cave_labels(cave: usize, table: usize, help: usize) -> Vec<u8> {
     let mut c = vec![0x83, 0x7e, 0x1c, 0x00]; // cmp dword [rsi+0x1c], 0  ; a label already?
     let has_label = c.len();
     c.extend([0x75, 0x00]); // jne .done
@@ -1127,7 +1228,7 @@ fn cave_labels(cave: usize, table: usize) -> Vec<u8> {
         0x8b, 0x51, 0x08, 0x89, 0x56, 0x20, // mov edx, [rcx+8]; mov [rsi+0x20], edx  ; the description key
     ]);
     let done = c.len();
-    c.extend([0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]); // mov rax, rsi; add rsp, 0x20; pop rsi; ret
+    c.extend(jmp(cave + c.len(), help).expect("labels out of rel32 reach HELP"));
     short(&mut c, has_label, done);
     short(&mut c, no_member, done);
     short(&mut c, end, done);
@@ -1140,6 +1241,85 @@ fn cave_labels(cave: usize, table: usize) -> Vec<u8> {
 fn label_table() -> Vec<u8> {
     let entries = pc_text::LABELS.iter().flat_map(|&(member, label, desc)| [member, label, desc]);
     entries.chain([0; 3]).flat_map(u32::to_le_bytes).collect()
+}
+
+/// HELP: the widget ctor's tail again, chained after [`cave_labels`] (the
+/// hook enters LABELS_CAVE, which falls through here). A widget whose
+/// description key (`+0x20`) is still 0 — the attributes named none — and
+/// whose label key (`+0x1C`) is in the table at `table` ([`help_table`]:
+/// the stock rows' label key and VIctory's help key) gets that help key.
+/// The tail the jump displaced ends it, as LABELS' does. `rsi` is the
+/// widget; only the volatile `rax`, `rcx`, `rdx` and the flags change.
+fn cave_help(cave: usize, table: usize) -> Vec<u8> {
+    let mut c = vec![0x83, 0x7e, 0x20, 0x00]; // cmp dword [rsi+0x20], 0  ; a description already?
+    let has_desc = c.len();
+    c.extend([0x75, 0x00]); // jne .done
+    c.extend([0x8b, 0x46, 0x1c, 0x85, 0xc0]); // mov eax, [rsi+0x1c]; test eax, eax  ; the label key
+    let no_label = c.len();
+    c.extend([0x74, 0x00]); // jz .done
+    let (end, found) = table_lookup(&mut c, cave, table, HELP_ENTRY as u8);
+    let set = c.len();
+    c.extend([
+        0x8b, 0x51, 0x04, 0x89, 0x56, 0x20, // mov edx, [rcx+4]; mov [rsi+0x20], edx  ; the help key
+    ]);
+    let done = c.len();
+    c.extend([0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]); // mov rax, rsi; add rsp, 0x20; pop rsi; ret
+    short(&mut c, has_desc, done);
+    short(&mut c, no_label, done);
+    short(&mut c, end, done);
+    short(&mut c, found, set);
+    c
+}
+
+/// [`cave_help`]'s table: [`pc_text::EXTRA_HELP`] as dwords (label key,
+/// help key), then an entry of zeros.
+fn help_table() -> Vec<u8> {
+    let entries = pc_text::EXTRA_HELP.iter().flat_map(|&(label, help)| [label, help]);
+    entries.chain([0; 2]).flat_map(u32::to_le_bytes).collect()
+}
+
+/// The per-tab build's call the GROUPS site displaces (`0x239E0A0`, the
+/// tab's row count): `rcx` the owner, `rdx` a stack dword it zeroes.
+const GROUPS_CALL: u32 = 0x0239_e0a0;
+
+/// GROUPS: the settings page's per-tab build, at its call to
+/// [`GROUPS_CALL`] with `rcx` the tab's owner (`rsi`) and `rdx` the count
+/// it adds to (`[rsp+0x34]`). The owner's groups are built by the
+/// descriptor visit that just ran; `victory_stock_groups` gives the
+/// untitled ones VIctory's heading keys ([`pc_text::HEADINGS`], as #1382's
+/// `name_stock_groups` does), then the displaced call runs with both
+/// arguments as they were and the cave jumps back past the site. Only the
+/// volatile registers change, which the code after the site does not read.
+fn cave_groups(image_base: usize, cave: usize, host: usize) -> Vec<u8> {
+    // At the site rsp is 16-aligned (the caller's pre-call state); the two
+    // pushes keep it so, and sub rsp,0x20 leaves the host call its 32 bytes
+    // of shadow space, aligned.
+    let mut c = vec![0x51, 0x52, 0x48, 0x83, 0xec, 0x20]; // push rcx; push rdx; sub rsp, 0x20
+    call_abs(&mut c, host);
+    c.extend([0x48, 0x83, 0xc4, 0x20, 0x5a, 0x59]); // add rsp, 0x20; pop rdx; pop rcx
+    call_abs(&mut c, image_base + GROUPS_CALL as usize);
+    c.extend(jmp(cave + c.len(), image_base + GROUPS_NEXT as usize).expect("cave out of rel32 reach"));
+    c
+}
+
+/// POOL: the settings row pool's creation, at its call to the pool
+/// constructor ([`POOL_TARGET`]: `rcx` the pool, `edx` the capacity the
+/// tunable gave, `r8d` the slot size). The capacity is raised by
+/// [`POOL_EXTRA`] — the rows VIctory's members add — then the displaced
+/// call runs with its other arguments as they were, and the cave jumps back
+/// to the instruction after it. Only the volatile registers change.
+fn cave_pool(image_base: usize, cave: usize) -> Vec<u8> {
+    // Frameless: at the site rsp is 16-aligned and the caller's own 32-byte
+    // shadow space sits under it, exactly as the stock call had it, so the
+    // constructor runs under the stock stack conditions. It takes its
+    // arguments in rcx/rdx/r8d and reads no incoming stack slots (its
+    // prologue saves registers and subs rsp,0xa8; every [rsp+X] it touches
+    // is inside that frame or the shadow space), so nothing above
+    // rsp+0x20 is read and no frame is needed.
+    let mut c = vec![0x83, 0xc2, u8::try_from(POOL_EXTRA).expect("pool extra fits a byte")]; // add edx, POOL_EXTRA
+    call_abs(&mut c, image_base + POOL_TARGET as usize);
+    c.extend(jmp(cave + c.len(), image_base + POOL_NEXT as usize).expect("cave out of rel32 reach"));
+    c
 }
 
 /// Appends `op` and the rel32 from the end of the instruction (the
@@ -1323,8 +1503,12 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         put(&mut caves, STUB_GET, &stub_get(image_base, &rows.host));
         put(&mut caves, STUB_SET, &stub_set(image_base, &rows.host));
         put(&mut caves, VTABLES, &row_vtables(&rows.vtables, page));
-        put(&mut caves, LABELS, &cave_labels(page + LABELS, page + LABEL_TABLE));
+        put(&mut caves, LABELS_CAVE, &cave_labels(page + LABELS_CAVE, page + LABEL_TABLE, page + HELP));
+        put(&mut caves, HELP, &cave_help(page + HELP, page + HELP_TABLE));
         put(&mut caves, LABEL_TABLE, &label_table());
+        put(&mut caves, HELP_TABLE, &help_table());
+        put(&mut caves, GROUPS, &cave_groups(image_base, page + GROUPS, rows.host.settings_groups));
+        put(&mut caves, POOL, &cave_pool(image_base, page + POOL));
         put(&mut caves, REVERT, &cave_revert(image_base, page + REVERT, rows.host.settings_reverted));
         put(&mut caves, CLOSE, &cave_close(image_base, page + CLOSE, rows.host.settings_closed));
         if rows.apply_hook {
@@ -1360,9 +1544,13 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             hook(pc_text::TEXT_SITE_RVA, TEXT, pc_text::TEXT_SITE_STOCK.len()),
             hook(BUILDER_EXIT, C2, 5),
             hook(BOOL_GATE_SITE, BOOL_GATE, 8),
-            hook(WIDGET_CTOR_TAIL, LABELS, 9),
+            hook(WIDGET_CTOR_TAIL, LABELS_CAVE, 9),
             hook(ACCEPT_SITE, ACCEPT, 19),
             hook(TAB_SITE, TAB, 5),
+            // The untitled groups' headings, and the widget pool's room
+            // for the rows VIctory's members add.
+            hook(GROUPS_SITE, GROUPS, 5),
+            hook(POOL_SITE, POOL, POOL_SITE_LEN),
             // The video rows onto the Display tab (joaat_cs "Display");
             // adapterIndex's label and description become Window Mode's
             // (joaat "vid_window_mode", "vid_window_mode_desc"), outputIndex's
@@ -1647,6 +1835,7 @@ mod tests {
         settings_closed: 0x7ff6_1000_0070,
         settings_accept: 0x7ff6_1000_0080,
         settings_apply: 0x7ff6_1000_0090,
+        settings_groups: 0x7ff6_1000_00a0,
     };
 
     /// The menu's revert and close caves are this code (checked by a
@@ -2029,23 +2218,32 @@ mod tests {
         );
     }
 
-    /// The labels cave is this code (checked by a disassembler round trip):
-    /// its `lea` aimed at the table, the tail it displaces the stock one.
-    /// The table is pc_text's keys, ended by zeros.
+    /// The labels and help caves are this code (checked by a disassembler
+    /// round trip): LABELS' `lea` aimed at the label table, its end the
+    /// jump into HELP, whose `lea` is aimed at the help table and whose end
+    /// is the tail the ctor's jump displaced. The tables are pc_text's
+    /// keys, each ended by zeros.
     #[test]
     fn rows_without_a_label_get_pc_texts_keys() {
-        let mut code = cave_labels(TEST_PAGE + LABELS, TEST_PAGE + LABEL_TABLE);
-        assert_eq!(rel_target(&code, 25, 29, TEST_PAGE + LABELS), TEST_PAGE + LABEL_TABLE);
+        let help = cave_help(TEST_PAGE + HELP, TEST_PAGE + HELP_TABLE);
+        let mut code = cave_labels(TEST_PAGE + LABELS_CAVE, TEST_PAGE + LABEL_TABLE, TEST_PAGE + HELP);
+        assert_eq!(rel_target(&code, 25, 29, TEST_PAGE + LABELS_CAVE), TEST_PAGE + LABEL_TABLE);
+        // LABELS ends in `jmp HELP`: its rel32, from the instruction's end.
+        let jmp_at = code.len() - 5;
+        assert_eq!(code[jmp_at], 0xe9);
+        assert_eq!(rel_target(&code, jmp_at + 1, jmp_at + 5, TEST_PAGE + LABELS_CAVE), TEST_PAGE + HELP);
         code[25..29].fill(0);
+        code[jmp_at + 1..jmp_at + 5].fill(0);
         let design: Vec<u8> = "83 7e 1c 00 75 33 48 8b 46 40 48 85 c0 74 2a 48 8b 40 08 8b 40 18 48 8d 0d 00 00 00 00 8b 11 85 \
-             d2 74 16 39 c2 74 06 48 83 c1 0c eb f0 8b 51 04 89 56 1c 8b 51 08 89 56 20 48 89 f0 48 83 c4 20 5e c3"
+             d2 74 16 39 c2 74 06 48 83 c1 0c eb f0 8b 51 04 89 56 1c 8b 51 08 89 56 20 e9 00 00 00 00"
             .split_whitespace()
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect();
         assert_eq!(code, design);
-        assert!(code.len() <= LABEL_TABLE - LABELS);
+        assert!(jmp_at + 5 <= HELP - LABELS_CAVE);
+        // HELP is this code; its tail is the stock one the ctor's jump displaced.
         let site = ROWS.iter().find(|s| s.rva == WIDGET_CTOR_TAIL).unwrap();
-        assert_eq!(check_site(site, Some(&code[code.len() - site.len..])), Ok(()), "the tail it displaces");
+        assert_eq!(check_site(site, Some(&help[help.len() - site.len..])), Ok(()), "the tail HELP ends in");
         let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         let entries: Vec<[u32; 3]> = caves[LABEL_TABLE..LABEL_TABLE_END]
             .chunks_exact(LABEL_ENTRY)
@@ -2053,7 +2251,49 @@ mod tests {
             .collect();
         let want: Vec<[u32; 3]> = pc_text::LABELS.iter().map(|&(m, l, d)| [m, l, d]).chain([[0; 3]]).collect();
         assert_eq!(entries, want);
+        let help_entries: Vec<[u32; 2]> = caves[HELP_TABLE..HELP_TABLE + 0x30]
+            .chunks_exact(HELP_ENTRY)
+            .map(|e| std::array::from_fn(|i| u32::from_le_bytes(e[4 * i..4 * i + 4].try_into().unwrap())))
+            .collect();
+        let want_help: Vec<[u32; 2]> = pc_text::EXTRA_HELP.iter().map(|&(l, h)| [l, h]).chain([[0; 2]]).collect();
+        assert_eq!(help_entries, want_help);
         assert!(pc_text::LABELS.iter().all(|&(member, _, _)| member != 0), "a zero name hash would end the table");
+    }
+
+    /// The groups and pool caves are this code (checked by a disassembler
+    /// round trip): GROUPS keeps the displaced call's two arguments across
+    /// the host call, then makes the displaced call and jumps back; POOL adds
+    /// the extra rows to the capacity, calls the displaced constructor and
+    /// jumps back.
+    #[test]
+    fn the_groups_and_pool_caves_are_the_designed_code() {
+        let base = TEST_BASE;
+        let at = |rva: u32| base + rva as usize;
+
+        let groups = cave_groups(base, TEST_PAGE + GROUPS, TEST_HOST.settings_groups);
+        // push rcx; push rdx; sub rsp,0x20; the host call; add rsp,0x20; pop rdx; pop rcx;
+        // the displaced call; jmp back.
+        assert_eq!(&groups[..6], &[0x51, 0x52, 0x48, 0x83, 0xec, 0x20]);
+        let host_call = 6;
+        assert_eq!(imm64(&groups, host_call + 2), TEST_HOST.settings_groups);
+        assert_eq!((groups[host_call + 10], groups[host_call + 11]), (0xff, 0xd0), "call rax");
+        assert_eq!(&groups[host_call + 12..host_call + 18], &[0x48, 0x83, 0xc4, 0x20, 0x5a, 0x59], "add rsp,0x20; pop rdx; pop rcx");
+        let displaced = host_call + 18;
+        assert_eq!(imm64(&groups, displaced + 2), at(GROUPS_CALL));
+        assert_eq!((groups[displaced + 10], groups[displaced + 11]), (0xff, 0xd0), "call rax");
+        assert_eq!(branch_target(&groups, groups.len() - 5, TEST_PAGE + GROUPS), at(GROUPS_NEXT));
+        assert!(groups.len() <= POOL - GROUPS);
+
+        let pool = cave_pool(base, TEST_PAGE + POOL);
+        assert_eq!(&pool[..3], &[0x83, 0xc2, POOL_EXTRA as u8], "add edx, POOL_EXTRA");
+        // Frameless: the constructor call runs under the stock stack
+        // conditions, then the jump back to the instruction after the call.
+        let ctor = 3;
+        assert_eq!(imm64(&pool, ctor + 2), at(POOL_TARGET));
+        assert_eq!((pool[ctor + 10], pool[ctor + 11]), (0xff, 0xd0), "call rax");
+        assert_eq!(pool.len(), ctor + 12 + 5, "nothing between the call and the jump back");
+        assert_eq!(branch_target(&pool, pool.len() - 5, TEST_PAGE + POOL), at(POOL_NEXT));
+        assert!(pool.len() <= LABEL_TABLE - POOL);
     }
 
     /// The rows' vtables are the u32 widget's, with its count, get and set
@@ -2286,7 +2526,7 @@ mod tests {
             let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&with_struct_rows), with_native.then_some(native), None);
             let want = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
             assert_eq!(caves[APPLY_GUARD..APPLY_GUARD + want.len()], want[..]);
-            assert!(caves[APPLY_GUARD + want.len()..].iter().all(|b| *b == 0xcc), "nothing past the apply's guard");
+            assert!(caves[APPLY_GUARD + want.len()..LABELS_CAVE].iter().all(|b| *b == 0xcc), "nothing past the apply's guard, before the text caves");
             let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, live.then_some(0x7ff6_1000_00a0), TEST_PAGE + APPLY_GUARD);
             assert_eq!(caves[APPLY..APPLY + apply.len()], apply[..]);
             assert!(caves[APPLY + apply.len()..TARGETS].iter().all(|b| *b == 0xcc), "nothing past the apply cave");
@@ -2304,7 +2544,7 @@ mod tests {
         unhooked.apply_hook = false;
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&unhooked), Some(native(true)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY), "the apply is hooked only where its site is the retail bytes");
-        assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc) && caves[APPLY_GUARD..].iter().all(|b| *b == 0xcc));
+        assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc) && caves[APPLY_GUARD..LABELS_CAVE].iter().all(|b| *b == 0xcc));
         assert_ne!(caves[GUARD], 0xcc, "Accept's guard is written still");
     }
 
@@ -2318,7 +2558,9 @@ mod tests {
             (TAB_SITE, TAB),
             (SETTINGS_STORE_SITE, SETTINGS),
             (BUILDER_EXIT, C2),
-            (WIDGET_CTOR_TAIL, LABELS),
+            (WIDGET_CTOR_TAIL, LABELS_CAVE),
+            (GROUPS_SITE, GROUPS),
+            (POOL_SITE, POOL),
             (pc_text::TEXT_SITE_RVA, TEXT),
             (MENU_REVERT, REVERT),
             (MENU_CLOSE_TAIL, CLOSE),
@@ -2435,6 +2677,96 @@ mod tests {
         );
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
+    }
+
+    /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`:
+    /// every place a cave jumps back to, calls, or reads and writes is inside
+    /// the image — code in an executable section, data in another — and no
+    /// branch of the function holding a code site (its `.pdata` extent), from
+    /// outside the site, lands inside the site past its first byte, where the
+    /// patch's jump would be cut in half. The pool cave once stored to an RVA
+    /// past the image's end, over a site holding such a branch's target.
+    /// Without the image, nothing is checked.
+    #[test]
+    fn cave_places_and_sites_fit_the_retail_image() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let info = victory_loader::prepare(&bytes).unwrap().info;
+        const EXECUTE: u32 = 0x2000_0000;
+        let section = |rva: u32| {
+            info.sections.iter().find(|s| rva >= s.rva && rva < s.rva + s.virtual_size.max(s.file_size))
+        };
+        let code = [
+            BOOL_GATE_NEXT, ACCEPT_CALL, SETTINGS_STORE_NEXT, ADD_TAB, ENUM_BUILDER, U32_BUILDER, FACTORY_RETURN,
+            WIDGET_STATE, BIND, NOTIFY, MENU_REVERT_NEXT, MENU_CLOSE_NEXT, MENU_APPLY_NEXT, GROUPS_NEXT, GROUPS_CALL,
+            POOL_NEXT, POOL_TARGET, SCALE_STORE_NEXT, TARGETS_FLAG_LOOK, TARGETS_MAKE, TARGET_SIZE_COPY,
+            pc_text::TEXT_SITE_RVA,
+        ];
+        for rva in code {
+            let s = section(rva).unwrap_or_else(|| panic!("code place {rva:#x} is outside the image"));
+            assert_ne!(s.characteristics & EXECUTE, 0, "code place {rva:#x} is in {}, not code", s.name);
+        }
+        for rva in [SETTINGS_HOLDER, TARGET_SIZE, OUTPUT_SIZE, LEGACY_TARGETS, FACTORY_TABLE, WIDGET_VTABLES] {
+            let s = section(rva).unwrap_or_else(|| panic!("data place {rva:#x} is outside the image"));
+            assert_eq!(s.characteristics & EXECUTE, 0, "data place {rva:#x} is in {}, code", s.name);
+        }
+
+        let at = |rva: u32| info.rva_to_file_offset(rva).map(|o| o as usize);
+        let pdata = info.sections.iter().find(|s| s.name == ".pdata").expect("the image has .pdata");
+        let table = &bytes[pdata.file_offset as usize..][..pdata.virtual_size.min(pdata.file_size) as usize];
+        let functions: Vec<(u32, u32)> = table
+            .chunks_exact(12)
+            .map(|e| (u32::from_le_bytes(e[0..4].try_into().unwrap()), u32::from_le_bytes(e[4..8].try_into().unwrap())))
+            .filter(|(begin, _)| *begin != 0)
+            .collect();
+        let sites = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE]).chain(LIVE_SITES);
+        let mut checked = 0;
+        for site in sites.filter(|s| section(s.rva).is_some_and(|sec| sec.characteristics & EXECUTE != 0)) {
+            let (begin, end) = *functions
+                .iter()
+                .find(|(b, e)| (*b..*e).contains(&site.rva))
+                .unwrap_or_else(|| panic!("site {:#x} is in no .pdata function", site.rva));
+            let inside = site.rva + 1..site.rva + site.len as u32;
+            let base = at(begin).unwrap();
+            let body = &bytes[base..base + (end - begin) as usize];
+            // Every encoding of a relative jump, conditional jump or call
+            // in the function (a byte scan: a false hit is a byte that only
+            // looks like one, and would name itself here).
+            for i in 0..body.len() {
+                let from = begin + i as u32;
+                if (site.rva..site.rva + site.len as u32).contains(&from) {
+                    continue; // the site's own instructions, which its cave replays
+                }
+                let rel8 = |n: usize| body.get(i + n).map(|b| (from + n as u32 + 1).wrapping_add_signed(i32::from(*b as i8)));
+                let rel32 = |n: usize| {
+                    body.get(i + n..i + n + 4)
+                        .map(|b| (from + n as u32 + 4).wrapping_add_signed(i32::from_le_bytes(b.try_into().unwrap())))
+                };
+                let target = match body[i] {
+                    0x70..=0x7f | 0xeb => rel8(1),
+                    0xe8 | 0xe9 => rel32(1),
+                    0x0f if body.get(i + 1).is_some_and(|b| (0x80..=0x8f).contains(b)) => rel32(2),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    assert!(!inside.contains(&t), "{from:#x} branches to {t:#x}, inside site {:#x} (+{})", site.rva, site.len);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 15, "only {checked} code sites checked");
+
+        // The apply's guard has the current settings as the apply has them:
+        // the retail apply calls GetCurrent through the holder's vtable
+        // (`mov rax, [rdi]; mov rcx, rdi; call [rax+0x48]` at 0x23A5A60), and
+        // the guard makes the same call through `rax` (once through `rcx`,
+        // the holder itself, which jumped to whatever its +0x48 field held).
+        let call_at = at(MENU_APPLY + 0x16).unwrap();
+        assert_eq!(&bytes[call_at..call_at + 3], &[0xff, 0x50, 0x48], "the retail apply's GetCurrent call");
+        let guard = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, TEST_HOST.settings_apply, None);
+        assert!(guard.windows(6).any(|w| w == [0x48, 0x8b, 0x01, 0xff, 0x50, 0x48]), "the guard calls GetCurrent as the apply does");
     }
 
     /// The saved resolution is read from the file, and only when the rows

@@ -430,6 +430,30 @@ pub const LABELS: [(u32, u32, u32); 9] = [
     (member("uiOverlay"), joaat("vid_dlss_model"), joaat("vid_dlss_model_desc")),
 ];
 
+/// The stock rows' extra help, `(row label key, description key)`: the
+/// rows whose attributes name a label but no description. `apps/victory`'s
+/// settings page gives a widget whose description key is still 0 the
+/// matching entry's, so those rows show VIctory's help. The keys are
+/// VIctory's own (`victory_stock_*_desc`), answered from [`STOCK`].
+pub const EXTRA_HELP: [(u32, u32); 5] = [
+    (0x21ea_1218, joaat("victory_stock_alpha_transmission_desc")),
+    (0x1501_c237, joaat("victory_stock_rt_sun_shadows_desc")),
+    (0x24e6_fd43, joaat("victory_stock_rt_local_shadows_desc")),
+    (0x7eb7_28dd, joaat("victory_stock_rt_distant_light_shadows_desc")),
+    (0x8ef0_e277, joaat("victory_stock_rt_dynamic_shadows_desc")),
+];
+
+/// The untitled stock groups' headings, `(a row label key the group holds,
+/// heading key)`: the Display group's scale and preset rows, the Advanced
+/// group's frame generation and v-sync rows. `apps/victory`'s settings page
+/// writes the matching heading's key into a group that holds one of those
+/// rows and has no title of its own. The keys are VIctory's own
+/// (`victory_stock_group_*`), answered from [`STOCK`].
+pub const HEADINGS: [(u32, u32); 2] = [
+    (0xff7f_05de, joaat("victory_stock_group_display")),
+    (0xd1cc_b6de, joaat("victory_stock_group_advanced")),
+];
+
 /// `table`'s, sorted by hash, text for `hash`.
 fn lookup(table: &[(u32, &'static CStr)], hash: u32) -> Option<&'static CStr> {
     table.binary_search_by_key(&hash, |&(key, _)| key).ok().map(|at| table[at].1)

@@ -158,12 +158,25 @@ written, unlike a text key, which is lowercased first: so
 `pedPropMaxTextureQuality`, which no lowercased name matched, is
 `0xB44951E0`.
 
-Still blank, though `stock_labels.rs` has their English: the
-descriptions of the five rows whose attributes name no description key
-(Alpha Transmission and the four Ray-Traced shadow rows: the widget is
-given no description key to look up), and the headings of the two groups
-the title builds without one (its Display and Advanced groups: the group
-is built without a label key).
+The same widget-constructor tail fills in what the attributes left out.
+HELP, chained after LABELS, gives a widget whose description key is still
+0 the help key of the table at `pc_text::EXTRA_HELP` when its label key is
+one of the five stock rows that name no description (Alpha Transmission
+and the four Ray-Traced shadow rows), so those read VIctory's
+`victory_stock_*_desc` help. And the page's own per-tab build, at its call
+to `0x239E0A0` (`0x239D631`), runs `victory_stock_groups` before the
+displaced call: a group the title builds without a label key that holds a
+row `pc_text::HEADINGS` names gets that heading's key in its label field
+(`+0x10`), so the Display and Advanced groups are titled
+`victory_stock_group_display` and `victory_stock_group_advanced`. A group
+already titled, or holding none of those rows, is left as it is.
+
+VIctory's members add rows to the page's widget pool past the stock
+count, so the pool's constructor call (`0x5B038BA`, 5 bytes) is hooked
+too: the capacity the `0xB74AE5DD` tunable gave is raised by
+`POOL_EXTRA` (16) before the displaced call, and the cave jumps back to
+the instruction after it, where the function's own branch for a failed
+allocation also lands.
 
 The Resolution, Refresh Rate, Window Mode, VSync, Triple Buffering and
 launcher rows are the game's stepper, which shows its value looked up as
@@ -527,17 +540,17 @@ title starts. Three things a session takes at once:
   otherwise, as the scene rows' rule below says — and every choice on a
   Series S session is the next start's, where the output does not
   change.
-- **DLSS Quality**, **Series S Render Resolution** and **Series X
-  Picture**'s 1080p to 1440p change the scene live where the title's
-  FidelityFX path was patched in (DLSS upscaling, or the title's own
-  upscaler at the asked scale): the scene's scale literal and FidelityFX
-  mode — or the temporal scale for the title's own path — are written
-  into the image, and the settings' apply makes the title reset its
-  device for them same-size, the change detector triggered by an
-  outputIndex toggle the title's apply never reads. The rule is the
-  same-size reset's: live only while the output is below 3840x2160 — at
-  3840x2160 two of three observed same-size resets hung, so there the
-  choice is saved for the next start — and DLAA only while the output has
+- **DLSS Quality** and **Series S Render Resolution** change the scene
+  live where DLSS upscales, and **Series X Picture**'s 1080p to 1440p where
+  the title's own temporal pass runs (no upscaler): the scene's scale
+  literal and FidelityFX mode — or the temporal scale for the title's own
+  path — are written into the image, and the settings' apply makes the
+  title reset its device for them same-size, the change detector
+  triggered by an outputIndex toggle the title's apply never reads. The
+  rule is the same-size reset's: live only while the output is below
+  3840x2160 — at 3840x2160 two of three observed same-size resets hung,
+  so there the choice is saved for the next start — and DLAA only while
+  the output has
   no more pixels than 2560x1440, its full-size scene needing the
   render-target heap's room; DLAA is also refused, next start's as well,
   while FSR 3 frame generation runs, which needs DLSS upscaling. The
