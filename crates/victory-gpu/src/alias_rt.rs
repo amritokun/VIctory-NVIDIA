@@ -562,6 +562,9 @@ pub(crate) fn try_create(
         return None;
     }
     let texture = texture?;
+    // Not a committed resource: the aliasing barriers of this module may
+    // name it (`crate::checked` leaves out the ones that would fail `Close`).
+    crate::checked::mark_placed(&texture);
 
     // Query subresource tile layout.
     let subresource_count = u32::from(d.MipLevels.max(1))
@@ -953,6 +956,7 @@ mod tests {
                     .CreateReservedResource(&rt_desc, init_state, None, &mut r)
                     .expect("reserved RT");
                 let r = r.expect("reserved RT");
+                crate::checked::mark_placed(&r);
                 let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
                 let region = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
                 let flag = D3D12_TILE_RANGE_FLAG_NONE;
@@ -1046,7 +1050,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                cmd.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                crate::checked::copy_texture(cmd, &dst_loc, 0, 0, 0, &src_loc, None);
                 let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
                 let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
             };
@@ -1090,7 +1094,7 @@ mod tests {
             run(&|cmd| {
                 cmd.ClearRenderTargetView(rtv_a, &[0.25, 0.5, 0.75, 1.0], None);
                 let b = trans(&rt_a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmd.ResourceBarrier(&[b]);
+                crate::barstat::rb(cmd, &[b]);
             });
 
             // List 2: read-only copy from RT A -> zero aliasing barriers, exact pixels preserved.
@@ -1106,10 +1110,10 @@ mod tests {
             assert!(!t3.record_touch(2, &1, &fp, COPY_SRC));
             assert_eq!(t3.resolve_prelude(&mut owners), vec![1]);
             run(&|cmd| {
-                cmd.ResourceBarrier(&[aliasing_barrier(&rt_b)]);
+                crate::barstat::rb(cmd, &[aliasing_barrier(&rt_b)]);
                 cmd.ClearRenderTargetView(rtv_b, &[0.75, 0.25, 0.5, 1.0], None);
                 let b = trans(&rt_b, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmd.ResourceBarrier(&[b]);
+                crate::barstat::rb(cmd, &[b]);
             });
 
             // List 4: read-only copy from RT B -> zero aliasing barriers, exact pixels preserved.
@@ -1129,12 +1133,12 @@ mod tests {
             assert!(t5.resolve_prelude(&mut owners).is_empty());
             run(&|cmd| {
                 copy_rt(cmd, &rt_b, 0);
-                cmd.ResourceBarrier(&[aliasing_barrier(&rt_a)]);
+                crate::barstat::rb(cmd, &[aliasing_barrier(&rt_a)]);
                 let b1 = trans(&rt_a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                cmd.ResourceBarrier(&[b1]);
+                crate::barstat::rb(cmd, &[b1]);
                 cmd.ClearRenderTargetView(rtv_a, &[0.1, 0.9, 0.2, 1.0], None);
                 let b2 = trans(&rt_a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmd.ResourceBarrier(&[b2]);
+                crate::barstat::rb(cmd, &[b2]);
                 copy_rt(cmd, &rt_a, 256 * 64);
             });
             assert_px(read_pixel(0), [191, 64, 128, 255], "list 5 RT B read before handoff");

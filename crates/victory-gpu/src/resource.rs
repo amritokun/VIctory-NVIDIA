@@ -4372,6 +4372,10 @@ fn host_texture_as(
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
+    if reserved && let Some(t) = &texture {
+        // Not a committed resource: aliasing barriers may name it.
+        crate::checked::mark_placed(t);
+    }
     if let Some(t) = &texture {
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
@@ -5976,7 +5980,7 @@ mod tests {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            back.list.CopyTextureRegion(
+            crate::checked::copy_texture(&back.list, 
                 (&raw const out_to).cast(),
                 0,
                 0,
@@ -6140,17 +6144,17 @@ mod tests {
             let l = &list.list;
             // The pattern into the twin, the twin into the depth texture.
             crate::barstat::rb(l, &[moved(twin, written, dest), moved(host_depth, tested, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
+            crate::checked::copy_texture(l, &whole(twin), 0, 0, 0, &rows(&upload, 0), None);
             crate::barstat::rb(l, &[moved(twin, dest, source)]);
             l.CopyResource(host_depth, twin);
             // Zeros over the twin, then the depth texture back into it.
             crate::barstat::rb(l, &[moved(twin, source, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
+            crate::checked::copy_texture(l, &whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
             crate::barstat::rb(l, &[moved(host_depth, dest, source)]);
             l.CopyResource(twin, host_depth);
             // The twin read back; both textures to the states they had.
             crate::barstat::rb(l, &[moved(twin, dest, source)]);
-            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(twin), None);
+            crate::checked::copy_texture(l, &rows(&readback, 0), 0, 0, 0, &whole(twin), None);
             crate::barstat::rb(l, &[
                 moved(twin, source, written),
                 moved(host_depth, source, tested),
@@ -6316,7 +6320,7 @@ mod tests {
         unsafe {
             let l = &fill.list;
             crate::barstat::rb(l, &[moved(twin, written, dest)]);
-            l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            crate::checked::copy_texture(l, &whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
             crate::barstat::rb(l, &[moved(twin, dest, written)]);
         }
         fill.close();
@@ -6339,7 +6343,7 @@ mod tests {
             let l = &back.list;
             crate::barstat::rb(l, &[moved(host_depth, state, source)]);
             let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            crate::checked::copy_texture(l, &to, 0, 0, 0, &from, None);
             crate::barstat::rb(l, &[moved(host_depth, source, state)]);
         }
         back.close();
@@ -6560,7 +6564,7 @@ mod tests {
                 layer.Anonymous.SubresourceIndex = slice;
                 let mut footprint = rows_of(53);
                 footprint.Offset = if slice == 0 { 0 } else { 1024 };
-                l.CopyTextureRegion(&layer, 0, 0, 0, &rows(&upload, footprint), None);
+                crate::checked::copy_texture(l, &layer, 0, 0, 0, &rows(&upload, footprint), None);
             }
             crate::barstat::rb(l, &[moved(plane, dest, written)]);
         }
@@ -6681,7 +6685,7 @@ float4 lit() : SV_Target { return 1.0; }
             }
             crate::barstat::rb(l, &[moved(&target, drawn, source)]);
             let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            crate::checked::copy_texture(l, &to, 0, 0, 0, &from, None);
         }
         back.close();
         host.execute(&[&back]);

@@ -324,7 +324,7 @@ impl Fixture {
             let loc=|t:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(t),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
             let source=loc(&self.atlas);
             let region=D3D12_BOX{left:offset,top:0,front:0,right:offset+self.size[0],bottom:self.size[1],back:1};
-            for t in [&self.base,&self.hud]{l.list.CopyTextureRegion(&loc(t),0,0,0,&source,Some(&region));}
+            for t in [&self.base,&self.hud]{crate::checked::copy_texture(&l.list, &loc(t),0,0,0,&source,Some(&region));}
         }
         transition(&l.list,&self.base,COPY_DEST,SHADER_READ);
         l.close();host.execute_sync_internal(l);Ok(())

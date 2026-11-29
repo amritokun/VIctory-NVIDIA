@@ -1484,7 +1484,7 @@ mod tests {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
-            list.CopyBufferRegion(&to, 0, &from, 0, LEN as u64);
+            crate::checked::copy_buffer(&list, &to, 0, &from, 0, LEN as u64);
             list.Close().expect("the list closed");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");

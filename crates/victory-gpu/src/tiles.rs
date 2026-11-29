@@ -1071,12 +1071,12 @@ void look() {
                 unsafe {
                     if let Some(upload) = upload {
                         for (level, f) in footprints.iter().enumerate() {
-                            list.CopyTextureRegion(&sub(texture, level as u32), 0, 0, 0, &placed(upload, *f), None);
+                            crate::checked::copy_texture(list, &sub(texture, level as u32), 0, 0, 0, &placed(upload, *f), None);
                         }
                     }
                     crate::barstat::rb(list, &[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     for (level, f) in footprints.iter().enumerate() {
-                        list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(texture, level as u32), None);
+                        crate::checked::copy_texture(list, &placed(&back, *f), 0, 0, 0, &sub(texture, level as u32), None);
                     }
                     crate::barstat::rb(list, &[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
@@ -1196,10 +1196,10 @@ void look() {
         rig.run(|list| {
             // SAFETY: an open list and live resources.
             unsafe {
-                list.CopyTextureRegion(&sub(&source, 0), 0, 0, 0, &placed(&source_bytes, source_layout.footprints[0]), None);
+                crate::checked::copy_texture(list, &sub(&source, 0), 0, 0, 0, &placed(&source_bytes, source_layout.footprints[0]), None);
                 crate::barstat::rb(list, &[transition(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 // No tiles yet: this copy goes nowhere.
-                list.CopyTextureRegion(&sub(&texture, level), 0, 0, 0, &sub(&source, 0), None);
+                crate::checked::copy_texture(list, &sub(&texture, level), 0, 0, 0, &sub(&source, 0), None);
             }
         });
         let before = rig.round_trip(&texture, &layout, None);
@@ -1210,7 +1210,7 @@ void look() {
         rig.give(&tiled, &texture, tiled.with_level(level));
         rig.run(|list| {
             // SAFETY: as above.
-            unsafe { list.CopyTextureRegion(&sub(&texture, level), 0, 0, 0, &sub(&source, 0), None) };
+            unsafe { crate::checked::copy_texture(list, &sub(&texture, level), 0, 0, 0, &sub(&source, 0), None) };
         });
         let after = rig.round_trip(&texture, &layout, None);
         assert!(all(&after[level as usize], 0x5a), "the copy after the give left {:?}", after[level as usize]);
@@ -1355,7 +1355,7 @@ void look() {
                 list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
                 list.Dispatch(1, 1, 1);
                 crate::barstat::rb(list, &[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                list.CopyBufferRegion(&back, 0, &words, 0, 16);
+                crate::checked::copy_buffer(list, &back, 0, &words, 0, 16);
             }
         });
         // SAFETY: a read-back buffer the finished list copied sixteen bytes into.

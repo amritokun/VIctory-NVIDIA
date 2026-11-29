@@ -1075,11 +1075,11 @@ fn record(
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+            crate::checked::copy_buffer(list, between, at, buffer, offset, len);
         }
         crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
-            list.CopyBufferRegion(buffer, offset, between, at, len);
+            crate::checked::copy_buffer(list, buffer, offset, between, at, len);
         }
         if !done.is_empty() {
             crate::barstat::rb(list, &done);
@@ -1747,7 +1747,7 @@ impl Host {
             // (The buffer between is readable as constants and as a copy
             // source after the last level.)
             // SAFETY: an open list; both buffers live and `BETWEEN` long.
-            unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+            unsafe { crate::checked::copy_buffer(&own.list.list, back, 0, &own.between, 0, end) };
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
             for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
                 if seen.insert((op.from.1, op.len), ()).is_none() {
@@ -2484,8 +2484,8 @@ mod tests {
         let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
         // SAFETY: an open list; live buffers.
         unsafe {
-            next.list.CopyBufferRegion(&out, 0, &own.between, 1024, 4);
-            next.list.CopyBufferRegion(&b, 4096, &a, 33, 100);
+            crate::checked::copy_buffer(&next.list, &out, 0, &own.between, 1024, 4);
+            crate::checked::copy_buffer(&next.list, &b, 4096, &a, 33, 100);
         }
         next.close();
         host.execute(&[&own.list, &next]);
@@ -2561,9 +2561,9 @@ mod tests {
             // SAFETY: an open list; live buffers.
             unsafe {
                 for _ in 0..24 {
-                    a.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
+                    crate::checked::copy_buffer(&a.list, &slow_to, 0, &slow_from, 0, 64 << 20);
                 }
-                a.list.CopyBufferRegion(&first.buffer, 4500, &upload, 0, 300);
+                crate::checked::copy_buffer(&a.list, &first.buffer, 4500, &upload, 0, 300);
                 crate::barstat::rb(&a.list, &[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             }
             a.close();
@@ -2764,11 +2764,9 @@ void main() {
         }
         // SAFETY: open list, live buffers.
         unsafe {
-            writer.list.CopyBufferRegion(&uav_buf, 0x10, &patch, 0, 0x20);
-            writer.list.CopyBufferRegion(&uav_buf, 0x200, &patch, 0x40, 0x20);
-            writer
-                .list
-                .ResourceBarrier(&[transition(&uav_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            crate::checked::copy_buffer(&writer.list, &uav_buf, 0x10, &patch, 0, 0x20);
+            crate::checked::copy_buffer(&writer.list, &uav_buf, 0x200, &patch, 0x40, 0x20);
+            crate::barstat::rb(&writer.list, &[transition(&uav_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
         writer.close();
 
@@ -2914,11 +2912,11 @@ void main() {
             // SAFETY: open list, live buffers.
             unsafe {
                 for _ in 0..24 {
-                    flight.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
+                    crate::checked::copy_buffer(&flight.list, &slow_to, 0, &slow_from, 0, 64 << 20);
                 }
-                flight.list.CopyBufferRegion(&uav_shadow.buffer, 0x18, &patch, 0, 0x10);
-                flight.list.CopyBufferRegion(&uav_shadow.buffer, 0x50, &patch, 0x40, 0x10);
-                flight.list.ResourceBarrier(&[transition(
+                crate::checked::copy_buffer(&flight.list, &uav_shadow.buffer, 0x18, &patch, 0, 0x10);
+                crate::checked::copy_buffer(&flight.list, &uav_shadow.buffer, 0x50, &patch, 0x40, 0x10);
+                crate::barstat::rb(&flight.list, &[transition(
                     &uav_shadow.buffer,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COMMON,

@@ -482,7 +482,7 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { crate::checked::copy_texture(list, &to, 0, 0, 0, &from, None) };
     }
     Some(Back { buffer, footprints, layout, ticket })
 }
@@ -835,7 +835,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                init_list.list.CopyTextureRegion(&disp_dst, 0, 0, 0, &disp_src, None);
+                crate::checked::copy_texture(&init_list.list, &disp_dst, 0, 0, 0, &disp_src, None);
 
                 let exp_src = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&up_exp),
@@ -858,13 +858,13 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                init_list.list.CopyTextureRegion(&exp_dst, 0, 0, 0, &exp_src, None);
+                crate::checked::copy_texture(&init_list.list, &exp_dst, 0, 0, 0, &exp_src, None);
 
                 let barriers = [
                     crate::host::transition(&disp_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     crate::host::transition(&exp_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 ];
-                init_list.list.ResourceBarrier(&barriers);
+                crate::barstat::rb(&init_list.list, &barriers);
             }
             init_list.close();
             host.execute(&[&init_list]);
@@ -931,7 +931,7 @@ mod tests {
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                     };
-                    host_list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    crate::checked::copy_texture(&host_list.list, &to, 0, 0, 0, &from, None);
                 }
                 host_list.defer_read_back(exp_rb, exp_dst, [EXP_ROW_BYTES, EXP_ROWS, EXP_DST_PITCH]);
             };

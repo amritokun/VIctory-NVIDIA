@@ -1320,7 +1320,7 @@ mod tests {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let l = &gpu.list;
-            l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
+            crate::checked::copy_texture(l, &image, 0, 0, 0, &placed(&initial), None);
             crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&pass.root);
@@ -1333,7 +1333,7 @@ mod tests {
             l.SetPipelineState(&pass.pipeline);
             l.Dispatch(1, 1, 1);
             crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
+            crate::checked::copy_texture(l, &placed(&readback), 0, 0, 0, &image, None);
             gpu.submit_and_wait();
             let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 8);
             let rgb = |v: u32| {
@@ -1770,7 +1770,7 @@ mod tests {
                 };
 
                 // Upload depth, cells, and points once.
-                harness.list.CopyTextureRegion(
+                crate::checked::copy_texture(&harness.list, 
                     &sub(&depth),
                     0,
                     0,
@@ -1778,8 +1778,8 @@ mod tests {
                     &placed(&up_depth, DXGI_FORMAT_R32_FLOAT),
                     None,
                 );
-                harness.list.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
-                harness.list.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
+                crate::checked::copy_buffer(&harness.list, &pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                crate::checked::copy_buffer(&harness.list, &pass.points, 0, &up_points, 0, POINT_BYTES);
                 crate::barstat::rb(&harness.list, &[
                     transition(
                         &depth,
@@ -1801,7 +1801,7 @@ mod tests {
 
                 for scrub_on in [false, true] {
                     let list = &harness.list;
-                    list.CopyTextureRegion(
+                    crate::checked::copy_texture(list, 
                         &sub(&light),
                         0,
                         0,
@@ -1847,7 +1847,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    list.CopyTextureRegion(
+                    crate::checked::copy_texture(list, 
                         &placed(&readback, DXGI_FORMAT_R32_UINT),
                         0,
                         0,

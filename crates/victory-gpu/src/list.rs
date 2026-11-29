@@ -1919,7 +1919,7 @@ fn record_texture_copy(
         }
         // SAFETY: an open list; both locations in the host's layout, naming live resources.
         unsafe {
-            list.list.CopyTextureRegion(
+            crate::checked::copy_texture(&list.list, 
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -1936,7 +1936,7 @@ fn record_texture_copy(
     if crate::resource::copy_compatible(src_fmt, dst_fmt) {
         // SAFETY: an open list and copy-compatible texture formats.
         unsafe {
-            list.list.CopyTextureRegion(
+            crate::checked::copy_texture(&list.list, 
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -2036,14 +2036,12 @@ fn record_texture_copy(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)],
         );
-        list.list
-            .CopyTextureRegion(&to_buf, 0, 0, 0, (&raw const from).cast(), host_box);
+        crate::checked::copy_texture(&list.list, &to_buf, 0, 0, 0, (&raw const from).cast(), host_box);
         crate::barstat::rb(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)],
         );
-        list.list
-            .CopyTextureRegion((&raw const to_location).cast(), x, y, z, &from_buf, None);
+        crate::checked::copy_texture(&list.list, (&raw const to_location).cast(), x, y, z, &from_buf, None);
         crate::barstat::rb(
             &list.list,
             &[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)],
@@ -2124,8 +2122,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        crate::checked::copy_texture(&list.list, (&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
@@ -2163,9 +2160,7 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList1;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
@@ -2189,8 +2184,7 @@ extern "system" fn resolve(
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                crate::checked::resolve(&list.list, to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
@@ -2199,17 +2193,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                crate::checked::resolve_region(&list1, to, dst_sub, 0, 0, from, src_sub, Some(&rect), format);
             }
         }
     }
@@ -3928,7 +3912,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
         return;
     }
     let mut emitted_enhanced = false;
@@ -3967,7 +3951,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
         return;
     }
     if !legacy_uavs.is_empty() {
@@ -3979,7 +3963,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             )
         };
         // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        unsafe { crate::barstat::rb(&list.list, host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }
@@ -4958,7 +4942,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 },
                 };
-                list.list.CopyTextureRegion(&dst_sub, 0, 0, 0, &buf_loc(&upload, *fp), None);
+                crate::checked::copy_texture(&list.list, &dst_sub, 0, 0, 0, &buf_loc(&upload, *fp), None);
             }
             crate::barstat::rb(
                 &list.list,
@@ -5020,7 +5004,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 },
                 };
-                list.list.CopyTextureRegion(&buf_loc(&readback, *fp), 0, 0, 0, &src_sub, None);
+                crate::checked::copy_texture(&list.list, &buf_loc(&readback, *fp), 0, 0, 0, &src_sub, None);
             }
         }
 
@@ -5215,7 +5199,7 @@ mod tests {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.list.CopyTextureRegion(&dst_sub, 0, 0, 0, &buf_loc(&upload, src_fp), None);
+            crate::checked::copy_texture(&list.list, &dst_sub, 0, 0, 0, &buf_loc(&upload, src_fp), None);
             crate::barstat::rb(
                 &list.list,
                 &[crate::host::transition(
@@ -5275,7 +5259,7 @@ mod tests {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.list.CopyTextureRegion(&buf_loc(&readback, dst_fp), 0, 0, 0, &src_sub, None);
+            crate::checked::copy_texture(&list.list, &buf_loc(&readback, dst_fp), 0, 0, 0, &src_sub, None);
         }
 
         list.close();

@@ -499,8 +499,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // SAFETY: an open list and live textures whose formats the
             // host copies into each other ([`direct`]), part for part alike.
             unsafe {
-                list.list
-                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+                crate::checked::copy_texture(&list.list, &part(to, index), 0, 0, 0, &part(from, index), None);
             }
         }
         if let Some(before) = before
@@ -528,13 +527,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     unsafe {
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            crate::checked::copy_texture(&list.list, &rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            crate::checked::copy_texture(&list.list, &part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
     }
@@ -925,14 +922,14 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for &(sf, _, a, _) in &parts {
             let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
             let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            crate::checked::copy_texture(&list.list, &into, 0, 0, 0, &out, None);
         }
         let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list.list.ResourceBarrier(&[barrier]);
+        crate::barstat::rb(&list.list, &[barrier]);
         for &(_, st, _, b) in &parts {
             let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
             let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            crate::checked::copy_texture(&list.list, &into, 0, 0, 0, &out, None);
         }
     }
     true
@@ -1462,7 +1459,7 @@ impl PreludeUpload {
                 },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { crate::checked::copy_texture(list, &to, 0, 0, 0, &from, None) };
         }
     }
 }
@@ -1545,7 +1542,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { crate::checked::copy_texture(&list.list, &to, 0, 0, 0, &from, None) };
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
@@ -1796,7 +1793,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { crate::checked::copy_texture(&list.list, &to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -1928,7 +1925,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { crate::checked::copy_texture(&list.list, &to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the
@@ -3856,26 +3853,26 @@ mod alias_copy_tests {
         );
         unsafe {
             for (part, row) in rows.iter().enumerate() {
-                cmds.CopyTextureRegion(&subresource(&from, part), 0, 0, 0, &placed(&upload, row), None);
+                crate::checked::copy_texture(cmds, &subresource(&from, part), 0, 0, 0, &placed(&upload, row), None);
             }
-            cmds.ResourceBarrier(&[crate::host::transition(&from, copy_dest, copy_source)]);
+            crate::barstat::rb(cmds, &[crate::host::transition(&from, copy_dest, copy_source)]);
             if direct {
                 for part in 0..PARTS {
-                    cmds.CopyTextureRegion(&subresource(&to, part), 0, 0, 0, &subresource(&from, part), None);
+                    crate::checked::copy_texture(cmds, &subresource(&to, part), 0, 0, 0, &subresource(&from, part), None);
                 }
             } else {
-                cmds.ResourceBarrier(&[crate::host::transition(&between, common, copy_dest)]);
+                crate::barstat::rb(cmds, &[crate::host::transition(&between, common, copy_dest)]);
                 for (part, row) in rows.iter().enumerate() {
-                    cmds.CopyTextureRegion(&placed(&between, row), 0, 0, 0, &subresource(&from, part), None);
+                    crate::checked::copy_texture(cmds, &placed(&between, row), 0, 0, 0, &subresource(&from, part), None);
                 }
-                cmds.ResourceBarrier(&[crate::host::transition(&between, copy_dest, copy_source)]);
+                crate::barstat::rb(cmds, &[crate::host::transition(&between, copy_dest, copy_source)]);
                 for (part, row) in rows.iter().enumerate() {
-                    cmds.CopyTextureRegion(&subresource(&to, part), 0, 0, 0, &placed(&between, row), None);
+                    crate::checked::copy_texture(cmds, &subresource(&to, part), 0, 0, 0, &placed(&between, row), None);
                 }
             }
-            cmds.ResourceBarrier(&[crate::host::transition(&to, copy_dest, copy_source)]);
+            crate::barstat::rb(cmds, &[crate::host::transition(&to, copy_dest, copy_source)]);
             for (part, row) in rows.iter().enumerate() {
-                cmds.CopyTextureRegion(&placed(&back, row), 0, 0, 0, &subresource(&to, part), None);
+                crate::checked::copy_texture(cmds, &placed(&back, row), 0, 0, 0, &subresource(&to, part), None);
             }
         }
         list.close();

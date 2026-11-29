@@ -904,7 +904,7 @@ pub(crate) fn probe(
                 bottom: y + 1,
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
+            crate::checked::copy_texture(list, &to, 0, 0, 0, &from, Some(&pixel));
         }
         Some(buffer)
     }
@@ -1045,7 +1045,7 @@ mod tests {
                     bottom: 1,
                 }]),
             );
-            list.list.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&list.list, &[crate::host::transition(
                 &tex,
                 target,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

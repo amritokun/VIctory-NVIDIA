@@ -69,7 +69,8 @@ fn bucket(run: u32) -> usize {
     }
 }
 
-/// Records `barriers` on `list`, counted by kind when the statistics are on.
+/// Records `barriers` on `list`, counted by kind when the statistics are on:
+/// those D3D12 takes (`crate::checked::barriers`).
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
@@ -92,8 +93,9 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
             }
         }
     }
-    // SAFETY: the caller's.
-    unsafe { list.ResourceBarrier(barriers) };
+    // SAFETY: the caller's. (Barriers D3D12 would refuse are left out:
+    // `crate::checked`, `VICTORY_CLOSE_GUARD`.)
+    unsafe { crate::checked::barriers(list, barriers) };
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
