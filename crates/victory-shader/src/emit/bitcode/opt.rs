@@ -1531,19 +1531,29 @@ impl Module {
     }
 
     /// Whether any reached block in `order` executes a call that may write
-    /// resource memory (UAV stores, atomics, or opaque `WriteKind::All` calls
-    /// other than `dx.op.discard`).
+    /// title resource memory (UAV stores, atomics, or opaque `WriteKind::All`
+    /// calls). Excludes `dx.op.discard`, wave/quad intrinsics, and writes to
+    /// host-only telemetry UAVs (`SLOT_SAMPLED`, `SLOT_FAULTS`) which never
+    /// alias title SRVs.
     fn has_resource_writes(&self, effects: &[Effect], order: &[usize]) -> bool {
         for &b in order {
             for &i in &self.blocks[b].body {
-                if let Op::Call(f, _) = self.insts[i as usize].op
+                if let Op::Call(f, ref args) = self.insts[i as usize].op
                     && effects[f as usize] == Effect::Writes
                 {
                     match write_kind(&self.funcs[f as usize]) {
                         WriteKind::Barrier | WriteKind::OutputOnly => {}
-                        WriteKind::ResourceMemory => return true,
+                        WriteKind::ResourceMemory => {
+                            if !args.get(1).is_some_and(|&h| self.is_host_telemetry_uav(h)) {
+                                return true;
+                            }
+                        }
                         WriteKind::All => {
-                            if self.funcs[f as usize].name != "dx.op.discard" {
+                            let name = self.funcs[f as usize]
+                                .name
+                                .strip_prefix("dx.op.")
+                                .unwrap_or(&self.funcs[f as usize].name);
+                            if name != "discard" && !name.starts_with("wave") && !name.starts_with("quad") {
                                 return true;
                             }
                         }
@@ -1554,55 +1564,66 @@ impl Module {
         false
     }
 
-    /// Whether `handle` is an annotated handle to one of the host's immutable
-    /// root SRV metadata tables (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`,
-    /// `SLOT_VIEW_ADDRESSES` in `ROOT_CBV_SPACE`), which no shader can write.
-    fn is_immutable_host_srv(&self, handle: V) -> bool {
+    /// If `handle` is an annotated handle to a single root binding in
+    /// `ROOT_CBV_SPACE`, returns `(resource_class, slot)`.
+    fn root_binding_slot(&self, handle: V) -> Option<(i64, u8)> {
         let V::Inst(ann_id) = handle else {
-            return false;
+            return None;
         };
         let Op::Call(ann_f, ref ann_args) = self.insts[ann_id as usize].op else {
-            return false;
+            return None;
         };
         if self.funcs[ann_f as usize].name != "dx.op.annotateHandle" || ann_args.len() < 2 {
-            return false;
+            return None;
         }
         let V::Inst(bind_id) = ann_args[1] else {
-            return false;
+            return None;
         };
         let Op::Call(bind_f, ref bind_args) = self.insts[bind_id as usize].op else {
-            return false;
+            return None;
         };
         if self.funcs[bind_f as usize].name != "dx.op.createHandleFromBinding" || bind_args.len() < 2 {
-            return false;
+            return None;
         }
         let V::Const(agg_c) = bind_args[1] else {
-            return false;
+            return None;
         };
         let Const::Aggregate(ref fields) = self.consts[agg_c as usize].1 else {
-            return false;
+            return None;
         };
         if fields.len() != 4 {
-            return false;
+            return None;
         }
         let field_i64 = |idx: usize| match self.consts[fields[idx] as usize].1 {
             Const::Int(x) => Some(x),
             _ => None,
         };
-        let (Some(lo), Some(hi), Some(space), Some(class)) =
-            (field_i64(0), field_i64(1), field_i64(2), field_i64(3))
-        else {
-            return false;
-        };
-        class == 0
-            && space == i64::from(super::super::shader::ROOT_CBV_SPACE)
-            && lo == hi
-            && matches!(
-                lo as u8,
+        let (lo, hi, space, class) = (field_i64(0)?, field_i64(1)?, field_i64(2)?, field_i64(3)?);
+        (space == i64::from(super::super::shader::ROOT_CBV_SPACE) && lo == hi).then_some((class, lo as u8))
+    }
+
+    /// Whether `handle` is an annotated handle to one of the host's immutable
+    /// root SRV metadata tables (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`,
+    /// `SLOT_VIEW_ADDRESSES` in `ROOT_CBV_SPACE`), which no shader can write.
+    fn is_immutable_host_srv(&self, handle: V) -> bool {
+        matches!(
+            self.root_binding_slot(handle),
+            Some((
+                0,
                 super::super::shader::SLOT_STRIDES
                     | super::super::shader::SLOT_TABLE_STRIDES
                     | super::super::shader::SLOT_VIEW_ADDRESSES
-            )
+            ))
+        )
+    }
+
+    /// Whether `handle` is a host-only write-only telemetry UAV (`SLOT_SAMPLED`
+    /// or `SLOT_FAULTS` in `ROOT_CBV_SPACE`), which never aliases title SRVs.
+    fn is_host_telemetry_uav(&self, handle: V) -> bool {
+        matches!(
+            self.root_binding_slot(handle),
+            Some((1, super::super::shader::SLOT_SAMPLED | super::super::shader::SLOT_FAULTS))
+        )
     }
 
     /// Whether `handle` is annotated as a non-UAV resource (`props0 & 0x1000 == 0`).
@@ -7051,5 +7072,31 @@ mod tests {
         assert_eq!(count_raw_loads(&ro.m), 2);
         ro.m.optimise(DEAD | REUSE | LOADS);
         assert_eq!(count_raw_loads(&ro.m), 1);
+
+        // 3. With SLOT_SAMPLED telemetry atomic + waveIsFirstLane, heap SRV still CSEs.
+        let mut sm = Shader::new(false);
+        let e = sm.entry;
+        let b2 = sm.m.new_block();
+        let k0 = sm.m.i32(0);
+        let k2 = sm.m.i32(2);
+        let k4 = sm.m.i32(4);
+        let iu = sm.m.undef(sm.t.i32);
+        let m1 = sm.m.i8(1);
+        let srv = sm.heap_handle(e, k0, false, false, (11, 0));
+        let marks = sm.root_uav_handle(super::super::super::shader::SLOT_SAMPLED);
+        let _first = sm.op(e, "waveIsFirstLane", Attr::NoUnwind, sm.t.i1, 110, &[]);
+        let l1 = sm.op(e, "rawBufferLoad.f32", Attr::ReadOnly, sm.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x1 = sm.m.extract(e, l1, 0);
+        sm.op(e, "atomicBinOp.i32", Attr::NoUnwind, sm.t.i32, 78, &[marks, k2, k0, iu, iu, k4]);
+        sm.m.terminate(e, Term::Br(b2));
+        let l2 = sm.op(b2, "rawBufferLoad.f32", Attr::ReadOnly, sm.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x2 = sm.m.extract(b2, l2, 0);
+        let sum = sm.m.bin(b2, Bin::Add, x1, x2);
+        sm.op(b2, "storeOutput.f32", Attr::NoUnwind, sm.t.void, 5, &[k0, k0, m1, sum]);
+        sm.m.terminate(b2, Term::Ret);
+
+        assert_eq!(count_raw_loads(&sm.m), 2);
+        sm.m.optimise(DEAD | REUSE | LOADS);
+        assert_eq!(count_raw_loads(&sm.m), 1);
     }
 }
