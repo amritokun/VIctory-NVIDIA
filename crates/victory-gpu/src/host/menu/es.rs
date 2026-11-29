@@ -171,7 +171,7 @@ const VALUES: &[(&str, &str)] = &[
     ("AUTO (BY MODE)", "AUTO (SEGUN MODO)"),
     ("0% (OFF)", "0% (NO)"),
     ("LEFT OUT", "OMITIDOS"),
-    ("RUN (SLOWER, SMEARS)", "ACTIVOS (LENTO, MANCHA)"),
+    ("RUN (SLOWER, SMEARS)", "ACTIVOS (MAS LENTO)"),
     ("EVERY FRAME", "CADA FOTOGRAMA"),
     ("EVERY 4 FRAMES", "CADA 4 FOTOGRAMAS"),
     ("0 OFF", "0 NO"),
@@ -261,6 +261,9 @@ const BINDS: &[(&str, &str)] = &[
     ("D-PAD LEFT", "CRUCETA IZQUIERDA"),
     ("D-PAD RIGHT", "CRUCETA DERECHA"),
     ("MOUSE SENSITIVITY", "SENSIBILIDAD DEL RATON"),
+    ("X", "X"),
+    ("LB", "LB"),
+    ("RB", "RB"),
 ];
 
 /// What a line does: the first English line, then its three lines in Spanish.
