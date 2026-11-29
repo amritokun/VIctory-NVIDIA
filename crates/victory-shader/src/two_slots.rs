@@ -205,6 +205,7 @@ pub fn rewrite(native: &NativeProgram) -> Result<NativeProgram, Refusal> {
         kept: Vec::new(),
         run: Vec::new(),
         pc: None,
+        far: None,
     };
     out.prologue(cs.thread_id_vgprs(), ids)?;
     // (a run of copies is not entered in its middle: it ends before a branch target)
@@ -516,6 +517,9 @@ struct Out {
     /// After an `s_getpc_b64`: its low dword's SGPR, the label after it, and the console's
     /// offset of its next instruction.
     pc: Option<(u8, Label, usize)>,
+    /// After the add of an `s_getpc_b64` value: its SGPR and the console's code offset it
+    /// names (a far jump's target, if `s_setpc_b64` follows).
+    far: Option<(u8, usize)>,
 }
 
 /// VGPRs past both slots' a lane permute takes.
@@ -603,13 +607,50 @@ impl Out {
     }
 
     fn assemble(&self) -> Result<Vec<u32>, Refusal> {
+        // Branches out of the 16-bit reach become far jumps (`far`, by item), laid out again
+        // until every short one reaches.
+        let mut far = std::collections::HashSet::new();
+        loop {
+            match self.lay_out(&far)? {
+                Ok(words) => return Ok(words),
+                Err(more) => far.extend(more),
+            }
+        }
+    }
+
+    /// The code with the branches of `far` as far jumps, or the branches that do not reach.
+    ///
+    /// A far jump: `s_cselect_b32 k, 1, 0` (SCC kept), `s_getpc_b64 p`, `s_add_u32 p, p,
+    /// delta`, `s_addc_u32 p+1, p+1, sign`, `s_setpc_b64 p` (the form the decoder follows),
+    /// behind the opposite branch when conditional. It lands on a pad before its target,
+    /// `s_cmp_lg_u32 k, 0`, which the way in from above skips.
+    fn lay_out(
+        &self,
+        far: &std::collections::HashSet<usize>,
+    ) -> Result<Result<Vec<u32>, Vec<usize>>, Refusal> {
+        const JUMP: usize = 6;
+        let pads: std::collections::HashSet<Label> = far
+            .iter()
+            .filter_map(|&i| match &self.items[i] {
+                Item::Branch(_, to) => Some(*to),
+                _ => None,
+            })
+            .collect();
         let mut at = HashMap::new();
+        let mut pad_at = HashMap::new();
         let mut n = 0usize;
-        for item in &self.items {
+        for (i, item) in self.items.iter().enumerate() {
             match item {
                 Item::Words(w) => n += w.len(),
                 Item::Label(l) => {
+                    if pads.contains(l) {
+                        pad_at.insert(*l, n + 1);
+                        n += 2;
+                    }
                     at.insert(*l, n);
+                }
+                Item::Branch(op, _) if far.contains(&i) => {
+                    n += JUMP + usize::from(*op != sopp("s_branch"));
                 }
                 Item::Branch(..) => n += 1,
                 Item::PcAdd { words, .. } => n += words.len(),
@@ -617,19 +658,53 @@ impl Out {
         }
         // (the console's code, constant tables and all, after the rewrite)
         let console = 4 * n as u32;
+        let (k, p) = (self.t.k, self.t.p);
         let mut out = Vec::with_capacity(n);
-        for item in &self.items {
+        let mut short = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
             match item {
                 Item::Words(w) => out.extend_from_slice(w),
-                Item::Label(_) => {}
+                Item::Label(l) => {
+                    if pads.contains(l) {
+                        out.push(0xBF80_0000 | u32::from(sopp("s_branch")) << 16 | 1);
+                        out.extend(sopc("s_cmp_lg_u32", Src::C(k), Src::C(ZERO)));
+                    }
+                }
+                Item::Branch(op, to) if far.contains(&i) => {
+                    let pad = *pad_at.get(to).ok_or((0, "a far jump without its pad"))?;
+                    if *op != sopp("s_branch") {
+                        let opposite = match gfx10::opcode_name(*op) {
+                            "s_cbranch_scc0" => "s_cbranch_scc1",
+                            "s_cbranch_scc1" => "s_cbranch_scc0",
+                            "s_cbranch_execz" => "s_cbranch_execnz",
+                            "s_cbranch_execnz" => "s_cbranch_execz",
+                            "s_cbranch_vccz" => "s_cbranch_vccnz",
+                            "s_cbranch_vccnz" => "s_cbranch_vccz",
+                            _ => return Err((0, "a far branch on an unknown condition")),
+                        };
+                        out.push(0xBF80_0000 | u32::from(sopp(opposite)) << 16 | JUMP as u32);
+                    }
+                    out.extend(sop2("s_cselect_b32", k, Src::C(ONE), Src::C(ZERO)));
+                    let pc = out.len() + 1;
+                    out.extend(sop1("s_getpc_b64", p, Src::C(0)));
+                    let delta = 4 * (pad as i64 - pc as i64);
+                    out.extend(sop2("s_add_u32", p, Src::C(p), Src::Lit(delta as u32)));
+                    let sign = if delta < 0 { MINUS_ONE } else { ZERO };
+                    out.extend(sop2("s_addc_u32", p + 1, Src::C(p + 1), Src::C(sign)));
+                    out.extend(sop1("s_setpc_b64", 0, Src::C(p)));
+                }
                 Item::Branch(op, to) => {
                     let target = *at
                         .get(to)
                         .ok_or((0, "a branch to code the decoder did not reach"))?;
                     let delta = target as i64 - (out.len() as i64 + 1);
-                    let d =
-                        i16::try_from(delta).map_err(|_| (0, "a branch too far once rewritten"))?;
-                    out.push(0xBF80_0000 | u32::from(*op) << 16 | u32::from(d as u16));
+                    match i16::try_from(delta) {
+                        Ok(d) => out.push(0xBF80_0000 | u32::from(*op) << 16 | u32::from(d as u16)),
+                        Err(_) => {
+                            short.push(i);
+                            out.push(0);
+                        }
+                    }
                 }
                 Item::PcAdd {
                     words,
@@ -652,7 +727,11 @@ impl Out {
                 }
             }
         }
-        Ok(out)
+        Ok(if short.is_empty() {
+            Ok(out)
+        } else {
+            Err(short)
+        })
     }
 
     /// Emits the run of copies held ([`Out::run`]).
@@ -790,12 +869,29 @@ impl Out {
             {
                 return Err((at, "a code address used otherwise than by an add"));
             }
+            // (where the code address points in the console's code: a far jump's target)
+            let lit = inst.words[1] as i32 as i64;
+            let target = next as i64 + if sub { -lit } else { lit };
+            self.far = usize::try_from(target).ok().map(|t| (reg, t));
             self.items.push(Item::PcAdd {
                 words: inst.words.clone(),
                 pc,
                 next,
                 sub,
             });
+            return Ok(());
+        }
+        if !matches!(name, "s_addc_u32" | "s_subb_u32" | "s_setpc_b64") {
+            self.far = None;
+        }
+        // The console's far jump (`s_getpc_b64`, an add, `s_setpc_b64` of the same pair): a
+        // branch to its target, reached as the code is laid out.
+        if name == "s_setpc_b64"
+            && let Some((reg, target)) = self.far.take()
+            && matches!(inst.fields(true), Fields::Sop { ref src, .. }
+                if src.first() == Some(&Operand::Scalar { code: reg, dwords: 2 }))
+        {
+            self.branch("s_branch", Label::At(target));
             return Ok(());
         }
         if name == "s_getpc_b64" {

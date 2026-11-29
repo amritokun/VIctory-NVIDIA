@@ -369,6 +369,11 @@ pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
     }
 }
 
+/// A SOPP opcode's name ("" if unknown).
+pub(crate) fn opcode_name(op: u16) -> &'static str {
+    name(Encoding::Sopp, op).unwrap_or("")
+}
+
 fn isa(offset: usize, reason: &'static str) -> ShaderError {
     ShaderError::Isa { offset, reason }
 }

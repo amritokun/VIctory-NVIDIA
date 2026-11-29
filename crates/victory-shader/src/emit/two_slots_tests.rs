@@ -501,3 +501,34 @@ fn a_table_in_the_code_is_read_where_it_was() {
     };
     assert_eq!(out, vec![0xC0DE_1234; 64]);
 }
+
+/// A branch over 20,000 instructions, past the reach of a branch once they are two slots:
+/// a far jump, which keeps SCC for the code it lands in.
+#[test]
+fn a_branch_too_far_once_rewritten_is_a_far_jump() {
+    let mut words = vec![
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_4E20, // s_cbranch_scc0 +20000
+    ];
+    words.extend(std::iter::repeat_n(0x4A02_0281, 20_000)); // v_add_nc_u32 v1, 1, v1
+    words.extend([
+        0x8506_8985, // s_cselect_b32 s6, 5, 9 (the SCC of the compare)
+        0x4A02_0206, // v_add_nc_u32 v1, s6, v1
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    ]);
+    words.extend(buffer_store_uav(1, 2));
+    let n = native(&words);
+    let two = crate::two_slots::rewrite(&n).expect("rewrite");
+    assert!(
+        two.code.len() > 4 * 32_768,
+        "the rewrite is past a branch's reach"
+    );
+    let shader = two_slots(&n);
+    for (s0, want) in [(0u32, 7 + 20_000 + 5), (1, 7 + 9)] {
+        let Some(out) = dispatched_words(&shader, &[s0], 64) else {
+            return;
+        };
+        assert_eq!(out, vec![want; 64], "s0 = {s0}");
+    }
+}
