@@ -201,6 +201,32 @@ thread_local! {
 /// what, the record, the depth target the draw only tests.
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
 
+/// Whether the reflections' miss program is left out for the rays of `layer`
+/// (its first root constant), `keep` being `VICTORY_RAYMISS_KEEP=1`. Only the
+/// opaque layer's: transparent surfaces (glass) and water keep theirs, since
+/// left out, what their rays did not resolve holds earlier frames' bytes. On
+/// glass that was a yellow-green grain over car windows in the opening
+/// cutscene (2026-11-29, RTX 4070 Ti SUPER, Series S), gone with the
+/// program run for every layer and the floors no worse.
+fn miss_left_out(keep: bool, layer: u32) -> bool {
+    !keep && layer == crate::ambient::MISS_OPAQUE
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::miss_left_out;
+    use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+
+    #[test]
+    fn only_the_opaque_layers_miss_program_is_left_out() {
+        assert!(miss_left_out(false, MISS_OPAQUE));
+        assert!(!miss_left_out(false, MISS_ALPHA));
+        assert!(!miss_left_out(false, MISS_ALPHA + 1));
+        assert!(!miss_left_out(false, u32::MAX));
+        assert!(!miss_left_out(true, MISS_OPAQUE));
+    }
+}
+
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`VICTORY_BAKE_SOURCES=0`: off).
 fn bake_sources_on() -> bool {
@@ -4791,18 +4817,16 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
+    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing
+    /// structures nearly every ray the screen-space march does not resolve reaches it, and it
+    /// gives each the sky's light: on floors seen at a grazing angle, a white grain the title's
+    /// denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out, those
+    /// rays keep what the screen-space passes found. See [`miss_left_out`] for the other layers.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && miss_left_out(*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")), self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6552,7 +6576,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
