@@ -49,10 +49,15 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let low_ram = crate::residency::low_host_ram();
+    let limit = if host_low {
+        usize::from(!low_ram) * SPARE
+    } else {
+        spares_for(memory, crate::host::keep_freed() && !pressure, low_ram)
+    };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
-    let critical = crate::residency::critical_commit();
+    let critical = crate::residency::critical_commit() || (low_ram && (pressure || host_low));
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
@@ -113,11 +118,41 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
-        _ => SPARE,
+/// Drops all empty blocks across the texture, staging, upload, and shared
+/// pools when commit headroom is critical or an allocation failed, returning bytes freed.
+pub(crate) fn trim_idle_blocks() -> u64 {
+    let tick = now();
+    let mut freed = 0u64;
+    if let Ok(mut pool) = STAGING.try_lock() {
+        freed += pool.reclaim(tick, 0, true);
     }
+    for textures in [&TEXTURES, &SMALL] {
+        if let Ok(mut pool) = textures.try_lock() {
+            freed += pool.reclaim(tick, 0, true);
+        }
+    }
+    for buffers in [&UPLOADS, &SHARED] {
+        if let Ok(mut pool) = buffers.try_lock() {
+            freed += pool.reclaim(tick, 0, true);
+        }
+    }
+    freed
+}
+
+/// Computes how many empty `64 MiB` pool blocks may remain retained, capped to
+/// 1 on `<= 16 GiB` RAM hosts (`low_ram`).
+fn spares_for(memory: Option<[u64; 4]>, keep: bool, low_ram: bool) -> usize {
+    let kept = if low_ram { spare_kept().min(1) } else { spare_kept() };
+    let fallback = if low_ram { 1 } else { SPARE };
+    match memory {
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept,
+        _ => fallback,
+    }
+}
+
+#[cfg(test)]
+fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_for(memory, keep, false)
 }
 
 /// Empty blocks let go to Windows, and their bytes, since the start (both
@@ -469,7 +504,7 @@ impl<B: Clone> Pool<B> {
         self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> u64 {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -485,6 +520,7 @@ impl<B: Clone> Pool<B> {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
+        let mut freed = 0u64;
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
@@ -493,12 +529,14 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         self.free_bytes -= BLOCK;
+                        freed += BLOCK;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
                 }
             }
         }
+        freed
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -1583,7 +1621,8 @@ mod tests {
     /// block empties as its pieces go and is let go.
     #[test]
     fn pieces_are_cut_from_the_fullest_block_with_room() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        static BUDGET: AtomicUsize = AtomicUsize::new(SPARE);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE, &BUDGET);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1837,7 +1876,8 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        static BUDGET: AtomicUsize = AtomicUsize::new(SPARE);
+        let mut pool: Pool<u32> = Pool::with_budget(SPARE, &BUDGET);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1867,7 +1907,7 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::with_budget(SPARE, &BUDGET);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 

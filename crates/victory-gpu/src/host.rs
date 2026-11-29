@@ -689,27 +689,38 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for_host(
+        effective,
+        keep_freed() && !crate::residency::limited_host_ram(),
+        crate::residency::low_host_ram(),
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+    ram_idle_for_host(avail_phys, keep, false)
+}
+
+/// Retains `avail_phys`-scaled host idle times, tightening retention further on
+/// `<= 16 GiB` RAM hosts (`low_ram`) to shed unused allocations sooner.
+fn ram_idle_for_host(avail_phys: Option<u64>, keep: bool, low_ram: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
+    let normal_ms = if low_ram { 2_500 } else { 10_000 };
+    let moderate_ms = if low_ram { 1_500 } else { 5_000 };
+    let high_ms = if low_ram { 1_000 } else { 2_000 };
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
-        HIGH_MS
+        high_ms
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
 }
 
@@ -754,7 +765,19 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::critical_commit() {
+        let hard = crate::residency::hard_critical_commit();
+        let warm = if hard { 0 } else { 8 };
+        if hard {
+            crate::pool::trim_idle_blocks();
+        }
+        crate::list::trim_idle_to(warm);
+        trim_preludes_to(warm);
+        trim_spare_uploads();
+        trim_spare_chunks();
+        crate::texback::trim_read_backs();
+        send::trim();
+    } else if crate::residency::pressured() {
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::trim_read_backs();
@@ -1792,6 +1815,28 @@ mod tests {
 static BATCH_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
 /// How many of them are kept (64 KiB each; the system counts 256 KiB).
 const BATCH_SPARES_KEPT: usize = 512;
+const BATCH_SPARES_LOW_RAM: usize = 64;
+
+/// Caps idle `BATCH_SPARES` at 64 entries (`4 MiB`) on `<= 16 GiB` RAM hosts.
+fn batch_spares_kept() -> usize {
+    if crate::residency::low_host_ram() {
+        BATCH_SPARES_LOW_RAM
+    } else {
+        BATCH_SPARES_KEPT
+    }
+}
+
+/// Drops the oldest cached `BATCH_SPARES` entries down to `most` outside the lock.
+fn trim_batch_spares(most: usize) {
+    let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    if spares.len() <= most {
+        return;
+    }
+    let excess = spares.len() - most;
+    let gone: Vec<_> = spares.drain(..excess).collect();
+    drop(spares);
+    drop(gone);
+}
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
@@ -1939,6 +1984,26 @@ impl Drop for HostList {
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
+
+/// Caps cached command-list preludes to 32 on `<= 16 GiB` RAM hosts.
+fn preludes_kept() -> usize {
+    if crate::residency::low_host_ram() { 32 } else { PRELUDES_KEPT }
+}
+
+/// Releases oldest idle cached command-list preludes down to `keep`.
+fn trim_preludes_to(keep: usize) {
+    let drained: Vec<_> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() <= keep {
+            return;
+        }
+        let drop_count = kept.len() - keep;
+        kept.drain(..drop_count).collect()
+    };
+    let n = drained.len() as u64;
+    drop(drained);
+    PRELUDES_ALIVE.fetch_sub(n, Ordering::Relaxed);
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3058,6 +3123,8 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::residency::low_host_ram() {
+                    32 << 20
                 } else {
                     SPARE_MOST
                 };
@@ -3155,7 +3222,8 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let low_ram = crate::residency::low_host_ram();
+    let most = spare_trim_to_for(keeps_under_pressure(), crate::residency::critical_commit(), low_ram);
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
         drop(freed); // Release D3D12 objects outside the lock.
@@ -3169,11 +3237,20 @@ fn trim_spare_uploads() {
 /// free), and wiping the spares whole at 1 Hz made each second's first
 /// copies wait for fresh allocations (#1520). Every input is a parameter,
 /// so a test can replay it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
+    spare_trim_to_for(keeps, critical, false)
+}
+
+/// Resolves the spare upload retention target, using a `4 MiB` floor under
+/// pressure on `<= 16 GiB` RAM hosts (`low_ram`).
+fn spare_trim_to_for(keeps: bool, critical: bool, low_ram: bool) -> u64 {
     if keeps {
         SPARE_MOST
     } else if critical {
         0
+    } else if low_ram {
+        4 << 20
     } else {
         SPARE_FLOOR
     }
@@ -3202,7 +3279,14 @@ pub(crate) fn drop_spare_chunks() {
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
-    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let critical = crate::residency::critical_commit();
+    let low_ram = crate::residency::low_host_ram();
+    if critical {
+        trim_batch_spares(0);
+    } else if low_ram {
+        trim_batch_spares(BATCH_SPARES_LOW_RAM / 2);
+    }
+    let mut left = spare_trim_to_for(keeps_under_pressure(), critical, low_ram);
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
     for pool in [&SPARE, &SPARE_SHARED] {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3234,36 +3318,65 @@ pub fn trim_spare_chunks() -> u64 {
     bytes
 }
 
-/// Every spare no list holds, at once: the scratch chunks and the pooled copy sources
-/// ([`UPLOAD_SPARE`]), whatever [`keeps_under_pressure`] would keep. For an upload buffer
-/// refused for want of memory ([`Host::upload_buffer`]): those spares are upload and shared
-/// buffers in the same budget, the PC's memory the card may use, which can run out while the
-/// PC still has memory free. The bytes freed.
+/// Every spare no list holds, at once: the scratch chunks (`SPARE`, `SPARE_SHARED`),
+/// pooled copy sources ([`UPLOAD_SPARE`]), batch spares, preludes, and empty `pool`
+/// blocks, whatever [`keeps_under_pressure`] would keep. Uses `try_lock` so an
+/// `E_OUTOFMEMORY` retry from [`Host::upload_buffer`] or [`Host::shared_buffer`]
+/// cannot deadlock on any caller lock. The bytes freed.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = chunks.len() as u64;
-    let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    let mut chunks = Vec::new();
+    let mut chunk_bytes = 0u64;
+    for pool in [&SPARE, &SPARE_SHARED] {
+        if let Ok(mut spare) = pool.try_lock()
+            && !spare.kept.is_empty()
+        {
+            chunk_bytes += spare.bytes;
+            spare.bytes = 0;
+            spare.low = 0;
+            chunks.append(&mut spare.kept);
+        }
+    }
+    if !chunks.is_empty() {
+        let count = chunks.len() as u64;
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(chunk_bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(chunk_bytes, Ordering::Relaxed);
+    }
     let mut uploads = Vec::new();
+    let mut upload_bytes = 0u64;
     for spare in &UPLOAD_SPARE {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        bytes += spare.bytes;
-        spare.bytes = 0;
-        spare.low = 0;
-        uploads.extend(std::mem::take(&mut spare.kept));
+        if let Ok(mut spare) = spare.try_lock()
+            && !spare.kept.is_empty()
+        {
+            upload_bytes += spare.bytes;
+            spare.bytes = 0;
+            spare.low = 0;
+            uploads.extend(std::mem::take(&mut spare.kept));
+        }
+    }
+    let batches = if let Ok(mut b) = BATCH_SPARES.try_lock() {
+        std::mem::take(&mut *b)
+    } else {
+        Vec::new()
+    };
+    let batch_bytes = (batches.len() as u64) * 65536;
+    let preludes = if let Ok(mut p) = PRELUDES.try_lock() {
+        std::mem::take(&mut *p)
+    } else {
+        Vec::new()
+    };
+    let prelude_count = preludes.len() as u64;
+    if prelude_count > 0 {
+        PRELUDES_ALIVE.fetch_sub(prelude_count, Ordering::Relaxed);
     }
     // Freed outside the locks.
     drop(chunks);
     drop(uploads);
-    bytes
+    drop(batches);
+    drop(preludes);
+    let pool_bytes = crate::pool::trim_idle_blocks();
+    chunk_bytes + upload_bytes + batch_bytes + prelude_count * (2 << 20) + pool_bytes
 }
 
 /// What `make` gives, and when it failed for want of memory (`E_OUTOFMEMORY`)
@@ -9813,7 +9926,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
@@ -9910,7 +10023,7 @@ impl HostList {
             let mut given = std::mem::take(&mut args.0);
             drop(args);
             let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-            let room = BATCH_SPARES_KEPT.saturating_sub(spares.len());
+            let room = batch_spares_kept().saturating_sub(spares.len());
             let gone = given.split_off(room.min(given.len()));
             spares.append(&mut given);
             drop(spares);
@@ -15558,6 +15671,19 @@ impl Host {
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        let (made, _) = make_or_free_and_retry(|| self.make_shared_buffer(size), free_all_spares);
+        match made {
+            Ok(made) => Some(made),
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, size, "no shared buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::shared_buffer_own`]'s one try.
+    fn make_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -15604,13 +15730,8 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
-            }
-        }
+        made?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
@@ -17304,6 +17425,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+        // <= 16 GiB hosts tighten normal, moderate, and high idle retention
+        assert_eq!(super::ram_idle_for_host(Some(8 * gib), false, true), 2_500);
+        assert_eq!(super::ram_idle_for_host(Some(3 * gib), false, true), 1_500);
+        assert_eq!(super::ram_idle_for_host(Some(gib), false, true), 1_000);
     }
 
     /// Part `N` writing a texture readback (`deferred.texture_backs`) over
@@ -17356,6 +17481,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+        // <= 16 GiB hosts trim to a 4 MiB warm floor under pressure.
+        assert_eq!(super::spare_trim_to_for(false, false, true), 4 << 20);
+        assert_eq!(super::spare_trim_to_for(false, true, true), 0);
     }
 }
 

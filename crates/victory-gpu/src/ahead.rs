@@ -48,12 +48,12 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        // A fraction on a small host: these are L0 buffers, and with under
-        // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
-        // gives the card (issue #1520). A switch decides as before.
+        // Zero on <= 16 GiB RAM hosts, scaled down on 16..24 GiB hosts so
+        // L0 caches stay within the Windows shared-GPU-memory cap (issue #1520).
+        let default_small = if crate::residency::low_host_ram() { 0 } else { 512 };
         crate::residency::scaled_default(
             std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
-            512,
+            default_small,
             4096,
         )
         .min(16384) as usize

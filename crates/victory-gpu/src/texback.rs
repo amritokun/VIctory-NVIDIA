@@ -35,8 +35,10 @@ use crate::object::This;
 const POOL_MIN: u64 = 4096;
 /// Idle byte cap for pooled read-back buffers (64 MiB).
 const POOL_CAP: u64 = 64 << 20;
-/// Idle byte cap on systems with limited host RAM (32 MiB).
+/// Idle byte cap on systems with limited host RAM (`<= 32 GiB`, 32 MiB).
 const POOL_CAP_LIMITED: u64 = 32 << 20;
+/// Idle byte cap on `<= 16 GiB` RAM hosts (16 MiB).
+const POOL_CAP_LOW_RAM: u64 = 16 << 20;
 /// Maximum retained capacity of a thread's tiling scratch buffer (4 MiB).
 const TILED_CAP_MOST: usize = 4 << 20;
 
@@ -136,9 +138,18 @@ fn bucket_capacity(size: u64) -> Option<u64> {
     size.max(POOL_MIN).checked_next_power_of_two()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn pool_cap(pooled: bool, pressured: bool, limited_ram: bool) -> u64 {
+    pool_cap_for(pooled, pressured, limited_ram, false)
+}
+
+/// Computes the idle read-back buffer retention cap (`16 MiB` on `<= 16 GiB` RAM hosts,
+/// `32 MiB` up to `32 GiB`, `64 MiB` above, or `0` under memory pressure).
+fn pool_cap_for(pooled: bool, pressured: bool, limited_ram: bool, low_ram: bool) -> u64 {
     if !pooled || pressured {
         0
+    } else if low_ram {
+        POOL_CAP_LOW_RAM
     } else if limited_ram {
         POOL_CAP_LIMITED
     } else {
@@ -218,10 +229,11 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 }
 
 fn give_read_back(raw: RawReadBack) {
-    let most = pool_cap(
+    let most = pool_cap_for(
         readback_pool(),
         crate::residency::pressured(),
         crate::residency::limited_host_ram(),
+        crate::residency::low_host_ram(),
     );
     let mut freed = Vec::new();
     if let Some(rejected) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most) {
@@ -676,6 +688,7 @@ mod tests {
 
         assert_eq!(pool_cap(true, false, false), 64 << 20);
         assert_eq!(pool_cap(true, false, true), 32 << 20);
+        assert_eq!(pool_cap_for(true, false, true, true), 16 << 20);
         assert_eq!(pool_cap(true, true, false), 0);
         assert_eq!(pool_cap(false, false, false), 0);
 

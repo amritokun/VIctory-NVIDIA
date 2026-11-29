@@ -33,12 +33,18 @@ const UAV_SPARE_MOST: u64 = 256 << 20;
 /// Maximum bytes kept in [`UAV_SPARE`] when [`crate::residency::limited_host_ram`] is true.
 const UAV_SPARE_LIMITED: u64 = 128 << 20;
 
+/// Maximum bytes kept in [`UAV_SPARE`] on `<= 16 GiB` RAM hosts (`low_host_ram`).
+const UAV_SPARE_LOW_RAM: u64 = 48 << 20;
+
 /// Largest single scratch UAV buffer rounded to a power of two and cached.
 const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
 
 /// Warm floor retained under mild pressure or 10 s idle-watermark trims so
 /// steady-state command list churn does not fall back to `mapped()` stalls.
 const UAV_SPARE_WARM_FLOOR: u64 = 16 << 20;
+
+/// Tighter warm floor on `<= 16 GiB` RAM hosts.
+const UAV_SPARE_LOW_WARM_FLOOR: u64 = 8 << 20;
 
 static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 
@@ -65,10 +71,21 @@ pub(super) fn uav_pool() -> bool {
 }
 
 pub(super) fn uav_spare_limit() -> u64 {
-    if crate::residency::limited_host_ram() {
+    if crate::residency::low_host_ram() {
+        UAV_SPARE_LOW_RAM
+    } else if crate::residency::limited_host_ram() {
         UAV_SPARE_LIMITED
     } else {
         UAV_SPARE_MOST
+    }
+}
+
+/// Returns the warm idle UAV scratch pool floor (`8 MiB` on `<= 16 GiB` RAM hosts).
+fn uav_warm_floor() -> u64 {
+    if crate::residency::low_host_ram() {
+        UAV_SPARE_LOW_WARM_FLOOR
+    } else {
+        UAV_SPARE_WARM_FLOOR
     }
 }
 
@@ -199,7 +216,7 @@ fn maybe_window_trim() {
             .is_ok()
     {
         let (vram_high, _) = high_vram_usage();
-        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
+        let floor = if vram_high { 0 } else { uav_warm_floor() };
         window_trim_uav_spare(floor);
     }
 }
@@ -226,7 +243,7 @@ pub(super) fn trim_uav_spare_pressure() {
     let floor = if crate::residency::critical_commit() || !keeps_under_pressure() {
         0
     } else {
-        UAV_SPARE_WARM_FLOOR
+        uav_warm_floor()
     };
     trim_uav_spare_to(floor);
 }
@@ -241,7 +258,7 @@ pub(super) fn sweep_uav_spare() {
     {
         trim_uav_spare_to(0);
     } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
+        trim_uav_spare_to(uav_warm_floor());
     } else {
         maybe_window_trim();
     }

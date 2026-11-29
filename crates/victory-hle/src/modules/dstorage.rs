@@ -355,10 +355,11 @@ extern "system" fn get_stats(_: Factory, out: *mut [u8; 0x100]) {
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
+        let default_mb = if victory_gpu::low_host_ram() { 32 } else { 256 };
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(default_mb)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -908,6 +909,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
+            _ if victory_gpu::low_host_ram() => victory_gpu::off_the_frames_cores().min(4),
             _ => victory_gpu::off_the_frames_cores(),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));

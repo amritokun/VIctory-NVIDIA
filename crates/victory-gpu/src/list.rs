@@ -339,6 +339,34 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Returns `(count, bytes)` retention bounds for idle pooled host command lists,
+/// capped at `(64, 32 MiB)` on `<= 16 GiB` RAM hosts.
+#[cfg(windows)]
+fn idle_limits() -> (usize, u64) {
+    if crate::residency::low_host_ram() {
+        (64, 32 << 20)
+    } else {
+        IDLE_MOST
+    }
+}
+
+/// Trims oldest idle pooled host command lists and their allocators down to `keep`.
+#[cfg(windows)]
+pub(crate) fn trim_idle_to(keep: usize) {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() <= keep {
+        return;
+    }
+    let drop_count = idle.0.len() - keep;
+    let gone: Vec<Idle> = idle.0.drain(..drop_count).collect();
+    let freed: u64 = gone.iter().map(|i| i.1).sum();
+    idle.1 = idle.1.saturating_sub(freed);
+    let n = gone.len() as u64;
+    drop(idle);
+    TRIMMED_LISTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    drop(gone);
+}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -435,7 +463,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let limits = idle_limits();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limits.0 {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -446,7 +475,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limits.0 && idle.1 + bytes <= limits.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
