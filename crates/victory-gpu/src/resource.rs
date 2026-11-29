@@ -1383,6 +1383,9 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// When it was last let go (`crate::host::now_ms`, 0: never), for
+    /// [`BACK_SOON`].
+    gone_at: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1552,6 +1555,24 @@ pub(crate) fn want_level(this: This, first: u32) {
 #[cfg(windows)]
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the start: host copies of textures the title fills made again
+/// within [`BACK_SOON_MS`] of being let go as idle, and their bytes. Many
+/// of them: the sweep lets go what draws read again at once, and the card
+/// does the uploads twice (the 23:29 run of 2026-11-28).
+#[cfg(windows)]
+pub(crate) static BACK_SOON: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What counts as soon for [`BACK_SOON`], in milliseconds.
+#[cfg(any(windows, test))]
+const BACK_SOON_MS: u64 = 10_000;
+
+/// Whether a copy let go at `gone_at` (0: never) and made again at `now`
+/// (both `crate::host::now_ms`) came back soon.
+#[cfg(any(windows, test))]
+fn back_soon(gone_at: u64, now: u64) -> bool {
+    gone_at != 0 && now.saturating_sub(gone_at) < BACK_SOON_MS
+}
 
 /// Title textures the host renders to or writes ([`fills`] false), since the
 /// start: made, and released by the title. For the memory line: if the title
@@ -1965,6 +1986,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            if back_soon(r.host.gone_at.load(Relaxed), crate::host::now_ms()) {
+                BACK_SOON[0].fetch_add(1, Relaxed);
+                BACK_SOON[1].fetch_add(host.bytes, Relaxed);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
@@ -2497,6 +2522,37 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
     )
 }
 
+/// Every five seconds, beside the room line: what the card's use is made
+/// of, how many copies the sweep let go came back soon, and how many of
+/// [`crate::texture::unchanged`]'s answers the write watch gave alone.
+#[cfg(windows)]
+pub(crate) fn log_5s() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some([_, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    let mb = |bytes: u64| bytes >> 20;
+    let (textures, filled) = (HOST_TEXTURES[1].load(Relaxed), KINDS[1].load(Relaxed));
+    let copies = crate::shadow::live_span_bytes();
+    tracing::info!(
+        "the card's use: {} MB in all; host textures alive {} MB, of them {} MB the title fills and {} MB others \
+         (render targets and the like); card copies of title buffers {} MB; the rest {} MB (DLSS, frame generation, \
+         heaps, the driver's) | since the start {} host copies let go as idle, {} of them made again within 10 s ({} \
+         MB) | asking whether a host copy holds what memory holds: {} answered by the write watch, {} read and hashed",
+        mb(used),
+        mb(textures),
+        mb(filled),
+        mb(textures.saturating_sub(filled)),
+        mb(copies),
+        mb(used.saturating_sub(textures + copies)),
+        KINDS[2].load(Relaxed),
+        BACK_SOON[0].load(Relaxed),
+        mb(BACK_SOON[1].load(Relaxed)),
+        crate::texture::SAME_ASKED[0].load(Relaxed),
+        crate::texture::SAME_ASKED[1].load(Relaxed),
+    );
+}
+
 /// [`room`] as it was at most a tenth of a second ago, for a question
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]
@@ -2566,7 +2622,69 @@ pub(crate) fn room_line(budget: u64) -> u64 {
         None
     };
     let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    let line = room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available());
+    line_with_margin(budget, line, room_margin())
+}
+
+/// `line`, or under a margin the budget less `margin` if that is higher.
+#[cfg(any(windows, test))]
+fn line_with_margin(budget: u64, line: u64, margin: Option<u64>) -> u64 {
+    margin.map_or(line, |margin| line.max(budget.saturating_sub(margin)))
+}
+
+/// `VICTORY_TEXTURE_ROOM_MARGIN_MB` (256 to 4096; unset: off): new textures
+/// picked by index wait once the card's use is that many MB under its
+/// budget, never under the line without it ([`line_with_margin`]), and idle
+/// ones make way for them ([`keep_with_margin`]), from the first frame
+/// frame generation shows on for the rest of the run (its 1.5 to 2 GB are
+/// then in the card's use).
+///
+/// The launcher's 80 % leaves frame generation's memory free a second time
+/// while it runs (2026-11-28 23:07 run, RTX 5060 8 GB, Series S: 5,106 MB in
+/// use against a line of 4,970 MB, the idle textures let go after 1.5 s). A
+/// share that followed frame generation (88 % while it showed frames, 80 %
+/// when not: 23:29 run) let the line fall 570 MB under what was in use when
+/// it paused, everything idle went and came back with the next draws, and
+/// the device was lost: a margin in MB does not move with it.
+/// shortcut: turned on once for the run; frame generation switched off in the
+/// menu and on again asks its memory back on top of the textures.
+#[cfg(windows)]
+fn room_margin() -> Option<u64> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static MARGIN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    let margin = (*MARGIN.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_ROOM_MARGIN_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb.clamp(256, 4096) << 20)
+    }))?;
+    if !SEEN.load(Relaxed) {
+        if crate::streamline::shown_per_frame() <= 1 {
+            return None;
+        }
+        SEEN.store(true, Relaxed);
+    }
+    Some(margin)
+}
+
+/// The idle sweep's rule under [`room_margin`], with `used` of `budget` in
+/// use and the queue's `line`: none go while `used` is 2 % of the budget
+/// under the line or more; above that those idle 5 s go, down to 5 % under
+/// the line, so that textures idle for seconds make way for those the title
+/// asks for now (kept up to half the margin under the budget, textures idle
+/// for minutes held the room while thousands waited: 23:54 run, 84 of 95
+/// records with no room); those idle 1.5 s only within a quarter of the
+/// margin of the budget.
+#[cfg(any(windows, test))]
+fn keep_with_margin(budget: u64, used: u64, line: u64, margin: u64) -> (u64, u64) {
+    let step = budget / 100;
+    let most = used.saturating_sub(line.saturating_sub(5 * step));
+    if used < line.saturating_sub(2 * step) {
+        (600_000, u64::MAX)
+    } else if used < budget.saturating_sub(margin / 4) {
+        (5_000, most)
+    } else {
+        (1_500, most)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -2961,7 +3079,10 @@ pub(crate) fn let_go_idle() {
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            crate::host::vram_keep_below(budget, used, line)
+            match room_margin() {
+                Some(margin) => keep_with_margin(budget, used, line, margin),
+                None => crate::host::vram_keep_below(budget, used, line),
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -3027,6 +3148,7 @@ pub(crate) fn let_go_idle() {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
+                r.host.gone_at.store(crate::host::now_ms().max(1), Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
@@ -3153,6 +3275,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            r.host.gone_at.store(crate::host::now_ms().max(1), Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -3585,6 +3708,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 };
                 if gone.is_some() {
                     r.host.gone.store(true, Relaxed);
+                    r.host.gone_at.store(crate::host::now_ms().max(1), Relaxed);
                 }
                 Some(gone)
             }
@@ -4375,6 +4499,7 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            gone_at: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -6650,6 +6775,56 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// `VICTORY_TEXTURE_ROOM_MARGIN_MB`: new textures stop that far under
+    /// the budget but never under the line without it, and idle ones make
+    /// way for them (RTX 5060 8 GB runs of 2026-11-28: 23:07, 23:29, 23:54).
+    #[test]
+    fn room_margin_under_the_budget() {
+        const MIB: u64 = 1 << 20;
+        const MARGIN: u64 = 1024 * MIB;
+        let eighty = |budget: u64| budget / 100 * 80;
+        // Off: the line as it is.
+        assert_eq!(line_with_margin(6213 * MIB, eighty(6213 * MIB), None), eighty(6213 * MIB));
+        // On: the budget less the margin, over the 80 % share.
+        assert_eq!(line_with_margin(6213 * MIB, eighty(6213 * MIB), Some(MARGIN)), 5189 * MIB);
+        assert_eq!(line_with_margin(6265 * MIB, eighty(6265 * MIB), Some(MARGIN)), 5241 * MIB);
+        // never under it: 1,280 MB of 6,265 would be 4,985 MB (23:54 run)
+        assert_eq!(line_with_margin(6265 * MIB, eighty(6265 * MIB), Some(1280 * MIB)), eighty(6265 * MIB));
+        assert_eq!(line_with_margin(512 * MIB, eighty(512 * MIB), Some(MARGIN)), eighty(512 * MIB));
+
+        // Idle textures, around the queue's line.
+        let keep = |budget: u64, used: u64| {
+            let line = line_with_margin(budget, eighty(budget), Some(MARGIN));
+            keep_with_margin(budget, used, line, MARGIN)
+        };
+        // 23:54, 5,864 MB of 6,265 with thousands waiting: those idle 5 s go,
+        // down to 5 % under the line;
+        let line = 5241 * MIB;
+        assert_eq!(keep(6265 * MIB, 5864 * MIB), (5_000, 5864 * MIB - (line - 6265 * MIB / 100 * 5)));
+        // a scene that ran well at 5,800 MB of 6,333 (23:33-23:36): 5 s;
+        assert_eq!(keep(6333 * MIB, 5800 * MIB).0, 5_000);
+        // 23:37, 6,116 MB of 6,452: still 5 s;
+        assert_eq!(keep(6452 * MIB, 6116 * MIB).0, 5_000);
+        // within a quarter of the margin of the budget, or past it (23:41,
+        // 6,986 of 6,481): 1.5 s;
+        assert_eq!(keep(6481 * MIB, 6986 * MIB).0, 1_500);
+        assert_eq!(keep(6481 * MIB, 6300 * MIB).0, 1_500);
+        // 2 % under the line or more: none go.
+        assert_eq!(keep(6333 * MIB, 5100 * MIB), (600_000, u64::MAX));
+    }
+
+    /// A copy made again within 10 s of being let go counts as back soon;
+    /// one never let go, or let go longer ago, does not.
+    #[test]
+    fn copies_made_again_soon_after_they_went() {
+        assert!(!back_soon(0, 5_000));
+        assert!(back_soon(1_000, 1_000));
+        assert!(back_soon(1_000, 10_999));
+        assert!(!back_soon(1_000, 11_000));
+        // (A clock read before the stamp: soon.)
+        assert!(back_soon(2_000, 1_000));
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under
