@@ -428,8 +428,28 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        if done {
+            note_patched(at);
+        }
         done
     }
+}
+
+/// Places whose console-only instruction we replaced. A thread that faulted on the old bytes
+/// while another replaced them finds the new ones at its `rip`, which do not decode: it runs
+/// them again instead of raising the fault to the title (0xc000001d 4.5 minutes into play on
+/// an i5-14600KF under Proton, 2026-11-29, at a 6-byte `insertq` already a `jmp` and a `nop`).
+static PATCHED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn note_patched(at: usize) {
+    let mut sites = PATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if !sites.contains(&at) {
+        sites.push(at);
+    }
+}
+
+fn was_patched(at: usize) -> bool {
+    PATCHED.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
 }
 
 /// Diagnostics: how often each place in the title's code raises one of these exceptions, the
@@ -589,7 +609,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Replaced by another thread after this one faulted: run the new bytes.
+        return if was_patched(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -618,6 +641,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                     VirtualProtect(rip as *const _, len, old, &mut old);
                 }
             }
+            note_patched(rip);
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
@@ -1002,6 +1026,11 @@ mod tests {
                 assert_eq!(context.Rip, page as u64 + 22);
                 if patches_sse4a() {
                     assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
+                    // A thread that faulted on the old bytes meanwhile runs the jump.
+                    let mut late: CONTEXT = std::mem::zeroed();
+                    late.Rip = page as u64 + 16;
+                    assert_eq!(emulate(&mut late), CONTINUE_EXECUTION, "a fault raced by the patch");
+                    assert_eq!(late.Rip, page as u64 + 16);
                     let (mut x0, mut x1, mut x2) = (a, b, c);
                     let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], *mut [u64; 2]) = std::mem::transmute(page);
                     run(&mut x0, &mut x1, &mut x2);
