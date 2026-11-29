@@ -1562,6 +1562,7 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     for (i, inst) in list.iter().enumerate() {
         if leaders.contains(&inst.offset) {
             f.flush();
+            f.dirty = true;
         }
         at.insert(inst.offset, f.out.words.len());
         let name = inst.name().ok_or((inst.offset, "an unknown opcode"))?;
