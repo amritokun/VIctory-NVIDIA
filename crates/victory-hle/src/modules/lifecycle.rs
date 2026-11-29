@@ -618,6 +618,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
         return;
     }
+    victory_gpu::PANEL_KEY_HOOKED.store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -656,6 +657,10 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // F3, counted as it arrives (not a repeat): the panel takes it at the next frame.
+    if message == wm::WM_KEYDOWN && wparam == 0x72 && (lparam & (1 << 30)) == 0 {
+        victory_gpu::PANEL_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {

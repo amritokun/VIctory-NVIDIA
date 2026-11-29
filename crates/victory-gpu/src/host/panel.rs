@@ -50,14 +50,85 @@ fn asked() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
 }
 
-/// Whether it is shown now.
-pub(super) fn shown() -> &'static AtomicBool {
-    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
-    SHOWN.get_or_init(|| AtomicBool::new(asked()))
+/// Which panel F3 shows: none, trustno1's own, or ours (`hud.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Mode {
+    Hidden = 0,
+    Original = 1,
+    Custom = 2,
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
+impl Mode {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Original,
+            2 => Self::Custom,
+            _ => Self::Hidden,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::Original,
+            Self::Original => Self::Custom,
+            Self::Custom => Self::Hidden,
+        }
+    }
+}
+
+fn selected() -> &'static std::sync::atomic::AtomicU8 {
+    static SELECTED: OnceLock<std::sync::atomic::AtomicU8> = OnceLock::new();
+    SELECTED.get_or_init(|| {
+        // `VICTORY_PANEL=custom` starts on ours.
+        let first = if std::env::var("VICTORY_PANEL").is_ok_and(|v| v == "custom") {
+            Mode::Custom
+        } else if asked() {
+            Mode::Original
+        } else {
+            Mode::Hidden
+        };
+        std::sync::atomic::AtomicU8::new(first as u8)
+    })
+}
+
+pub(super) fn mode() -> Mode {
+    Mode::from_u8(selected().load(Ordering::Relaxed))
+}
+
+/// Whether a panel is shown now (the settings menu's switch).
+pub(super) fn is_shown() -> bool {
+    mode() != Mode::Hidden
+}
+
+pub(super) fn set_shown(shown: bool) {
+    selected().store(if shown { Mode::Original } else { Mode::Hidden } as u8, Ordering::Relaxed);
+}
+
+/// Once a presented frame: the flush keys, and F3 to the next panel. Returns the panel shown.
+pub(super) fn poll_mode() -> Mode {
+    if let Some(kind) = flush_pressed() {
+        crate::resource::ask_flush(kind);
+    }
+    if pressed() {
+        let _ = selected().fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(Mode::from_u8(v).next() as u8));
+    }
+    mode()
+}
+
+/// F3 was pressed since the last call, with one of our windows in front: from the title window's
+/// own key messages when they are passed on (none lost between frames), else asked of the system.
 fn pressed() -> bool {
+    use std::sync::atomic::AtomicU32;
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if crate::PANEL_KEY_HOOKED.load(Ordering::Relaxed) {
+        let now = crate::PANEL_KEY.load(Ordering::Relaxed);
+        return SEEN.swap(now, Ordering::Relaxed) != now;
+    }
+    pressed_async()
+}
+
+fn pressed_async() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
@@ -519,14 +590,8 @@ impl Panel {
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
-    pub(super) fn frame(&mut self, line: bool) {
-        if let Some(kind) = flush_pressed() {
-            crate::resource::ask_flush(kind);
-        }
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
-        if !shown().load(Ordering::Relaxed) {
+    pub(super) fn frame(&mut self, line: bool, visible: bool) {
+        if !visible {
             self.frames = 0;
             return;
         }
@@ -567,7 +632,7 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if self.lines.is_empty() || self.failed {
             return;
         }
         let began = Instant::now();
