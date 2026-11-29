@@ -22,7 +22,10 @@
   takes mapped copies under host pressure as `idle_sweep_policy` meant, once idle 15 s
   (`VICTORY_CARD_SWEEP_IDLE_MS`). Taken at the card's 1.5 s it gave better textures but twice
   the uploads and ~3 fps; at 15 s, 11.8 fps against 11.0, the longest wait for memory 270 ms
-  against 1,005, and the card at most 5,558 MB (6,281 without it).
+  against 1,005, and the card at most 5,558 MB (6,281 without it). And the launcher warns
+  about a page file Windows manages on such hosts by its size now: there it stayed at 8.5 GB,
+  the memory guard put the driver's compiles off all run for want of 4 GB of commit, and 149
+  pipelines were never made (none with a custom 36,864-49,152 MB).
 
 ## 2026-11-28, local time
 
