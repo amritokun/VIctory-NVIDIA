@@ -64,6 +64,11 @@ param(
     [switch]$Yes
 )
 $ErrorActionPreference = 'Continue'
+# Numbers in the same form on every PC: the summary, rig-runs.csv and the -Compare table are written with
+# {0:N1} and read back with [double], which takes '.' only. Under a culture with a decimal comma (Italian,
+# German, French...) 30.5 fps was written as 30,5 and read back as 305, so -Compare called a 10 % change
+# +916 %. Only this script's thread; the console and the game are not affected.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 $repo = Split-Path $PSScriptRoot -Parent
 $vhome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 New-Item -ItemType Directory -Force $vhome | Out-Null
@@ -630,6 +635,12 @@ function Get-TryVariant([string]$kind, [string[]]$options) {
     [pscustomobject]@{ Pick = $pick; Counts = $counts }
 }
 
+# A number from rig-runs.csv. Rows written before this script fixed its culture, on a PC with a decimal comma,
+# hold 30,5 where newer ones hold 30.5; both read as 30.5 (the file's values have no thousands separators).
+function Get-Number($value) {
+    [double]::Parse("$value".Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Show-Compare {
     if (-not (Test-Path -LiteralPath $runsFile)) { Write-Host "No runs recorded yet ($runsFile): play through this launcher first."; return }
     $rows = @(Import-Csv -LiteralPath $runsFile)
@@ -644,8 +655,8 @@ function Show-Compare {
         [pscustomobject]@{
             Settings = $g.Name
             Runs = $long.Count
-            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsMedian })) } else { '-' }
-            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsLow })) } else { '-' }
+            'Fps median' = if ($long.Count) { '{0:F1}' -f (Get-Median ($long | ForEach-Object { Get-Number $_.FpsMedian })) } else { '-' }
+            'Fps low 5%' = if ($long.Count) { '{0:F1}' -f (Get-Median ($long | ForEach-Object { Get-Number $_.FpsLow })) } else { '-' }
             'Stalls/min' = if ($secs) { '{0:N2}' -f (60.0 * $stalls / $secs) } else { '-' }
             Crashes = @($g.Group | Where-Object { $_.Ended -eq 'crashed' }).Count
         }
@@ -659,7 +670,7 @@ function Show-Compare {
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
         if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
         $a = $pair[0]; $b = $pair[1]
-        $diff = 100.0 * ([double]$b.'Fps median' - [double]$a.'Fps median') / [double]$a.'Fps median'
+        $diff = 100.0 * ((Get-Number $b.'Fps median') - (Get-Number $a.'Fps median')) / (Get-Number $a.'Fps median')
         if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
         else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }
     }
@@ -667,9 +678,9 @@ function Show-Compare {
     # $CommitTightGB) came from one crashed run; these replace guesswork once there are a few runs.
     $mem = @($rows | Where-Object { $_.PSObject.Properties['CommitStartGB'] -and "$($_.CommitStartGB)" -ne '' -and "$($_.MinCommitFreeGB)" -ne '' })
     if ($mem.Count) {
-        $used = @($mem | ForEach-Object { [double]$_.CommitStartGB - [double]$_.MinCommitFreeGB })
+        $used = @($mem | ForEach-Object { (Get-Number $_.CommitStartGB) - (Get-Number $_.MinCommitFreeGB) })
         $peak = ($used | Measure-Object -Maximum).Maximum
-        $low = ($mem | ForEach-Object { [double]$_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
+        $low = ($mem | ForEach-Object { Get-Number $_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
         Write-Host ("  Memory: the game took up to {0:N1} GB of commit in {1} run(s) (median {2:N1}); the least left free was {3:N1} GB." -f $peak, $mem.Count, (Get-Median $used), $low)
         Write-Host ("          The launcher wants {0} GB free; from these runs {1} GB would be enough (the most used plus 15 %)." -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
         if ($mem.Count -lt 3) { Write-Host '          (Fewer than three runs: keep the current threshold until there are more.)' }
