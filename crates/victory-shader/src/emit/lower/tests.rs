@@ -1129,15 +1129,25 @@ fn divergent_broadcast_quad_read_is_guarded() {
     let mut l = Lower::new(&parts, &bad);
     let ballot = "dx.op.waveActiveBallot";
 
-    // A one-source broadcast in a block not every lane runs takes the guard.
-    l.cur_ir = divergent;
-    let x = l.s.m.i32(7);
-    l.quad_read(x, [1, 1, 1, 1]);
-    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the broadcast skipped the guard");
-
-    // The identity fast path in a block every lane runs stays unguarded.
-    l.cur_ir = plain;
-    let x = l.s.m.i32(7);
-    l.quad_read(x, [0, 1, 2, 3]);
-    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+    // In a block every lane runs, the lane a broadcast reads runs there too, so it stays
+    // unguarded. In a block not every lane runs, a broadcast of each lane takes the guard (one
+    // host ballot), and so does the swap across x (0xB1); the identity reads no other lane and
+    // stays unguarded there too.
+    let cases = [
+        (plain, [2, 2, 2, 2], 0),
+        (divergent, [0, 0, 0, 0], 1),
+        (divergent, [1, 1, 1, 1], 1),
+        (divergent, [2, 2, 2, 2], 1),
+        (divergent, [3, 3, 3, 3], 1),
+        (divergent, [0, 1, 2, 3], 0),
+        (divergent, [1, 0, 3, 2], 1),
+    ];
+    for (at, lanes, want) in cases {
+        let before = l.s.m.call_args(ballot).count();
+        l.cur_ir = at;
+        let x = l.s.m.i32(7);
+        l.quad_read(x, lanes);
+        let got = l.s.m.call_args(ballot).count() - before;
+        assert_eq!(got, want, "guards of {lanes:?} in block {at}");
+    }
 }
