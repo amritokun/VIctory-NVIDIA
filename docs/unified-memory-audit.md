@@ -1164,7 +1164,7 @@ here one question that section 3.6 answered too soon.
 ### 11.1 What they do
 
 Read in each project's source on its main branch on 2026-11-29; the files
-are named in 11.6.
+are named in 11.8.
 
 | Layer (console) | The card's copy | Title writes are noticed by | What shaders wrote comes back |
 |---|---|---|---|
@@ -1201,10 +1201,12 @@ allocate their union and copy both in, and binding took two passes
 copies (a title buffer, the 4 MiB windows over it, a texture's staging),
 each with its own books, and what is landed through one is news to the
 others. In `frame_of_refreshes`, which models a recorded frame, that is
-most of a small submission's refreshes: of 253 us, 235 us is the 174 MiB
-copy taking 4.0 MB again that a landing wrote through the other copy of
-the same bytes (timers added for the run and taken out; 29 such
-submissions a frame, 6.8 ms of the bench's 15).
+most of a small submission's refreshes: of some 250 us, 195 us is the
+174 MiB copy taking 3.5 MB again that a landing wrote through the other
+copy of the same bytes (timers added for the run and taken out, counted
+from the third frame on; 30 such refreshes a frame, 5.9 ms of the bench's
+14.5). Whether the title's frame has as much of it as the bench's is not
+known here.
 
 **Books by page, in the process.** Whether a page is stale is a bit in a
 bitmap of the layer's own, shared by everything that binds that page, and
@@ -1298,7 +1300,49 @@ reading imported memory in any of them. And none runs a title with ten
 thousand draws a frame: what holds at their scale is not shown to hold at
 this one.
 
-### 11.6 Their files
+### 11.6 A PC of 16 GB with a card of 8 GB
+
+The figures of this audit are of a card of 16 GB beside 32 GB. The PC to
+work towards has half of each, and there what is held twice decides before
+the submitting thread does. A title buffer of `L` bytes costs, beside the
+title's own `L`:
+
+| Its host copy | The PC's memory | The card's memory |
+|---|---|---|
+| Two sides | `L` | `L`, and `L` again once shaders write it (`card_limits`) |
+| One side, in the PC's memory | `L` | none |
+| One side, in card memory the CPU maps | none | `L` |
+| In place | none | none |
+| A range of a sparse buffer (11.4, step 1) | none | the tiles that were asked for |
+
+On a card of 8 GB the copies' share is 18 % of the budget, some 1.3 GiB
+(`default_card_limits_mb`), so most copies are of the second row: every
+byte twice in the PC's memory, read across the bus all the same. Sizes
+other runs recorded: 5.7 GB of copies in the PC's memory beside 592 MB on
+a 12 GB card (`shadow.rs:288`); 3.3 GB of windows of which 1.6 GB was ever
+asked for (`shadow.rs:7977`).
+
+So for that PC the order is the footprint's, and it is the same three
+steps: what stays in the PC's memory is opened in place and not copied
+(3.6, U5: no second `L`, and the same bus); what goes to the card has no
+CPU side (the third row); and the card is given tiles, not whole copies,
+so that 4 MiB windows cost what is read of them. None of it is measured:
+there is no title here, and a card capped by `VICTORY_CARD_BUFFERS_MB` on
+this PC still has this PC's memory behind it.
+
+### 11.7 Tried on the way, and not kept
+
+With `frame_of_refreshes` and timers counted from the third frame: where
+view memory was written, each copy's refresh makes its blocks read-only
+again, one change of protection a copy. Alone on the submitting thread a
+refresh's asking with such a change takes 4 us; on the helpers, queued
+behind the guards' lock, 68 us each of their time, 13 ms a frame in all.
+Making those changes first on the submitting thread and leaving the
+helpers the copies took the frame's largest flush from 3.7 to 3.5 ms:
+the helpers' time is waiting, not work, and the flush is not waiting for
+it. Not kept.
+
+### 11.8 Their files
 
 Xenia: `src/xenia/gpu/shared_memory.cc`, `d3d12/d3d12_shared_memory.cc`,
 `d3d12/d3d12_command_processor.cc`; the lock-step sentence is from
