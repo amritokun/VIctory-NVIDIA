@@ -93,6 +93,14 @@ only: nothing reads or writes differently, and a card under its budget pages
 nothing. `VICTORY_RESIDENCY_PRIORITY=0` gives them normal priority, as
 before.
 
+**On by default from 24 GiB of RAM.** What the card can no longer hold goes
+to the PC's memory, and with this the textures it pages are the larger part
+of it. On a laptop with an RTX 4060 8 GB and 16 GB of RAM the priority took
+away every out-of-memory error, and then the device was removed after a 9 s
+frame (reported in #1944). Until that is understood, a PC with less than
+24 GiB (a 32 GB PC is in) keeps normal priority, and the log says so once at
+the start; `VICTORY_RESIDENCY_PRIORITY=1` turns it on anyway.
+
 **Measured** (same card and build, Series X 1080p to 1440p, DLSS balanced,
 frame generation off, the same places one after the other, 7 to 9 minutes
 each; medians after the first two minutes):
@@ -154,6 +162,7 @@ Switches go on the command line as `--set NAME=VALUE`: play mode drops
   past Y.
 - `first-upload room decisions: N allowed ... K at the whole-card budget`: K
   counts the uploads change 1 holds back.
-- `high residency priority` once at the start: change 2 is on.
+- `high residency priority` once at the start: change 2 is on;
+  `keep a normal residency priority: N MB of RAM`: off for want of RAM.
 - `Exceeded VRAM budget` from Streamline: should be rare or absent.
 - The fps line: `preparing` (CPU) and `on the GPU`.

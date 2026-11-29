@@ -466,18 +466,52 @@ pub(crate) fn with_copy_queue_sync(
 }
 
 /// Whether new memory the card writes is given a high residency priority
-/// (on by default; `VICTORY_RESIDENCY_PRIORITY=0`: all of it normal, as
-/// before). Past its budget the system moves some of the card's memory into
-/// the PC's, and with every priority normal it moved render targets too,
-/// which every frame reads and writes again. With this, textures the title
-/// fills (normal: blocks and copies of their own) go first, and render
-/// targets, depth and other memory shaders write (high) stay. On an RTX 4060
-/// Ti 8 GB at the same places (docs/8gb-cards.md): 3.4 fps and 181 ms of GPU
-/// a frame without it, 14.9 fps and 2.3 ms with it. A hint only: nothing
-/// reads or writes differently, and a card under its budget pages nothing.
+/// ([`residency_priority_wanted`]: by default when the PC has
+/// [`RESIDENCY_PRIORITY_MIN_RAM`] or more; `VICTORY_RESIDENCY_PRIORITY=1`:
+/// always, `=0`: never, all of it normal, as before). Past its budget the
+/// system moves some of the card's memory into the PC's, and with every
+/// priority normal it moved render targets too, which every frame reads and
+/// writes again. With this, textures the title fills (normal: blocks and
+/// copies of their own) go first, and render targets, depth and other memory
+/// shaders write (high) stay. On an RTX 4060 Ti 8 GB with 64 GB of RAM at the
+/// same places (docs/8gb-cards.md): 3.4 fps and 181 ms of GPU a frame without
+/// it, 14.9 fps and 2.3 ms with it. A hint only: nothing reads or writes
+/// differently, and a card under its budget pages nothing.
 fn residency_priority_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let setting = std::env::var("VICTORY_RESIDENCY_PRIORITY").ok();
+        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys);
+        let on = residency_priority_wanted(setting.as_deref(), ram);
+        if setting.is_none() && !on {
+            tracing::info!(
+                "render targets keep a normal residency priority: {} MB of RAM, under the {} MB it is on by default from (VICTORY_RESIDENCY_PRIORITY=1: high)",
+                ram.unwrap_or(0) >> 20,
+                RESIDENCY_PRIORITY_MIN_RAM >> 20
+            );
+        }
+        on
+    })
+}
+
+/// The RAM from which [`residency_priority_on`] is on by default. What the
+/// card can no longer hold goes to the PC's memory, and the textures it
+/// pages instead of render targets are the larger part: on a laptop with an
+/// RTX 4060 8 GB and 16 GB of RAM the priority took away every out-of-memory
+/// error and then the device was removed after a 9 s frame (#1944), so a PC
+/// with less RAM keeps the old behaviour unless asked. 24 GiB: a 32 GB PC,
+/// which Windows reports as a little under that, is in.
+const RESIDENCY_PRIORITY_MIN_RAM: u64 = 24 << 30;
+
+/// [`residency_priority_on`] for a `VICTORY_RESIDENCY_PRIORITY` of `setting`
+/// and `ram` bytes of physical memory: the setting if given (`0` off, any
+/// other value on), else on with [`RESIDENCY_PRIORITY_MIN_RAM`] or more. RAM
+/// that cannot be read counts as too little.
+fn residency_priority_wanted(setting: Option<&str>, ram: Option<u64>) -> bool {
+    match setting {
+        Some(v) => v.trim() != "0",
+        None => ram.is_some_and(|r| r >= RESIDENCY_PRIORITY_MIN_RAM),
+    }
 }
 
 /// The residency priority [`residency_priority_on`] gives a resource of
@@ -1647,6 +1681,23 @@ mod tests {
         assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
         // The card's own memory named as a custom heap.
         assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
+    }
+
+    /// The residency priority is on by default only with enough RAM; the
+    /// setting wins either way.
+    #[test]
+    fn the_residency_priority_needs_ram_unless_asked() {
+        use super::residency_priority_wanted as wanted;
+        const GIB: u64 = 1 << 30;
+        // 64 GB and 32 GB PCs as Windows reports them; 16 GB laptops.
+        assert!(wanted(None, Some(64 * GIB - (300 << 20))));
+        assert!(wanted(None, Some(31 * GIB + (900 << 20))));
+        assert!(!wanted(None, Some(15 * GIB + (700 << 20))));
+        assert!(!wanted(None, None));
+        assert!(wanted(Some("1"), Some(15 * GIB)));
+        assert!(wanted(Some("1"), None));
+        assert!(!wanted(Some("0"), Some(64 * GIB)));
+        assert!(!wanted(Some(" 0 "), Some(64 * GIB)));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
