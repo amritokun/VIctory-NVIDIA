@@ -6,6 +6,7 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+pub(crate) use native_1440p::AspectModes;
 
 #[path = "heap_budget.rs"]
 mod heap_budget;
@@ -365,8 +366,7 @@ pub fn run(
     if asked.fit_console() {
         println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
     }
-    // A full-size scene fits only where it is no larger than the title's own:
-    // Series X with the 1440p output (below), not its 2160p one nor Series S.
+    // The native Series X profiles can grow their budgets once the scene size is known.
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
     let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
     let mode = asked.mode.for_scene(full_size_fits);
@@ -466,32 +466,31 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let mut native_scene = None;
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        let output = native_1440p::size();
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        // An output the stock mode does not hold (5120x1440): the mode patched
-        // in the image is the output's, and the same is reported to the title.
-        if let Some((mode_w, mode_h)) = native_1440p::mode_for((native_1440p::width(), native_1440p::height())) {
+        // DXGI and the patched image must report the same mode.
+        if let Some((mode_w, mode_h)) = native_1440p::mode_for(output) {
             // SAFETY: as above, nothing else runs yet.
             unsafe {
                 std::env::set_var("VICTORY_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
             }
-            println!("display        mode {mode_w}x{mode_h} reported to the title (the output does not fit the stock 3840x2160)");
+            println!("display        mode {mode_w}x{mode_h} reported to the title");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
+                let [rw, rh] = mode.render_size([output.0, output.1]);
+                native_scene = Some((output, (rw, rh)));
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::width(),
@@ -504,6 +503,7 @@ pub fn run(
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
+                native_scene = Some((output, (w, h)));
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
                 cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
             }
@@ -547,16 +547,28 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
-    let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
+    let preset = native_scene
+        .filter(|_| hash.as_str() == native_1440p::RETAIL_BUILD)
+        .and_then(|(output, scene)| heap_budget::ultrawide_preset(output, scene));
+    let budgets = match console {
+        Console::SeriesX => heap_budget::Budgets::requested(preset),
+        Console::SeriesS => heap_budget::Budgets::default(),
+    };
+    if budgets.automatic {
+        if execute && let Some(available) = heap_budget::available_commit() {
+            budgets.check_available_commit(available)?;
+        }
+        if let Some((_, (width, height))) = native_scene {
+            println!("memory         automatic budgets for the {width}x{height} scene");
+        }
+    }
+    let images = match budgets.rt_bytes {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
             Ok(()) => {
                 println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
                 image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
             }
+            Err(e) if budgets.automatic => return Err(e.context("applying the automatic render-target budget")),
             Err(e) => {
                 println!("memory         the render-target heap was not made bigger: {e:#}");
                 images
@@ -564,12 +576,13 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match budgets.scene_units {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
                 image_folder_with(&images, &format!("scenepool{}", units / 16))?
             }
+            Err(e) if budgets.automatic => return Err(e.context("applying the automatic scene-pool budget")),
             Err(e) => {
                 println!("memory         the scene pool was not made bigger: {e:#}");
                 images

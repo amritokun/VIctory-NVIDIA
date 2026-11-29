@@ -561,6 +561,25 @@ cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
 run's log into frame rate, stalls and memory numbers, so settings can be compared.
 See [docs/rig-launcher.md](docs/rig-launcher.md).
 
+For Series X 1440p output, choose **ASPECT RATIO** in F1 and save and restart.
+**MATCH MONITOR** follows the desktop. The primary display's reported modes
+determine which ultrawide ratios appear. The 32:9 preset uses 5120×1440 or
+3840×1080, depending on the display. Use `--aspect 16:9`, `--aspect 21:9`,
+or `--aspect 32:9` to select a ratio when launching. A saved F1 selection
+applies on restart. An explicit
+`--set VICTORY_NATIVE_SIZE=WxH` takes precedence over the selector.
+
+On the supported Series X build, VIctory automatically raises the render-target
+and scene-pool budgets for the 3440×1440, 3840×1080, and 5120×1440 profiles
+when the scene renders more pixels than 2560×1440. This covers DLAA at those
+sizes. The launcher checks Windows commit for the initial allocation. Shader
+compilation and streaming need additional headroom during play. If Windows
+runs low on commit, use a lower render scale such as DLSS Quality or increase
+the available page file. Explicit
+`--set VICTORY_RT_HEAP_MB=...` and `--set VICTORY_SCENE_POOL_MB=...` overrides
+take precedence for their respective budgets. Set either to `0` for its stock
+budget.
+
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.

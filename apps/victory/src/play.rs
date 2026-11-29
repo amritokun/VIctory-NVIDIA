@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::run::AspectModes;
+
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
 
@@ -177,6 +179,8 @@ const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+const ASPECTS: [&str; 4] = ["auto", "16:9", "21:9", "32:9"];
+const MENU_ASPECT: &str = "VICTORY_MENU_ASPECT";
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
@@ -197,10 +201,13 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
-    /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
+    /// 1440: native output with the selected aspect ratio; 1080to1440:
+    /// use the title's lower render scale; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
+    /// Series X aspect ratio for 1440p output profiles. Auto follows the display.
+    #[arg(long, value_parser = ASPECTS)]
+    aspect: Option<String>,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files); dlaa is
     /// quality on Series S, whose game stops at DLAA's scene size.
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
@@ -541,6 +548,36 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     (s, series_s)
+}
+
+fn configure_aspect(
+    settings: &mut BTreeMap<String, String>,
+    cli: Option<&str>,
+    menu: &[(String, String)],
+    display: &AspectModes,
+    restarting: bool,
+) -> Result<()> {
+    let saved = menu.iter().rev().find(|(key, _)| key == MENU_ASPECT)
+        .map(|(_, value)| value.as_str()).filter(|value| ASPECTS.contains(value));
+    let explicit = cli.filter(|_| !restarting || saved.is_none());
+    let requested = explicit.or(saved).unwrap_or("auto");
+    let output = display.output(requested);
+    let native = settings.get("VICTORY_MENU_CONSOLE").is_some_and(|value| value == "series-x")
+        && ["VICTORY_NATIVE_1440P", "VICTORY_RENDER_1080P"].iter()
+            .any(|key| settings.get(*key).is_some_and(|value| value == "1"));
+    if matches!(explicit, Some("21:9" | "32:9")) {
+        anyhow::ensure!(native, "--aspect {requested} needs Series X with a 1440p output profile");
+        anyhow::ensure!(output.is_some(), "the primary display reports no {requested} mode supported by this profile");
+    }
+    if native && let Some((width, height)) = output {
+        settings.entry("VICTORY_NATIVE_SIZE".to_owned()).or_insert_with(|| format!("{width}x{height}"));
+    }
+    let selection = if output.is_some() { requested } else { "auto" };
+    settings.insert(MENU_ASPECT.to_owned(), selection.to_owned());
+    let choices = ["21:9", "32:9"].into_iter().filter(|choice| display.output(choice).is_some())
+        .collect::<Vec<_>>().join(",");
+    settings.insert("VICTORY_MENU_ASPECT_CHOICES".to_owned(), choices);
+    Ok(())
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1212,6 +1249,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    configure_aspect(
+        &mut s,
+        o.aspect.as_deref(),
+        &menu,
+        &AspectModes::detect(),
+        std::env::var_os("VICTORY_MENU_PLAY").is_some(),
+    )?;
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
@@ -1382,6 +1426,9 @@ fn restart_args(o: &Play) -> String {
         args.push("--series-s".to_owned());
     }
     args.extend(["--res".to_owned(), quoted(&o.res), "--dlss".to_owned(), quoted(&o.dlss)]);
+    if let Some(aspect) = &o.aspect {
+        args.extend(["--aspect".to_owned(), quoted(aspect)]);
+    }
     if let Some(x) = o.framegen {
         args.extend(["--framegen".to_owned(), x.to_string()]);
     }
@@ -1440,6 +1487,7 @@ mod tests {
             exe: None,
             series_s: false,
             res: "1440".to_owned(),
+            aspect: None,
             dlss: "quality".to_owned(),
             framegen: None,
             framegen_ready: false,
@@ -1507,14 +1555,14 @@ mod tests {
             play: Play,
         }
         let first = [
-            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
+            "x", "--series-s", "--dlss", "performance", "--aspect", "16:9", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b's", "--preload",
         ];
         let o = Line::try_parse_from(first).unwrap().play;
         let args = restart_args(&o);
         assert_eq!(
             args,
-            r"play $env:VICTORY_MENU_EXE --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b''s'"
+            r"play $env:VICTORY_MENU_EXE --series-s --res '1440' --dlss 'performance' --aspect '16:9' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b''s'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1540,6 +1588,44 @@ mod tests {
             restart_args(&plain),
             r"play $env:VICTORY_MENU_EXE --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
+    }
+
+    #[test]
+    fn aspect_selection_uses_the_launch_flag_then_the_saved_menu_choice_on_restart() {
+        let display = AspectModes::from_modes([(3840, 1080)]);
+        let menu = parse_menu("VICTORY_MENU_ASPECT=32:9\r\n");
+        for (restarting, expected, size) in [
+            (false, "16:9", "2560x1440"),
+            (true, "32:9", "3840x1080"),
+        ] {
+            let (mut switches, _) = settings(&options(), &menu, None);
+            configure_aspect(&mut switches, Some("16:9"), &menu, &display, restarting).unwrap();
+            assert_eq!(switches[MENU_ASPECT], expected);
+            assert_eq!(switches["VICTORY_NATIVE_SIZE"], size);
+            assert_eq!(switches["VICTORY_MENU_ASPECT_CHOICES"], "32:9");
+        }
+    }
+
+    #[test]
+    fn an_unavailable_aspect_is_rejected_on_the_cli_and_skipped_when_saved() {
+        let display = AspectModes::default();
+        let menu = parse_menu("VICTORY_MENU_ASPECT=32:9\r\n");
+        let (mut switches, _) = settings(&options(), &menu, None);
+        assert!(configure_aspect(&mut switches, Some("32:9"), &[], &display, false).is_err());
+        configure_aspect(&mut switches, None, &menu, &display, false).unwrap();
+        assert_eq!(switches[MENU_ASPECT], "auto");
+        assert_eq!(switches["VICTORY_MENU_ASPECT_CHOICES"], "");
+        assert!(!switches.contains_key("VICTORY_NATIVE_SIZE"));
+    }
+
+    #[test]
+    fn the_aspect_selector_preserves_the_exact_size_override() {
+        let display = AspectModes::default();
+        let mut play = options();
+        play.more.push("VICTORY_NATIVE_SIZE=2304x1440".to_owned());
+        let (mut switches, _) = settings(&play, &[], None);
+        configure_aspect(&mut switches, Some("16:9"), &[], &display, false).unwrap();
+        assert_eq!(switches["VICTORY_NATIVE_SIZE"], "2304x1440");
     }
 
     #[test]

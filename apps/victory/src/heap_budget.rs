@@ -1,5 +1,6 @@
 //! Room for a full-size scene in the supported Series X retail image (the
-//! game, 1.0.2.1). With the scene drawn at the output's 3840x2160
+//! game, 1.0.2.1). Native ultrawide profiles select larger budgets when
+//! their scene exceeds the stock pixel count. With the scene drawn at 3840x2160
 //! (`VICTORY_DLSS_MODE=dlaa`, or `VICTORY_NATIVE_4K=1`) the title stops a
 //! few seconds in at its out-of-memory break (+0x2219650): two of its memory
 //! budgets are sized for the console's 2560x1440 scene, and both are
@@ -37,6 +38,10 @@ use victory_loader::PreparedImage;
 
 use super::native_1440p::{RETAIL_BUILD, same};
 
+const MIB: u64 = 1 << 20;
+const RT_HEAP_ENV: &str = "VICTORY_RT_HEAP_MB";
+const SCENE_POOL_ENV: &str = "VICTORY_SCENE_POOL_MB";
+
 /// The Series X's table: its total, then nine heap sizes.
 const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
 /// Heap 2's size in it.
@@ -44,12 +49,76 @@ const RT_HEAP: u32 = SERIES_X_TABLE + 8 + 2 * 8;
 const STOCK_TOTAL: u64 = 13_312 << 20;
 const STOCK_RT_HEAP: u64 = 2_199 << 20;
 
-/// The size asked for (`VICTORY_RT_HEAP_MB`), if it is more than the stock
-/// one and no more than 24 GB.
-pub(super) fn rt_heap_asked() -> Option<u64> {
-    let mb: u64 = std::env::var("VICTORY_RT_HEAP_MB").ok()?.trim().parse().ok()?;
-    let bytes = mb.checked_mul(1 << 20)?;
-    (bytes > STOCK_RT_HEAP && mb <= 24 * 1024).then_some(bytes)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Preset {
+    rt_heap_mib: u64,
+    scene_pool_mib: u32,
+}
+
+pub(super) fn ultrawide_preset(output: (u32, u32), scene: (u32, u32)) -> Option<Preset> {
+    let pixels = u64::from(scene.0) * u64::from(scene.1);
+    if pixels <= 2560 * 1440 {
+        return None;
+    }
+    match output {
+        (3440, 1440) | (3840, 1080) => Some(Preset { rt_heap_mib: 7200, scene_pool_mib: 1600 }),
+        (5120, 1440) => Some(Preset { rt_heap_mib: 8000, scene_pool_mib: 1600 }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Budgets {
+    pub(super) rt_bytes: Option<u64>,
+    pub(super) scene_units: Option<u32>,
+    pub(super) automatic: bool,
+}
+
+impl Budgets {
+    pub(super) fn requested(preset: Option<Preset>) -> Self {
+        let rt = std::env::var_os(RT_HEAP_ENV);
+        let scene = std::env::var_os(SCENE_POOL_ENV);
+        Self::resolve(preset, rt.as_deref(), scene.as_deref())
+    }
+
+    fn resolve(preset: Option<Preset>, rt: Option<&std::ffi::OsStr>, scene: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            rt_bytes: rt_heap_asked(rt, preset.map(|value| value.rt_heap_mib)),
+            scene_units: scene_pool_asked(scene, preset.map(|value| value.scene_pool_mib)),
+            automatic: preset.is_some() && (rt.is_none() || scene.is_none()),
+        }
+    }
+
+    pub(super) fn check_available_commit(&self, available: u64) -> Result<()> {
+        let extra_heap = self.rt_bytes.unwrap_or(STOCK_RT_HEAP) - STOCK_RT_HEAP;
+        let extra_pool = u64::from(self.scene_units.unwrap_or(STOCK_UNITS) - STOCK_UNITS) << 16;
+        let minimum = STOCK_TOTAL + extra_heap + extra_pool;
+        ensure!(
+            !self.automatic || available >= minimum,
+            "automatic ultrawide budgets need at least {} MiB of available Windows commit, with {} MiB available. Pick an upscaling mode such as DLSS Quality or increase the Windows page file",
+            minimum.div_ceil(MIB), available / MIB,
+        );
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn available_commit() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: Windows fills the initialized, correctly sized status structure.
+    let found = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    found.then_some(status.ullAvailPageFile)
+}
+
+fn rt_heap_asked(value: Option<&std::ffi::OsStr>, default: Option<u64>) -> Option<u64> {
+    let mib = match value {
+        Some(raw) => raw.to_str()?.trim().parse().ok()?,
+        None => default?,
+    };
+    let bytes = mib.checked_mul(MIB)?;
+    (bytes > STOCK_RT_HEAP && mib <= 24 * 1024).then_some(bytes)
 }
 
 /// Patches `image`: heap 2 is `bytes` long and the total grows by as much.
@@ -76,11 +145,12 @@ const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
 const STOCK_SCENE_POOL: &str = "24ee573f2d52472e3a964bcf583618cb9f02f00ec4d9d98735fdab6bd3034a88";
 const STOCK_UNITS: u32 = 0x2c60;
 
-/// `VICTORY_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
-/// units (more than the stock 710 MB, less than 4,096 MB).
-pub(super) fn scene_pool_asked() -> Option<u32> {
-    let mb: u32 = std::env::var("VICTORY_SCENE_POOL_MB").ok()?.trim().parse().ok()?;
-    let units = mb.checked_mul(16)?;
+fn scene_pool_asked(value: Option<&std::ffi::OsStr>, default: Option<u32>) -> Option<u32> {
+    let mib = match value {
+        Some(raw) => raw.to_str()?.trim().parse().ok()?,
+        None => default?,
+    };
+    let units = mib.checked_mul(16)?;
     (units > STOCK_UNITS && units <= 0xffff).then_some(units)
 }
 
@@ -181,6 +251,50 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultrawide_budgets_follow_the_rendered_scene() {
+        let middle = Some(Preset { rt_heap_mib: 7200, scene_pool_mib: 1600 });
+        assert_eq!(ultrawide_preset((3440, 1440), (3440, 1440)), middle);
+        assert_eq!(ultrawide_preset((3840, 1080), (3840, 1080)), middle);
+        assert_eq!(
+            ultrawide_preset((5120, 1440), (5120, 1440)),
+            Some(Preset { rt_heap_mib: 8000, scene_pool_mib: 1600 }),
+        );
+        assert_eq!(ultrawide_preset((5120, 1440), (3413, 960)), None);
+        assert_eq!(ultrawide_preset((5120, 1440), (2560, 720)), None);
+        assert_eq!(ultrawide_preset((2560, 1440), (2560, 1440)), None);
+        assert_eq!(ultrawide_preset((3840, 2160), (3840, 2160)), None);
+    }
+
+    #[test]
+    fn each_manual_budget_overrides_its_automatic_default() {
+        use std::ffi::OsStr;
+        let preset = ultrawide_preset((5120, 1440), (5120, 1440));
+        assert_eq!(
+            Budgets::resolve(preset, Some(OsStr::new("8300")), None),
+            Budgets { rt_bytes: Some(8300 * MIB), scene_units: Some(1600 * 16), automatic: true },
+        );
+        assert_eq!(
+            Budgets::resolve(preset, None, Some(OsStr::new("0"))),
+            Budgets { rt_bytes: Some(8000 * MIB), scene_units: None, automatic: true },
+        );
+        assert_eq!(
+            Budgets::resolve(preset, Some(OsStr::new("0")), Some(OsStr::new("1700"))),
+            Budgets { rt_bytes: None, scene_units: Some(1700 * 16), automatic: false },
+        );
+    }
+
+    #[test]
+    fn automatic_budgets_check_available_commit() {
+        use std::ffi::OsStr;
+        let preset = ultrawide_preset((5120, 1440), (5120, 1440));
+        let automatic = Budgets::resolve(preset, None, None);
+        assert!(automatic.check_available_commit(20_002 * MIB).is_err());
+        assert!(automatic.check_available_commit(20_003 * MIB).is_ok());
+        let manual = Budgets::resolve(preset, Some(OsStr::new("8000")), Some(OsStr::new("1600")));
+        assert!(manual.check_available_commit(20_002 * MIB).is_ok());
+    }
 
     fn retail() -> Option<Vec<u8>> {
         Some(std::fs::read(std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE")?).unwrap())
