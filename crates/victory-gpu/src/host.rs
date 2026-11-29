@@ -1681,6 +1681,17 @@ mod tests {
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
     }
 
+    #[test]
+    fn the_drop_causes_line_names_those_there_were_per_frame() {
+        let mut causes = [0u64; 11];
+        causes[0] = 50;
+        causes[8] = 5;
+        assert_eq!(
+            super::drop_causes_line(&causes, 10.0),
+            "draws and dispatches dropped per frame, by cause: 5.0 no pipeline bound, 0.5 index buffer without a host copy"
+        );
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -5666,6 +5677,18 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
+}
+
+/// The line of the frame line's dropped draws and dispatches by cause
+/// (`draw::DROP_CAUSES`), per frame; the causes with none left out.
+fn drop_causes_line(causes: &[u64], frames: f64) -> String {
+    let parts: Vec<String> = causes
+        .iter()
+        .zip(crate::draw::DROP_CAUSES)
+        .filter(|(n, _)| **n > 0)
+        .map(|(n, what)| format!("{:.1} {what}", *n as f64 / frames))
+        .collect();
+    format!("draws and dispatches dropped per frame, by cause: {}", parts.join(", "))
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -14392,6 +14415,10 @@ impl Meter {
                     lds_writes = victory_shader::emit::defrag_lds_sites().1,
                     "CS_DefragHeap_ComputeRelocations since start"
                 );
+            }
+            let causes = crate::draw::take_drop_causes();
+            if causes.iter().any(|&n| n > 0) {
+                tracing::info!("{}", drop_causes_line(&causes, frames));
             }
             #[cfg(feature = "diagnostics")]
             {

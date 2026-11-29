@@ -492,6 +492,20 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
+/// Why `p` has no host pipeline (one of `draw::WHY_*`): left out, still
+/// being made, a shader that does not translate, or refused by the host.
+pub(crate) fn why(p: &Pending) -> u8 {
+    use crate::draw::{WHY_LEFT_OUT, WHY_MAKING, WHY_REFUSED, WHY_UNTRANSLATED};
+    if p.left_out.is_some() {
+        return WHY_LEFT_OUT;
+    }
+    match p.made.get() {
+        None => WHY_MAKING,
+        Some(_) if p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None))) => WHY_UNTRANSLATED,
+        Some(_) => WHY_REFUSED,
+    }
+}
+
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
