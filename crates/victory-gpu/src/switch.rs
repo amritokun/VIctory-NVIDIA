@@ -23,21 +23,28 @@ pub(crate) fn on(name: &str) -> bool {
 #[doc(hidden)]
 macro_rules! toggled {
     ($name:literal) => {{
-        #[cfg(any(feature = "diagnostics", feature = "ab"))]
-        {
-            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-            match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
-            }) {
-                Ok(on) => *on,
-                Err(bit) => $crate::ab::on(*bit),
+        // (The file of `VICTORY_HOT_AB` first: a switch set there follows it while the title
+        // runs, at one load while the file has not changed.)
+        static HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(now) = $crate::hot::flag($name, &HOT, |v| v != "0") {
+            now
+        } else {
+            #[cfg(any(feature = "diagnostics", feature = "ab"))]
+            {
+                static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+                match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                    Some(bit) => Err(bit),
+                    None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                }) {
+                    Ok(on) => *on,
+                    Err(bit) => $crate::ab::on(*bit),
+                }
             }
-        }
-        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-        {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+            {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            }
         }
     }};
 }
@@ -50,20 +57,25 @@ macro_rules! toggled {
 #[doc(hidden)]
 macro_rules! asked_for {
     ($name:literal) => {{
+        static HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            #[cfg(any(feature = "diagnostics", feature = "ab"))]
-            if let Some(bit) = $crate::ab::bit($name) {
-                return Err(bit);
+        if let Some(now) = $crate::hot::flag($name, &HOT, |v| v == "1") {
+            now
+        } else {
+            let asked = ASKED.get_or_init(|| {
+                #[cfg(any(feature = "diagnostics", feature = "ab"))]
+                if let Some(bit) = $crate::ab::bit($name) {
+                    return Err(bit);
+                }
+                Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+            });
+            match *asked {
+                Ok(on) => on,
+                #[cfg(any(feature = "diagnostics", feature = "ab"))]
+                Err(bit) => $crate::ab::on(bit),
+                #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+                Err(_) => false,
             }
-            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
-        });
-        match *asked {
-            Ok(on) => on,
-            #[cfg(any(feature = "diagnostics", feature = "ab"))]
-            Err(bit) => $crate::ab::on(bit),
-            #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-            Err(_) => false,
         }
     }};
 }

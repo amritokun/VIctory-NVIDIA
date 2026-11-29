@@ -10,9 +10,10 @@
 //! five seconds and when the next one begins; the first second of a segment
 //! is left out of its numbers).
 //!
-//! Only switches read through [`var`] or [`over`] at their use site follow
-//! the file; those read once into a cache, and anything that changes
-//! compiled shaders, do not.
+//! Switches read through [`var`], [`over`] or [`flag`] at their use site
+//! follow the file, which takes in every `toggled!` and `asked_for!` switch
+//! that is asked at its use (`crate::switch`); those read once into a cache of
+//! their own, and anything that changes compiled shaders, do not.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -21,6 +22,37 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Whether `VICTORY_HOT_AB` names a file.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Counts the tables read from the file: what a switch remembers of its last look
+/// ([`flag`]) holds while this stands.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Whether the file sets the switch `name`, and to what (`on` reads its value): one load of
+/// `cache`, the switch's own, while the file has not changed. [`over`] takes a lock and copies
+/// the value, which on the paths the switches sit in cost about 3 frames a second in 32
+/// (an RTX 5090, 3840x2160).
+pub(crate) fn flag(name: &str, cache: &std::sync::atomic::AtomicU64, on: fn(&str) -> bool) -> Option<bool> {
+    if !ACTIVE.load(Relaxed) {
+        return None;
+    }
+    let generation = GENERATION.load(Relaxed);
+    let cached = cache.load(Relaxed);
+    if cached >> 2 == generation {
+        return match cached & 3 {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        };
+    }
+    let now = over(name).map(|v| on(&v));
+    let kept = match now {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    cache.store(generation << 2 | kept, Relaxed);
+    now
+}
 
 /// The override table: name and value, in the order of the file's lines.
 static TABLE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -129,6 +161,7 @@ impl Run {
         self.segment += 1;
         self.settings = describe(&table);
         *lock(&TABLE) = table;
+        GENERATION.fetch_add(1, Relaxed);
         tracing::info!("hot-ab: segment {} starts: {} (frame {})", self.segment, self.settings, self.frame);
         (self.began, self.logged) = (now, now);
         self.frames.clear();
