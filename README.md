@@ -42,6 +42,22 @@ não indica fontes e não ajuda a obter conteúdo protegido.
   (`VICTORY_BVH_BUILDER`).
 - **Não há suporte completo, RT funcional nem fidelidade de console.**
 
+## Progresso (barras)
+
+Percentuais são estimativas de progresso medido nos testes; não são benchmark.
+
+| Conquista | Progresso |
+|---|---|
+| Build limpo do upstream reproduzível | ██████████ 100% |
+| Diagnostics BASIC e identidade da execução (PASS) | ██████████ 100% |
+| Cache de pipelines (sem criação durante a cena após o livro) | █████████░ 90% |
+| FPS parado com cache pronto (27 a 32 medido) | █████████░ 90% |
+| FPS em movimento acima de 30 (22 a 26 medido) | ████████░░ 75% |
+| Medição de GPU por passe (build pronta, teste pendente) | █████░░░░░ 50% |
+| Comparação com commits do upstream (em andamento) | ██░░░░░░░░ 25% |
+| Imagem sem piscar nem textura quebrada na cena | █░░░░░░░░░ 10% |
+| Shaders Wave64 prioritários traduzidos | █░░░░░░░░░ 10% |
+| Ray tracing habilitado | ░░░░░░░░░░ 5% |
 ## Nosso trabalho
 
 Legenda: **UPSTREAM** = já existia no upstream · **ADAPTADO** = upstream modificado ·

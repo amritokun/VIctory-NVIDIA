@@ -508,6 +508,23 @@ enum MaskData {
 
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
+/// A meeting whose partner host wave is not certain to reach it ([Lower::meet_checked]).
+pub(super) const MEET_PARTNER_ABSENT: Why = "a meeting the partner host wave is not certain to reach";
+
+/// Fail-closed guard of a meeting: its block is one every lane runs (ll_lanes).
+pub(super) fn meet_checked_guard(all_lanes: bool) -> Result<(), Why> {
+    if all_lanes { Ok(()) } else { Err(MEET_PARTNER_ABSENT) }
+}
+
+/// Count of legacy poll emissions ([Lower::meet]) in this process: compile-time sites, not
+/// runtime timeouts (those need a counter the shader writes; not added yet).
+static LEGACY_FAIL_OPEN_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // read by the tests and by diagnostics once a runtime counter exists
+
+pub fn legacy_fail_open_sites() -> u64 {
+    LEGACY_FAIL_OPEN_SITES.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
@@ -5026,6 +5043,10 @@ impl<'a> Lower<'a> {
     /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
     /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
     /// after it is in a new block ([`Self::cur`]).
+    /// LEGACY_FAIL_OPEN: after [MEETING_POLLS] polls a host wave goes on without its partner,
+    /// with partial values. Kept as it was for the programs that already depend on it; it may
+    /// not justify a new translation nor authorise a uniform point ([meet_checked] is the
+    /// fail-closed one). Each emitted poll is counted in [legacy_fail_open_sites].
     fn meet(&mut self) {
         if self.pairs.is_none() {
             let c = self.cur;
@@ -5033,6 +5054,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
+        LEGACY_FAIL_OPEN_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fence = self.s.m.i32(8);
         let head = self.cur;
         self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
@@ -5073,6 +5095,16 @@ impl<'a> Lower<'a> {
         self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
+    /// Fail-closed meeting (new lowering only): a group barrier at a block every lane runs, the
+    /// one point where the partner host wave is certain to arrive. Refuses otherwise, emitting
+    /// nothing; never polls, never goes on with a partner's part missing.
+    #[allow(dead_code)]
+    fn meet_checked(&mut self) -> Result<(), Why> {
+        meet_checked_guard(self.all_lanes(self.cur_ir))?;
+        let c = self.cur;
+        self.group_sync(c);
+        Ok(())
+    }
     /// With `pairs`: the LDS dword of this console wave's meeting counter (made in the entry
     /// block).
     fn meeting_index(&mut self) -> V {

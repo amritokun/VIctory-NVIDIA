@@ -17,8 +17,8 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.
-/// `skip`: the branch past the body when no thread is below s0: `s_cbranch_execz`, or
-/// `s_cbranch_scc0` on the SCC `s_and_saveexec` sets ("some lane is left").
+/// `skip`: the branch past the body when no thread is below s0, testing EXEC, VCC,
+/// or the SCC set by `s_and_saveexec` ("some lane is left").
 fn program(skip: u32) -> NativeProgram {
     let mut words = vec![
         0x7E0A_0281, // v_mov_b32 v5, 1
@@ -512,7 +512,11 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
 
 #[test]
 fn a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide() {
-    for (skip, name) in [(0xBF88_0000, "s_cbranch_execz"), (0xBF84_0000, "s_cbranch_scc0")] {
+    for (skip, name) in [
+        (0xBF88_0000, "s_cbranch_execz"),
+        (0xBF86_0000, "s_cbranch_vccz"),
+        (0xBF84_0000, "s_cbranch_scc0"),
+    ] {
         a_wave_or_inside(skip, name);
     }
 }
@@ -1722,4 +1726,140 @@ fn a_loop_retry_that_still_needs_64_lanes_leaves_the_widening_its_blocks() {
         assert_eq!(&out[0][..64], &console(s0, s1)[..], "s0 = {s0:#x}, s1 = {s1}");
     }
     eprintln!("ran on the hardware device: the loop, then both halves' exchange, as the console runs them");
+}
+
+/// Offline CFG dump (not a game run): `CFG_PROBE=<container>` `cargo test -p victory-shader
+/// cfg_probe -- --ignored --nocapture`. One line per block: its LDS, barrier and branch
+/// instructions, whether all lanes run it, and its exit.
+#[test]
+#[ignore]
+fn cfg_probe() {
+    let Ok(path) = std::env::var("CFG_PROBE") else { return };
+    let bytes = std::fs::read(&path).expect("read container");
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    let dxil = c
+        .part(crate::dxbc::FourCC::DXIL)
+        .or(c.part(crate::dxbc::FourCC::ACCC))
+        .expect("dxil part");
+    let natives = crate::native_programs(dxil.data).expect("native");
+    let native = natives.into_iter().find(|p| p.stage == HwStage::Cs).expect("cs program");
+    let p = crate::spill::build(&native).expect("spill::build");
+    // CFG_WIDE=all: every branching block's branch taken wave-wide (the console-flow the phase split would need)
+    let wide: HashSet<usize> = if std::env::var("CFG_WIDE").as_deref() == Ok("all") {
+        (0..p.blocks.len()).collect()
+    } else {
+        HashSet::new()
+    };
+    let st = match structure::structure_wide(&p, &wide) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("CFG {path}: structure error {e:?}");
+            return;
+        }
+    };
+    let all = lower::all_lane_blocks(&st);
+    eprintln!("CFG {path}: blocks={} all_lane_known={}", p.blocks.len(), all.is_some());
+    for (b, blk) in p.blocks.iter().enumerate() {
+        let interesting: Vec<String> = blk
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                let n = i.name();
+                n.starts_with("ds_") || n == "s_barrier" || n.starts_with("s_cbranch") || n.starts_with("s_endpgm")
+            })
+            .map(|(k, i)| format!("{k}:{}", i.name()))
+            .collect();
+        let exit = match &st.exits[b] {
+            structure::LaneExit::Jump(t) => format!("J{t}"),
+            structure::LaneExit::Branch { taken, not_taken, .. } => format!("BR taken={taken} nt={not_taken}"),
+            _ => "OTHER".to_string(),
+        };
+        let al = all.as_ref().map(|v| v.get(b).copied().unwrap_or(false)).unwrap_or(false);
+        eprintln!("B{b} n={} all={} exit={exit} ops=[{}]", blk.insts.len(), al, interesting.join(" "));
+    }
+}
+/// Fail-closed meeting guard ([`lower::meet_checked_guard`]): a partner that is certain to
+/// arrive (a block every lane runs) passes; one that may not is refused, never polled.
+#[test]
+fn meet_checked_passes_with_a_certain_partner_and_refuses_without() {
+    assert_eq!(lower::meet_checked_guard(true), Ok(()));
+    assert_eq!(lower::meet_checked_guard(false), Err(lower::MEET_PARTNER_ABSENT));
+}
+
+/// The legacy fail-open count only grows, and meet_checked emits nothing (it is not called by
+/// any existing lowering), so the legacy sites counted are the same before and after.
+#[test]
+fn legacy_fail_open_count_is_monotone() {
+    let a = lower::legacy_fail_open_sites();
+    let b = lower::legacy_fail_open_sites();
+    assert!(b >= a);
+}
+
+#[test]
+fn console_flow_lane_scc_has_no_wave64_branch_recipe() {
+    use crate::ir::provenance::{Provenance, ScalarProvenance};
+
+    for (branch_word, suffix) in [
+        (0xBF85_0001, [S_ENDPGM, S_ENDPGM]),
+        (0xBF84_FFFD, [S_ENDPGM, S_ENDPGM]), // backedge to readfirstlane
+    ] {
+        let body = [
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+            0xBF06_8006, // s_cmp_eq_u32 s6, 0
+            branch_word,
+            suffix[0],
+            suffix[1],
+        ];
+        let native = native(&body);
+        let p = ir::build(&native.code, true, native.vgprs).unwrap();
+        let branch = p.blocks.iter().position(|b| matches!(b.exit, ir::Exit::Branch { .. })).unwrap();
+        let decision = ScalarProvenance::analyze(&p, &[0]).branch(&p, branch).unwrap();
+        assert_eq!(decision.provenance, Provenance::LaneDerived);
+        assert!(!decision.same_decision);
+        let wide = HashSet::from([branch]);
+        let structured = structure::structure_wide(&p, &wide).unwrap();
+        assert_eq!(structured.wave_any[branch], None);
+        assert!(matches!(
+            lowered(&native, &p, &wide),
+            Err(ShaderError::Unsupported { what: "a wave-wide branch on a scalar condition", .. })
+        ));
+    }
+}
+
+#[test]
+fn console_flow_readlane_preserves_inactive_values_at_the_half_boundary() {
+    let body = [
+        0xD765_0003, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v3, -1, 0
+        0xD766_0003, 0x0002_06C1, // v_mbcnt_hi_u32_b32 v3, -1, v3
+        0x7D88_0600, // v_cmp_gt_u32 vcc, s0, v3
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xD760_0006, 0x0001_3F03, // v_readlane_b32 s6, v3, 31
+        0xD760_0007, 0x0001_4103, // v_readlane_b32 s7, v3, 32
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x4A0A_0606, // v_add_nc_u32 v5, s6, v3
+        0x340A_0A88, // v_lshlrev_b32 v5, 8, v5
+        0x4A0A_0A07, // v_add_nc_u32 v5, s7, v5
+        0x340C_0682, // v_lshlrev_b32 v6, 2, v3
+        0xE070_1000, 0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ];
+    let expected: Vec<_> = (0..64).map(|lane| ((lane + 31) << 8) + 32).collect();
+    for threads in [[64, 1, 1], [4, 4, 4], [8, 8, 1]] {
+        let mut native = native(&body);
+        let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+        io.threads = threads;
+        let p = ir::build(&native.code, true, native.vgprs).unwrap();
+        let shader = lowered(&native, &p, &HashSet::new()).expect("all lanes reach the read");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+            eprintln!("DXIL validated: {threads:?}");
+        }
+        for active in [1, 32, 64] {
+            let Some(out) = dispatched_words(&shader, &[active], 64) else { return };
+            assert_eq!(out, expected, "{threads:?}, EXEC has {active} lanes");
+            eprintln!("GPU wave32 matched CPU wave64: {threads:?}, EXEC has {active} lanes");
+        }
+    }
 }

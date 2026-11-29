@@ -40,6 +40,22 @@ help obtain protected content.
   the programs that walk the structures is incomplete. It is off by default (`VICTORY_BVH_BUILDER`).
 - **No complete support, no working RT, no console fidelity.**
 
+## Progress (bars)
+
+Percentages are estimated progress from our tests; they are not a benchmark.
+
+| Achievement | Progress |
+|---|---|
+| Clean upstream build, reproducible | ██████████ 100% |
+| BASIC diagnostics and run identity (PASS) | ██████████ 100% |
+| Pipeline cache (no pipeline built during the scene once the book is loaded) | █████████░ 90% |
+| Standing FPS with a warm cache (27 to 32 measured) | █████████░ 90% |
+| Moving FPS above 30 (22 to 26 measured) | ████████░░ 75% |
+| Per-pass GPU measurement (build ready, test pending) | █████░░░░░ 50% |
+| Comparison with upstream commits (in progress) | ██░░░░░░░░ 25% |
+| Scene free of flicker and broken textures | █░░░░░░░░░ 10% |
+| Priority Wave64 shaders translated | █░░░░░░░░░ 10% |
+| Ray tracing enabled | ░░░░░░░░░░ 5% |
 ## Our work
 
 Legend: **UPSTREAM** = existed upstream · **ADAPTED** = modified upstream ·
