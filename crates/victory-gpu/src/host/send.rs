@@ -35,6 +35,28 @@ fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
+/// Writes the scatter shader's offset and value together to upload memory.
+///
+/// # Safety
+/// Each short range must be readable from `from`. The disjoint destination
+/// must have room for one 64-bit pair per short word.
+unsafe fn pack_scatter(from: *const u8, ranges: &[(usize, usize)], mut to: *mut u64) {
+    for &(mut offset, end) in ranges {
+        if short(offset, end - offset) {
+            while offset < end {
+                // SAFETY: the caller supplies the word and space for its pair.
+                unsafe {
+                    let word = from.add(offset).cast::<u32>().read_unaligned();
+                    // D3D12's Load2 reads the byte offset in the low dword.
+                    to.write_unaligned(u64::from(offset as u32) | (u64::from(word) << 32));
+                    to = to.add(1);
+                }
+                offset += 4;
+            }
+        }
+    }
+}
+
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
 /// is no copy command of its own, but pairs of one dispatch.
 pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
@@ -393,20 +415,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         .collect();
     let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
+        // SAFETY: the CPU side is stable until these workers finish. Each
+        // chunk has its own piece of the upload buffer sized by the same
+        // short-run predicate above.
+        unsafe { pack_scatter(from as *const u8, ranges, to as *mut u64) };
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
@@ -556,6 +568,22 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::{COPY_TASK_BYTES, pack_copy_tasks};
+
+    #[test]
+    fn scatter_pairs_match_shader_layout_and_skip_copy_runs() {
+        let bytes: [u8; 576] = std::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        let from = &bytes[1..];
+        let ranges = [(0, 0), (0, 4), (5, 9), (12, 15), (16, 272), (272, 532), (532, 540)];
+        let mut packed = [0xdead_beefu32; 136];
+        // SAFETY: every range is in `from` and 67 pairs fit between the guards.
+        unsafe { super::pack_scatter(from.as_ptr(), &ranges, packed.as_mut_ptr().add(1).cast()) };
+        let offsets = [0].into_iter().chain((16..272).step_by(4)).chain([532, 536]);
+        for (pair, offset) in packed[1..135].chunks_exact(2).zip(offsets) {
+            assert_eq!(pair[0], offset as u32);
+            assert_eq!(pair[1].to_le_bytes(), from[offset..offset + 4]);
+        }
+        assert_eq!((packed[0], packed[135]), (0xdead_beef, 0xdead_beef));
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {
