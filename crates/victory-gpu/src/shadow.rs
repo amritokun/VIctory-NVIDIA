@@ -6292,6 +6292,7 @@ impl Shadow {
         }
         match self.watched.load(Ordering::Relaxed) {
             1 => None,
+            GUARDED if crate::host::early_refresh::guarded() => None,
             GUARDED => Some(NotAhead::Guarded),
             _ => Some(NotAhead::Unwatched),
         }

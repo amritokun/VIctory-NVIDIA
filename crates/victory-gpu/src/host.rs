@@ -384,6 +384,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    waited_here(1, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -475,6 +476,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    waited_here(0, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -663,6 +665,73 @@ pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The threads that wait for new memory, by kind ([`WAIT_THREADS`]).
+const WAIT_THREADS: [&str; 6] = ["the submitting thread", "list translators", "the relay", "helpers of ours", "others of ours", "the title's"];
+
+/// Since the last frame line, of [`resident`] (0) and [`mapped`] (1), by
+/// [`WAIT_THREADS`]: times, microseconds, the longest.
+static WAITED: [[[std::sync::atomic::AtomicU64; 3]; 6]; 2] =
+    [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 6] }; 2];
+
+/// Of [`resident`] (0) or [`mapped`] (1): this thread waited `us`.
+fn waited_here(which: usize, us: u64) {
+    let kind = match std::thread::current().name().unwrap_or("") {
+        "victory-submit" => 0,
+        name if name.starts_with("victory-list-") => 1,
+        "victory-relay" => 2,
+        name if name.starts_with("victory-wide-") || name.starts_with("victory-refresh-ahead") || name.starts_with("victory-land") => 3,
+        name if name.starts_with("victory-") => 4,
+        _ => 5,
+    };
+    let w = &WAITED[which][kind];
+    w[0].fetch_add(1, Ordering::Relaxed);
+    w[1].fetch_add(us, Ordering::Relaxed);
+    w[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// For the frame-rate line: which threads waited for new memory.
+fn waited_line(frames: f64) {
+    if !wait_resident() {
+        return;
+    }
+    let mut parts = Vec::new();
+    for (which, what) in [(0, "made resident"), (1, "mapped")] {
+        let by: Vec<String> = WAIT_THREADS
+            .iter()
+            .enumerate()
+            .filter_map(|(kind, name)| {
+                let w = &WAITED[which][kind];
+                let [n, us, most] = [0, 1, 2].map(|i| w[i].swap(0, Ordering::Relaxed));
+                (n > 0).then(|| format!("{name} {:.1} times {:.1} ms (the longest {:.1})", n as f64 / frames, us as f64 / 1e3 / frames, most as f64 / 1e3))
+            })
+            .collect();
+        if !by.is_empty() {
+            parts.push(format!("{what}: {}", by.join(", ")));
+        }
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "new memory waited for per frame, by the threads that waited (VICTORY_WAIT_RESIDENT_UPLOADS=0 makes upload memory              resident at once): {}",
+            parts.join("; ")
+        );
+    }
+}
+
+/// Whether memory in the upload heap is made resident and waited for, as
+/// other new memory is (on by default; `VICTORY_WAIT_RESIDENT_UPLOADS=0`:
+/// made resident with its creation, not waited for).
+///
+/// The waits are for what lists sent before the memory was made may read:
+/// a slot of our descriptor heaps that shows it ([`wait_resident`]). Upload
+/// memory is no slot's: its buffers are read by the lists recorded after
+/// them (copy sources, constants, what goes up), which the system has wait
+/// for their memory anyway. 149,000 waits, 78 s in 9 minutes, the longest
+/// 1.2 s, in play log 20261128-235457 (all new memory).
+fn wait_resident_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT_UPLOADS").is_none_or(|v| v != "0"))
+}
+
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
 /// that reads past a view (a raw load through a typed, structured or
@@ -847,6 +916,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
+    let began = std::time::Instant::now();
     let finished = finished.saturating_sub(bury_lag());
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
@@ -867,7 +937,15 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    match bury_aside() {
+        Some(aside) => {
+            // (If the thread is gone, here after all.)
+            if let Err(e) = aside.send(done) {
+                drop(e.0);
+            }
+        }
+        None => drop(done),
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -883,6 +961,46 @@ fn bury(finished: u64) {
             );
         }
     }
+    crate::land::spent(crate::land::stat::BURY, began);
+}
+
+
+/// Whether what finished submissions held is let go of on a thread of its
+/// own, `victory-bury` (`VICTORY_BURY_ASIDE=1`; off by default: on the
+/// thread that saw them finish).
+///
+/// With the texture pool off on a card of 8 GB, letting go of textures and
+/// buffers took the relay's thread 590-980 ms a frame in the frames the
+/// game froze (play log 20261128-235457, 00:02:08 and 00:02:50: "the rest"
+/// of its landing), while the submitting thread waited for that thread's
+/// landings (470 and 835 ms "waiting for flights"). What is let go of here
+/// no submission names any more ([`bury_lag`] after it finished): later is
+/// as good, only its memory comes back later.
+fn bury_aside() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>> {
+    static ASIDE: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    ASIDE
+        .get_or_init(|| {
+            if !crate::switch::on("VICTORY_BURY_ASIDE") {
+                return None;
+            }
+            let (send, take) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+            let spawned = std::thread::Builder::new().name("victory-bury".into()).spawn(move || {
+                for done in take {
+                    drop(done);
+                }
+            });
+            match spawned {
+                Ok(_) => {
+                    tracing::info!("what finished submissions held is let go of on a thread of its own (VICTORY_BURY_ASIDE=1)");
+                    Some(send)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no thread to let go of what finished submissions held");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -13325,7 +13443,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    buffer_not_resident(),
+                    if wait_resident_uploads() { buffer_not_resident() } else { D3D12_HEAP_FLAG_NONE },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -13333,7 +13451,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    buffer_resident(&self.device, b)?;
+                    if wait_resident_uploads() {
+                        buffer_resident(&self.device, b)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -13847,6 +13967,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         early_refresh::line(frames);
+        waited_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
@@ -16247,6 +16368,22 @@ mod trail {
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
+    }
+}
+
+#[cfg(test)]
+mod waited_tests {
+    use super::{WAITED, waited_here};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A wait is counted for the kind of thread that waited.
+    #[test]
+    fn waits_are_counted_by_the_thread_that_waited() {
+        for (name, kind) in [("victory-submit", 0), ("victory-list-3", 1), ("victory-relay", 2), ("victory-wide-0", 3), ("victory-bury", 4), ("render", 5)] {
+            let before = WAITED[1][kind][0].load(Relaxed);
+            std::thread::Builder::new().name(name.into()).spawn(|| waited_here(1, 7)).unwrap().join().unwrap();
+            assert!(WAITED[1][kind][0].load(Relaxed) > before, "{name}");
+        }
     }
 }
 

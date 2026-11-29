@@ -83,6 +83,39 @@ fn cards() -> bool {
     mode() == 2
 }
 
+/// Whether the refreshes at the title's submit take guarded view memory too
+/// (`VICTORY_REFRESH_GUARDED=1`; off by default).
+///
+/// They were left out for a write of ours into title memory there (a title's
+/// buffer copy at its preparing, a landing): it opens the block's guards
+/// first, and a refresh beside it could guard the block again before the
+/// bytes go in. That write is then a fault, which the guards' handler takes
+/// first in the process, also inside `crate::safecopy`'s copies (its text):
+/// it notes the block written and lets the copy go on, so the submission
+/// copies the block again, as for a write of the title's. What is left is the
+/// guarded memory's own: some 1,000 of the copies a submission refreshes in
+/// play log 20261128-235457, and the two stale copies of play log
+/// 20261128-232925 (windows that page mappings changed under).
+pub(crate) fn guarded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && crate::switch::on("VICTORY_REFRESH_GUARDED"))
+}
+
+/// Whether the walk goes over all of a submission's steps
+/// (`VICTORY_REFRESH_WHOLE=1`; off by default: up to the first that writes
+/// title memory).
+///
+/// Its steps run once the line has claimed it, after these refreshes, and
+/// what they write into title memory the kernel's dirty bits, the guards'
+/// faults or the journal see (`crate::watch::wrote`, a submission's asking
+/// that ends at a step of ours): the submission copies those pages again,
+/// with the bytes after the step. At 23:56:40 in play log 20261128-235457 the
+/// walk saw some 860 of the 10,273 refreshes a submission did (942 ms).
+fn whole() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && crate::switch::on("VICTORY_REFRESH_WHOLE"))
+}
+
 /// How many threads refresh a submission's copies (`VICTORY_REFRESH_THREADS`).
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -255,7 +288,7 @@ fn refresh(entry: &Arc<Entry>) {
         let Some(list) = crate::list::host_list_held(recording.back()) else {
             continue;
         };
-        if !found.walk(list.deferred().copies.iter()) {
+        if !found.walk(list.deferred().copies.iter(), whole()) {
             break;
         }
     }
@@ -425,9 +458,9 @@ struct Spans {
 
 impl Spans {
     /// Adds the refreshes of `steps` up to the first that writes title memory
-    /// (a copy into it, work of ours, a copy at its place): whether there was
-    /// none, and the walk goes on to the next list.
-    fn walk<'a>(&mut self, steps: impl Iterator<Item = &'a Step>) -> bool {
+    /// (a copy into it, work of ours, a copy at its place), or all of them
+    /// with `whole` ([`whole`]): whether the walk goes on to the next list.
+    fn walk<'a>(&mut self, steps: impl Iterator<Item = &'a Step>, whole: bool) -> bool {
         for step in steps {
             match step {
                 Step::Refresh(shadow, address, len) => {
@@ -443,7 +476,7 @@ impl Spans {
                         }
                     }
                 }
-                Step::Copy(..) | Step::Run(_) | Step::Placed(_) => return false,
+                Step::Copy(..) | Step::Run(_) | Step::Placed(_) if !whole => return false,
                 _ => {}
             }
         }
@@ -593,12 +626,17 @@ mod tests {
             Step::Refresh(c.clone(), 0x30_0000, 64),
         ];
         let mut found = Spans::default();
-        assert!(!found.walk(steps[..].iter()), "it ends at the copy");
+        assert!(!found.walk(steps[..].iter(), false), "it ends at the copy");
         let spans: Vec<(*const Shadow, usize, usize)> = found.spans.iter().map(|s| (Arc::as_ptr(&s.0), s.1, s.2)).collect();
         assert_eq!(spans, [(Arc::as_ptr(&a), 0x10_0040, 0x10_0110), (Arc::as_ptr(&b), 0x20_0000, 0x20_0040)]);
         let mut all = Spans::default();
-        assert!(all.walk(steps[4..].iter()), "nothing that writes");
+        assert!(all.walk(steps[4..].iter(), false), "nothing that writes");
         assert_eq!(all.spans.len(), 1);
+        // Whole: past the copy, and on to the next list.
+        let mut whole = Spans::default();
+        assert!(whole.walk(steps[..].iter(), true));
+        let spans: Vec<*const Shadow> = whole.spans.iter().map(|s| Arc::as_ptr(&s.0)).collect();
+        assert_eq!(spans, [Arc::as_ptr(&a), Arc::as_ptr(&b), Arc::as_ptr(&c)]);
     }
 
     /// The helpers and the caller take each number once, none after a stop,
