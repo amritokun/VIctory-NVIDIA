@@ -5442,8 +5442,8 @@ impl State {
             once!(?groups, "mesh dispatch exceeds D3D12 grid limits");
         }
         #[cfg(feature = "diagnostics")]
-        #[cfg(feature = "diagnostics")]
         crate::diag::draw_requested();
+        #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups[0], 0);
         let ran = if let Some(([x, y, z], _total)) = grid
             && mesh_test() != 1
