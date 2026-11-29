@@ -378,6 +378,9 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
+    /// Edges kept in the DXIL graph whose final branch condition is a literal
+    /// selecting the other successor. No lane can bring a phi input along them.
+    untaken_edges: HashSet<(usize, usize)>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -1576,6 +1579,7 @@ impl<'a> Lower<'a> {
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
+            untaken_edges: HashSet::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -13718,6 +13722,10 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // Use the emitted condition, after wave-wide branching and loop limits.
+                if taken != not_taken && let Some(value) = self.s.m.int_value(cond) {
+                    self.untaken_edges.insert((b, if value == 0 { taken } else { not_taken }));
+                }
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -13987,8 +13995,12 @@ impl<'a> Lower<'a> {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+            let block = &p.blocks[b];
+            for (&q, &a) in block.preds.iter().zip(&block.phis[i].args) {
+                if !self.untaken_edges.contains(&(q, b))
+                    && self.phi_at.contains_key(&a)
+                    && self.read_phis.insert(a)
+                {
                     work.push(a);
                 }
             }
@@ -14025,6 +14037,9 @@ impl<'a> Lower<'a> {
                 }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                    _ if self.untaken_edges.contains(&(q, b)) => {
+                        self.s.m.undef(if bit { self.s.t.i1 } else { self.s.t.i32 })
+                    }
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>
                     {
