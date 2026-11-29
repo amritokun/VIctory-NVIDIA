@@ -388,13 +388,13 @@ static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
-/// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
+/// MFG Unlocker is in this process: [`load_mfg_unlocker`] loaded it. Its wrapping of NVIDIA's frame
 /// generation is what may make DLSS Frame Generation run on a card the driver says has none.
 /// The launcher's variable alone proves nothing — the DLL can fail to load, and the launcher
 /// only reports that on the console.
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 
-/// Whether MFG Unlocker actually loaded here ([`load_mod`]).
+/// Whether MFG Unlocker actually loaded here ([`load_mfg_unlocker`]).
 pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Acquire)
 }
@@ -1072,8 +1072,7 @@ pub fn d3d12_core_path() -> Option<PathBuf> {
     }
 }
 
-/// Loads a mod's DLL into this process for good, logged as `what` (MFG Unlocker: it wraps
-/// NVIDIA's frame generation, so it is loaded before a device is made or Streamline loaded).
+/// Loads a mod's DLL into this process for good, logged as `what`.
 /// `Err`: Windows' error code.
 pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Foundation::GetLastError;
@@ -1088,10 +1087,16 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
         tracing::warn!(dll = %path.display(), code, "{what}: did not load");
         Err(code)
     } else {
-        MFG_LOADED.store(true, Release);
         tracing::info!(dll = %path.display(), "{what}: loaded");
         Ok(())
     }
+}
+
+/// Record a successful load from the launcher's dedicated MFG Unlocker slot.
+pub fn load_mfg_unlocker(path: &Path) -> Result<(), u32> {
+    load_mod("MFG Unlocker (F1, MFG UNLOCKER)", path)?;
+    MFG_LOADED.store(true, Release);
+    Ok(())
 }
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
