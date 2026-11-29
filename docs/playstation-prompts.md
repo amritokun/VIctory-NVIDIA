@@ -45,10 +45,13 @@ are, and no image ships with VIctory:
 - Each icon keeps its back shape (the frame) and every shape but the
   letters. The letters' shapes are replaced, in their own fill colour.
 - Cross, circle, square, triangle and the touchpad are drawn in code from
-  lines and arcs. A symbol is a third taller than the letter it replaces
-  (about 56% of the button's disc, where the letters are 42%), centred in
-  the frame, with a stroke of about a tenth of the disc, near the stems of
-  the title's own letters. The touchpad is an outline of the same stroke.
+  lines and arcs. A symbol is as tall as the letter it replaces (the
+  circle and the triangle 7% taller, as they read smaller), centred in the
+  frame, with a stroke of the letters' stems, a quarter of their height.
+  The triangle is raised a twelfth of its height so that it looks centred,
+  and its stroke stops at half its inradius so that its hole stays open in
+  the small discs of prompts in text. The touchpad is an outline of the
+  same stroke.
 - L1, R1, L2 and R2 are set in Segoe UI Bold (the host's font, as the key
   caps are) in the room of the title's own lettering. A trigger's two
   letters are two shapes, so each gets one character.

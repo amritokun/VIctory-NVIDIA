@@ -4,9 +4,8 @@
 //! Only the letters change: each icon keeps its back shape (the button's
 //! frame), any shapes between, and the colour of the letters. A, B, X and Y
 //! become cross, circle, square and triangle, drawn here from lines and
-//! arcs, a third taller than the letter they replace and centred in the
-//! frame. LB,
-//! RB, LT and RT read L1, R1, L2 and R2 in the host's font, in the room of
+//! arcs, about as tall as the letter they replace and centred in the frame.
+//! LB, RB, LT and RT read L1, R1, L2 and R2 in the host's font, in the room of
 //! the title's own lettering. View becomes the touchpad. Menu keeps its
 //! picture (its three lines are those of Options), as do the sticks and the
 //! direction pad.
@@ -22,20 +21,26 @@ use super::{EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 /// A point in twips, y down, before it is rounded.
 type Twips = [f64; 2];
 
-/// A face symbol's height, as a share of the letter's it replaces. The
-/// title's letters are 42% of their disc (14 of 33 pixels at 1440p,
-/// Series 1.0.2.1); an outline reads smaller than a solid letter of its
-/// height, so the symbols are about 56% of the disc.
-const SYMBOL_HEIGHT: f64 = 4.0 / 3.0;
-/// A symbol's stroke, as a share of its height: about a tenth of the disc,
-/// near the stems of the title's own letters.
-const STROKE: f64 = 0.185;
-/// The triangle's width, as a share of its height. Its bounds are centred
-/// in the frame, so the triangle itself sits a little low, as on the pad.
+/// How much taller than the letter the circle and the triangle are drawn:
+/// as tall as the letter they read smaller than the cross and the square.
+/// (The letters are half their disc, 15 of 30 pixels at 1440p, Series
+/// 1.0.2.1; a symbol much larger filled the small discs of inline prompts.)
+const ROUND_HEIGHT: f64 = 1.07;
+/// A symbol's stroke, as a share of the letter's height: the stems of the
+/// title's letters, about 4 of 15 pixels.
+const STROKE: f64 = 0.25;
+/// The triangle's width, as a share of its height.
 const TRIANGLE_WIDTH: f64 = 7.0 / 6.0;
+/// How far the triangle's bounds are raised from the frame's middle, as a
+/// share of its height, so that it looks centred (its centroid is low in
+/// its bounds).
+const TRIANGLE_RAISE: f64 = 1.0 / 12.0;
+/// The most of the triangle's inradius its stroke takes, so that its hole
+/// stays open in a small disc.
+const TRIANGLE_STROKE: f64 = 0.5;
 /// The touchpad's width, as a share of the View picture's larger side, its
 /// height as a share of its width, and its bottom edge's width as a share
-/// of its top edge's. Its outline is as heavy as the face symbols'.
+/// of its top edge's. Its outline takes the face symbols' stroke.
 const TOUCHPAD_WIDTH: f64 = 1.35;
 const TOUCHPAD_HEIGHT: f64 = 2.0 / 3.0;
 const TOUCHPAD_BOTTOM: f64 = 0.8;
@@ -135,9 +140,10 @@ fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     Contour { start, edges }
 }
 
-/// The triangle's three corners, apex first, `height` tall around `middle`.
+/// The triangle's three corners, apex first, `height` tall, its bounds
+/// raised from `middle` so that it looks centred there.
 fn triangle_corners(middle: Twips, height: f64) -> [Twips; 3] {
-    let [x, y] = middle;
+    let [x, y] = [middle[0], middle[1] - height * TRIANGLE_RAISE];
     let half = height * TRIANGLE_WIDTH / 2.0;
     [
         [x, y - height / 2.0],
@@ -146,7 +152,8 @@ fn triangle_corners(middle: Twips, height: f64) -> [Twips; 3] {
     ]
 }
 
-/// `corners` drawn in by `by` on every side: scaled about their incentre.
+/// `corners` drawn in by `by` on every side, but by no more than
+/// [`TRIANGLE_STROKE`] of their inradius: scaled about their incentre.
 fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
     let length = |a: Twips, b: Twips| (a[0] - b[0]).hypot(a[1] - b[1]);
     let [a, b, c] = corners;
@@ -161,13 +168,18 @@ fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
             / perimeter
     });
     let inradius = turning(&corners).abs() / perimeter;
-    let scale = (inradius - by) / inradius;
+    let scale = (inradius - by.min(inradius * TRIANGLE_STROKE)) / inradius;
     corners.map(|corner| [0, 1].map(|axis| centre[axis] + (corner[axis] - centre[axis]) * scale))
 }
 
-/// A face button's symbol, `height` tall around `middle`.
-fn symbol(symbol: Symbol, middle: Twips, height: f64) -> Vec<Contour<Twips>> {
-    let stroke = height * STROKE;
+/// A face button's symbol around `middle`, in place of a letter `letter`
+/// tall.
+fn symbol(symbol: Symbol, middle: Twips, letter: f64) -> Vec<Contour<Twips>> {
+    let height = match symbol {
+        Symbol::Circle | Symbol::Triangle => letter * ROUND_HEIGHT,
+        Symbol::Cross | Symbol::Square => letter,
+    };
+    let stroke = letter * STROKE;
     let [x, y] = middle;
     match symbol {
         Symbol::Cross => {
@@ -352,15 +364,14 @@ fn redrawn(
     let (frame, _) = look(movie, back)?;
     let (room, rgba) = look(movie, front)?;
     let drawn = |contours: &[Contour<Twips>]| gfx::shape(front, rgba, &rounded(contours));
-    // A face symbol's height; the View picture is about a letter's height,
-    // so the touchpad's outline takes the same stroke.
-    let height = (room[3] - room[1]) * SYMBOL_HEIGHT;
+    // The View picture is about a letter's height, so the touchpad's
+    // outline takes the face symbols' stroke.
+    let letter = room[3] - room[1];
     Some(match redraw {
-        Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), height))?],
+        Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), letter))?],
         Redraw::Touchpad => {
-            let side = (room[2] - room[0]).max(room[3] - room[1]);
-            let width = side * TOUCHPAD_WIDTH;
-            vec![drawn(&touchpad(middle(frame), width, height * STROKE))?]
+            let width = (room[2] - room[0]).max(letter) * TOUCHPAD_WIDTH;
+            vec![drawn(&touchpad(middle(frame), width, letter * STROKE))?]
         }
         Redraw::Bumper(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
         Redraw::Trigger(text) => {
@@ -558,35 +569,53 @@ mod tests {
     }
 
     #[test]
-    fn a_face_symbol_is_a_third_taller_than_the_letter_and_centred_in_the_frame() {
+    fn a_face_symbol_is_about_as_tall_as_the_letter_and_centred_in_the_frame() {
         let redrawn = playstation(&title_like(), &square).unwrap();
 
-        // The letter was 640 twips tall, so the symbols are 853, around the
-        // frame's middle at 640; the triangle is 7/6 as wide as it is tall.
+        // The letter was 640 twips tall, around the frame's middle at 640.
+        // The triangle is 7% taller (685), 7/6 as wide as it is tall, and
+        // raised a twelfth of its height (57).
         let point = |x, y| Point { x, y };
         for (button, bounds) in [
-            (PadControl::A, (point(213, 213), point(1067, 1067))),
-            (PadControl::X, (point(213, 213), point(1067, 1067))),
-            (PadControl::Y, (point(142, 213), point(1138, 1067))),
+            (PadControl::A, (point(320, 320), point(960, 960))),
+            (PadControl::X, (point(320, 320), point(960, 960))),
+            (PadControl::Y, (point(241, 241), point(1039, 925))),
         ] {
             let drawn = look(&redrawn, front(button)).unwrap();
             assert_eq!((drawn.low, drawn.high), bounds, "{button:?}");
         }
     }
 
-    #[test]
-    fn a_stroke_is_near_a_tenth_of_the_disc() {
-        // A 1280-twip disc, and a letter 42% of it as the title draws them.
-        let letter = 0.42 * 1280.0;
-        let height = letter * super::SYMBOL_HEIGHT;
-        let stroke = height * super::STROKE;
+    /// The top and bottom of contours' points.
+    fn extent(contours: &[Contour<Twips>]) -> (f64, f64) {
+        contours
+            .iter()
+            .flat_map(Contour::points)
+            .fold((f64::MAX, f64::MIN), |(low, high), [_, y]| {
+                (low.min(y), high.max(y))
+            })
+    }
 
-        assert!((0.55..=0.58).contains(&(height / 1280.0)), "{height}");
-        assert!((0.10..=0.11).contains(&(stroke / 1280.0)), "{stroke}");
+    #[test]
+    fn a_stroke_is_a_letter_stem_and_the_triangle_keeps_its_hole() {
+        // A 1280-twip disc, and a letter half of it as the title draws them.
+        let letter = 640.0;
+        let stroke = letter * super::STROKE;
+        assert!((0.12..=0.14).contains(&(stroke / 1280.0)), "{stroke}");
         // The square's hole is one stroke in from each side.
-        let square = symbol(Symbol::Square, [640.0; 2], height);
-        let inner_left = square[1].points().map(|[x, _]| x).fold(f64::MAX, f64::min);
-        assert!((inner_left - (640.0 - height / 2.0 + stroke)).abs() < 1e-9);
+        let square = symbol(Symbol::Square, [640.0; 2], letter);
+        let (top, _) = extent(&square[1..]);
+        assert!((top - (320.0 + stroke)).abs() < 1e-9);
+        // The circle is 7% taller than the letter, 53.5% of the disc.
+        let circle = symbol(Symbol::Circle, [640.0; 2], letter);
+        let ring = circle[0].start[0] - circle[1].start[0];
+        assert!((ring - stroke).abs() < 1e-9);
+        assert!((circle[0].start[0] - 640.0 - letter * 1.07 / 2.0).abs() < 1e-9);
+        // The triangle's stroke stops at half its inradius: its hole is half
+        // as tall as it is, where a full stroke would leave a sliver.
+        let triangle = symbol(Symbol::Triangle, [640.0; 2], letter);
+        let (outer, inner) = (extent(&triangle[..1]), extent(&triangle[1..]));
+        assert!(((inner.1 - inner.0) / (outer.1 - outer.0) - 0.5).abs() < 1e-9);
     }
 
     #[test]
