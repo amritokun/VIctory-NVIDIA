@@ -10,7 +10,11 @@
 #   .\run-bench.ps1 -Game D:\game -Plan my-plan.txt -Variants 'on','off=VICTORY_RESIDENCY_PRIORITY=0'
 #
 # A variant is 'name[@exe][=VAR=VALUE;VAR2=VALUE2]': an exe in the game folder (or a full path) in place
-# of -Exe, and switches given as --set. 'default' has neither. Repeats go round the variants (A B A B), so
+# of -Exe, and switches given as --set. 'default' has neither. `victory play` takes the F1 menu's saved
+# settings over its own options and over --set (the console, DLSS, frame generation...): a VICTORY_MENU_*
+# entry in a variant is written into the menu's file (%LOCALAPPDATA%\victory\victory-settings.txt) for
+# that variant's runs instead, e.g. 's=VICTORY_MENU_CONSOLE=series-s' or 'perf=VICTORY_MENU_DLSS=performance';
+# the file is put back as it was after each run and at the end. Repeats go round the variants (A B A B), so
 # a drift over time does not land on one of them. Everything goes to
 # %LOCALAPPDATA%\victory\probe\runs\bench-<time>-<plan>\ (each plan run keeps its own folder too).
 # Needs victory-probe-mod installed in %LOCALAPPDATA%\victory\mods (docs/victory-probe-mod.md).
@@ -39,6 +43,8 @@ $Variants = @($Variants | ForEach-Object { $_ -split ',' } | Where-Object { $_ }
 $probe = Join-Path $env:LOCALAPPDATA 'victory\probe'
 $state = Join-Path $probe 'state.txt'
 $modLog = Join-Path $probe 'mod-log.txt'
+$menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
+$menuSaved = if (Test-Path $menuFile) { [IO.File]::ReadAllBytes($menuFile) } else { $null }
 $out = Join-Path $probe ('runs\bench-{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [IO.Path]::GetFileNameWithoutExtension($plan))
 $null = New-Item -ItemType Directory -Force $out
 
@@ -67,6 +73,20 @@ function Test-World([datetime]$since) {
     $s = Get-Content $state -ErrorAction SilentlyContinue
     $s -match 'vehicle=1' -or ($s -match 'phase=(\S+)' -and $Matches[1] -notin 'no-player', 'no-offsets')
 }
+# The menu's file as it was, with these NAME=VALUE lines replaced or added (only for one variant's runs).
+function Set-Menu([string[]]$pairs) {
+    $text = if ($menuSaved) { [Text.Encoding]::UTF8.GetString($menuSaved) } else { '' }
+    foreach ($p in $pairs) {
+        $k, $v = $p -split '=', 2
+        $line = "$k=$v"
+        if ($text -match "(?m)^$([regex]::Escape($k))=") { $text = $text -replace "(?m)^$([regex]::Escape($k))=[^\r\n]*", $line }
+        else { if ($text -and -not $text.EndsWith("`n")) { $text += "`r`n" }; $text += "$line`r`n" }
+    }
+    [IO.File]::WriteAllText($menuFile, $text, (New-Object Text.UTF8Encoding $false))
+}
+function Restore-Menu {
+    if ($menuSaved) { [IO.File]::WriteAllBytes($menuFile, $menuSaved) } elseif (Test-Path $menuFile) { Remove-Item $menuFile }
+}
 function Median($xs) {
     $s = @($xs | Where-Object { $null -ne $_ -and $_ -ne '' } | ForEach-Object { [double]$_ } | Sort-Object)
     if (-not $s.Count) { return $null }
@@ -77,15 +97,19 @@ function Median($xs) {
 if ((Get-Game).Count) { throw 'the game is running already: close it first' }
 $runs = New-Object System.Collections.Generic.List[object]
 $halt = $false
+try {
 :batch foreach ($rep in 1..$Repeats) {
     foreach ($spec in $Variants) {
         $head, $setText = $spec -split '=', 2
         $name, $exeName = $head -split '@', 2
         $runExe = if ($exeName) { if (Split-Path $exeName -IsAbsolute) { $exeName } else { Join-Path $Game $exeName } } else { $Exe }
         if (-not (Test-Path $runExe)) { Write-Host "no ${runExe}: $name skipped" -ForegroundColor Red; continue }
-        $sets = @(if ($setText) { $setText -split ';' | Where-Object { $_ } })
+        $all = @(if ($setText) { $setText -split ';' | Where-Object { $_ } })
+        $menuSets = @($all | Where-Object { $_ -match '^VICTORY_MENU_\w+=' })
+        $sets = @($all | Where-Object { $_ -notmatch '^VICTORY_MENU_\w+=' })
+        if ($menuSets.Count) { Set-Menu $menuSets } else { Restore-Menu }
         $keys = Join-Path $out "keys-$name-$rep.txt"; Set-Content -Path $keys -Value '' -NoNewline
-        Write-Host "`n=== $name (run $rep of $Repeats) $(Get-Date -Format HH:mm:ss) $(Split-Path -Leaf $runExe) $($sets -join ' ')" -ForegroundColor Cyan
+        Write-Host "`n=== $name (run $rep of $Repeats) $(Get-Date -Format HH:mm:ss) $(Split-Path -Leaf $runExe) $($all -join ' ')" -ForegroundColor Cyan
         $since = Get-Date
         $null = Start-Game $keys $sets $runExe
         $world = $false; $relaunched = $false; $note = ''
@@ -140,10 +164,14 @@ $halt = $false
         $until = (Get-Date).AddSeconds(60)
         while ((Get-Game).Count -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
         if (-not $halt -and (Get-Game).Count -and -not (Close-Game 90)) { $note = ($note + ' the game did not close in 90 s: batch stopped, close it by hand').Trim(); $halt = $true }
-        $runs.Add([pscustomobject]@{ Variant = $name; Run = $rep; Exe = Split-Path -Leaf $runExe; Sets = ($sets -join ' '); Report = $report; Result = "$result".Trim(); Note = $note })
+        $runs.Add([pscustomobject]@{ Variant = $name; Run = $rep; Exe = Split-Path -Leaf $runExe; Sets = ($all -join ' '); Report = $report; Result = "$result".Trim(); Note = $note })
         if ($halt) { Write-Host $note -ForegroundColor Red; break batch }
         Start-Sleep 1
     }
+}
+} finally {
+    # The menu's file as the user left it, whatever happened.
+    Restore-Menu
 }
 
 # Side by side: per stretch, each variant's medians over its runs.

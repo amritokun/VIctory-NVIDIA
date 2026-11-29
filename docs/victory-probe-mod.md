@@ -423,7 +423,16 @@ powershell -File tools\victory-probe-mod\run-bench.ps1 -Game D:\game -Plan my-pl
 A variant is `name[@exe][=VAR=VALUE;VAR2=VALUE2]`: an exe in the game folder
 (or a full path) instead of `-Exe`, and switches given to it as `--set`.
 `-Set` gives switches to every variant; `-Options` replaces the usual
-`victory play` options. Repeats go round the variants (A B A B), so a drift
+`victory play` options. `victory play` takes the F1 menu's saved settings
+over its options and over `--set` (the console, DLSS mode, frame
+generation...), so a `VICTORY_MENU_*` entry in a variant is written into the
+menu's file (`%LOCALAPPDATA%\victory\victory-settings.txt`) for that
+variant's runs instead, and the file is put back as it was after each run
+and at the end:
+
+```bat
+powershell -File tools\victory-probe-mod\run-bench.ps1 -Game D:\game -Plan tools\victory-probe-mod\plans\bench-example.txt -Variants "x=VICTORY_MENU_CONSOLE=series-x,s=VICTORY_MENU_CONSOLE=series-s,perf=VICTORY_MENU_DLSS=performance"
+``` Repeats go round the variants (A B A B), so a drift
 over time does not land on one of them.
 
 The first start of a build ends and starts again by itself after its shader
