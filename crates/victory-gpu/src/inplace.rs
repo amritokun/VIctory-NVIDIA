@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -109,6 +109,21 @@ fn most() -> u64 {
 /// marked changed where nothing had read them yet, and such windows let go
 /// later because an ask reached a changed page.
 static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Windows over the page pool the host may refuse through views of our
+/// own ([`views_on`]) before any was opened; after that none is tried
+/// again in the run. A host that refuses one refuses all: Windows'
+/// runtime with NVIDIA's driver refuses `OpenExistingHeapFromAddress1` on
+/// a view of the pool's reserved section, as it refuses the section
+/// itself (a review's run of PR 2776 on Windows, 3060 Ti, driver 621.24:
+/// 6,401 refused in eight minutes, 82,925 views of our own mapped and
+/// unmapped for them, 7 ms more preparing a frame). Each try maps the
+/// views before it asks.
+const VIEWS_TRIES: u64 = 16;
+/// A window over the pool was opened through views of our own.
+static VIEWS_OPENED: AtomicBool = AtomicBool::new(false);
+/// [`VIEWS_TRIES`] were refused with none opened: no more are tried.
+static VIEWS_GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// How many times a window over the pool through views of our own that
 /// began in each 4 MiB cell was let go because the title showed other pages
@@ -542,10 +557,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // ([`churn_limit`]).
     if window && views_on() && churned(start) {
         STATS[15].fetch_add(1, Ordering::Relaxed);
-    } else if window && views_on() {
+    } else if window && views_on() && !VIEWS_GIVEN_UP.load(Ordering::Relaxed) {
         let host = crate::host::host()?;
         match place_views(&host.device, start, len) {
             Ok(placed) => {
+                VIEWS_OPENED.store(true, Ordering::Relaxed);
                 for (at, n) in [(0, 1), (1, len), (8, 1), (9, len)] {
                     STATS[at].fetch_add(n, Ordering::Relaxed);
                 }
@@ -553,12 +569,22 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             }
             Err(None) => {}
             Err(Some(e)) => {
-                if STATS[10].fetch_add(1, Ordering::Relaxed) < 8 {
+                let refused = STATS[10].fetch_add(1, Ordering::Relaxed) + 1;
+                if refused <= 8 {
                     tracing::warn!(
                         start = format_args!("{start:#x}"),
                         len,
                         error = %e,
                         "a window over the page pool not opened in place through views of our own: a copy instead"
+                    );
+                }
+                if refused >= VIEWS_TRIES
+                    && !VIEWS_OPENED.load(Ordering::Relaxed)
+                    && !VIEWS_GIVEN_UP.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        "the host refused the first {refused} windows over the page pool through views of our own and opened none: \
+                         no more are tried in this run (VICTORY_INPLACE_VIEWS), they are copies"
                     );
                 }
                 return None;
