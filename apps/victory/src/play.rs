@@ -245,7 +245,7 @@ pub(crate) fn preload(exe: &Path) {
 }
 
 /// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     if let Some(home) = victory_core::config::home_override() {
         return Ok(home);
     }
@@ -434,7 +434,7 @@ fn stamp(seconds: u64) -> String {
 /// process id is part of it: two starts in one second (a test beside a
 /// player's own start, 2026-11-26) had the same name, and one of them was
 /// left without a log.
-fn log_file(logs: &Path) -> Result<PathBuf> {
+pub(crate) fn log_file(logs: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(logs)
         .into_iter()

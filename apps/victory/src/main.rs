@@ -439,6 +439,19 @@ fn main() -> Result<()> {
         }
         return done;
     }
+    // `victory run` (VILauncher's start) wrote no log where no
+    // `VICTORY_LOG_FILE` was set, or where its folder is not there (a path
+    // copied with `<you>` in it): one under %LOCALAPPDATA%\victory\logs then.
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Run { .. }) {
+        let named = std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        let usable = named.as_ref().is_some_and(|p| p.parent().is_none_or(|d| d.as_os_str().is_empty() || d.is_dir()));
+        if !usable && let Ok(log) = play::home().and_then(|h| play::log_file(&h.join("logs"))) {
+            eprintln!("Log: {}", log.display());
+            // SAFETY: before logging is set up and before any thread of ours starts.
+            unsafe { std::env::set_var("VICTORY_LOG_FILE", &log) };
+        }
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
