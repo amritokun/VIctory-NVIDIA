@@ -296,11 +296,57 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+/// The PC's free RAM at which host memory pressure begins (`enter`, at or
+/// below) and ends (`leave`, at or above), in bytes.
+///
+/// The defaults, 3 and 5 GiB, held a 32 GB PC in pressure for a whole Series S
+/// run (2026-11-29, i5-14600KF, RTX 4070 Ti SUPER 16 GB): the title and the
+/// layer hold 26 GB there, 2.7 to 3 GB stayed free with 50 GB left to commit,
+/// and the textures came late all run (5,016 picked by index still waiting).
+/// `VICTORY_HOST_PRESSURE_MB` and `VICTORY_HOST_PRESSURE_CLEAR_MB` move the
+/// two lines, so such a PC can trade some paging for textures on time; the
+/// commit lines stay as they are (those are what ends a run).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PhysicalLines {
+    enter: u64,
+    leave: u64,
+}
+
+const PHYSICAL_LINES: PhysicalLines = PhysicalLines { enter: 3 * GIB, leave: 5 * GIB };
+
+/// The lines from the two switches' values (MB); one that does not read as a
+/// number keeps its default, and `leave` is never below `enter`.
+fn physical_lines_from(enter: Option<&str>, leave: Option<&str>) -> PhysicalLines {
+    let mb = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb * MIB);
+    let enter = mb(enter).unwrap_or(PHYSICAL_LINES.enter);
+    let leave = mb(leave).unwrap_or(PHYSICAL_LINES.leave).max(enter);
+    PhysicalLines { enter, leave }
+}
+
+fn physical_lines() -> PhysicalLines {
+    static LINES: OnceLock<PhysicalLines> = OnceLock::new();
+    *LINES.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok();
+        let lines = physical_lines_from(
+            read("VICTORY_HOST_PRESSURE_MB").as_deref(),
+            read("VICTORY_HOST_PRESSURE_CLEAR_MB").as_deref(),
+        );
+        if lines != PHYSICAL_LINES {
+            tracing::info!(
+                enter_mib = lines.enter >> 20,
+                leave_mib = lines.leave >> 20,
+                "host memory pressure: free RAM lines moved (VICTORY_HOST_PRESSURE_MB, VICTORY_HOST_PRESSURE_CLEAR_MB)"
+            );
+        }
+        lines
+    })
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64, lines: PhysicalLines) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < lines.leave || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= lines.enter || commit <= 4 * GIB
     }
 }
 
@@ -310,7 +356,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, physical_lines());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -444,12 +490,29 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        let l = PHYSICAL_LINES;
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, l));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, l));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, l));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, l));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, l));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, l));
+    }
+
+    #[test]
+    fn the_free_ram_lines_move_with_their_switches() {
+        assert_eq!(physical_lines_from(None, None), PHYSICAL_LINES);
+        let moved = physical_lines_from(Some("1536"), Some(" 2560 "));
+        assert_eq!(moved, PhysicalLines { enter: 1536 * MIB, leave: 2560 * MIB });
+        // 2.7 GB free with 50 GB to commit: pressure by default, none with the lines moved.
+        assert!(next_pressure(false, 2700 * MIB, 50 * GIB, PHYSICAL_LINES));
+        assert!(!next_pressure(false, 2700 * MIB, 50 * GIB, moved));
+        assert!(!next_pressure(true, 2700 * MIB, 50 * GIB, moved));
+        // The commit lines are not moved.
+        assert!(next_pressure(false, 20 * GIB, 4 * GIB, moved));
+        // Not a number: the default; `leave` never below `enter`.
+        assert_eq!(physical_lines_from(Some("lots"), Some("-1")), PHYSICAL_LINES);
+        assert_eq!(physical_lines_from(Some("4096"), Some("1024")), PhysicalLines { enter: 4 * GIB, leave: 4 * GIB });
     }
 
     #[test]
