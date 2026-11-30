@@ -17,6 +17,11 @@
 //! there: loaded before `main`, it reads the 614 the static starts with, which
 //! is the version the `D3D12` folder holds.
 fn main() {
+    // Only Windows' Direct3D 12 reads them, and only Windows' executables
+    // export (a Linux linker refuses the module definition file).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");

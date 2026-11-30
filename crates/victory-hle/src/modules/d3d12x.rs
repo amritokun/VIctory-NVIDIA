@@ -14,8 +14,11 @@ use crate::{HleExport, HleModule};
 /// Hands the device the title's general allocator (`XMemAlloc`, which
 /// honours the title's hooks) for resource memory, before it is made.
 fn prepare_device() {
+    #[cfg(windows)]
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    #[cfg(windows)]
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+    #[cfg(windows)]
     victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);

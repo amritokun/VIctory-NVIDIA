@@ -765,6 +765,7 @@ pub extern "system" fn GetCommandLineW() -> *const u16 {
 /// process runs above normal, and a title thread at "highest" or "time
 /// critical" would be level with or above the normal threads of another program
 /// in the high class that must not wait for us.
+#[cfg(any(windows, test))]
 fn title_priority(asked: i32, raise: bool, cap: bool) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
@@ -780,6 +781,7 @@ fn title_priority(asked: i32, raise: bool, cap: bool) -> i32 {
 
 /// Whether idle and lowest asks are raised, and asks above normal held at
 /// normal, `elapsed` into the run: see [`title_priority`].
+#[cfg(any(windows, test))]
 fn priority_rules(
     as_set: bool,
     startup: Option<std::time::Duration>,
@@ -792,6 +794,7 @@ fn priority_rules(
 }
 
 /// `VICTORY_STARTUP_PRIORITIES`, in seconds.
+#[cfg(windows)]
 fn startup_window() -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *WINDOW.get_or_init(|| {
@@ -818,6 +821,7 @@ fn startup_window() -> Option<std::time::Duration> {
 }
 
 /// How long the process has run.
+#[cfg(windows)]
 fn run_time() -> std::time::Duration {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -847,10 +851,12 @@ fn run_time() -> std::time::Duration {
 
 /// Title threads raised only by `VICTORY_STARTUP_PRIORITIES`, each with the
 /// priority it asked for; `None` once they were given it back.
+#[cfg(windows)]
 static STARTUP_RAISED: std::sync::Mutex<Option<Vec<(usize, i32)>>> =
     std::sync::Mutex::new(Some(Vec::new()));
 
 /// Ends the startup raise: each thread it raised gets what it asked for.
+#[cfg(windows)]
 fn give_back_startup_raises() {
     use windows_sys::Win32::Foundation::CloseHandle;
     let Some(raised) = STARTUP_RAISED
@@ -876,6 +882,7 @@ fn give_back_startup_raises() {
 }
 
 /// [`title_priority`]. Each value the title asks for is logged once.
+#[cfg(windows)]
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -939,6 +946,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// slow one (thread dump in the prison cell, 2026-11-27). With `fast` the
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
 /// order is the host's own and nothing changes.
+#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
@@ -946,6 +954,7 @@ enum TitleAffinity {
     Keep,
 }
 
+#[cfg(windows)]
 fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
@@ -1026,6 +1035,7 @@ fn fast_first() -> Option<&'static [u8]> {
 
 /// Logical processor numbers ordered fastest first (stable by number), from
 /// `(number, efficiency class)` pairs.
+#[cfg(any(windows, test))]
 fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
     let mut cores = cores.to_vec();
     cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1034,6 +1044,7 @@ fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
 
 /// The title's processor mask with its processor `i` taken as the `i`-th of
 /// `order`; bits past `order` stay as they are.
+#[cfg(any(windows, test))]
 fn remap_mask(mask: usize, order: &[u8]) -> usize {
     let mut out = 0usize;
     for i in 0..usize::BITS as usize {
@@ -1127,6 +1138,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            #[cfg(windows)]
             hle_export!(SetThreadPriority),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
@@ -1485,6 +1497,7 @@ mod tests {
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
+    #[cfg(windows)]
     #[test]
     fn no_title_thread_waits_for_idle_processors() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15]
@@ -1530,6 +1543,7 @@ mod tests {
         assert_eq!(given(false, window, 300), [-1, -1, 0, 0, 0]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
@@ -1823,6 +1837,7 @@ mod tests {
         assert!(LoadLibraryW(w("user32.dll").as_ptr()).is_null());
     }
 
+    #[cfg(windows)]
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
         let base = 0x7100_0000_0000usize;

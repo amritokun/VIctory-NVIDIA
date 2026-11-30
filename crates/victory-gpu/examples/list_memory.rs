@@ -14,12 +14,20 @@
 //! about 0.8 MB of private memory; 20,000 recorded copies 1.8 MB more each, kept over
 //! resets; the driver keeps its write-combined pages after the lists go. Upload
 //! buffers: most of 1-8 MB ones given back on release, 64 KB ones kept (their chunks).
+// Off Windows only the workload's and the labels' tests build.
+#![cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+#[cfg(windows)]
 use windows::core::{Interface, Owned};
 
+#[cfg(windows)]
 fn private_bytes() -> Option<usize> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -31,6 +39,7 @@ fn private_bytes() -> Option<usize> {
     (ok != 0 && c.cb >= size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).then_some(c.PrivateUsage)
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct PrivateRegions {
     committed: u64,
@@ -39,6 +48,7 @@ struct PrivateRegions {
     wc_regions: usize,
 }
 
+#[cfg(windows)]
 fn private_regions() -> PrivateRegions {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
@@ -80,6 +90,7 @@ fn private_label(counter: Option<usize>, committed_regions: u64) -> String {
     }
 }
 
+#[cfg(windows)]
 fn say(step: &str) {
     let regions = private_regions();
     let private = private_label(private_bytes(), regions.committed);
@@ -115,6 +126,7 @@ fn workload(args: &[String]) -> Option<Workload> {
     })
 }
 
+#[cfg(windows)]
 fn main() -> windows::core::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let Some(Workload { lists: n, copies, uploads }) = workload(&args) else {
@@ -278,4 +290,10 @@ mod private_memory_tests {
         assert!(regions.committed >= bytes as u64);
         println!("{label}");
     }
+}
+
+/// The probe makes Direct3D 12 lists, which only Windows has.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("list_memory runs on Windows only");
 }

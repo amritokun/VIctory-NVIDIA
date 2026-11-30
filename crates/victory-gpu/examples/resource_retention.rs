@@ -1,19 +1,32 @@
 //! Independent D3D12 copy workload. See docs/research/resource-retention.md.
+#[cfg(windows)]
 use std::io::{self, Write};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::*;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+#[cfg(windows)]
 use windows::core::Interface;
 
+#[cfg(windows)]
 const BATCH: usize = 32 << 20;
+#[cfg(windows)]
 const WAVES: usize = 4;
 
+#[cfg(windows)]
 struct Event(HANDLE);
+#[cfg(windows)]
 impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: this object owns the event.
@@ -21,6 +34,7 @@ impl Drop for Event {
     }
 }
 
+#[cfg(windows)]
 fn buffer(
     device: &ID3D12Device,
     heap: D3D12_HEAP_TYPE,
@@ -59,6 +73,7 @@ fn buffer(
     resource.ok_or_else(|| anyhow::anyhow!("missing buffer"))
 }
 
+#[cfg(windows)]
 fn sample(
     adapter: &IDXGIAdapter3,
     phase: &str,
@@ -88,6 +103,7 @@ fn sample(
     Ok(())
 }
 
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("");
@@ -275,4 +291,10 @@ fn main() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The workload is Direct3D 12 copies, which only Windows has.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("resource_retention runs on Windows only");
 }

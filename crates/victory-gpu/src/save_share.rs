@@ -78,11 +78,59 @@ pub fn share() -> Option<PathBuf> {
     env("VICTORY_SAVE_SHARE")
 }
 
+#[cfg(windows)]
 fn now() -> windows_sys::Win32::Foundation::SYSTEMTIME {
     let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
     // SAFETY: fills a plain structure of ours.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     t
+}
+
+/// The fields of a `SYSTEMTIME` this module reads.
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+struct Now {
+    wYear: u16,
+    wMonth: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+}
+
+/// Off Windows (where nothing runs a title; this keeps the module and its
+/// tests building) the time is UTC, not local.
+#[cfg(not(windows))]
+fn now() -> Now {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (year, month, day, hour, minute, second) = civil(seconds);
+    Now { wYear: year, wMonth: month, wDay: day, wHour: hour, wMinute: minute, wSecond: second }
+}
+
+/// Seconds since 1970 as (year, month, day, hour, minute, second), UTC:
+/// Howard Hinnant's `civil_from_days`.
+#[cfg(any(not(windows), test))]
+fn civil(seconds: u64) -> (u16, u16, u16, u16, u16, u16) {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year as u16,
+        month as u16,
+        day as u16,
+        (rest / 3_600) as u16,
+        (rest / 60 % 60) as u16,
+        (rest % 60) as u16,
+    )
 }
 
 /// The local time as a file name can hold it: `2026-11-27 23-45-10`.
@@ -569,6 +617,26 @@ pub fn start(data: &Path, game: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clock off Windows, against dates from Python's `datetime`:
+    /// leap days (2000 is one, 2100 is not), and the ends of days and years.
+    #[test]
+    fn civil_time_from_seconds() {
+        for (seconds, want) in [
+            (0, (1970, 1, 1, 0, 0, 0)),
+            (68_256_000, (1972, 3, 1, 0, 0, 0)),
+            (951_782_400, (2000, 2, 29, 0, 0, 0)),
+            (951_868_799, (2000, 2, 29, 23, 59, 59)),
+            (1_709_164_800, (2024, 2, 29, 0, 0, 0)),
+            (1_798_675_199, (2026, 12, 30, 23, 59, 59)),
+            (1_798_675_200, (2026, 12, 31, 0, 0, 0)),
+            (4_102_444_800, (2100, 1, 1, 0, 0, 0)),
+            (4_107_542_399, (2100, 2, 28, 23, 59, 59)),
+            (4_107_542_400, (2100, 3, 1, 0, 0, 0)),
+        ] {
+            assert_eq!(super::civil(seconds), want, "{seconds}");
+        }
+    }
 
     fn folder(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("victory-save-share-{name}-{}", std::process::id()));

@@ -21,6 +21,7 @@ mod ahead;
 mod alias_rt;
 #[cfg(windows)]
 mod barstat;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod mirror;
@@ -91,6 +92,7 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
 mod indirect;
 #[cfg(windows)]
 mod hlsl;
+#[cfg(windows)]
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
@@ -120,7 +122,9 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 mod fetchmem;
+#[cfg(any(windows, test))]
 mod memguard;
+#[cfg(any(windows, test))]
 mod compilemem;
 pub mod resource;
 pub mod save_share;
@@ -171,7 +175,17 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
 pub use host::log_defrag_counters;
+
+/// Off Windows there is no host queue, so no counters to log.
+#[cfg(not(windows))]
+pub fn log_defrag_counters() {}
+
+/// Off Windows nothing remaps title memory, so there is no lock to set.
+#[cfg(not(windows))]
+#[doc(hidden)]
+pub fn set_range_lock(_on: bool) {}
 
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
 /// Returns the bytes freed; call before retrying a failed [`VirtualAlloc(MEM_COMMIT)`].
@@ -247,6 +261,7 @@ pub(crate) fn world_frame(drawn: u64) {
 }
 
 /// Whether a frame that ran the draws from `before` to `drawn` is one of the world's.
+#[cfg(any(windows, test))]
 fn world_reached(before: u64, drawn: u64) -> bool {
     drawn.saturating_sub(before) >= 500
 }
@@ -276,5 +291,6 @@ mod world_tests {
         assert!(!super::world_reached(10_000, 20));
     }
 }
+#[cfg(windows)]
 #[doc(hidden)]
 pub use watch::set_range_lock;

@@ -37,6 +37,10 @@
 //! compile's: what a thread allocates for the title while a compile runs is
 //! counted in it. That errs towards a dearer compile, the safe side.
 
+// Off Windows only the tests are built: the decisions without the memory
+// queries and the runtime that uses them.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -201,11 +205,13 @@ impl State {
     }
 }
 
+#[cfg(windows)]
 struct Gate {
     state: Mutex<State>,
     changed: Condvar,
 }
 
+#[cfg(windows)]
 fn gate() -> &'static Gate {
     static GATE: OnceLock<Gate> = OnceLock::new();
     static SAMPLER: Once = Once::new();
@@ -220,10 +226,12 @@ fn gate() -> &'static Gate {
 
 /// A compile that may run; dropping it (the compile is over, made or not)
 /// measures it and lets a waiting one start.
+#[cfg(windows)]
 pub(crate) struct Permit {
     id: u64,
 }
 
+#[cfg(windows)]
 impl Drop for Permit {
     fn drop(&mut self) {
         let g = gate();
@@ -237,6 +245,7 @@ impl Drop for Permit {
 /// not now, for the PC's memory (the maker is told through `crate::memguard`
 /// and makes the pipeline again later). `Some`: go ahead, and hold the
 /// permit for the compile's length.
+#[cfg(windows)]
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
@@ -292,6 +301,7 @@ pub(crate) struct Process {
     pub(crate) working: u64,
 }
 
+#[cfg(windows)]
 pub(crate) fn process_memory() -> Process {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -304,6 +314,7 @@ pub(crate) fn process_memory() -> Process {
 
 /// Looks at the process's memory while compiles run, and says in the log what
 /// the compiles take.
+#[cfg(windows)]
 fn sampler() {
     let mut last_line = Instant::now();
     loop {
@@ -318,8 +329,10 @@ fn sampler() {
     }
 }
 
+#[cfg(windows)]
 static LINES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 fn line(g: &Gate) {
     let p = process_memory();
     let sys = crate::memguard::figures_now();
@@ -530,6 +543,7 @@ mod tests {
 
     /// A compile that is put off tells its maker (the thread's flag), and a
     /// permit that is dropped leaves the gate free.
+    #[cfg(windows)]
     #[test]
     fn begin_lets_one_compile_run_and_frees_the_gate_when_it_ends() {
         crate::memguard::take_deferred();

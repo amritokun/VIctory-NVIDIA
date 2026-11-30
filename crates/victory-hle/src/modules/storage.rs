@@ -208,6 +208,7 @@ static VTABLE: Methods<17> = with_spare([
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::modules::xgameruntime::method;
 
     #[test]
@@ -215,6 +216,7 @@ mod tests {
         crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
     }
 
+    #[cfg(windows)]
     #[test]
     fn serves_a_drive_over_the_title_folder_and_its_quota() {
         type Size = extern "system" fn(This, *mut usize) -> HRESULT;
