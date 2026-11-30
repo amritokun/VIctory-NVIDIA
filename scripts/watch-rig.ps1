@@ -53,7 +53,7 @@ $win = New-Object System.Collections.Generic.List[double]     # in-game fps wind
 $gpuUtil = New-Object System.Collections.Generic.List[double]
 $cpuPct = New-Object System.Collections.Generic.List[double]
 $cmdOf = @{}; $prevCpu = $null; $prevAt = $null; $goneSince = $null; $wasPreloading = $false; $preloadAt = $null; $preloadCache = 0
-$lowRun = 0; $partial = ''; $logMovedAt = $null; $notResponding = 0
+$lowRun = 0; $lastLogLength = 0; $logMovedAt = $null; $notResponding = 0
 $logical = [Environment]::ProcessorCount
 
 while ((Get-Date) -lt $deadline) {
@@ -92,21 +92,28 @@ while ((Get-Date) -lt $deadline) {
     $newest = Get-ChildItem $logsDir -Filter 'victory-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest -and $newest.FullName -ne $s.Log) {
         if ($s.Log) { Emit "new run log $($newest.Name): the game restarted (warm-up restart or F1 menu)" }
-        $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $partial = ''; $s.Suspended = $false
+        $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $lastLogLength = 0; $s.Suspended = $false
         $head = Get-Content -LiteralPath $newest.FullName -TotalCount 1
         if ($head -match 'VICTORY_MENU_FRAMEGEN=(\d)') { $s.FgOn = $Matches[1] }
     }
     if ($s.Log -and (Test-Path -LiteralPath $s.Log)) {
         try {
             $fs = [IO.File]::Open($s.Log, 'Open', 'Read', 'ReadWrite')
-            if ($fs.Length -gt $s.Offset) { $logMovedAt = Get-Date }
-            if ($fs.Length -gt $s.Offset) {
+            $length = $fs.Length
+            if ($length -ne $lastLogLength) { $logMovedAt = Get-Date; $lastLogLength = $length }
+            if ($length -lt $s.Offset) { $s.Offset = 0 }
+            if ($length -gt $s.Offset) {
                 [void]$fs.Seek([int64]$s.Offset, 'Begin')
-                $sr = New-Object IO.StreamReader($fs)
-                $text = $partial + $sr.ReadToEnd()
-                $s.Offset = $fs.Length
-                $cut = $text.LastIndexOf("`n")
-                if ($cut -ge 0) { $partial = $text.Substring($cut + 1); $text = $text.Substring(0, $cut) } else { $partial = $text; $text = '' }
+                # Save only complete UTF-8 lines: the next watch can reopen this byte
+                # offset even if the writer stopped halfway through a character.
+                $reader = New-Object IO.BinaryReader($fs)
+                $bytes = $reader.ReadBytes([int][Math]::Min([long][int]::MaxValue, $length - $s.Offset))
+                $cut = [Array]::LastIndexOf($bytes, [byte]10)
+                $text = ''
+                if ($cut -ge 0) {
+                    $text = [Text.Encoding]::UTF8.GetString($bytes, 0, $cut)
+                    $s.Offset += $cut + 1
+                }
                 foreach ($line in $text -split "`r?`n") {
                     if ($line -match 'frame times: (\d+) frames, median ([\d.]+) ms') {
                         $ms = [double]::Parse($Matches[2], $inv)
@@ -122,7 +129,7 @@ while ((Get-Date) -lt $deadline) {
                     elseif ($line -match 'DLSS Frame Generation (switched|is on with)|more frames asked than this card') { $m = $line -replace '^\S+\s+\S+\s+', ''; Emit ('frame generation: ' + $m.Substring(0, [math]::Min(160, $m.Length))) }
                     elseif ($line -match 'title suspended; ending the title') { $s.Suspended = $true }
                 }
-                $sr.Dispose()
+                $reader.Dispose()
             }
             $fs.Dispose()
         } catch { }
