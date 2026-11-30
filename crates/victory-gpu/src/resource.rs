@@ -1408,6 +1408,12 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// When [`let_go_idle`] last let its host copy go because the PC's
+    /// memory was tight (`crate::host::moment`; 0: not since it came back),
+    /// and when a copy made within [`HOST_BACK_MS`] of that came back: not
+    /// taken so again for [`HOST_PROTECT_MS`] (issue #3512).
+    host_evicted: std::sync::atomic::AtomicU64,
+    host_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
 }
@@ -1994,6 +2000,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
+        }
+        // Let go under host memory pressure and wanted again soon after:
+        // the title still reads it, so letting it go only costs an upload.
+        let evicted = r.host.host_evicted.swap(0, Relaxed);
+        if evicted != 0 {
+            HOST_PRESSURE[2].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(evicted, HOST_BACK_MS, 0) {
+                HOST_PRESSURE[3].fetch_add(1, Relaxed);
+                HOST_PRESSURE[4].fetch_add(made.as_ref().map_or(0, |(h, _)| h.bytes), Relaxed);
+                r.host.host_returned.store(crate::host::moment().max(1), Relaxed);
+            }
         }
     }
     let now = crate::host::moment();
@@ -3100,6 +3117,11 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        if unmapped_only && host_protected(r.host.host_returned.load(Relaxed), |at, ms| crate::host::long_ago(at, ms, 0)) {
+            // Came back soon after the last such let-go: still read.
+            HOST_PRESSURE[5].fetch_add(1, Relaxed);
+            continue;
+        }
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
@@ -3176,6 +3198,7 @@ pub(crate) fn let_go_idle() {
             if unmapped_only {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+                r.host.host_evicted.store(crate::host::moment().max(1), Relaxed);
             }
             crate::host::retire(host);
         }
@@ -3634,14 +3657,40 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// Host copies the sweep let go because the PC's memory was tight, and their
 /// bytes, since the start.
 #[cfg(windows)]
-static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Then: of them, those made again, those made again within
+/// [`HOST_BACK_MS`] and their bytes, and the looks that passed over a copy
+/// protected for it ([`host_protected`]).
+#[cfg(windows)]
+static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A host copy let go under host memory pressure and made again within this
+/// long was still read by the title (issue #3512: with the 1 s rule under
+/// 8 GiB of headroom, copies were let go and uploaded again every second,
+/// 37 GB in ten minutes, and one frame a second took 650 ms).
+#[cfg(windows)]
+const HOST_BACK_MS: u64 = 10_000;
+/// How long such a copy is not let go again for host memory pressure. The
+/// card's own rule and a flush still apply to it.
+#[cfg(windows)]
+const HOST_PROTECT_MS: u64 = 120_000;
+
+/// Whether a copy that came back at `returned` (0: never) is still kept
+/// from the host-pressure sweep. `VICTORY_HOST_SWEEP_PROTECT=0` turns it off.
+#[cfg(windows)]
+fn host_protected(returned: u64, long_ago: impl Fn(u64, u64) -> bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_SWEEP_PROTECT").is_none_or(|v| v != "0"))
+        && host_protected_for(returned, long_ago)
+}
+
+#[cfg(windows)]
+fn host_protected_for(returned: u64, long_ago: impl Fn(u64, u64) -> bool) -> bool {
+    returned != 0 && !long_ago(returned, HOST_PROTECT_MS)
+}
 
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
-    [
-        HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
-        HOST_PRESSURE[1].load(std::sync::atomic::Ordering::Relaxed),
-    ]
+pub(crate) fn host_pressure_reclaimed() -> [u64; 6] {
+    HOST_PRESSURE.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 
@@ -4393,6 +4442,8 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            host_evicted: std::sync::atomic::AtomicU64::new(0),
+            host_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
@@ -7209,6 +7260,18 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
         resource_release(buf);
+    }
+
+    #[test]
+    fn a_copy_back_soon_after_a_host_pressure_let_go_is_kept_for_a_while() {
+        // Elapsed milliseconds since the stamp, as `crate::host::long_ago` reads it.
+        let after = |elapsed: u64| move |_: u64, ms: u64| elapsed >= ms;
+        // Never came back: the host rule applies.
+        assert!(!super::host_protected_for(0, after(0)));
+        // Came back: kept from the host-pressure sweep for two minutes.
+        assert!(super::host_protected_for(7, after(1_000)));
+        assert!(super::host_protected_for(7, after(super::HOST_PROTECT_MS - 1)));
+        assert!(!super::host_protected_for(7, after(super::HOST_PROTECT_MS)));
     }
 
     #[test]
