@@ -770,12 +770,90 @@ fn sweep() {
     {
         return;
     }
+    // (A flush asked with F7/F8 is done here, on the submitting thread.)
+    if sweep_aside() && !crate::resource::flush_asked() && sweep_handed_off() {
+        return;
+    }
+    sweep_now(false);
+}
+
+/// The sweep on a thread of its own (`VICTORY_SWEEP_ASIDE=1`; off by
+/// default): the submitting thread only asks for it, and with flights in
+/// the air no settle is made for it ([`sweep_ahead`]'s reasons hold).
+///
+/// Why: run 20261129-141314 (open world, 8 GB card past its budget) spent
+/// 9-13 ms a frame of the submitting thread on "the heaps' records and what
+/// is swept", steady from line to line, with the sweep once a second (one
+/// "memory now" line a second): about 100 ms in one go at 9 frames a
+/// second. Of it the look for textures to let go alone was 35 ms a sweep
+/// ("looks for textures to let go, ... ms each"), and the slot eviction
+/// after it walks the same 34,000 textures and the heaps' slots.
+///
+/// Why it holds: every part takes its own locks and was already run beside
+/// the recording threads, which take copies out of the same tables; what it
+/// lets go is held by no list (a list being prepared holds what it names)
+/// and is dropped by [`retire`], which waits for the submissions running
+/// and [`bury_lag`] more. With `VICTORY_UPCOPY_CHECK=1` it stays inline.
+/// The slot eviction (`VICTORY_SLOT_EVICT=1`) is not done with it
+/// (`crate::resource::let_go_idle_aside`), and a flush (F7/F8) is done on
+/// the submitting thread.
+fn sweep_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::asked_for!("VICTORY_SWEEP_ASIDE") && !upcheck::on();
+        tracing::info!(
+            on,
+            slot_evict_skipped = on && crate::resource::slot_evict_on(),
+            "the once-a-second sweep on a thread of its own, not the submitting thread, without the slot eviction \
+             (VICTORY_SWEEP_ASIDE=1)"
+        );
+        on
+    })
+}
+
+/// [`sweep_aside`]: the sweep thread asked to sweep; false if it could not
+/// be started (the caller sweeps). One still sweeping is not asked again:
+/// the next is due a second later.
+fn sweep_handed_off() -> bool {
+    static ASKED: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(|| {
+                loop {
+                    {
+                        let mut asked = ASKED.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*asked {
+                            asked = ASKED.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *asked = false;
+                    }
+                    let _ = std::panic::catch_unwind(|| sweep_now(true));
+                }
+            })
+            .is_ok()
+    });
+    if started {
+        *ASKED.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        ASKED.1.notify_one();
+    }
+    started
+}
+
+/// The sweep's work ([`sweep`]), timed: a sweep of 20 ms or more is said.
+/// `aside`: on the sweep's own thread ([`sweep_aside`]). One at a time: a
+/// flush's sweep on the submitting thread waits for one aside.
+fn sweep_now(aside: bool) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
         if idle_reclaim() {
-            crate::list::trim_idle(now);
+            crate::list::trim_idle(now_ms());
         }
         trim_spare_uploads();
         trim_spare_chunks();
@@ -789,7 +867,18 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    if aside {
+        crate::resource::let_go_idle_aside();
+    } else {
+        crate::resource::let_go_idle();
+    }
+    let ms = began.elapsed().as_secs_f64() * 1e3;
+    if ms >= 20.0 {
+        tracing::info!(
+            "the sweep took {ms:.1} ms of {} (VICTORY_SWEEP_ASIDE=1: a thread of its own)",
+            if aside { "its own thread" } else { "the submitting thread" }
+        );
+    }
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -3165,6 +3254,18 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// then shared buffers, by size class.
 static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
+/// The bytes [`UPLOAD_SPARE`] keeps, upload then shared, for the process
+/// memory line.
+pub(crate) fn upload_spare_bytes() -> [u64; 2] {
+    UPLOAD_SPARE.each_ref().map(|spare| spare.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+}
+
+/// The bytes the submissions' send memories that have run keep
+/// ([`send::give_back`]), for the process memory line.
+pub(crate) fn send_spare_bytes() -> u64 {
+    send::spare_bytes()
+}
+
 /// The most bytes [`UPLOAD_SPARE`] keeps of each kind
 /// (`VICTORY_UPLOAD_POOL_MB`, 1024, 128 on a small host; 0: no pool, a
 /// buffer per copy as before). Every copy a list recorded made a buffer of
@@ -5526,6 +5627,31 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Whether a thread of the title's blocked on a fence waits for that value
+/// alone (`VICTORY_FENCE_NARROW`, on with the relay; `0`: it settles every
+/// flight, as before). With the relay, the thread that lands flights sets
+/// each fence as the flight that signals it lands (`late_signal`), so the
+/// blocked thread has nothing to do but wait.
+///
+/// Settling took the submission lock and waited for every flight in the
+/// air, so the submitting thread stood behind it with the card idle: in the
+/// open world (RTX 4060, 2026-11-29) 29.8 ms a frame waiting for the
+/// submission lock, and 22.2 ms of the card idle behind us.
+pub(crate) fn fence_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = relay() && std::env::var_os("VICTORY_FENCE_NARROW").is_none_or(|v| v != "0");
+        tracing::info!(on, "blocking fence waits: the value alone, without settling every flight (VICTORY_FENCE_NARROW)");
+        on
+    })
+}
+
+/// Microseconds a blocking fence wait stood without settling
+/// ([`fence_narrow`]): counted as a blocking fence wait in the waits' lines.
+pub(crate) fn fence_waited(us: u64) {
+    LATE_WAITED[WHY_FENCE].fetch_add(us, Ordering::Relaxed);
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -8913,7 +9039,7 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present()
             && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms()
-            && sweep_ahead()
+            && (sweep_ahead() || sweep_aside())
             && !upcheck::on()
         {
             sweep();
@@ -11896,6 +12022,13 @@ fn submit_split_line(frames: f64) {
             sent[5],
         );
     }
+    let [flushes, copies] = [0, 1].map(|i| INLINE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if refresh_inline() > 0 {
+        tracing::info!(
+            "refreshes done on the submitting thread per frame (VICTORY_REFRESH_INLINE={}): {flushes:.1} flushes, {copies:.0} copies, not spread over the kept threads",
+            refresh_inline()
+        );
+    }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -12126,6 +12259,50 @@ fn refresh_front() -> bool {
 fn front_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
+}
+
+/// `VICTORY_REFRESH_INLINE=<n>` (0, the default: as before): a flush, or the
+/// refreshes in front of a submission, with at most `n` copies left once
+/// those known to copy nothing are sifted out (no texture due, and all of
+/// memory the kernel write-watches) is done on the submitting thread,
+/// without waking the kept threads for it.
+///
+/// Why: a refresh known to copy nothing costs some 27 ns (bench
+/// `bench_noop_refreshes`: 8,000 in 0.2 ms), so the 7,591 a frame are not
+/// the 23.4 ms of refreshes in the open world (run 141314); what is left to
+/// copy is some 1,300 copies in 48 flushes, about 27 a flush, each spread
+/// one to a thread over the kept threads and waited for, on a 12-thread CPU
+/// whose list-translating threads alone are busy 625 ms a frame
+/// (`VICTORY_THIN`): a kept thread that took a copy and is then put off
+/// the core holds the submitting thread until it runs again.
+pub(crate) fn refresh_inline() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_REFRESH_INLINE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(256);
+        if n > 0 {
+            tracing::info!(n, "refreshes of at most this many copies done on the submitting thread (VICTORY_REFRESH_INLINE)");
+        }
+        n
+    })
+}
+
+/// Since the last frame line, with [`refresh_inline`]: flushes done on the
+/// submitting thread, and their copies.
+static INLINE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`refresh_inline`]: whether the copies left to refresh are done here:
+/// few, and all of memory the kernel write-watches. (A copy of guarded view
+/// memory that was written has its blocks guarded again, a fault and a
+/// protection change each: some 200 us a copy in `bench_written_flushes_under_load`,
+/// where the threads beat this one threefold.)
+fn inline_refresh(copies: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> bool {
+    let (n, most) = (copies.len(), refresh_inline());
+    if n == 0 || n > most || !copies.iter().all(|c| c.0.kernel_watched()) {
+        return false;
+    }
+    INLINE[0].fetch_add(1, Ordering::Relaxed);
+    INLINE[1].fetch_add(n as u64, Ordering::Relaxed);
+    true
 }
 
 /// [`front_sift`]: the spans that may copy something, in their order.
@@ -12642,19 +12819,25 @@ impl Batch {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         let ahead_snap = &self.ahead_snap;
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
-            for i in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
-                    continue;
-                };
-                let (shadow, from, to) = &spans[i];
+        if due.is_empty() && inline_refresh(&spans) {
+            for (shadow, from, to) in &spans {
                 Self::update(shadow, *from, *to);
             }
-        });
+        } else {
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
+            crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
+                for i in lo..hi {
+                    // The textures first: they are the longer pieces.
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
@@ -12833,7 +13016,9 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        // (Thousands not sifted are sifted on the threads: never here.)
+        let here = light && (4..=FEW).contains(&self.refreshes.len()) && inline_refresh(&self.refreshes);
+        if wide_refresh() && self.refreshes.len() >= 4 && !here {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -14121,6 +14306,32 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
+                {
+                    let [none, builder, unbound] = crate::draw::take_drops_by();
+                    tracing::info!(
+                        "draws and dispatches dropped in the last 5 seconds, by why: {none} without a host pipeline, {builder} \
+                         stages of the ray-tracing structure builder (off, on purpose), {unbound} with their pipeline but bindings \
+                         not made (a table's slots, a root view, an index buffer)"
+                    );
+                }
+                // What slot eviction has let go since the start, and its last look.
+                {
+                    let e = crate::resource::SLOT_EVICT.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    let st = crate::resource::SLOT_STATE.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "slot eviction since the start: {} let go ({} MB), {} slots back to waiting, {} made again ({} of them                          soon), {} given up for a draw; at its last look evicting {}, of {} idle-looking {} kept for a table and                          {} not to be taken (picked by index)",
+                        e[0],
+                        e[1] >> 20,
+                        e[2],
+                        e[3],
+                        e[4],
+                        e[6],
+                        st[0],
+                        st[3],
+                        st[1],
+                        st[2]
+                    );
+                }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
@@ -17285,6 +17496,133 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// Bench (ignored): 1,300 copies that copy something in 48 flushes, with
+    /// `BENCH_LOAD` threads spinning beside them and `VICTORY_REFRESH_INLINE`
+    /// as set.
+    #[test]
+    #[ignore]
+    fn bench_written_flushes_under_load() {
+        // 1,300 copies a frame that copy something, in 48 flushes, with every
+        // core kept busy beside them (`VICTORY_REFRESH_INLINE` as set).
+        const N: usize = 1300;
+        const FLUSHES: usize = 48;
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let load: usize = std::env::var("BENCH_LOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let spinners: Vec<_> = (0..load)
+            .map(|_| {
+                let busy = busy.clone();
+                std::thread::spawn(move || {
+                    let mut x = 1u64;
+                    while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                        for _ in 0..1000 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1); }
+                        std::hint::black_box(x);
+                    }
+                })
+            })
+            .collect();
+        for view in [false, true] {
+            let region = title(N * PAGE, view);
+            unsafe { std::ptr::write_bytes(region as *mut u8, 1, N * PAGE) };
+            let datas: Vec<*mut u8> = (0..N).map(|_| memory(4096)).collect();
+            let copies: Vec<_> = (0..N).map(|i| (Shadow::unbacked((region + i * PAGE) as u64, datas[i], 4096, false), region + i * PAGE, 4096usize)).collect();
+            let _one = one_submission();
+            let asked = vec![(region, region + N * PAGE)];
+            let mut times = Vec::new();
+            for round in 0..30u8 {
+                for (_, at, _) in &copies { unsafe { ((*at + 64) as *mut u8).write_volatile(round) }; }
+                crate::watch::ask_once(&asked);
+                let t = std::time::Instant::now();
+                for part in copies.chunks(N.div_ceil(FLUSHES)) {
+                    let mut b = Batch::default();
+                    for (s, at, len) in part { b.add(s, *at, *len); }
+                    b.flush();
+                }
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                crate::watch::ask_once_end();
+                for (i, (_, at, _)) in copies.iter().enumerate() { assert_eq!(unsafe { datas[i].add(64).read_volatile() }, round, "{at:#x}"); }
+            }
+            times.sort_by(f64::total_cmp);
+            println!("view {view} load {load} inline {}: {N} written copies in {FLUSHES} flushes: median {:.2} ms, p90 {:.2}, best {:.2}", super::refresh_inline(), times[15], times[27], times[0]);
+        }
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        spinners.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    /// Bench (ignored): what a refresh known to copy nothing costs, alone
+    /// and in a flush of thousands, as the heap's buffer views have them.
+    #[test]
+    #[ignore]
+    fn bench_noop_refreshes() {
+        const N: usize = 8000;
+        const LEN: usize = 128 * PAGE;
+        for view in [false, true] {
+            let region = title(LEN, view);
+            unsafe { std::ptr::write_bytes(region as *mut u8, 1, LEN) };
+            let mut copies = Vec::new();
+            for i in 0..N {
+                let at = region + (i * 1031) % (LEN - 512);
+                let data = memory(512);
+                copies.push((Shadow::unbacked(at as u64, data, 512, false), at, 512usize));
+            }
+            let _one = one_submission();
+            let asked = vec![(region, region + LEN)];
+            for _ in 0..3 {
+                crate::watch::ask_once(&asked);
+                let mut b = Batch::default();
+                for (s, at, len) in &copies { b.add(s, *at, *len); }
+                b.flush();
+                crate::watch::ask_once_end();
+            }
+            crate::watch::ask_once(&asked);
+            let mut best_single = f64::MAX;
+            let mut known = 0;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                known = copies.iter().filter(|(s, at, len)| s.nothing_new(*at, *len)).count();
+                best_single = best_single.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut best_flush = f64::MAX;
+            for _ in 0..20 {
+                let mut b = Batch::default();
+                for (s, at, len) in &copies { b.add(s, *at, *len); }
+                let t = std::time::Instant::now();
+                b.flush();
+                best_flush = best_flush.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut best_fast = f64::MAX;
+            let mut fast = 0;
+            let mut snap = Vec::new();
+            crate::watch::ahead_snapshot_into(&mut snap);
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                fast = copies.iter().filter(|(s, at, len)| s.nothing_new_with(&snap, *at, *len)).count();
+                best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            crate::watch::ask_once_end();
+            // A seventh of them written, as in the world (1,323 of 8,914),
+            // in one flush and in 48 flushes.
+            for flushes in [1usize, 48] {
+                let mut best = f64::MAX;
+                for round in 0..10u8 {
+                    for (i, (_, at, _)) in copies.iter().enumerate() {
+                        if i % 7 == 0 { unsafe { ((*at + 100) as *mut u8).write_volatile(round) }; }
+                    }
+                    crate::watch::ask_once(&asked);
+                    let t = std::time::Instant::now();
+                    for part in copies.chunks(N.div_ceil(flushes)) {
+                        let mut b = Batch::default();
+                        for (s, at, len) in part { b.add(s, *at, *len); }
+                        b.flush();
+                    }
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    crate::watch::ask_once_end();
+                }
+                println!("view {view}: {N} refreshes, 1 in 7 written, {flushes} flushes: best {best:.3} ms");
+            }
+            println!("view {view}: {known}/{N} known same; nothing_new loop best {best_single:.3} ms ({:.0} ns each); flush of {N} best {best_flush:.3} ms; nothing_new_with loop {fast}/{N} best {best_fast:.3} ms ({:.0} ns each)", best_single * 1e6 / N as f64, best_fast * 1e6 / N as f64);
+        }
     }
 }
 

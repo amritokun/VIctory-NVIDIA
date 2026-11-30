@@ -198,14 +198,19 @@ fn block_until(this: This, value: u64) -> HRESULT {
     });
     let fence = fence(this);
     let reached = || fence.value.load(Ordering::Acquire) >= value;
-    let settle = || {
-        if crate::host::late() {
+    // (`crate::host::fence_narrow`: the thread that lands flights sets the
+    // value, so the wait settles nothing but at `FORCE_AFTER`; the time stood
+    // is counted as a blocking fence wait all the same.)
+    let narrow = crate::host::late() && crate::host::fence_narrow();
+    let mut counted = narrow.then(|| Stood(Instant::now()));
+    let settle = |always: bool| {
+        if crate::host::late() && (always || !narrow) {
             crate::host::settle_for_fence();
         }
     };
     // What the title gave its queues before goes to the card first.
     crate::queue::before_sync();
-    settle();
+    settle(false);
     crate::queue::release_held(false);
     let start = Instant::now();
     let mut forced = false;
@@ -230,7 +235,10 @@ fn block_until(this: This, value: u64) -> HRESULT {
                 "blocking fence wait not met: what queues hold runs now, as at a present"
             );
             crate::queue::force_held();
-            settle();
+            // (The settle counts its own wait: what stood before it is counted here.)
+            drop(counted.take());
+            settle(true);
+            counted = narrow.then(|| Stood(Instant::now()));
             continue;
         }
         if waited >= told + Duration::from_secs(5) {
@@ -248,7 +256,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
             );
         }
         if !reached() {
-            settle();
+            settle(false);
             crate::queue::release_held(false);
         }
     }
@@ -260,6 +268,16 @@ fn block_until(this: This, value: u64) -> HRESULT {
 fn block_until(_: This, value: u64) -> HRESULT {
     tracing::warn!(value, "blocking fence wait without a host");
     WAIT_FAILED
+}
+
+/// Counts the time from `.0` to its drop as a blocking fence wait.
+#[cfg(windows)]
+struct Stood(std::time::Instant);
+#[cfg(windows)]
+impl Drop for Stood {
+    fn drop(&mut self) {
+        crate::host::fence_waited(self.0.elapsed().as_micros() as u64);
+    }
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
@@ -306,6 +324,14 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    drop(waiters);
+    // As [`set`] does: a blocking wait (`block_until`) sees the value at once,
+    // not at its next 10 ms slice.
+    #[cfg(windows)]
+    // SAFETY: wakes threads waiting on the fence's value with WaitOnAddress.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");

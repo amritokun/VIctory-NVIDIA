@@ -176,6 +176,11 @@ fn kept() -> u64 {
     }
 }
 
+/// The bytes [`SPARE`] keeps.
+pub(super) fn spare_bytes() -> u64 {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.size).sum()
+}
+
 /// Under host memory pressure the spares go down to a hot floor, all gone
 /// when commit is critical (as the copy sources' spares are, `spare_trim_to`
 /// in `host.rs`). The sweep calls this with the others.

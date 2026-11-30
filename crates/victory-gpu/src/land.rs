@@ -52,7 +52,13 @@ fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked
+            .unwrap_or_else(|| {
+                let logical = std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4);
+                // `VICTORY_THREADS_BY_CORES=1`: a third of the physical cores, rounded up, 1 to 4.
+                crate::cores::sized("victory-land", logical, |cores| cores.div_ceil(3).clamp(1, 4))
+            })
+            .clamp(1, 16)
     })
 }
 
@@ -360,7 +366,10 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+            // `VICTORY_THREADS_BY_CORES=1`: half the physical cores and this one, 2 to 6.
+            crate::cores::sized("victory-under", 6usize, |cores| (cores / 2 + 1).clamp(2, 6))
+        });
         Pool::new("victory-under", threads.clamp(1, 16))
     })
     .each(count, f);
@@ -375,7 +384,15 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+                // `VICTORY_THREADS_BY_CORES=1`: half the physical cores and this one (records, 2 to 6),
+                // half of them (views, 2 to 4).
+                if records {
+                    crate::cores::sized("victory-records", 6usize, |cores| (cores / 2 + 1).clamp(2, 6))
+                } else {
+                    crate::cores::sized("victory-views", 4usize, |cores| (cores / 2).clamp(2, 4))
+                }
+            });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);

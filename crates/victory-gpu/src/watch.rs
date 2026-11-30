@@ -1280,14 +1280,43 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
+    let parts = |page: usize| if wrote_parts_on() { parts_met(page, at, len) } else { WHOLE };
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
+        j.note(page, parts(page), now);
     }
-    for (_, others) in elsewhere(at, len) {
+    for (page, others) in elsewhere(at, len) {
+        // The same bytes of the page, wherever else it is shown.
+        let parts = parts(page / PAGE);
         for other in others {
-            j.note(other / PAGE, WHOLE, now);
+            j.note(other / PAGE, parts, now);
         }
     }
+}
+
+/// Whether [`wrote`] marks only the 4 KiB parts of a page that a write of
+/// ours met (`VICTORY_WROTE_PARTS=0`: the whole 64 KiB page, as before).
+///
+/// The title's buffer copies done at submission are about 14,000 a frame of
+/// about 480 bytes each. Marked whole, each made the next refresh of every
+/// copy holding its page take all 16 parts again, and send them up, where
+/// one part changed. The parts are what the kernel's answers keep already
+/// (`VICTORY_PAGE_PARTS`), so a refresh trims to them the same way.
+fn wrote_parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WROTE_PARTS").is_none_or(|v| v != "0"))
+}
+
+/// The 4 KiB parts of page `page` (a number of [`PAGE`]s) that
+/// `[at, at + len)` meets, a bit each; none if it does not meet the page.
+fn parts_met(page: usize, at: usize, len: usize) -> u16 {
+    let start = page.saturating_mul(PAGE);
+    let (from, to) = (at.max(start), at.saturating_add(len).min(start.saturating_add(PAGE)));
+    if from >= to {
+        return 0;
+    }
+    let (first, last) = ((from - start) / KERNEL_PAGE, (to - 1 - start) / KERNEL_PAGE);
+    let bits = (1u32 << (last + 1)) - (1u32 << first);
+    if bits as u16 == WHOLE { WHOLE } else { bits as u16 }
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -4507,6 +4536,27 @@ mod parts_tests {
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0));
         assert!(table.all_within(high, high + 1, &one, 12));
+    }
+
+    #[test]
+    fn a_write_of_ours_meets_only_its_parts() {
+        let page = 5;
+        let start = page * PAGE;
+        // 480 bytes inside part 3.
+        assert_eq!(parts_met(page, start + 3 * KERNEL_PAGE + 16, 480), 0b1000);
+        // Across the line between parts 3 and 4.
+        assert_eq!(parts_met(page, start + 4 * KERNEL_PAGE - 8, 16), 0b1_1000);
+        // Ending right at a part's end: that part only.
+        assert_eq!(parts_met(page, start, KERNEL_PAGE), 0b1);
+        // From the page before into part 0, and from part 15 into the next page.
+        assert_eq!(parts_met(page, start - 100, 200), 0b1);
+        assert_eq!(parts_met(page, start + PAGE - 1, 2), 1 << 15);
+        // The whole page, and more.
+        assert_eq!(parts_met(page, start, PAGE), WHOLE);
+        assert_eq!(parts_met(page, start - 1, PAGE + 2), WHOLE);
+        // Not on the page.
+        assert_eq!(parts_met(page, start + PAGE, 64), 0);
+        assert_eq!(parts_met(page, start - 64, 64), 0);
     }
 }
 

@@ -2409,7 +2409,14 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static FOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    asked.unwrap_or_else(|| {
+        *FOUND.get_or_init(|| {
+            let logical = std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8);
+            // `VICTORY_THREADS_BY_CORES=1`: half the physical cores, 2 to 8.
+            crate::cores::sized("victory-wide", logical, |cores| (cores / 2).clamp(2, 8))
+        })
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -4956,6 +4963,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
+    let_go_idle_buffers();
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -4968,6 +4976,197 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+}
+
+/// When host copies of title buffers (not windows) nothing used for a while
+/// are let go: `VICTORY_BUFFER_COPY_IDLE_S` seconds idle (30 unless set; 0:
+/// never, as before) while the PC has less than
+/// `VICTORY_BUFFER_COPY_IDLE_FREE_MB` of physical memory free (4096 unless
+/// set; 0: whatever is free). As (idle ms, free bytes below which), or None.
+///
+/// Only windows outside buffers were ever let go ([`let_go_idle`]); a title
+/// buffer's copy stayed as long as the title kept the buffer, drawn or not:
+/// 4,355 copies held 6,047 MB of the PC's memory (D3D12 L0 buffers, plus the
+/// card side of those in the card's memory) with 572 MB of it free, and the
+/// system paging (play-20261129-141314).
+fn buffer_idle() -> Option<(u64, u64)> {
+    static POLICY: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let &(seconds, free_mb) = POLICY.get_or_init(|| {
+        let read = |name: &str, default: u64| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
+        };
+        let policy = (read("VICTORY_BUFFER_COPY_IDLE_S", 30), read("VICTORY_BUFFER_COPY_IDLE_FREE_MB", 4096));
+        tracing::info!(
+            "host copies of title buffers idle {} s let go while the PC has under {} MB free (VICTORY_BUFFER_COPY_IDLE_S, 0: never; VICTORY_BUFFER_COPY_IDLE_FREE_MB, 0: always)",
+            policy.0,
+            policy.1
+        );
+        policy
+    });
+    (seconds > 0).then_some((seconds.saturating_mul(1000), free_mb.saturating_mul(1 << 20)))
+}
+
+/// Notes that a title buffer's copy was handed out now, for
+/// [`let_go_idle_buffers`] (windows note it in [`loose`]).
+#[inline]
+fn note_buffer_use(shadow: &Shadow) {
+    if buffer_idle().is_none() {
+        return;
+    }
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Title buffer copies let go idle since the start: copies, bytes of title
+/// memory, bytes of the PC's memory, bytes of the card's.
+static BUFFER_LET_GO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Lets go of the copies of title buffers that nothing used for
+/// [`buffer_idle`]'s time while the PC is short of memory. A copy goes when
+/// - only the table of buffers holds it (no list not yet reset, no pass, no
+///   snapshot) and only it holds its host buffers (no descriptor slot views
+///   them);
+/// - shaders were never declared to write it (what they wrote may live only
+///   in the copy: write-combined memory left on the card, `VICTORY_WC_NO_BACK`),
+///   nor store in it by address ([`Shadow::keep_stores`]), nothing is pending
+///   or landing in it;
+/// - it is no window, not in place, not mapped card memory, no arena's.
+///
+/// Title memory holds all of its bytes then, so the next ask makes a new
+/// copy and copies the buffer again, as on its first use. Taken out of the
+/// table under its write lock, which counts as a change ([`buffers`]):
+/// a thread's remembered answer ([`found`]) is not handed out after it.
+fn let_go_idle_buffers() {
+    const IDLE_FRAMES: u64 = 60;
+    let Some((idle_ms, free_below)) = buffer_idle() else {
+        return;
+    };
+    if free_below > 0 && crate::host::available_physical_ram().is_none_or(|free| free >= free_below) {
+        return;
+    }
+    let_go_buffers_idle_for(idle_ms, IDLE_FRAMES);
+}
+
+/// [`let_go_idle_buffers`] for copies idle `idle_ms` and `idle_frames`;
+/// how many went.
+fn let_go_buffers_idle_for(idle_ms: u64, idle_frames: u64) -> u64 {
+    let idle = |s: &Arc<Shadow>| {
+        Arc::strong_count(s) == 1
+            && !s.window
+            && s.place.is_none()
+            && !s.mapped
+            && s.card.as_ref().is_none_or(|c| c.arena == Arena::No)
+            && !s.written.load(Ordering::Relaxed)
+            // Stores by address nothing declared (`Shadow::keep_stores`) may
+            // live only in the copy.
+            && !s.stores_kept()
+            && !s.has_pending.load(Ordering::Acquire)
+            && !s.landing.load(Ordering::Acquire)
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+    };
+    // Looked for under the read lock; the write lock only when some are.
+    let due: Vec<(u64, usize)> = buffers_read()
+        .iter()
+        .filter(|(_, e)| e.shadow.as_ref().is_some_and(idle))
+        .map(|(key, _)| *key)
+        .collect();
+    if due.is_empty() {
+        return 0;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        due.into_iter()
+            .filter_map(|key| {
+                let entry = map.get_mut(&key)?;
+                let s = entry.shadow.as_ref()?;
+                let unheld = idle(s)
+                    && crate::host::references(&s.buffer) == 1
+                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1));
+                if unheld { entry.shadow.take() } else { None }
+            })
+            .collect()
+    };
+    if gone.is_empty() {
+        return 0;
+    }
+    let (mut title, mut ram, mut card) = (0u64, 0u64, 0u64);
+    for s in &gone {
+        title += s.len;
+        match &s.card {
+            Some(c) => {
+                ram += c.size;
+                card += c.size;
+            }
+            None => ram += s.width(),
+        }
+    }
+    let n = gone.len() as u64;
+    let total = [
+        BUFFER_LET_GO[0].fetch_add(n, Ordering::Relaxed) + n,
+        BUFFER_LET_GO[1].fetch_add(title, Ordering::Relaxed) + title,
+        BUFFER_LET_GO[2].fetch_add(ram, Ordering::Relaxed) + ram,
+        BUFFER_LET_GO[3].fetch_add(card, Ordering::Relaxed) + card,
+    ];
+    crate::host::trail(|| format!("sweep: {n} host copies of title buffers let go idle ({} KiB of the PC's memory)", ram >> 10));
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let last = LOGGED.load(Ordering::Relaxed);
+    if (last == 0 || now >= last + 5000) && LOGGED.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            "host copies of title buffers let go idle (VICTORY_BUFFER_COPY_IDLE_S): now {n} ({} MB of the PC's memory, {} MB of the card's); since the start {} copies of {} MB of title memory, {} MB of the PC's memory, {} MB of the card's",
+            ram >> 20,
+            card >> 20,
+            total[0],
+            total[1] >> 20,
+            total[2] >> 20,
+            total[3] >> 20
+        );
+    }
+    for s in gone {
+        crate::host::retire(s);
+    }
+    n
+}
+
+#[cfg(test)]
+mod idle_buffer_tests {
+    use super::*;
+
+    /// A title buffer's copy that only the table holds goes once idle, one
+    /// a caller holds stays, and the next ask makes a new copy with the
+    /// title's bytes.
+    #[test]
+    fn idle_buffer_copies_are_let_go_and_made_again() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if host().is_none() {
+            return;
+        }
+        const LEN: usize = 1 << 16;
+        // SAFETY: memory of our own that stays (copies of it may outlive the test).
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(title, 0);
+        let resource = 0x7e57_0001usize;
+        register(resource, title, LEN as u64);
+        let held = find(title, 256).expect("a copy");
+        let first = held.id();
+        // (Copies other tests left idle may go too: only this one is looked at.)
+        let_go_buffers_idle_for(0, 0);
+        assert!(peek(title, 256).is_some_and(|s| s.id() == first), "a held copy stays");
+        drop(held);
+        assert!(let_go_buffers_idle_for(0, 0) >= 1);
+        assert!(peek(title, 256).is_none(), "an idle copy goes");
+        let again = find(title, 256).expect("made again");
+        assert_ne!(again.id(), first);
+        // One shaders were declared to write never goes.
+        again.written.store(true, Ordering::Relaxed);
+        let id = again.id();
+        drop(again);
+        let_go_buffers_idle_for(0, 0);
+        assert!(peek(title, 256).is_some_and(|s| s.id() == id), "a written copy stays");
+        unregister(resource, title);
     }
 }
 
@@ -5178,6 +5377,14 @@ impl Shadow {
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
+    /// Whether the copy's memory was write-watched by the kernel when last
+    /// asked about (not guarded, not copied whole): its refresh asks the
+    /// journal and reads what was written, without a guard to set again
+    /// (`crate::host::refresh_inline`).
+    pub(crate) fn kernel_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 1
     }
 
     /// Whether a submission asks the kernel about the copy's ranges ahead:
@@ -7668,7 +7875,11 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+        return None;
+    }
+    note_buffer_use(&shadow);
+    Some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -7851,6 +8062,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                note_buffer_use(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7961,6 +8173,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             carded(&shadow);
         }
         entry.shadow = Some(shadow);
+    } else if let Some(shadow) = &entry.shadow {
+        note_buffer_use(shadow);
     }
     entry.shadow.clone()
 }

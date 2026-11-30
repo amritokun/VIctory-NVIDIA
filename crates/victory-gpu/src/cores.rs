@@ -236,7 +236,13 @@ pub(crate) fn place_process() {
 /// `VICTORY_WAIT_SPIN=500`; not shown to help yet.
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
-    if submit_core_mode() == SubmitCore::Off || std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+    // `VICTORY_THREADS_BY_CORES=1` asks for it too, unless `VICTORY_SUBMIT_CORE_ALONE=0`.
+    let alone = match std::env::var("VICTORY_SUBMIT_CORE_ALONE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => by_cores(),
+    };
+    if submit_core_mode() == SubmitCore::Off || !alone {
         return;
     }
     let sets = cpu_sets();
@@ -275,6 +281,64 @@ fn carve_submit_core_alone() {
 
 /// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
 static SUBMIT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_THREADS_BY_CORES=1` (off by default): our pools are sized by the physical cores the
+/// process's threads may run on ([`pool_cores`]), not by logical processors; on a processor of
+/// one core class with SMT and six cores or more one core is kept for the submitting thread
+/// ([`carve_submit_core_alone`], unless `VICTORY_SUBMIT_CORE_ALONE=0`); and with eight such cores
+/// or fewer the submitting thread runs at "highest" and the list translators at normal at most,
+/// below the helpers the submitting thread waits for (`VICTORY_HELPER_PRIORITY`).
+///
+/// Why: on a Ryzen 5 7600 (6 cores, 12 threads) the defaults, made for logical processors, gave
+/// 8 list translators, 4 wide helpers, 3 landing threads, 6+6+4 for under-writes, records and
+/// views, 8 pipeline workers and 12 DirectStorage workers beside the title's threads; the
+/// translators (`VICTORY_HELPER_PRIORITY=1`) ran at the submitting thread's own priority, and
+/// 653 ms of their time a frame (81405 calls, 8 us each) was spent on 12 logical processors
+/// in a 108 ms frame while the submitting thread was busy 100 ms of it.
+pub(crate) fn by_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_THREADS_BY_CORES").is_some_and(|v| v == "1");
+        tracing::info!(on, "our pools sized by physical cores (VICTORY_THREADS_BY_CORES=1: they are)");
+        on
+    })
+}
+
+/// The physical cores among `sets` (`(id, class, logical, core)`) that `allowed` set ids leave
+/// (all of them without), at least one.
+fn cores_in(sets: &[(u32, u8, u8, u8)], allowed: Option<&[u32]>) -> usize {
+    let mut cores: Vec<u8> = sets.iter().filter(|s| allowed.is_none_or(|a| a.contains(&s.0))).map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len().max(1)
+}
+
+/// The physical cores the process's threads run on: those of its default sets where
+/// [`place_process`] or [`carve_submit_core_alone`] set them, else all of group 0's.
+pub(crate) fn pool_cores() -> usize {
+    let sets = cpu_sets();
+    if sets.is_empty() {
+        return std::thread::available_parallelism().map_or(4, |n| n.get());
+    }
+    cores_in(&sets, PROCESS_SETS.get().map(Vec::as_slice))
+}
+
+/// A pool's size: `logical` (as before) unless [`by_cores`], then `by` of [`pool_cores`] (logged).
+pub(crate) fn sized(what: &str, logical: usize, by: impl FnOnce(usize) -> usize) -> usize {
+    if !by_cores() {
+        return logical;
+    }
+    let cores = pool_cores();
+    let threads = by(cores).max(1);
+    tracing::info!(what, cores, threads, was = logical, "a pool sized by physical cores (VICTORY_THREADS_BY_CORES=1)");
+    threads
+}
+
+/// With [`by_cores`]: eight physical cores or fewer, where the submitting thread is put ahead
+/// of the threads that translate lists.
+fn few_cores() -> bool {
+    by_cores() && pool_cores() <= 8
+}
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
 /// made or loaded) on the other half too: as threads of the process they take its default sets.
@@ -392,7 +456,10 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
 /// the process was placed, else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {
-    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
+    placed().map_or_else(
+        || if by_cores() { pool_cores() } else { std::thread::available_parallelism().map_or(4, |n| n.get()) },
+        |h| h.1.len(),
+    )
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -411,20 +478,10 @@ fn stage() -> u32 {
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
     };
     keep_on_fast_cores(what);
-    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
-                THREAD_PRIORITY_HIGHEST
-            } else {
-                THREAD_PRIORITY_ABOVE_NORMAL
-            }
-        }
-    };
+    let prio = submit_priority();
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
@@ -460,26 +517,86 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 }
 
 /// `VICTORY_LIST_PRIORITY` (`-2..=2`) if set; else `BELOW_NORMAL` when placed
-/// on one V-Cache CCD, or `helper_prio` (`VICTORY_HELPER_PRIORITY`) otherwise.
-fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: Option<i32>) -> Option<i32> {
+/// on one V-Cache CCD, or `helper_prio` (`VICTORY_HELPER_PRIORITY`) otherwise,
+/// normal at most where `few` ([`few_cores`]: below the submitting thread and its helpers).
+fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: Option<i32>, few: bool) -> Option<i32> {
     if let Some(p) = override_val.and_then(|v| v.trim().parse::<i32>().ok()) {
         return Some(p.clamp(-2, 2));
     }
     if is_placed {
         Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL)
+    } else if few {
+        Some(helper_prio.unwrap_or(0).min(0))
     } else {
         helper_prio
     }
 }
 
+/// The priority `victory-submit` runs at (`VICTORY_SUBMIT_PRIORITY`, else
+/// `HIGHEST` when it has a core of its own, `ABOVE_NORMAL` otherwise).
+fn submit_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None => {
+            if PLACED.load(std::sync::atomic::Ordering::Acquire)
+                || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire)
+                || few_cores()
+            {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+        }
+    }
+}
+
+/// `VICTORY_LIST_BELOW_SUBMIT` (on unless `0`): a translator priority
+/// (`None`: normal) not below the submitting thread's is put one below it.
+/// With `VICTORY_HELPER_PRIORITY=1` and no placing, the eight translators ran
+/// at `ABOVE_NORMAL`, the submitting thread's own, on a 6-core/12-thread
+/// part: 653 ms of translation a frame, off the frame's path (the
+/// submitting thread worked 99.5 of 108 ms, the title never waited for room
+/// in the line), competing with that thread and its refresh helpers.
+fn below_submit(priority: Option<i32>, submit: i32) -> Option<i32> {
+    if priority.unwrap_or(0) >= submit { Some((submit - 1).max(-2)) } else { priority }
+}
+
+/// The physical cores of group 0's logical processors (0 if not known).
+pub(crate) fn physical_cores() -> usize {
+    let mut cores: Vec<u8> = cpu_sets().iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
 /// Priority and core selection for command-list translators (`victory-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+/// Below the submitting thread ([`below_submit`]) unless `VICTORY_LIST_PRIORITY` says.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     select_fast_cores(what, 3);
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+    let mut priority = list_priority_for(placed_now, env.as_deref(), helper_priority(), few_cores());
+    let explicit = env.as_deref().is_some_and(|v| v.trim().parse::<i32>().is_ok());
+    if !explicit && std::env::var_os("VICTORY_LIST_BELOW_SUBMIT").is_none_or(|v| v != "0") {
+        let submit = submit_priority();
+        let capped = below_submit(priority, submit);
+        if capped != priority {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    was = priority.unwrap_or(0),
+                    now = capped.unwrap_or(0),
+                    submit,
+                    "list translators run below the submitting thread (VICTORY_LIST_BELOW_SUBMIT=0: as before)"
+                );
+            });
+            priority = capped;
+        }
+    }
+    if let Some(priority) = priority {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
@@ -753,16 +870,38 @@ mod tests {
     fn list_worker_priority_drops_below_normal_only_when_placed_or_overridden() {
         use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
         // When not placed on one CCD, preserve `VICTORY_HELPER_PRIORITY` behaviour.
-        assert_eq!(list_priority_for(false, None, None), None);
-        assert_eq!(list_priority_for(false, None, Some(1)), Some(1));
-        assert_eq!(list_priority_for(false, Some("-1"), Some(1)), Some(-1));
+        assert_eq!(list_priority_for(false, None, None, false), None);
+        assert_eq!(list_priority_for(false, None, Some(1), false), Some(1));
+        assert_eq!(list_priority_for(false, Some("-1"), Some(1), false), Some(-1));
         // When placed on one V-Cache CCD, drop below normal unless explicitly overridden.
-        assert_eq!(list_priority_for(true, None, Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
-        assert_eq!(list_priority_for(true, None, None), Some(THREAD_PRIORITY_BELOW_NORMAL));
-        assert_eq!(list_priority_for(true, Some("0"), Some(1)), Some(0));
-        assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
-        assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
-        assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, None, Some(1), false), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, None, None, false), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, Some("0"), Some(1), false), Some(0));
+        assert_eq!(list_priority_for(true, Some("9"), Some(1), false), Some(2));
+        assert_eq!(list_priority_for(true, Some("-9"), Some(1), false), Some(-2));
+        assert_eq!(list_priority_for(true, Some("bad"), Some(1), false), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        // Few physical cores (`VICTORY_THREADS_BY_CORES=1`): normal at most, an override still wins.
+        assert_eq!(list_priority_for(false, None, Some(1), true), Some(0));
+        assert_eq!(list_priority_for(false, None, None, true), Some(0));
+        assert_eq!(list_priority_for(false, None, Some(-1), true), Some(-1));
+        assert_eq!(list_priority_for(false, Some("1"), Some(1), true), Some(1));
+        // Below the submitting thread unless already so.
+        assert_eq!(below_submit(Some(1), 1), Some(0));
+        assert_eq!(below_submit(None, 1), None);
+        assert_eq!(below_submit(None, 0), Some(-1));
+        assert_eq!(below_submit(Some(THREAD_PRIORITY_BELOW_NORMAL), 2), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(below_submit(Some(2), 2), Some(1));
+        assert_eq!(below_submit(Some(-2), -2), Some(-2));
+    }
+
+    #[test]
+    fn physical_cores_are_counted_once_and_only_those_allowed() {
+        // Six cores, two logical processors each (as a Ryzen 5 7600).
+        let sets: Vec<(u32, u8, u8, u8)> = (0..12u8).map(|i| (256 + u32::from(i), 0, i, i / 2)).collect();
+        assert_eq!(cores_in(&sets, None), 6);
+        let without_last: Vec<u32> = sets.iter().filter(|s| s.3 != 5).map(|s| s.0).collect();
+        assert_eq!(cores_in(&sets, Some(&without_last)), 5);
+        assert_eq!(cores_in(&sets, Some(&[])), 1);
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

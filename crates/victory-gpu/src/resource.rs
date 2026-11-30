@@ -2193,7 +2193,15 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // ranges under the pool's lock otherwise.
         // ponytail: a scan per over-budget decision; keep a running widest in
         // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        // (From the margin under the budget on, `first_upload_card_line`: an
+        // upload that fits a free range there needs no new card memory.)
+        if memory.is_some_and(|[budget, used, ..]| {
+            used.saturating_add(reserve) >= first_upload_card_line(budget).unwrap_or(budget).min(budget)
+        }) {
+            crate::pool::texture_widest_free()
+        } else {
+            0
+        },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2285,6 +2293,17 @@ fn first_upload_decision(
     if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
         return FirstUpload::WholeCard;
     }
+    // New card memory stops at a margin under the budget too
+    // (`VICTORY_FIRST_UPLOAD_CARD_PERCENT`): past the budget the system pages
+    // the card's memory to the PC's, and the card's own work (targets, buffer
+    // copies, frame generation) grows after the texture pass has filled it.
+    // An upload into a free range there now still goes in.
+    if needs_new_block
+        && let Some(card) = first_upload_card_line(budget)
+        && used.saturating_sub(free_blocks).saturating_add(reserve) >= card
+    {
+        return FirstUpload::WholeCard;
+    }
     FirstUpload::Allow
 }
 
@@ -2329,6 +2348,25 @@ fn first_upload_headroom_from(
     ceiling
         .saturating_sub(filled.saturating_add(reserve))
         .min(whole_card.saturating_sub(reserve))
+}
+
+/// The card's use (less the free texture blocks) that first uploads past
+/// the room line stop at: `VICTORY_FIRST_UPLOAD_CARD_PERCENT` of the budget
+/// (92; 0: none, the budget alone as before), in bytes.
+///
+/// At the budget itself the system has started to page: with first uploads
+/// allowed up to it, an RTX 4060's use stood at 6.9-7.0 GB of a 6.9 GB
+/// budget, and frame generation and new targets then pushed it past.
+#[cfg(any(windows, test))]
+fn first_upload_card_line(budget: u64) -> Option<u64> {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_FIRST_UPLOAD_CARD_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(92, |p| p.min(100))
+    });
+    (percent > 0).then(|| budget / 100 * percent)
 }
 
 /// Takes the first-upload decision counters for the frame-rate line.
@@ -2410,15 +2448,76 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = targets_seen(last, since, targets, now);
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
+    let read = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
+    let (last, since) = targets_seen(read.0, read.1, targets, now);
+    // (Only what changed, so that a caller that read an older clock does not
+    // set back one another thread just moved: `VICTORY_TARGETS_PEAK_DECAY`.)
+    if (last, since) != read {
+        GREW[0].store(last, Relaxed);
+        let _ = GREW[1].compare_exchange(read.1, since, Relaxed, Relaxed);
+    }
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
+    // The peak let down by halves once the targets have stopped growing
+    // (`VICTORY_TARGETS_PEAK_DECAY`), each step starting the clock again.
+    static DECAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let decay = *DECAY.get_or_init(|| {
+        let on = small_card_switch("VICTORY_TARGETS_PEAK_DECAY");
+        tracing::info!(on, settle_ms = settle, "render-target reserve: its peak let down once the targets stop growing (VICTORY_TARGETS_PEAK_DECAY)");
+        on
+    });
+    let peak = match targets_peak_let_down(peak, targets, now.saturating_sub(since), settle) {
+        // (Once per settle: a caller that loses the exchange keeps the peak it read.)
+        Some(lower) if decay && PEAK.compare_exchange(peak, lower, Relaxed, Relaxed).is_ok() => {
+            let _ = GREW[1].compare_exchange(since, now, Relaxed, Relaxed);
+            lower
+        }
+        _ => peak,
+    };
     targets_kept_from_peak(most, targets, peak)
+}
+
+/// What [`targets_room_kept`]'s peak comes down to once the targets have held
+/// still (no growth of 64 MiB) for `settle` ms: half of it, never under the
+/// targets now; `None` while they still grow, with `settle` 0, or once the
+/// peak is the targets' own size already.
+///
+/// The peak only ever rose. A short burst of targets (a menu, a loading
+/// screen, DLSS and frame generation remaking theirs) then kept the reserve
+/// for the whole run: on an RTX 4060 (8 GB, Series S profile, frame
+/// generation 4x, 2026-11-29) 1,706 to 2,072 MB stayed kept for render
+/// targets, 183 of 190 checks said "no room, new textures wait", and up to
+/// 7,992 textures picked by index waited for room (black or missing
+/// surfaces). Halving it every `settle` ms keeps room for a new scene that
+/// comes soon after, and gives the rest back to the textures.
+#[cfg(any(windows, test))]
+fn targets_peak_let_down(peak: u64, targets: u64, still_ms: u64, settle: u64) -> Option<u64> {
+    if settle == 0 || still_ms < settle || peak <= targets {
+        return None;
+    }
+    Some((peak / 2).max(targets))
+}
+
+/// Whether a switch for small cards is on: `1` on, `0` off, unset (or
+/// anything else) on only when the card's budget is 8.5 GiB or less (an 8 GB
+/// card's is about 7.2 GB), where textures run out of room first.
+#[cfg(windows)]
+pub(crate) fn small_card_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| small_card(budget)),
+    }
+}
+
+/// A card whose memory budget is 8.5 GiB or less ([`small_card_switch`]).
+#[cfg(any(windows, test))]
+fn small_card(budget: u64) -> bool {
+    budget > 0 && budget <= (17u64 << 29)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2573,12 +2672,17 @@ fn face_headroom_bytes() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
+    // (The launcher's own line for frame generation comes with
+    // `VICTORY_FRAMEGEN_ROOM_RESERVE`; it is lifted once frame generation's
+    // memory is in the card's use, `framegen_counted`. A line set by hand stays.)
+    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some())
+        && !(framegen_reserve && framegen_counted())
+    {
         Some(room_percent())
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
     room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
 }
 
@@ -2588,6 +2692,33 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
     percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
+}
+
+/// Whether frame generation's own memory is in the card's use already, so
+/// the lower line the launcher sets for it (`VICTORY_TEXTURE_ROOM_PERCENT`,
+/// 80 with it on) would count it a second time: DLSS frame generation has
+/// been on for `VICTORY_FG_ROOM_SETTLE_MS` (5,000) without a break, and
+/// `VICTORY_FG_ROOM_ONCE` is on (unset: on small cards, `small_card_switch`).
+/// With frame generation off again, the lower line is back.
+///
+/// The 80 % line leaves a fifth of the budget for frame generation's 1.5 to
+/// 2 GB. Once its resources are made the system counts them in the use the
+/// line is weighed against, so on an 8 GB card (budget 6,675 MB) textures
+/// were held at 5,340 MB with 5,974 MB in use: the rest of that fifth stood
+/// empty while thousands of textures waited (RTX 4060, 2026-11-29).
+#[cfg(windows)]
+fn framegen_counted() -> bool {
+    static ON: std::sync::OnceLock<(bool, u64)> = std::sync::OnceLock::new();
+    let (on, settle) = *ON.get_or_init(|| {
+        let on = small_card_switch("VICTORY_FG_ROOM_ONCE");
+        let settle = std::env::var("VICTORY_FG_ROOM_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5_000);
+        tracing::info!(on, settle_ms = settle, "texture line: frame generation's memory counted once it is running (VICTORY_FG_ROOM_ONCE)");
+        (on, settle)
+    });
+    on && crate::streamline::framegen_presenting_ms().is_some_and(|ms| ms >= settle)
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -2936,9 +3067,32 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    let_go_idle_at(false);
+}
+
+/// [`let_go_idle`] on the sweep's own thread (`VICTORY_SWEEP_ASIDE=1`,
+/// `crate::host`): no flush (F7/F8 is left for a sweep on the thread that
+/// submits) and no [`slot_evict`]. That one empties title slots before it
+/// takes a copy, and when the take fails (a list took the copy meanwhile)
+/// the slots are made again only "before the next submission"
+/// (`crate::descriptor::make_waiting`): beside a submission being prepared,
+/// past its `make_waiting`, its lists would run with the slots empty.
+#[cfg(windows)]
+pub(crate) fn let_go_idle_aside() {
+    let_go_idle_at(true);
+}
+
+/// Whether F7/F8 asked for a flush not yet done ([`let_go_idle`]).
+#[cfg(windows)]
+pub(crate) fn flush_asked() -> bool {
+    FLUSH_ASKED.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+#[cfg(windows)]
+fn let_go_idle_at(aside: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let flush = FLUSH_ASKED.swap(0, Relaxed);
+    let flush = if aside { 0 } else { FLUSH_ASKED.swap(0, Relaxed) };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -3247,7 +3401,7 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
-    let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    let (slot_went, slot_bytes) = if aside { (0, 0) } else { slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush) };
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
@@ -6762,6 +6916,40 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
     }
 
+    #[test]
+    fn the_targets_peak_comes_down_by_halves_once_they_hold_still() {
+        const MIB: u64 = 1 << 20;
+        let settle = 20_000;
+        // Still growing, or not still for long enough: the peak stays.
+        assert_eq!(targets_peak_let_down(2048 * MIB, 600 * MIB, 19_999, settle), None);
+        // Switched off.
+        assert_eq!(targets_peak_let_down(2048 * MIB, 600 * MIB, 60_000, 0), None);
+        // Held still: half the peak, then (another settle later) the targets themselves.
+        assert_eq!(targets_peak_let_down(2048 * MIB, 600 * MIB, 20_000, settle), Some(1024 * MIB));
+        assert_eq!(targets_peak_let_down(1024 * MIB, 600 * MIB, 20_000, settle), Some(600 * MIB));
+        // At the targets already: nothing to let down.
+        assert_eq!(targets_peak_let_down(600 * MIB, 600 * MIB, 20_000, settle), None);
+        // The RTX 4060 run: kept 1,706 MB with a peak of about 1.5 GB over 600 MB of targets;
+        // one step keeps half of it, two keep half the targets.
+        let most = 3072 * MIB;
+        let peak = 1540 * MIB;
+        let kept = |peak| targets_kept_from_peak(most, 600 * MIB, peak);
+        assert!(kept(peak) > 1600 * MIB);
+        let once = targets_peak_let_down(peak, 600 * MIB, settle, settle).unwrap();
+        assert_eq!(kept(once), 555 * MIB);
+        let twice = targets_peak_let_down(once, 600 * MIB, settle, settle).unwrap();
+        assert_eq!(kept(twice), 300 * MIB);
+    }
+
+    #[test]
+    fn small_cards_are_those_of_8_5_gib_or_less() {
+        const MIB: u64 = 1 << 20;
+        assert!(small_card(7188 * MIB)); // RTX 4060, 8 GB
+        assert!(small_card(5 * 1024 * MIB)); // 6 GB cards
+        assert!(!small_card(10_600 * MIB)); // 12 GB cards
+        assert!(!small_card(0));
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -6941,6 +7129,27 @@ float4 lit() : SV_Target { return 1.0; }
             free_blocks,
         );
         assert_eq!(cap, free_blocks - reserve);
+    }
+
+    /// The RTX 4060 run of 2026-11-29: first uploads that need new card
+    /// memory stop at 92 % of the budget (`first_upload_card_line`), not at
+    /// the budget, where the system pages the card; one that fits a free
+    /// range still goes in.
+    #[test]
+    fn new_card_memory_for_first_uploads_stops_under_the_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6900 * MIB;
+        let filled = 1500 * MIB;
+        let reserve = 4 * MIB;
+        let decide = |used: u64, free: u64| {
+            super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, filled, 0, free, free)
+        };
+        // 94 % used, no free range: refused before the budget.
+        assert_eq!(decide(6500 * MIB, 0), super::FirstUpload::WholeCard);
+        // 87 % used: still under the margin.
+        assert_eq!(decide(6000 * MIB, 0), super::FirstUpload::Allow);
+        // 94 % used, but a free range takes it: no new card memory.
+        assert_eq!(decide(6500 * MIB, 64 * MIB), super::FirstUpload::Allow);
     }
 
     /// Issue #1496, the T+16 min line on a 16 GB card: 17,043 MiB in use
