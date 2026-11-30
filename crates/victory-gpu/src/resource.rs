@@ -2040,6 +2040,53 @@ fn shared_texture_room(memory: Option<[u64; 4]>, bytes: u64) -> Option<u64> {
     (bytes != 0 && bytes <= room).then_some(room)
 }
 
+/// System-memory bytes whose allocation for a texture is under way (a
+/// block of [`crate::pool::texture_pc`] or a committed texture): a usage
+/// sample counts them only once they are made ([`PcReservation`]).
+#[cfg(windows)]
+static PC_ALLOCATING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// System-memory bytes held for one allocation while it is made. The room
+/// the texture pass sampled ([`pc_texture_room`]) is no guard by itself:
+/// uploads on other threads each made a 16 MiB block against the same 16
+/// MiB of it, past the shared budget's ceiling. So each allocation holds
+/// its bytes first, then takes a sample of its own, and goes ahead only if
+/// what is in use and every allocation under way stay under the ceiling
+/// ([`fits_shared`]). Given back when dropped, once the allocation is made
+/// (the next sample counts it) or refused.
+#[cfg(windows)]
+pub(crate) struct PcReservation(u64);
+
+#[cfg(windows)]
+impl PcReservation {
+    pub(crate) fn take(bytes: u64) -> Option<Self> {
+        if bytes == 0 {
+            return None;
+        }
+        // Held before the sample: an allocation given back before this one
+        // was made before the sample, which counts it.
+        let held = PcReservation(bytes);
+        let allocating = PC_ALLOCATING.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst) + bytes;
+        let [_, _, budget, used] = crate::host::host().and_then(|h| h.video_memory())?;
+        fits_shared(budget, used, allocating).then_some(held)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PcReservation {
+    fn drop(&mut self) {
+        PC_ALLOCATING.fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether `allocating` bytes under way fit beside `used` under the shared
+/// budget's ceiling: three quarters of it, the rest left for staging and
+/// other work (as [`shared_texture_room`]).
+#[cfg(windows)]
+fn fits_shared(budget: u64, used: u64, allocating: u64) -> bool {
+    used.saturating_add(allocating) <= budget / 4 * 3
+}
+
 /// Limit the placement preference to one descriptor slot's upload.
 #[cfg(windows)]
 pub(crate) struct PcTextureScope(Option<u64>);
@@ -4188,7 +4235,9 @@ fn host_texture_as(
         }
         value
     });
-    let heap = if let Some(room) = pc_room {
+    // (`_pc_held`: the committed texture's bytes in system memory, held
+    // while it is made, [`PcReservation`].)
+    let (heap, _pc_held) = if let Some(room) = pc_room {
         if reserved || d.flags != 0 || d.sample_count != 1 || clear_value.is_some() {
             return None;
         }
@@ -4209,9 +4258,9 @@ fn host_texture_as(
             crate::host::name(&t, || format!("texture {}x{} f{} (in a system-memory block)", d.width, d.height, d.format));
             return Some((t, None));
         }
-        heap
+        (heap, Some(PcReservation::take(info.SizeInBytes)?))
     } else {
-        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+        (D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, None)
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
@@ -5411,6 +5460,19 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn allocations_under_way_share_one_allowance() {
+        // 400 budget, 250 in use: 50 left under the ceiling of 300. One
+        // allocation of 50 fits; a second under way at once does not (each
+        // passed against the same sampled room before).
+        assert!(fits_shared(400, 250, 50));
+        assert!(!fits_shared(400, 250, 100));
+        // Once the first is made the sample counts it, and it is given back.
+        assert!(!fits_shared(400, 300, 50));
+        assert!(fits_shared(400, 0, 300));
+        assert!(!fits_shared(0, 0, 1));
+    }
+
+    #[test]
     fn system_texture_admission_keeps_shared_budget_headroom() {
         assert_eq!(shared_texture_room(Some([0, 0, 400, 250]), 50), Some(50));
         assert_eq!(shared_texture_room(Some([0, 0, 400, 250]), 51), None);

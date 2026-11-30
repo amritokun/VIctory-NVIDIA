@@ -1231,6 +1231,17 @@ unsafe fn texture_in(
         if pc.is_some_and(|(_, room)| room < block_size || crate::residency::critical_commit()) {
             return BlockGrowth::Deferred;
         }
+        // Held while the block is made, against a sample of the shared
+        // memory taken now with every other allocation under way
+        // (`crate::resource::PcReservation`): `room` was sampled once for
+        // the pass, and other threads' blocks were made against it too.
+        let _held = match pc {
+            Some(_) => match crate::resource::PcReservation::take(block_size) {
+                Some(held) => Some(held),
+                None => return BlockGrowth::Deferred,
+            },
+            None => None,
+        };
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: block_size,
             Properties: pc.map_or(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, |(heap, _)| heap),
