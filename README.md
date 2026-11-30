@@ -479,7 +479,8 @@ repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
   dense fog, sea fog, drizzle, showers, rain, heavy rain, dry thunder,
   thunderstorm, tropical storm, hurricane. Enter orders it through the
   functions a mission's script uses, under the same lock, held until GAME
-  DECIDES lets it go the way the game's own "let go" does. While a mission
+  DECIDES lets it go the way the game's own "let go" does (at once where the
+  season has that weather, else over 45 seconds). While a mission
   holds the weather nothing is done (the line says MISSION); a mission that
   sets its own weather later wins (ENDED). WEATHER FIX keeps out while a weather
   of yours is held. **WEATHER CHANGE** (`VICTORY_WEATHER_CHANGE`: 0, 10, 30,

@@ -184,8 +184,9 @@ pub fn set_weather_state(s: State) {
 }
 
 /// MANUAL WEATHER's choices: weather types of the game, by their names in its weather data
-/// (`<WeatherTypes>` of the weather file in `data.rpf`; the game finds them by the joaat of the
-/// name). The base ones the game's own indirection list leads to (`RAIN` to `AM_Rain` and the
+/// (`<WeatherTypes>` of the weather file in `common.rpf`, 168 types, each of these there once;
+/// the game finds them by the joaat of the lower-cased name, as its season lists in `data.rpf`
+/// name them). The base ones the game's own indirection list leads to (`RAIN` to `AM_Rain` and the
 /// like), plus a few it has besides, each named after what its data gives it (precipitation,
 /// atmosphere, clouds, thunder modifiers). The menu's names are in the same order
 /// (`host::menu::game`).
@@ -275,8 +276,11 @@ pub fn ask_weather(i: Option<usize>) {
         Some(i) if i < WEATHERS.len() => 2 + i as u32,
         _ => 1,
     };
+    // WAITING first, then what is asked: the hook (another thread) says what became of it only
+    // after it took it, so its word is the last one. The other way round it could take and
+    // answer between the two, and WAITING would stand over its answer for good.
+    p.outcome.store(Manual::Waiting as u8, Ordering::Release);
     p.asked.store(code, Ordering::Release);
-    p.outcome.store(Manual::Waiting as u8, Ordering::Relaxed);
 }
 
 /// What is asked and not done yet (taken: the hook does it now): None nothing, Some(None) let
