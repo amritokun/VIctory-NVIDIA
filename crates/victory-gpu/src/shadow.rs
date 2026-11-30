@@ -29,7 +29,7 @@ pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    landings: Mutex<(Vec<u64>, usize)>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -2228,25 +2228,36 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+const MAX_SCOPED_SLOTS: usize = 16;
+
 #[derive(Clone, Copy)]
 struct ScopedWork(*const (dyn Fn(usize, usize) + Sync));
 
-// SAFETY: `wide_each_scoped` keeps the borrowed closure alive until every
-// helper has left `help_scoped` (`running == 0`) and `work` is `None`.
+// SAFETY: `wide_each_scoped` keeps the borrowed closure alive until its slot is
+// removed from `WorkQueue::scoped` and every claimed helper drops `running` to 0.
 unsafe impl Send for ScopedWork {}
+unsafe impl Sync for ScopedWork {}
 
-struct ScopedTask {
+#[derive(Clone, Copy)]
+struct ScopedSlot {
+    idx: u8,
     work: ScopedWork,
     len: usize,
     grain: usize,
     chunks: usize,
-    panicked: bool,
+    rem: *const std::sync::atomic::AtomicIsize,
+    running: *const AtomicUsize,
+    panicked: *const std::sync::atomic::AtomicBool,
 }
+
+// SAFETY: pointers reference stack-pinned atomics inside `wide_each_scoped`,
+// valid until the slot is cleared under `workers.queue` and `running == 0`.
+unsafe impl Send for ScopedSlot {}
+unsafe impl Sync for ScopedSlot {}
 
 struct WorkQueue {
     jobs: std::collections::VecDeque<Job>,
-    scoped: Option<ScopedTask>,
-    scoped_waiting: bool,
+    scoped: [Option<ScopedSlot>; MAX_SCOPED_SLOTS],
 }
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
@@ -2257,10 +2268,10 @@ struct Workers {
     idle: std::sync::Condvar,
     /// How many queued `Job`s there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
-    /// Unclaimed chunks of the active scoped task (> 0 while work remains).
-    scoped_rem: std::sync::atomic::AtomicIsize,
-    /// Helpers currently executing the active scoped task.
-    scoped_running: AtomicUsize,
+    /// Bitmask of scoped slots with unclaimed chunks (1 bit per slot).
+    scoped_active: std::sync::atomic::AtomicU16,
+    /// Number of `wide_each_scoped` owners currently waiting on `idle`.
+    scoped_waiters: AtomicUsize,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
@@ -2412,20 +2423,41 @@ fn wide_threads() -> usize {
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
 }
 
-fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
+fn claim_scoped_slot(q: &WorkQueue) -> Option<ScopedSlot> {
+    for slot in q.scoped.iter().rev().flatten() {
+        // SAFETY: slot is present in `q.scoped` while `workers.queue` is held,
+        // so its stack-pinned `rem` and `running` atomics remain alive.
+        if unsafe { (*slot.rem).load(Ordering::Acquire) } > 0 {
+            // SAFETY: see above; incrementing `running` under `workers.queue`
+            // pins the owner's stack frame until `run_scoped_slot` decrements it.
+            unsafe { (*slot.running).fetch_add(1, Ordering::AcqRel) };
+            return Some(*slot);
+        }
+    }
+    None
+}
+
+fn run_scoped_slot(workers: &Workers, slot: ScopedSlot, stop_when: Option<&AtomicUsize>) {
     workers.busy_at.store(now_us(), Ordering::Relaxed);
     let _working = crate::timeline::span("a scoped job for another thread");
     let mut panicked = false;
     loop {
-        let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
+        if stop_when.is_some_and(|r| r.load(Ordering::Acquire) == 0) {
+            break;
+        }
+        // SAFETY: counted in `slot.running`, so owner has not returned from `wide_each_scoped`.
+        let prev = unsafe { (*slot.rem).fetch_sub(1, Ordering::Relaxed) };
         if prev <= 0 {
             break;
         }
-        let chunk_idx = chunks - prev as usize;
-        let lo = chunk_idx * grain;
-        let hi = (lo + grain).min(len);
-        // SAFETY: counted in `scoped_running`, so `wide_each_scoped` has not returned.
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(lo, hi) }));
+        if prev == 1 {
+            workers.scoped_active.fetch_and(!(1u16 << slot.idx), Ordering::Release);
+        }
+        let chunk_idx = slot.chunks - prev as usize;
+        let lo = chunk_idx * slot.grain;
+        let hi = (lo + slot.grain).min(slot.len);
+        // SAFETY: counted in `slot.running`, so `wide_each_scoped` has not returned.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*slot.work.0)(lo, hi) }));
         if ran.is_err() {
             panicked = true;
             break;
@@ -2433,16 +2465,15 @@ fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usi
     }
     workers.busy_at.store(now_us(), Ordering::Relaxed);
     if panicked {
-        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = q.scoped.as_mut() {
-            s.panicked = true;
-        }
+        // SAFETY: counted in `slot.running`, so `slot.panicked` is still alive.
+        unsafe { (*slot.panicked).store(true, Ordering::Release) };
     }
-    if workers.scoped_running.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.scoped_waiting {
-            workers.idle.notify_all();
-        }
+    // SAFETY: decrementing our own reference; after `fetch_sub` returns we never touch `slot` again.
+    if unsafe { (*slot.running).fetch_sub(1, Ordering::SeqCst) } == 1
+        && workers.scoped_waiters.load(Ordering::SeqCst) > 0
+    {
+        let _q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+        workers.idle.notify_all();
     }
 }
 
@@ -2452,14 +2483,13 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         queue: Mutex::new(WorkQueue {
             jobs: std::collections::VecDeque::new(),
-            scoped: None,
-            scoped_waiting: false,
+            scoped: [None; MAX_SCOPED_SLOTS],
         }),
         more: std::sync::Condvar::new(),
         idle: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
-        scoped_rem: std::sync::atomic::AtomicIsize::new(0),
-        scoped_running: AtomicUsize::new(0),
+        scoped_active: std::sync::atomic::AtomicU16::new(0),
+        scoped_waiters: AtomicUsize::new(0),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
     });
@@ -2471,19 +2501,19 @@ fn workers() -> &'static Workers {
                 let workers = WORKERS.get().expect("made above");
                 enum Pick {
                     Job(Job),
-                    Scoped(ScopedWork, usize, usize, usize),
+                    Scoped(ScopedSlot),
                 }
                 loop {
                     priority.keep();
                     let pick = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0 || workers.scoped_rem.load(Ordering::Acquire) > 0);
+                        spin(|| workers.there.load(Ordering::Acquire) > 0 || workers.scoped_active.load(Ordering::Acquire) != 0);
                         // While a submission is prepared: awake until work
                         // comes (`passes_hot_us`).
                         let mut turns = 0u32;
                         while workers.there.load(Ordering::Acquire) == 0
-                            && workers.scoped_rem.load(Ordering::Acquire) <= 0
+                            && workers.scoped_active.load(Ordering::Acquire) == 0
                             && stay_awake(workers)
                         {
                             for _ in 0..32 {
@@ -2496,12 +2526,8 @@ fn workers() -> &'static Workers {
                         }
                         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(ref s) = q.scoped
-                                && workers.scoped_rem.load(Ordering::Relaxed) > 0
-                            {
-                                let pick = Pick::Scoped(s.work, s.len, s.grain, s.chunks);
-                                workers.scoped_running.fetch_add(1, Ordering::AcqRel);
-                                break 'found pick;
+                            if let Some(slot) = claim_scoped_slot(&q) {
+                                break 'found Pick::Scoped(slot);
                             }
                             if let Some(job) = q.jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -2514,7 +2540,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     match pick {
-                        Pick::Scoped(work, len, grain, chunks) => run_scoped_helper(workers, work, len, grain, chunks),
+                        Pick::Scoped(slot) => run_scoped_slot(workers, slot, None),
                         Pick::Job(job) => {
                             workers.busy_at.store(now_us(), Ordering::Relaxed);
                             let _working = crate::timeline::span("a job for another thread");
@@ -2677,8 +2703,9 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
 
 /// Zero-allocation scoped parallel chunked iteration over `0..len` in steps
 /// of `grain`, running on the persistent `victory-wide` helpers and this thread.
-/// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
-/// non-last helpers, 0 heap allocations). Falls back inline if nested.
+/// Supports up to `MAX_SCOPED_SLOTS` concurrent/nested tasks so nested calls
+/// (e.g. `Shadow::take_all` inside `refresh_front`) fan out across idle helpers
+/// and waiting outer callers instead of running serially.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     let grain = grain.max(1);
     if len == 0 {
@@ -2690,30 +2717,37 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // SAFETY: erased lifetime is strictly bounded by `q.scoped = None` after
-    // `scoped_running == 0` below before this function returns or unwinds.
+    // SAFETY: erased lifetime is strictly bounded by removing the slot from
+    // `q.scoped[idx]` and observing `running == 0` below before return/unwind.
     let work = ScopedWork(unsafe {
         std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const (dyn Fn(usize, usize) + Sync + 'static)>(f)
     });
     let chunks = len.div_ceil(grain);
+    let rem = std::sync::atomic::AtomicIsize::new(chunks as isize);
+    let running = AtomicUsize::new(0);
+    let panicked = std::sync::atomic::AtomicBool::new(false);
     let claimed = {
         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.scoped.is_some() {
-            false
-        } else {
-            q.scoped = Some(ScopedTask {
+        let free = q.scoped.iter().position(Option::is_none);
+        if let Some(idx) = free {
+            q.scoped[idx] = Some(ScopedSlot {
+                idx: idx as u8,
                 work,
                 len,
                 grain,
                 chunks,
-                panicked: false,
+                rem: &rem,
+                running: &running,
+                panicked: &panicked,
             });
-            q.scoped_waiting = false;
-            workers.scoped_rem.store(chunks as isize, Ordering::Release);
-            true
+            workers.scoped_active.fetch_or(1u16 << idx, Ordering::Release);
+            let had_waiters = workers.scoped_waiters.load(Ordering::Acquire) > 0;
+            Some((idx, had_waiters))
+        } else {
+            None
         }
     };
-    if !claimed {
+    let Some((idx, had_waiters)) = claimed else {
         let mut lo = 0;
         while lo < len {
             let hi = (lo + grain).min(len);
@@ -2721,6 +2755,9 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             lo = hi;
         }
         return;
+    };
+    if had_waiters {
+        workers.idle.notify_all();
     }
     let wake = (chunks - 1).min(wide_threads());
     if wake >= wide_threads() {
@@ -2730,33 +2767,78 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
     }
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
-            let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
+            let prev = rem.fetch_sub(1, Ordering::Relaxed);
             if prev <= 0 {
                 break;
+            }
+            if prev == 1 {
+                workers.scoped_active.fetch_and(!(1u16 << idx), Ordering::Release);
             }
             let chunk_idx = chunks - prev as usize;
             let lo = chunk_idx * grain;
             f(lo, (lo + grain).min(len));
         }
     }));
-    workers.scoped_rem.store(0, Ordering::Release);
+    if rem.swap(0, Ordering::AcqRel) > 0 {
+        workers.scoped_active.fetch_and(!(1u16 << idx), Ordering::Release);
+    }
     workers.busy_at.store(now_us(), Ordering::Relaxed);
-    spin(|| workers.scoped_running.load(Ordering::Acquire) == 0);
-    let panicked = {
+    let other_mask = !(1u16 << idx);
+    let wait_us = wait_spin();
+    if running.load(Ordering::Acquire) > 0 {
+        let done_or_steal = || {
+            running.load(Ordering::Acquire) == 0
+                || (workers.scoped_active.load(Ordering::Acquire) & other_mask) != 0
+        };
+        loop {
+            if (workers.scoped_active.load(Ordering::Acquire) & other_mask) != 0 {
+                let stolen = {
+                    let q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    claim_scoped_slot(&q)
+                };
+                if let Some(other) = stolen {
+                    run_scoped_slot(workers, other, Some(&running));
+                    if running.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if wait_us > 0 {
+                spin_for(wait_us, done_or_steal);
+            } else {
+                spin(done_or_steal);
+            }
+            if running.load(Ordering::Acquire) == 0
+                || (workers.scoped_active.load(Ordering::Acquire) & other_mask) == 0
+            {
+                break;
+            }
+        }
+    }
+    {
         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if workers.scoped_running.load(Ordering::Acquire) > 0 {
-            q.scoped_waiting = true;
-            while workers.scoped_running.load(Ordering::Acquire) > 0 {
+        while running.load(Ordering::Acquire) > 0 {
+            if let Some(other) = claim_scoped_slot(&q) {
+                drop(q);
+                run_scoped_slot(workers, other, Some(&running));
+                q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            workers.scoped_waiters.fetch_add(1, Ordering::SeqCst);
+            if running.load(Ordering::SeqCst) > 0 {
                 q = workers.idle.wait(q).unwrap_or_else(|e| e.into_inner());
             }
-            q.scoped_waiting = false;
+            workers.scoped_waiters.fetch_sub(1, Ordering::Relaxed);
         }
-        q.scoped.take().is_some_and(|s| s.panicked)
-    };
+        workers.scoped_active.fetch_and(!(1u16 << idx), Ordering::Release);
+        q.scoped[idx] = None;
+    }
+    let helper_panicked = panicked.load(Ordering::Acquire);
     if let Err(panic) = ran {
         std::panic::resume_unwind(panic);
     }
-    assert!(!panicked, "a scoped wide job panicked");
+    assert!(!helper_panicked, "a scoped wide job panicked");
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
@@ -3245,7 +3327,7 @@ mod wide_tests {
                 assert_eq!(slot.load(Ordering::Relaxed), 1, "len={len} grain={grain} index={i}");
             }
         }
-        // Nested call inside an active scoped batch must fall back inline without deadlocking.
+        // Nested call inside an active scoped batch runs in parallel on helpers/waiting caller.
         let total = AtomicUsize::new(0);
         super::wide_each_scoped(32, 4, &|lo, hi| {
             super::wide_each_scoped(hi - lo, 2, &|a, b| {
@@ -3253,6 +3335,29 @@ mod wide_tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 32);
+
+        if super::wide_threads() > 0 {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            let inner_hits: Vec<AtomicUsize> = (0..16).map(|_| AtomicUsize::new(0)).collect();
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                if lo == 0 && hi == 1 {
+                    super::wide_each_scoped(16, 1, &|a, b| {
+                        busy(150);
+                        threads.lock().unwrap().insert(std::thread::current().id());
+                        for slot in &inner_hits[a..b] {
+                            slot.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            for (i, slot) in inner_hits.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), 1, "nested index={i}");
+            }
+            assert!(
+                threads.lock().unwrap().len() >= 2,
+                "nested wide_each_scoped should fan out across >1 thread"
+            );
+        }
     }
 
     /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of
@@ -4720,9 +4825,12 @@ mod landing_tests {
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
+        assert!(copy.landing.load(std::sync::atomic::Ordering::Acquire));
         let (from, to) = page(3, 4);
         copy.take_landed(from, from + 100);
+        assert!(copy.landing.load(std::sync::atomic::Ordering::Acquire));
         copy.take_landed(from, to);
+        assert!(!copy.landing.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -6234,13 +6342,17 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        let n = self.update_ranges(address, len);
+        self.update_with(address, len, None)
+    }
+
+    pub(crate) fn update_with(&self, address: usize, len: usize, ahead: Option<&crate::watch::AheadSnapshot>) -> usize {
+        let n = self.update_ranges(address, len, ahead);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
 
-    fn update_ranges(&self, address: usize, len: usize) -> usize {
+    fn update_ranges(&self, address: usize, len: usize, ahead: Option<&crate::watch::AheadSnapshot>) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -6264,20 +6376,44 @@ impl Shadow {
                 // (in the world most submissions have such ranges; copying the
                 // gaps whole cost ~1 s per frame).
                 busy.sort_unstable();
+                let watched_ok = matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED);
+                let base = start / PAGE;
+                let gap_clean = |gap_from: usize, gap_to: usize| -> bool {
+                    if let Some(snap) = ahead
+                        && watched_ok
+                        && crate::watch::ahead_all_within(
+                            snap,
+                            gap_from,
+                            gap_to,
+                            base,
+                            &self.copied,
+                            self.ranged_lockfree(gap_from, gap_to),
+                        )
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (gap_to - gap_from) as u64);
+                            add(C::Unchanged, (gap_to - gap_from) as u64);
+                        }
+                        return true;
+                    }
+                    false
+                };
                 let (mut at, mut bytes) = (from, 0);
                 for (a, e) in busy {
-                    if a > at {
-                        bytes += self.update_free(at, a);
+                    if a > at && !gap_clean(at, a) {
+                        bytes += self.update_free(at, a, ahead);
                     }
                     at = at.max(e);
                 }
-                if at < to {
-                    bytes += self.update_free(at, to);
+                if at < to && !gap_clean(at, to) {
+                    bytes += self.update_free(at, to, ahead);
                 }
                 return bytes;
             }
         }
-        self.update_free(from, to)
+        self.update_free(from, to, ahead)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -6341,7 +6477,7 @@ impl Shadow {
     }
 
     /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
-    /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
+    /// from [`crate::watch::ahead_snapshot_full_into`]. Acquires zero locks on the
     /// common (no pending shader writes) path.
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
@@ -6411,9 +6547,21 @@ impl Shadow {
     }
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(&self, from: usize, to: usize, ahead: Option<&crate::watch::AheadSnapshot>) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
+            if let Some(snap) = ahead
+                && let Some(copied) = self.copy_stale_from_ahead(from, to, snap)
+            {
+                self.refresh_check(from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+                return copied;
+            }
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
@@ -6608,26 +6756,159 @@ impl Shadow {
             self.take_all(runs)
         };
         for i in stamp {
-            self.copied[i].store(now, Ordering::Release);
+            let cur = self.copied[i].load(Ordering::Relaxed);
+            if now > cur {
+                self.copied[i].store(now, Ordering::Release);
+            }
         }
         if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
-            let update_longest = to - from >= prev1_len;
-            let seq = self.ranged_seq.load(Ordering::Relaxed);
-            self.ranged_seq.store(seq + 1, Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Release);
-            self.ranged[0].0.store(from, Ordering::Relaxed);
-            self.ranged[0].1.store(to, Ordering::Relaxed);
-            self.ranged[0].2.store(now, Ordering::Relaxed);
-            if update_longest {
-                self.ranged[1].0.store(from, Ordering::Relaxed);
-                self.ranged[1].1.store(to, Ordering::Relaxed);
-                self.ranged[1].2.store(now, Ordering::Relaxed);
-            }
-            self.ranged_seq.store(seq + 2, Ordering::Release);
+            self.record_ranged(from, to, now);
         }
         bytes
+    }
+
+    fn record_ranged(&self, from: usize, to: usize, now: u64) {
+        // All of the range is in the copy as of this asking.
+        let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
+        let update_longest = to - from >= prev1_len;
+        let seq = self.ranged_seq.load(Ordering::Relaxed);
+        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.ranged[0].0.store(from, Ordering::Relaxed);
+        self.ranged[0].1.store(to, Ordering::Relaxed);
+        self.ranged[0].2.store(now, Ordering::Relaxed);
+        if update_longest {
+            self.ranged[1].0.store(from, Ordering::Relaxed);
+            self.ranged[1].1.store(to, Ordering::Relaxed);
+            self.ranged[1].2.store(now, Ordering::Relaxed);
+        }
+        self.ranged_seq.store(seq + 2, Ordering::Release);
+    }
+
+    fn copy_stale_from_ahead(&self, from: usize, to: usize, snap: &crate::watch::AheadSnapshot) -> Option<usize> {
+        thread_local! {
+            static STAMP_POOL: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+            static FALLBACK: std::cell::RefCell<(Vec<(usize, u64)>, Vec<usize>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut stamp = STAMP_POOL.with(std::cell::Cell::take);
+        stamp.clear();
+        let push_run = |runs: &mut Vec<(usize, usize, bool)>, a: usize, b: usize, known: bool, can_merge: bool| {
+            if a < b {
+                if can_merge
+                    && let Some((_, end_at, k)) = runs.last_mut()
+                    && *k == known
+                    && *end_at == a
+                {
+                    *end_at = b;
+                } else {
+                    runs.push((a, b, known));
+                }
+            }
+        };
+        let emit_mask = |runs: &mut Vec<(usize, usize, bool)>, page: usize, a: usize, b: usize, mask: u16, can_merge: &mut bool| {
+            let mut m = mask;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                let shifted = m >> k;
+                let run_bits = (!shifted).trailing_zeros() as usize;
+                let sa = (page * PAGE + k * KERNEL_PAGE).max(a);
+                let sb = (page * PAGE + (k + run_bits) * KERNEL_PAGE).min(b);
+                if sa < sb {
+                    push_run(runs, sa, sb, true, *can_merge);
+                    *can_merge = true;
+                }
+                m &= !(((1u32 << run_bits) - 1) << k) as u16;
+            }
+        };
+        let walked = FALLBACK.with_borrow_mut(|(fb_pages, fb_idx)| {
+            fb_pages.clear();
+            fb_idx.clear();
+            let now = crate::watch::ahead_walk_epochs(snap, from, to, |visit| match visit {
+                crate::watch::EpochVisit::Clean(clean_lo, clean_hi) => {
+                    if ranged != 0 {
+                        return;
+                    }
+                    for page in clean_lo..clean_hi {
+                        if self.copied[page - base].load(Ordering::Relaxed) == 0 {
+                            let a = (page * PAGE).max(from);
+                            let b = ((page + 1) * PAGE).min(to);
+                            if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                                stamp.push(page - base);
+                            }
+                            let can_merge = runs.is_empty() || fb_idx.last().copied() != Some(runs.len() - 1);
+                            push_run(&mut runs, a, b, false, can_merge);
+                        }
+                    }
+                }
+                crate::watch::EpochVisit::Page(page, w, prev, mask) => {
+                    let cur = self.copied[page - base].load(Ordering::Relaxed);
+                    let taken = cur.max(ranged);
+                    if taken == 0 || w > taken {
+                        let a = (page * PAGE).max(from);
+                        let b = ((page + 1) * PAGE).min(to);
+                        if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                            stamp.push(page - base);
+                        }
+                        let mut can_merge = runs.is_empty() || fb_idx.last().copied() != Some(runs.len() - 1);
+                        if taken == 0 {
+                            push_run(&mut runs, a, b, false, can_merge);
+                        } else if mask == u16::MAX {
+                            push_run(&mut runs, a, b, true, can_merge);
+                        } else if taken >= prev && prev < crate::watch::PREV_EPOCH_FALLBACK {
+                            emit_mask(&mut runs, page, a, b, mask, &mut can_merge);
+                        } else if a < b {
+                            fb_idx.push(runs.len());
+                            fb_pages.push((page, taken));
+                            runs.push((a, b, true));
+                        }
+                    }
+                }
+            })?;
+            if !fb_pages.is_empty() {
+                let parts = crate::watch::parts_written(fb_pages);
+                let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + fb_pages.len());
+                let mut fb = 0usize;
+                for (i, (ra, rb, known)) in runs.drain(..).enumerate() {
+                    if fb < fb_idx.len() && fb_idx[fb] == i {
+                        let (page, _) = fb_pages[fb];
+                        let mask = parts[fb];
+                        fb += 1;
+                        let mut can_merge = true;
+                        emit_mask(&mut out, page, ra, rb, mask, &mut can_merge);
+                    } else {
+                        push_run(&mut out, ra, rb, known, true);
+                    }
+                }
+                runs = out;
+            }
+            Some(now)
+        });
+        let Some(now) = walked else {
+            STAMP_POOL.with(|p| p.set(stamp));
+            return None;
+        };
+        if self.watched.load(Ordering::Relaxed) == 0 {
+            let next = if crate::watch::guarded(from, to) { GUARDED } else { 1 };
+            self.watched.store(next, Ordering::Relaxed);
+        }
+        let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
+        for &i in &stamp {
+            let cur = self.copied[i].load(Ordering::Relaxed);
+            if now > cur {
+                self.copied[i].store(now, Ordering::Release);
+            }
+        }
+        STAMP_POOL.with(|p| p.set(stamp));
+        if crate::watch::light() {
+            self.record_ranged(from, to, now);
+        }
+        Some(bytes)
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -6665,15 +6946,22 @@ impl Shadow {
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let (bits, count) = &mut *state;
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
             bits.resize(all.div_ceil(64), 0);
         }
         for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+            let bit = 1u64 << (page % 64);
+            if bits[page / 64] & bit == 0 {
+                bits[page / 64] |= bit;
+                *count += 1;
+            }
         }
-        self.landing.store(true, Ordering::Release);
+        if *count > 0 {
+            self.landing.store(true, Ordering::Release);
+        }
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -6681,6 +6969,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        const NOTED_CHUNK: usize = 16 << 10;
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -6689,38 +6978,62 @@ impl Shadow {
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let (bits, count) = &mut *state;
+            if *count == 0 {
+                drop(state);
+                return self.copy(from, to);
+            }
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let bit = 1u64 << (page % 64);
+                let noted = bits.get(page / 64).is_some_and(|word| word & bit != 0);
                 // (A page looked at in part is looked at again.)
                 if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+                    bits[page / 64] &= !bit;
+                    *count -= 1;
                 }
                 match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                    Some(last) if last.2 == noted && (!noted || next - last.0 <= NOTED_CHUNK) => last.1 = next,
                     _ => runs.push((at, next, noted)),
                 }
                 at = next;
             }
+            if *count == 0 {
+                self.landing.store(false, Ordering::Release);
+            }
+        }
+        if runs.len() == 1 && !runs[0].2 {
+            return self.copy(runs[0].0, runs[0].1);
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        let push_dirty = |dirty_runs: &mut Vec<(usize, usize)>, a: usize, b: usize| {
+            if a < b {
+                match dirty_runs.last_mut() {
+                    Some((_, end)) if *end == a => *end = b,
+                    _ => dirty_runs.push((a, b)),
+                }
+            }
+        };
         TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
+            for (r_from, r_to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    // SAFETY: `[from, to)` is inside the buffer mapping.
+                    let dst = unsafe { self.data.add(r_from - start) };
+                    self.read_title(dst, r_from, r_to - r_from);
+                    push_dirty(&mut dirty_runs, r_from - start, r_to - start);
                     continue;
                 }
-                title.resize(to - from, 0);
+                title.resize(r_to - r_from, 0);
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
+                self.read_title(title.as_mut_ptr(), r_from, r_to - r_from);
+                let mut at = r_from;
+                while at < r_to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(r_to);
+                    let title = &title[at - r_from..next - r_from];
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
@@ -6730,11 +7043,7 @@ impl Shadow {
                     } else {
                         echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
-                        let (lo, hi) = (at - start, next - start);
-                        match dirty_runs.last_mut() {
-                            Some((_, end)) if *end == lo => *end = hi,
-                            _ => dirty_runs.push((lo, hi)),
-                        }
+                        push_dirty(&mut dirty_runs, at - start, next - start);
                     }
                     at = next;
                 }
@@ -6751,6 +7060,15 @@ impl Shadow {
             self.card_changed_runs(dirty_runs.into_iter());
         }
         to - from
+    }
+
+    #[inline]
+    fn read_title(&self, dst: *mut u8, src: usize, len: usize) {
+        if self.watched.load(Ordering::Relaxed) == 1 {
+            crate::host::copy_mapped_plain(dst, src as *const u8, len);
+        } else {
+            crate::host::copy_mapped(dst, src as *const u8, len, false);
+        }
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
@@ -6778,7 +7096,7 @@ impl Shadow {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                self.read_title(title.as_mut_ptr(), at, n);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -6841,11 +7159,11 @@ impl Shadow {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                self.read_title(unsafe { self.data.add(a) }, start + a, b - a);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
-            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            self.read_title(at, from, to - from);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
