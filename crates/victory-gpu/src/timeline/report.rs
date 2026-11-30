@@ -306,7 +306,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::WaitDetail | Kind::SignalDetail | Kind::RegisterSample | Kind::FenceDetail | Kind::HostFenceDetail => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -722,6 +722,14 @@ pub(super) fn chrome(
         let (pid, tid, cpu) = (1, e.thread, e.cpu);
         match e.kind {
             Kind::Wake => {}
+            Kind::WaitDetail | Kind::SignalDetail => {
+                let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).unwrap_or(&[0; DEPTH]);
+                let raw: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+                let site = names.site(stack);
+                write!(out,
+                    ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"wake-detail\",\"name\":\"{}\",\"args\":{{\"handle_value\":\"{:#x}\",\"result\":\"{:#x}\",\"last_error_failure_only\":{},\"stack_kind\":\"current-thread unwind after call\",\"site\":\"{}\",\"stack\":\"{}\",\"association\":\"candidate only: handle reuse or aliases possible\"}}}}",
+                    escaped(e.name), e.a, e.b as u32, e.b >> 32, escaped(&site), raw.join(" "))?;
+            }
             Kind::Told => write!(
                 out,
                 ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
@@ -729,15 +737,30 @@ pub(super) fn chrome(
                 e.a,
                 e.b
             )?,
+            Kind::HostFenceDetail => write!(out,
+                ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"host-fence-detail\",\"name\":\"{}\",\"args\":{{\"first\":\"{:#x}\",\"second\":\"{:#x}\",\"note\":\"payload order is named in event; CPU times are 100ns units\"}}}}",
+                escaped(e.name), e.a, e.b)?,
+            Kind::FenceDetail => {
+                let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).unwrap_or(&[0; DEPTH]);
+                let raw: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+                let site = names.site(stack);
+                write!(out,
+                    ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"fence-detail\",\"name\":\"{}\",\"args\":{{\"fence_object\":\"{:#x}\",\"value_or_address\":\"{:#x}\",\"site\":\"{}\",\"stack\":\"{}\",\"note\":\"old value is a relaxed observation, not an exchange\"}}}}",
+                    escaped(e.name), e.a, e.b, escaped(&site), raw.join(" "))?;
+            }
+            Kind::RegisterSample => write!(out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"register-snapshot\",\"name\":\"{}\",\"args\":{{\"first\":\"{:#x}\",\"second\":\"{:#x}\",\"source\":\"GetThreadContext while suspended; same timestamp as sample\"}}}}",
+                escaped(e.name), e.a, e.b)?,
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\",\"stack_kind\":\"heuristic stack words; not an unwind\",\"method\":\"{}\"}}}}",
                     escaped(&names.of(e.a as usize)),
                     e.a,
-                    stack.join(" ")
+                    stack.join(" "),
+                    escaped(e.name)
                 )?;
             }
             Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
@@ -787,8 +810,8 @@ pub(super) fn chrome(
                 id += 1;
                 write!(
                     out,
-                    ",\n{{\"ph\":\"s\",\"pid\":1,\"tid\":{other},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"woke\"}},\
-                     \n{{\"ph\":\"f\",\"bp\":\"e\",\"pid\":1,\"tid\":{thread},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"woke\"}}",
+                    ",\n{{\"ph\":\"s\",\"pid\":1,\"tid\":{other},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"candidate wake (heuristic)\"}},\
+                     \n{{\"ph\":\"f\",\"bp\":\"e\",\"pid\":1,\"tid\":{thread},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"candidate wake (heuristic)\"}}",
                     us(at),
                     us(w.t1)
                 )?;
@@ -804,6 +827,10 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    // With VICTORY_WAKE_DIAG the JSON has the calls behind the links below.
+    if super::record::wake_detail_enabled() {
+        text.insert_str(0, "Wake links are heuristics, not proof: numeric handles may be reused or aliased, signals may fail, and some APIs are not wrapped. See wake-detail events in the JSON for call results, thread IDs and captured unwind stacks.\n\n");
+    }
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
@@ -812,11 +839,18 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     } else {
         file.with_extension("txt")
     };
-    let written = std::fs::write(&beside, text).and_then(|()| {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
+    // Never replace a previous capture. If either open fails, leave any
+    // newly created partial file in place and report the error.
+    let written = (|| -> std::io::Result<()> {
+        let summary = std::fs::OpenOptions::new().write(true).create_new(true).open(&beside)?;
+        let json = std::fs::OpenOptions::new().write(true).create_new(true).open(file)?;
+        let mut summary = std::io::BufWriter::new(summary);
+        std::io::Write::write_all(&mut summary, text.as_bytes())?;
+        std::io::Write::flush(&mut summary)?;
+        let mut out = std::io::BufWriter::new(json);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
         std::io::Write::flush(&mut out)
-    });
+    })();
     match written {
         Ok(()) => tracing::info!(file = %file.display(), summary = %beside.display(), events, lost, "the timeline is written"),
         Err(e) => tracing::warn!(error = %e, file = %file.display(), "the timeline could not be written"),
@@ -839,6 +873,68 @@ mod tests {
             cpu: 0,
             kind,
         }
+    }
+
+    #[test]
+    fn host_fence_json_keeps_identity_result_and_thread() {
+        let events = vec![
+            event(Kind::HostFenceDetail, "signal: queue, fence", 99, (100, 120), 0x111, 0x222),
+            event(Kind::HostFenceDetail, "signal: target, outcome (0=ok; else HRESULT)", 99, (100, 120), 42, 0),
+            event(Kind::HostFenceDetail, "relay wait: fence, WAIT result", 101, (130, 200), 0x222, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        let mut output = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        for part in ["host-fence-detail", "signal: queue, fence", "0x111", "0x222", "0x2a", "relay wait: fence, WAIT result", "\"tid\":101"] {
+            assert!(text.contains(part), "missing {part}");
+        }
+    }
+
+    #[test]
+    fn fence_json_contains_object_value_and_context() {
+        let trace = Trace::new(vec![event(Kind::FenceDetail, "fence store / new", 11, (100, 120), 0x1234, 0xffff_1234_5678_9abc)], &[]);
+        let mut output = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"tid\":11"));
+        assert!(text.contains("\"fence_object\":\"0x1234\""));
+        assert!(text.contains("0xffff123456789abc"));
+        assert!(text.contains("not an exchange"));
+    }
+
+    #[test]
+    fn register_json_preserves_full_width_values_and_thread() {
+        let trace = Trace::new(vec![event(Kind::RegisterSample, "RAX / RBX", 42, (100, 100), 0xffff_1234_5678_9abc, 3)], &[]);
+        let mut output = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"tid\":42"));
+        assert!(text.contains("0xffff123456789abc"));
+        assert!(text.contains("register-snapshot"));
+    }
+
+    #[test]
+    fn sample_json_marks_post_resume_words_as_heuristic() {
+        let trace = Trace::new(vec![event(Kind::Sample, "all-thread sample: heuristic stack read after resume", 71, (100, 100), 0, 0)], &[]);
+        let mut output = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("heuristic stack words; not an unwind"));
+        assert!(text.contains("heuristic stack read after resume"));
+    }
+
+    #[test]
+    fn detail_json_exposes_result_thread_and_handle_without_claiming_causality() {
+        let trace = Trace::new(vec![event(Kind::SignalDetail, "SetEvent", 10576, (100, 120), 0xdd8, (5u64 << 32) | 1)], &[]);
+        let mut output = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"tid\":10576"));
+        assert!(text.contains("\"handle_value\":\"0xdd8\""));
+        assert!(text.contains("\"result\":\"0x1\""));
+        assert!(text.contains("\"last_error_failure_only\":5"));
+        assert!(text.contains("candidate only"));
     }
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {

@@ -5585,26 +5585,152 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+fn host_diag<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain calls; the title's last error is kept across ours.
+    let saved = unsafe { GetLastError() };
+    let result = f();
+    // SAFETY: as above.
+    unsafe { SetLastError(saved) };
+    result
+}
+
+/// This thread's kernel and user CPU time (100 ns units), for
+/// `VICTORY_HOST_FENCE_DIAG`: whether a long fence wait slept or spun.
+#[cfg(feature = "diagnostics")]
+fn host_cpu_times() -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let value = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+    host_diag(|| {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the current thread's pseudo handle and four FILETIMEs of ours.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0).then(|| (value(kernel), value(user)))
+    })
+}
+
+/// The host queue's `Signal`, as before; with `VICTORY_HOST_FENCE_DIAG=1`
+/// (diagnostics builds, while a timeline records) the call is observed:
+/// which queue and fence, the value and the outcome.
+///
+/// # Safety
+///
+/// As `ID3D12CommandQueue::Signal`: live queue and fence.
+unsafe fn signal_host_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
+    #[cfg(feature = "diagnostics")]
+    let diag = host_diag(crate::timeline::host_fence_enabled);
+    #[cfg(feature = "diagnostics")]
+    let start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
+    // SAFETY: the caller's queue and fence.
+    let result = unsafe { queue.Signal(fence, target) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            let hr = result.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64);
+            crate::timeline::host_fence_event("signal: queue, fence", (start, end), queue.as_raw() as u64, fence.as_raw() as u64);
+            crate::timeline::host_fence_event("signal: target, outcome (0=ok; else HRESULT)", (start, end), target, hr);
+        });
+    }
+    result
+}
+
 /// Waits for `target` on `fence` and reports what went wrong instead of
 /// carrying on: a failed wait used to fall through to the landing step with
 /// nothing run, settling flights off an unsent fence value, and a lost
 /// device (a completed value of `u64::MAX`) made every wait pass at once.
 ///
+/// With `VICTORY_HOST_FENCE_DIAG=1` (diagnostics builds, while a timeline
+/// records) each step is an event of its own: the fence's value before,
+/// which queue, fence, value and event the wait is on, the registration's
+/// and the wait's outcome, the thread's CPU time across the wait (did it
+/// sleep or spin), and the value after. For the 250 ms hangs at a present,
+/// whose chain of waits ended with `victory-relay` waiting here.
+///
 /// # Safety
 ///
 /// `event` is the calling thread's own, never closed while it waits.
-unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+unsafe fn wait_host_fence(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = queue;
+    #[cfg(feature = "diagnostics")]
+    let diag = host_diag(crate::timeline::host_fence_enabled);
+    #[cfg(feature = "diagnostics")]
+    let what = |relay: &'static str, helper: &'static str| if context == "relay" { relay } else { helper };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let start = crate::timeline::ticks();
+            // SAFETY: the caller's fence.
+            let completed = unsafe { fence.GetCompletedValue() };
+            let end = crate::timeline::ticks();
+            let label = what("relay precheck: fence, completed", "helper precheck: fence, completed");
+            crate::timeline::host_fence_event(label, (start, end), fence.as_raw() as u64, completed);
+            crate::timeline::host_fence_event("wait identity: queue, fence", (start, start), queue.as_raw() as u64, fence.as_raw() as u64);
+            crate::timeline::host_fence_event("wait identity: target, event", (start, start), target, event.0 as u64);
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    let set_start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
     // SAFETY: the caller's fence and event, alive for the whole wait.
-    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+    let registered = unsafe { fence.SetEventOnCompletion(target, event) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            let hr = registered.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64);
+            crate::timeline::host_fence_event("SetEventOnCompletion: fence, outcome (0=ok; else HRESULT)", (set_start, end), fence.as_raw() as u64, hr);
+        });
+    }
+    if let Err(e) = registered {
         fail(format_args!(
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
+    #[cfg(feature = "diagnostics")]
+    let cpu_before = if diag { host_cpu_times() } else { None };
+    #[cfg(feature = "diagnostics")]
+    let wait_start = if diag {
+        host_diag(|| {
+            let start = crate::timeline::ticks();
+            let label = what("relay wait begins: fence, target", "helper wait begins: fence, target");
+            crate::timeline::host_fence_event(label, (start, start), fence.as_raw() as u64, target);
+            start
+        })
+    } else {
+        0
+    };
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        let wait_end = host_diag(crate::timeline::ticks);
+        let cpu_after = host_cpu_times();
+        host_diag(|| {
+            let label = what("relay wait: fence, WAIT result", "helper wait: fence, WAIT result");
+            crate::timeline::host_fence_event(label, (wait_start, wait_end), fence.as_raw() as u64, status.0 as u64);
+            let delta = match (cpu_before, cpu_after) {
+                (Some(a), Some(b)) => (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1)),
+                _ => (u64::MAX, u64::MAX),
+            };
+            crate::timeline::host_fence_event("wait CPU: kernel, user (100ns; max=unavailable)", (wait_start, wait_end), delta.0, delta.1);
+        });
+    }
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
+    #[cfg(feature = "diagnostics")]
+    let completed_start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
     let completed = unsafe { fence.GetCompletedValue() };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            crate::timeline::host_fence_event("postcheck: fence, completed", (completed_start, end), fence.as_raw() as u64, completed);
+        });
+    }
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
@@ -5652,7 +5778,7 @@ fn late_helper() {
         #[cfg(feature = "diagnostics")]
         let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        unsafe { wait_host_fence(&host.queue, &host.fence, target, event, "late helper") };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -6026,7 +6152,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { wait_host_fence(&host.queue, &host.fence, target, event, "relay") };
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
@@ -8221,7 +8347,7 @@ impl Host {
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    signal_host_queue(&self.queue, &self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -8546,7 +8672,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
-            self.queue.Signal(&self.fence, h.fence)
+            signal_host_queue(&self.queue, &self.fence, h.fence)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -9236,7 +9362,7 @@ impl Host {
                 if let Some(dirty) = &dirty {
                     gpu_dirty::send_post(&self.queue, dirty);
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                signal_host_queue(&self.queue, &self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -9302,9 +9428,7 @@ impl Host {
                     gpu_dirty::send_post(&self.queue, dirty);
                 }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
+                let waited = signal_host_queue(&self.queue, &self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -15002,7 +15126,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
+            let mut showing = crate::timeline::span("present: Streamline preparation");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,
@@ -15014,7 +15138,9 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
+            showing.next("present: DXGI call");
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            showing.next("present: result and Streamline completion");
             let mut retry = None;
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear

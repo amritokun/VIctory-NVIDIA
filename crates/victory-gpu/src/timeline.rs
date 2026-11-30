@@ -2,7 +2,8 @@
 //! one, from the first present after `VICTORY_TIMELINE_AT` seconds (60) on
 //! and for `VICTORY_TIMELINE_FRAMES` frames (3);
 //! `VICTORY_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
-//! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for
+//! the times (each in a file of its own, numbered: `timeline.001.json`; up to
+//! 600 frames each): a Chrome trace (JSON, for
 //! `chrome://tracing` or Perfetto) and beside it a text summary (`.txt`)
 //! with the chain of work and waits each frame's present came out of.
 //! When no present comes for `VICTORY_TIMELINE_STALL` seconds (10; 0: never)
@@ -21,6 +22,17 @@
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
 //! flag; a build without `diagnostics` has nothing of it.
+//!
+//! More detail, each off unless exactly `1` and nothing without a timeline
+//! (for the 250 ms hangs at a present, where the summary's chain of waits
+//! and wakes was a guess; `docs/diagnostics.md`):
+//! - `VICTORY_WAKE_DIAG`: long single-handle waits and the signals of a
+//!   handle waited on, as calls with their result, last error and stack;
+//! - `VICTORY_FENCE_DIAG`: the console fences' sets, step by step;
+//! - `VICTORY_HOST_FENCE_DIAG`: the host fence's signals and waits;
+//! - `VICTORY_SAMPLE_ALL`, or `VICTORY_SAMPLE_TIDS_FILE=<file>` (with
+//!   `VICTORY_SAMPLE_REGISTERS`): samples of every thread, or of the threads
+//!   named in the file, instead of the title's submitting threads.
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod hooks;
@@ -35,6 +47,8 @@ pub use hooks::import;
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use record::{FenceObservation, fence_diagnostic_enabled, fence_observation, host_fence_enabled, host_fence_event};
 
 /// A dependency observed at this instant. The id is process-local.
 #[inline(always)]

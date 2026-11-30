@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use super::record::{detail, kernel, micros, on, standing, stood_at, ticks, waited, wake_detail_enabled, woken};
 
 type Handle = *mut c_void;
 
@@ -65,6 +65,63 @@ fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
     result
 }
 
+/// [`wait`] for a single handle with `VICTORY_WAKE_DIAG=1`: a wait of 10 ms
+/// or more is recorded once more as a call of its own, with what it returned
+/// (timeouts and failures too) and its last error (which means something on
+/// a failure only), and the waiting thread's stack. The last error the
+/// caller had going in is what the call sees.
+fn single_wait(name: &'static str, object: u64, call: impl FnOnce() -> u32) -> u32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain queries of this thread's own.
+    let initial_error = unsafe { GetLastError() };
+    let t0 = ticks();
+    let (result, error) = {
+        let _standing = standing(object);
+        // SAFETY: as above.
+        unsafe { SetLastError(initial_error) };
+        let result = call();
+        // SAFETY: as above.
+        (result, unsafe { GetLastError() })
+    };
+    let t1 = ticks();
+    waited(name, object, t0);
+    if wake_detail_enabled() && micros(t1.saturating_sub(t0)) >= 10_000 {
+        detail(false, name, object, t0, t1, result, error);
+    }
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+    result
+}
+
+/// A signal of `object` (`SetEvent` and its kind): the wake as before, and
+/// with `VICTORY_WAKE_DIAG=1`, if a thread waited on that handle's value,
+/// the call with its result and last error. Equal handle values are only a
+/// candidate match: handles are reused.
+fn signal(name: &'static str, object: Handle, call: impl FnOnce() -> i32) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    if !wake_detail_enabled() {
+        woken(name, object as u64);
+        return call();
+    }
+    // SAFETY: plain queries of this thread's own.
+    let initial_error = unsafe { GetLastError() };
+    let record = stood_at(object as u64);
+    woken(name, object as u64);
+    let t0 = ticks();
+    // SAFETY: as above.
+    unsafe { SetLastError(initial_error) };
+    let result = call();
+    // SAFETY: as above.
+    let error = unsafe { GetLastError() };
+    let t1 = ticks();
+    if record {
+        detail(true, name, object as u64, t0, t1, result as u32, error);
+    }
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+    result
+}
+
 /// Runs `call`, a call of the kernel's on `bytes`.
 fn measured<T>(name: &'static str, bytes: usize, call: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
@@ -107,10 +164,20 @@ fn released(name: &'static str, object: Handle) {
 wrapped! {
     0 WaitForSingleObject(object: Handle, ms: u32) -> u32 => |real: unsafe extern "system" fn(Handle, u32) -> u32| {
         // SAFETY: the caller's own call (so below).
-        wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
+        let call = || unsafe { real(object, ms) };
+        if wake_detail_enabled() {
+            single_wait("WaitForSingleObject", object as u64, call)
+        } else {
+            wait("WaitForSingleObject", object as u64, call)
+        }
     };
     1 WaitForSingleObjectEx(object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, u32, i32) -> u32| {
-        wait("WaitForSingleObjectEx", object as u64, || unsafe { real(object, ms, alertable) })
+        let call = || unsafe { real(object, ms, alertable) };
+        if wake_detail_enabled() {
+            single_wait("WaitForSingleObjectEx", object as u64, call)
+        } else {
+            wait("WaitForSingleObjectEx", object as u64, call)
+        }
     };
     2 Sleep(ms: u32) => |real: unsafe extern "system" fn(u32)| {
         wait("Sleep", 0, || unsafe { real(ms) })
@@ -119,16 +186,13 @@ wrapped! {
         wait("SleepEx", 0, || unsafe { real(ms, alertable) })
     };
     4 SetEvent(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        woken("SetEvent", object as u64);
-        unsafe { real(object) }
+        signal("SetEvent", object, || unsafe { real(object) })
     };
     5 ReleaseSemaphore(object: Handle, count: i32, before: *mut i32) -> i32 => |real: unsafe extern "system" fn(Handle, i32, *mut i32) -> i32| {
-        woken("ReleaseSemaphore", object as u64);
-        unsafe { real(object, count, before) }
+        signal("ReleaseSemaphore", object, || unsafe { real(object, count, before) })
     };
     6 ReleaseMutex(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        woken("ReleaseMutex", object as u64);
-        unsafe { real(object) }
+        signal("ReleaseMutex", object, || unsafe { real(object) })
     };
     7 EnterCriticalSection(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
         lock_of("EnterCriticalSection", lock, "TryEnterCriticalSection", || unsafe { real(lock) })
@@ -319,4 +383,40 @@ unsafe fn wrap_imports() -> usize {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+    /// This thread's last error (plain queries of its own).
+    fn last() -> u32 {
+        // SAFETY: a plain query.
+        unsafe { GetLastError() }
+    }
+    fn set_last(error: u32) {
+        // SAFETY: a plain call.
+        unsafe { SetLastError(error) };
+    }
+
+    #[test]
+    fn detail_wrappers_preserve_results_and_last_error() {
+        set_last(17);
+        let result = single_wait("test", 123, || {
+            assert_eq!(last(), 17);
+            set_last(91);
+            u32::MAX
+        });
+        assert_eq!(result, u32::MAX);
+        assert_eq!(last(), 91);
+        set_last(18);
+        let result = signal("test", 123usize as Handle, || {
+            assert_eq!(last(), 18);
+            set_last(92);
+            0
+        });
+        assert_eq!(result, 0);
+        assert_eq!(last(), 92);
+    }
 }
