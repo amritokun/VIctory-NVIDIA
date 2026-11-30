@@ -857,7 +857,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
-                    asked: read_blocked(written, *src, *len) && !place::forwarded(&forwards, n, i),
+                    asked: read_blocked(written, *src, *len)
+                        && !place::forwarded(&forwards, n, i)
+                        && !(put_off::on()
+                            && late::on()
+                            && late::written(*src, *src + *len)
+                            && !crate::watch::landed_lately(*src, *len, 600)),
                     to: to.is_some(),
                     slot: matches!(to, Some(FillTo::Slot(..))),
                 },
@@ -1549,7 +1554,7 @@ impl Host {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
             return Err(WRITTEN_LATE);
         }
-        if chosen.is_empty() && served.is_empty() && forwards.is_empty() {
+        if chosen.is_empty() && served.is_empty() && forwards.is_empty() && learned.is_empty() {
             return Ok(None);
         }
         // The fills given a copy at its place's bytes: the slot, and where in
