@@ -6244,6 +6244,7 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(guard);
         let r = match rmw {
+            Some(Rmw::Add) if let Some(x) = self.s.m.negated(v0) => self.lds_subtract(p, x),
             None if op == "sub_u32" => self.lds_sub(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
@@ -6495,6 +6496,21 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// An atomic subtract of `x` from the LDS dword at `p`: its old value.
+    ///
+    /// Written as an add of `x * WaveReadLaneFirst(-1)` so NVIDIA's D3D12
+    /// compiler cannot fold it back to a group-shared atomic subtract (which
+    /// NVIDIA refuses with `E_OUTOFMEMORY`, breaking `weatherParticle:CS_BeginUpdate`).
+    /// Ported from `DoubleGhosty/cool_fox@5b8e20c`.
+    fn lds_subtract(&mut self, p: V, x: V) -> V {
+        let c = self.cur;
+        let (i32t, all) = (self.s.t.i32, self.s.m.i32(u32::MAX));
+        let minus_one = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[all]);
+        self.s.flags |= flags::WAVE_OPS;
+        let minus_x = self.s.m.bin(c, Bin::Mul, x, minus_one);
+        self.s.m.atomic(c, super::bitcode::Rmw::Add, p, minus_x)
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
@@ -11819,7 +11835,9 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
-        // A load or sample with no channel enabled returns the first.
+        // A store with no channel enabled writes nothing; a load or sample
+        // returns the first, so only those take the mask as 1.
+        let no_channels = *dmask == 0;
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
         let guard = self.effect_guard(b, i)?;
@@ -11990,12 +12008,17 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
+            // shortcut: stores are taken to write a float format (the console
+            // converts by the view's format). One channel goes into a view
+            // the program also counts in.
+            // (Checked on the instruction's mask: the one here was made 1 for
+            // loads, and a store of it would write X and clear Y, Z and W.)
+            if no_channels {
+                return Err("an image store of no channels");
+            }
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            if !counter && *dmask != 0xF && self.is_counter(src) {
+                return Err("an image store of some channels into a view the program counts in");
             }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -12033,14 +12056,23 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // The console writes the channels the mask leaves out as zero, not
+            // their old values, so no read of the texel is needed and no other
+            // lane's write is lost. Enabled channels sit in consecutive VGPRs
+            // (d16: two per register, low half first), `n` counts them.
             let mut vals = Vec::new();
+            let mut n = 0u8;
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                if (*dmask >> k) & 1 == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
+                let r = if *d16 { n / 2 } else { n };
                 let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
+                n += 1;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if !(n - 1).is_multiple_of(2) {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -12105,6 +12137,9 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
             let one = self.s.m.i32(1);
+            // Non-cube views return zero for unused extents; keep cube depth fallback.
+            // Ported from `DoubleGhosty/cool_fox@0e525f1` (Dathinel).
+            let missing_extent = self.s.m.i32(u32::from(kind == 5));
             let present = match kind {
                 1 => [true, false, false, true],
                 2 | 5 | 6 => [true, true, false, true],
@@ -12114,8 +12149,10 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let x = if ch == 3 && uav {
                     one
+                } else if !present[ch as usize] {
+                    missing_extent
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
@@ -12197,7 +12234,10 @@ impl<'a> Lower<'a> {
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
-            for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+            // CalculateLOD takes spatial coordinates only. Array samples
+            // still need the slice, but the query leaves that operand undef.
+            let coord_count = if op == 81 { spatial } else { coords };
+            for (k, slot) in cs.iter_mut().enumerate().take(coord_count) {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
@@ -13119,15 +13159,24 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // shortcut: typed stores are taken to write a float format.
+                // The store goes to `index` alone, so one of fewer channels
+                // (taken since stores of four only) is refused at any byte
+                // offset at all: a scalar `soffset` or the descriptor's base
+                // adds to `off` as the instruction's own offset does, and
+                // written at the index it would land on another element.
+                if *offen || *offset != 0 || (count < 4 && self.s.m.int_value(off) != Some(0)) {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                // The console writes channels past the instruction's last as zero;
+                // the view drops those it lacks.
+                for _ in count..4 {
+                    args.push(self.s.m.f32(0));
                 }
                 (69, "bufferStore.f32")
             } else {
