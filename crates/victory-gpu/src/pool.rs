@@ -721,6 +721,11 @@ pub(crate) fn texture_widest_free() -> u64 {
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
 }
 
+/// Bytes of the card's memory in texture blocks.
+pub(crate) fn texture_block_bytes() -> u64 {
+    (lock(&TEXTURES).blocks.iter().flatten().count() + lock(&SMALL).blocks.iter().flatten().count()) as u64 * BLOCK
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {

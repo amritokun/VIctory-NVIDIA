@@ -700,6 +700,7 @@ fn fps_line_on() -> &'static AtomicBool {
 }
 
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
+/// It also carries the loading lines (`crate::loading`).
 fn fps_line() -> Option<String> {
     if !fps_line_on().load(Ordering::Relaxed) {
         return None;
@@ -712,10 +713,17 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(match crate::streamline::shown_per_frame() {
+    let mut line = match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
+    };
+    // Then what the title is loading or streaming, one line each and only
+    // while its number is not zero (taken once a second by the meter, so this
+    // is four atomic loads): DirectStorage rate and queue, textures waiting
+    // for upload, uploads in flight. They are part of this line, so
+    // VICTORY_FPS_LINE=0 and the stats panel hide them with it.
+    line.push_str(&crate::loading::lines());
+    Some(line)
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -816,6 +824,16 @@ fn watch_keys() {
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+}
+
+/// The corner box of the frame-rate line `line` (its rows split at line
+/// breaks): its longest row by its rows, at most the picture ([`size`]).
+fn line_box(line: &str, scale: u32) -> (u32, u32) {
+    let longest = line.split('\n').map(|row| row.chars().count()).max().unwrap_or(0) as u32;
+    let rows = line.split('\n').count() as u32;
+    let (w, h) = ((longest.min(COLUMNS) * CELL.0 + 2 * RIM) * scale, (rows.min(LINES) * CELL.1 + 2 * RIM) * scale);
+    let (most_w, most_h) = size(scale);
+    (w.min(most_w), h.min(most_h))
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -1608,7 +1626,13 @@ impl Menu {
             self.painted = line.clone();
             self.changed = true;
         }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        // The frame-rate line's rows: the loading lines come after it, each
+        // after a line break (`crate::loading::lines`).
+        let lines = if self.changed {
+            Some(line.as_ref().map_or_else(|| self.lines(), |l| l.split('\n').map(str::to_owned).collect()))
+        } else {
+            None
+        };
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
@@ -1616,10 +1640,16 @@ impl Menu {
         }
         // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
+            Some(l) => line_box(l, scale),
             None => size(scale),
         };
-        let (w, h) = (w.min(width), h.min(height));
+        // Within the back buffer and the picture it is copied from: the
+        // frame-rate line with the loading lines in one row ran past the
+        // picture (784 and 796 of its 736 at 1440p) once the title loaded,
+        // the copy was invalid and the game stopped (E_INVALIDARG,
+        // 2026-11-29).
+        let (picture_w, picture_h) = size(scale);
+        let (w, h) = (w.min(width).min(picture_w), h.min(height).min(picture_h));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
@@ -2202,6 +2232,35 @@ mod tests {
                 assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
             }
         }
+    }
+
+    /// The frame-rate line with the loading lines is a box of rows, never
+    /// wider than the picture it is copied from: as one row it was 784 and
+    /// 796 wide at 1440p (scale 2), past the picture's 736, and the game
+    /// stopped once it loaded (E_INVALIDARG, 2026-11-29).
+    #[test]
+    fn the_frame_rate_box_stays_inside_its_picture() {
+        let picture = size(2);
+        assert_eq!(picture, (736, 538));
+        let line = format!("FPS: 2.9  FG: 0.6{}", crate::loading::render([85, 3, 5146, 12]));
+        let (w, h) = line_box(&line, 2);
+        assert!(w <= picture.0 && h <= picture.1, "{w}x{h}");
+        // Five rows: the frame rate and four loading lines.
+        assert_eq!(h, (5 * CELL.1 + 2 * RIM) * 2);
+        // A row past the columns is cut to them.
+        let long = "X".repeat(COLUMNS as usize + 5);
+        assert_eq!(line_box(&long, 2).0, picture.0);
+    }
+
+    #[test]
+    fn loading_lines_have_a_picture_for_every_character() {
+        // constructed numbers, all four lines shown
+        let text = crate::loading::render([1234, 5, 6, 7]);
+        for c in text.bytes().filter(|&c| c != b'\n') {
+            assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{}", c as char);
+        }
+        let longest = text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0);
+        assert!(longest <= COLUMNS as usize, "{text}");
     }
 
     #[test]

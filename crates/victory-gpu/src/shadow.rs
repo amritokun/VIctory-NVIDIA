@@ -484,6 +484,12 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// The bytes of the card copies of title buffers (and windows) alive, and
+/// of their "before" twins.
+pub(crate) fn card_bytes() -> (u64, u64) {
+    (live_span_bytes(), CARD_BYTES[1].load(Ordering::Relaxed))
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {

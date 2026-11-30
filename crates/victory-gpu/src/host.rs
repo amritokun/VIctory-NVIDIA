@@ -13924,6 +13924,10 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        // same 1 s tick as the frame rate: take a snapshot of what is loading
+        // (directstorage rate and queue, textures due, uploads in flight) so
+        // the lines under FPS repaint at most once a second
+        crate::loading::sample(elapsed.as_secs_f64());
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
@@ -14076,6 +14080,35 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
+            // What of ours holds the card's memory, by kind (release builds too).
+            {
+                let mb = |v: u64| v >> 20;
+                let [textures, texture_bytes] =
+                    [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Ordering::Relaxed));
+                let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Ordering::Relaxed)).collect();
+                let (buffers, twins) = crate::shadow::card_bytes();
+                let card = host().and_then(|h| h.video_memory()).unwrap_or_default();
+                tracing::info!(
+                    "the card's memory by kind: {} MB in use of a budget of {} MB; textures the title fills {} alive {} MB \
+                     (in blocks {} MB, {} MB of the blocks free), their levels given on demand {} MB; textures the host renders \
+                     to or writes {} alive {} MB; card copies of title buffers {} MB (in the PC's shared memory too, where the card had \
+                     no room for one) and their before twins {} MB; since the \
+                     start {} textures the title fills let go as idle ({} MB)",
+                    mb(card[1]),
+                    mb(card[0]),
+                    kinds[0],
+                    mb(kinds[1]),
+                    mb(crate::pool::texture_block_bytes()),
+                    mb(crate::pool::texture_room()),
+                    mb(crate::tiles::given_total()),
+                    textures.saturating_sub(kinds[0]),
+                    mb(texture_bytes.saturating_sub(kinds[1])),
+                    mb(buffers),
+                    mb(twins),
+                    kinds[2],
+                    mb(kinds[3]),
+                );
+            }
             {
                 let [queued, due, away, partly, oldest, again] =
                     [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));

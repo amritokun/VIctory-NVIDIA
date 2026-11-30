@@ -66,7 +66,7 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             // running the handlers that write it.
             let (dll, symbol) = (&site.dll, &site.symbol);
             let text = format!("VIctory: unimplemented import {dll}!{symbol} called");
-            crate::log_crash(&text);
+            crate::log_fatal(&text);
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
                 if IsDebuggerPresent() != 0 {
