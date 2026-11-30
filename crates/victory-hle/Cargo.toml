@@ -16,6 +16,7 @@ victory-formats.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
+memchr = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -71,7 +72,7 @@ windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
+diagnostics = ["dep:memchr", "victory-gpu/diagnostics", "victory-loader/diagnostics"]
 # The A/B switches in a build without the rest of diagnostics (victory-gpu's `ab`).
 ab = ["victory-gpu/ab"]
 

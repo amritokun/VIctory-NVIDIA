@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use victory_core::settings::{Choice, Opt, Text};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -142,6 +143,8 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+const UPSCALER: &str = "VICTORY_MENU_UPSCALER";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
@@ -231,10 +234,11 @@ const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: DlssQuality::VALUES, live: false },
+    Item { var: FRAMEGEN, label: "FRAME GENERATION", values: FRAME_GENERATION_VALUES, live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    Item { var: FG_TYPE, label: "FRAME GEN TYPE", values: FrameGenProvider::VALUES, live: false },
+    Item { var: UPSCALER, label: "UPSCALER", values: GraphicsUpscaler::VALUES, live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
@@ -254,10 +258,10 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: ConsoleProfile::VALUES, live: false },
+    Item { var: X_RES, label: "SERIES X PICTURE", values: SeriesXResolution::VALUES, live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "SERIES S PICTURE", values: SeriesSResolution::VALUES, live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -318,6 +322,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
             "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
             "YOUR CARD RUNS.",
+        ],
+        UPSCALER => [
+            "WHICH UPSCALER DRAWS THE PICTURE SMALLER THEN MAKES IT",
+            "THE DISPLAY SIZE. AUTO PICKS DLSS WHEN IT IS AVAILABLE.",
+            "TITLE USES THE GAME UPSCALING.",
         ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
@@ -606,6 +615,503 @@ fn settings_file() -> Option<std::path::PathBuf> {
         .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
 }
 
+/// The requested multiplier. These spellings are the launcher's saved values.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrameGeneration {
+    #[default]
+    Off,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
+}
+
+impl FrameGeneration {
+    pub const OPTIONS: [Self; 6] = [Self::Off, Self::X2, Self::X3, Self::X4, Self::X5, Self::X6];
+    const MULTIPLIERS: [u32; 6] = [0, 2, 3, 4, 5, 6];
+
+    pub const fn value(self) -> &'static str {
+        FRAME_GENERATION_VALUES[self as usize].0
+    }
+
+    pub const fn label(self) -> &'static str {
+        FRAME_GENERATION_VALUES[self as usize].1
+    }
+
+    pub const fn multiplier(self) -> u32 {
+        Self::MULTIPLIERS[self as usize]
+    }
+
+    fn parse(value: &str) -> Self {
+        Self::OPTIONS.into_iter().find(|option| option.value() == value).unwrap_or(Self::Off)
+    }
+}
+
+const FRAME_GENERATION_VALUES: &[(&str, &str)] =
+    &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")];
+
+/// FSR 3 generates one intermediate frame. DLSS applies its own driver limit.
+fn frame_generation_options() -> &'static [(&'static str, &'static str)] {
+    &FRAME_GENERATION_VALUES[..frame_generation_option_count()]
+}
+
+pub fn frame_generation_option_count() -> usize {
+    frame_generation_option_count_for(&lock_settings().restart_value(FG_TYPE))
+}
+
+fn frame_generation_option_count_for(provider: &str) -> usize {
+    frame_generation_option_count_with(
+        provider,
+        crate::streamline::framegen_kind(),
+        crate::streamline::dlss_framegen_multiplier_limit(),
+    )
+}
+
+impl FrameGenProvider {
+    fn matches_presenter(self, active: Option<&str>) -> bool {
+        match self {
+            Self::Auto => active.is_some(),
+            Self::Dlss => active == Some("DLSS"),
+            Self::Fsr => active == Some("FSR 3"),
+            Self::Fsr4 => active == Some("FSR 4"),
+        }
+    }
+
+    fn option_count(self, active: Option<&str>, dlss_limit: usize) -> usize {
+        match (self, active) {
+            (Self::Fsr | Self::Fsr4, _)
+            | (Self::Auto, Some("FSR 3" | "FSR 4")) => 2,
+            // A different or unprepared presenter cannot apply this request.
+            // Allow saving the explicit DLSS preference for a compatible launch.
+            (Self::Dlss, None | Some("FSR 3" | "FSR 4")) => FrameGeneration::OPTIONS.len(),
+            _ => dlss_limit.clamp(2, FrameGeneration::OPTIONS.len()),
+        }
+    }
+}
+
+fn frame_generation_option_count_with(provider: &str, active: Option<&str>, dlss_limit: usize) -> usize {
+    FrameGenProvider::from_stored(provider).unwrap_or_default().option_count(active, dlss_limit)
+}
+
+/// Whether both menus can send the currently selected provider a live request.
+pub fn frame_generation_provider_ready() -> bool {
+    FrameGenProvider::current().matches_presenter(crate::streamline::framegen_kind())
+}
+
+
+/// Conditions for editing a startup preference in the native menu.
+pub enum Requirement {
+    Is(&'static str, &'static str),
+    IsNot(&'static str, &'static str),
+    DlssUpscaler,
+}
+
+impl Requirement {
+    fn met(&self, shared: &SharedSettings) -> bool {
+        match *self {
+            Self::Is(key, value) => shared.restart_value(key) == value,
+            Self::IsNot(key, value) => shared.restart_value(key) != value,
+            Self::DlssUpscaler => dlss_selected(
+                &shared.restart_value(UPSCALER),
+                &shared.restart_value(DLSS),
+            ),
+        }
+    }
+}
+
+/// Adapts a typed choice to the shared F1 preference store.
+pub trait GraphicsChoice: Choice {
+    const DEPENDS_ON: &'static [Requirement] = &[];
+    const FOLLOW_NAVIGATION: bool = false;
+
+    fn current() -> Self {
+        let value = lock_settings().restart_value(Self::KEY);
+        Self::from_stored(&value).unwrap_or_default()
+    }
+
+    fn available() -> bool {
+        requirements_met::<Self>(&lock_settings())
+    }
+
+    fn option_count() -> usize {
+        Self::OPTIONS.len()
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        let requested = self.stored().ok_or_else(|| std::io::Error::other("invalid graphics choice"))?;
+        let mut shared = lock_settings();
+        if !requirements_met::<Self>(&shared) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this option is unavailable with the selected graphics settings",
+            ));
+        }
+
+        // Series S cannot use DLAA: its 1080p native scene size stops the title
+        // during boot. Keep the paired preference on the game's 720p/Quality path.
+        let current_console = shared.restart_value(CONSOLE);
+        let current_upscaler = shared.restart_value(UPSCALER);
+        let value = if Self::KEY == DLSS
+            && ((current_console == "series-s" && requested == "dlaa")
+                || (current_upscaler == "dlss" && requested == "off"))
+        {
+            "quality"
+        } else {
+            requested
+        };
+
+        let series_s_dlss = (Self::KEY == CONSOLE && value == "series-s").then(|| {
+            let current_dlss = shared.restart_value(DLSS);
+            if current_dlss == "dlaa" { "quality".to_owned() } else { current_dlss }
+        });
+        let mut edits = vec![(Self::KEY, value)];
+        if let Some(dlss) = series_s_dlss.as_deref() {
+            edits.push((DLSS, dlss));
+            edits.push((S_RES, series_s_size(dlss)));
+        } else if current_console == "series-s"
+            && let Some(companion) = series_s_companion(Self::KEY, value, &shared.restart_value(DLSS))
+        {
+            edits.push(companion);
+        }
+        log_graphics_memory("saving restart choice");
+        write_settings(&settings_path()?, edits.iter().copied())?;
+        shared.update_restart(&edits);
+        Ok(())
+    }
+}
+
+fn requirements_met<C: GraphicsChoice>(shared: &SharedSettings) -> bool {
+    C::DEPENDS_ON.iter().all(|condition| condition.met(shared))
+}
+
+macro_rules! restart_choices {
+    ($(
+        $(#[depends_on($($requires:expr),+ $(,)? )])?
+        $name:ident {
+            key: $key:ident, name: ($text_key:literal, $text:literal),
+            #[default] $default:ident => ($default_value:literal, $default_label:literal),
+            $($variant:ident => ($value:literal, $label:literal)),+ $(,)?
+        }
+    )+) => {$(
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub enum $name {
+            #[default]
+            $default,
+            $($variant),+
+        }
+
+        impl Choice for $name {
+            const KEY: &'static str = $key;
+            const NAME: Text = Text::own($text_key, $text);
+            const OPTIONS: &'static [Opt<Self>] = &[
+                Opt { value: Self::$default, stored: $default_value, label: $default_label },
+                $(Opt { value: Self::$variant, stored: $value, label: $label }),+
+            ];
+        }
+
+        impl GraphicsChoice for $name {
+            const DEPENDS_ON: &'static [Requirement] = &[$($($requires),+)?];
+        }
+
+        impl $name {
+            const VALUES: &'static [(&'static str, &'static str)] =
+                &[($default_value, $default_label), $(($value, $label)),+];
+        }
+    )+};
+}
+
+restart_choices! {
+    ConsoleProfile {
+        key: CONSOLE, name: ("victory_console_profile", "Console profile"),
+        #[default] SeriesX => ("series-x", "SERIES X"),
+        SeriesS => ("series-s", "SERIES S (FASTER)"),
+    }
+    #[depends_on(Requirement::IsNot(CONSOLE, "series-s"))]
+    SeriesXResolution {
+        key: X_RES, name: ("victory_series_x_picture", "Series X picture"),
+        #[default] Native1440 => ("1440", "2560X1440"),
+        Upscaled1440 => ("1080to1440", "1080P TO 1440P"),
+        Native4k => ("4k", "3840X2160"),
+    }
+    #[depends_on(Requirement::Is(CONSOLE, "series-s"), Requirement::IsNot(UPSCALER, "title"))]
+    SeriesSResolution {
+        key: S_RES, name: ("victory_series_s_resolution", "Series S render resolution"),
+        #[default] Render720 => ("720", "1280X720 (THE GAME)"),
+        Render626 => ("626", "1113X626"),
+        Render540 => ("540", "960X540 (FASTEST)"),
+        Render360 => ("360", "640X360 (FASTEST)"),
+    }
+    GraphicsUpscaler {
+        key: UPSCALER, name: ("victory_upscaler", "Upscaler"),
+        #[default] Auto => ("auto", "AUTO"),
+        Title => ("title", "TITLE"),
+        Dlss => ("dlss", "DLSS"),
+    }
+    #[depends_on(Requirement::DlssUpscaler)]
+    DlssQuality {
+        key: DLSS, name: ("victory_dlss_quality", "DLSS quality"),
+        #[default] Quality => ("quality", "QUALITY"),
+        Balanced => ("balanced", "BALANCED"),
+        Performance => ("performance", "PERFORMANCE"),
+        UltraPerformance => ("ultraperformance", "ULTRA PERFORMANCE"),
+        Dlaa => ("dlaa", "DLAA (NATIVE)"),
+        Off => ("off", "OFF"),
+    }
+    FrameGenProvider {
+        key: FG_TYPE, name: ("victory_fg_provider", "Frame generation provider"),
+        #[default] Auto => ("auto", "AUTO"),
+        Dlss => ("dlss", "DLSS"),
+        Fsr => ("fsr", "FSR 3"),
+        Fsr4 => ("fsr4", "FSR 4 (EXPERIMENTAL)"),
+    }
+}
+
+impl Choice for FrameGeneration {
+    const KEY: &'static str = FRAMEGEN;
+    const NAME: Text = Text::own("victory_fg", "Frame generation");
+    const OPTIONS: &'static [Opt<Self>] = &{
+        let first = Opt { value: Self::Off, stored: Self::Off.value(), label: Self::Off.label() };
+        let mut options = [first; Self::OPTIONS.len()];
+        let mut index = 1;
+        while index < options.len() {
+            let value = Self::OPTIONS[index];
+            options[index] = Opt { value, stored: value.value(), label: value.label() };
+            index += 1;
+        }
+        options
+    };
+}
+
+impl GraphicsChoice for FrameGeneration {
+    const FOLLOW_NAVIGATION: bool = true;
+
+    fn current() -> Self {
+        frame_generation_state().requested
+    }
+
+    fn option_count() -> usize {
+        frame_generation_option_count()
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        let outcome = request_frame_generation(self)?;
+        tracing::info!(target: "menu_trace", choice = ?self, ?outcome, "native frame generation preference saved");
+        Ok(())
+    }
+}
+
+fn series_s_size(dlss: &str) -> &'static str {
+    S_MODES.iter().find(|(_, mode)| *mode == dlss).map_or("720", |(size, _)| *size)
+}
+
+fn series_s_mode(size: &str, dlss: &str) -> Option<&'static str> {
+    if size == "720" && matches!(dlss, "" | "off") {
+        return None;
+    }
+    S_MODES.iter().find(|(res, _)| *res == size).map(|(_, mode)| *mode)
+}
+
+fn series_s_companion(key: &str, value: &str, dlss: &str) -> Option<(&'static str, &'static str)> {
+    match key {
+        DLSS => Some((S_RES, series_s_size(value))),
+        S_RES => series_s_mode(value, dlss).map(|mode| (DLSS, mode)),
+        _ => None,
+    }
+}
+
+/// Auto follows the saved DLSS mode. Explicit DLSS uses Quality when that mode was Off.
+fn dlss_selected(upscaler: &str, dlss: &str) -> bool {
+    match upscaler {
+        "dlss" => true,
+        "title" => false,
+        _ => matches!(dlss, "quality" | "balanced" | "performance" | "ultraperformance" | "dlaa"),
+    }
+}
+
+#[derive(Default)]
+struct SharedSettings {
+    framegen: Option<FrameGeneration>,
+    restart: Vec<(&'static str, String)>,
+}
+
+impl SharedSettings {
+    fn restart_value(&self, name: &str) -> String {
+        self.restart.iter().find(|(key, _)| *key == name).map_or_else(|| get(name), |(_, value)| value.clone())
+    }
+
+    fn update_restart(&mut self, edits: &[(&'static str, &str)]) {
+        for &(key, value) in edits {
+            if matches!(key, UPSCALER | DLSS | FG_TYPE | CONSOLE | X_RES | S_RES) {
+                self.restart.retain(|(stored, _)| *stored != key);
+                self.restart.push((key, value.to_owned()));
+            }
+        }
+    }
+}
+
+/// Both interfaces serialize writes to the launcher settings file here.
+static SETTINGS: Mutex<SharedSettings> = Mutex::new(SharedSettings { framegen: None, restart: Vec::new() });
+
+fn lock_settings() -> std::sync::MutexGuard<'static, SharedSettings> {
+    SETTINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// An opt-in snapshot of the different budgets around a graphics change.
+pub fn log_graphics_memory(stage: &str) {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    if !crate::switch::on("VICTORY_GRAPHICS_MEMORY_TRACE") {
+        return;
+    }
+    let mut system = PERFORMANCE_INFORMATION::default();
+    // SAFETY: the function fills the supplied structure and does not retain it.
+    let have_system = unsafe { GetPerformanceInfo(&mut system, size_of_val(&system) as u32) } != 0;
+    let commit_mib = have_system.then(|| system.CommitTotal.saturating_mul(system.PageSize) >> 20);
+    let commit_limit_mib = have_system.then(|| system.CommitLimit.saturating_mul(system.PageSize) >> 20);
+    let video = crate::host::host_made().and_then(|host| host.video_memory_groups());
+    let local_budget_mib = video.map(|groups| groups[0][0] >> 20);
+    let local_used_mib = video.map(|groups| groups[0][1] >> 20);
+    let room_mib = crate::resource::room_terms(video.map(|groups| groups[0]));
+    tracing::info!(target: "graphics_memory", stage, ?commit_mib, ?commit_limit_mib,
+        ?local_budget_mib, ?local_used_mib, ?room_mib, title_pool = "unmeasured",
+        "graphics memory snapshot");
+}
+
+fn settings_path() -> std::io::Result<std::path::PathBuf> {
+    settings_file().ok_or_else(|| std::io::Error::other("no settings folder"))
+}
+
+fn write_settings<'a>(
+    path: &std::path::Path,
+    edits: impl Iterator<Item = (&'a str, &'a str)>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let edits: Vec<_> = edits.collect();
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    for line in old.split_inclusive('\n') {
+        let key = line.split_once('=').map(|(key, _)| key.trim());
+        if !edits.iter().any(|(name, _)| Some(*name) == key) {
+            text.push_str(line);
+        }
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push_str("\r\n");
+    }
+    for (name, value) in edits {
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+        text.push_str("\r\n");
+    }
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension(format!("settings.{}.tmp", std::process::id()));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let result = (|| {
+        let mut file = file;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+fn startup_frame_generation() -> FrameGeneration {
+    let value = get(FRAMEGEN);
+    if value.is_empty() && crate::streamline::framegen_live() {
+        let times = crate::streamline::framegen_times();
+        FrameGeneration::OPTIONS.into_iter().find(|choice| choice.multiplier() == times)
+            .unwrap_or(FrameGeneration::Off)
+    } else {
+        FrameGeneration::parse(&value)
+    }
+}
+
+/// What the running provider exposes about frame generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameGenerationActivity {
+    Unprepared,
+    Dlss { reported_per_rendered: u32 },
+    Fsr { configured: bool, ml: bool },
+}
+
+/// The requested choice and the status reported by the active provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameGenerationState {
+    pub requested: FrameGeneration,
+    pub activity: FrameGenerationActivity,
+}
+
+pub fn frame_generation_state() -> FrameGenerationState {
+    use crate::streamline;
+    let requested = lock_settings().framegen.unwrap_or_else(startup_frame_generation);
+    let activity = match streamline::framegen_kind() {
+        Some("DLSS") => FrameGenerationActivity::Dlss {
+            reported_per_rendered: streamline::shown_per_frame(),
+        },
+        Some("FSR 3") => FrameGenerationActivity::Fsr {
+            configured: true,
+            ml: false,
+        },
+        Some("FSR 4") => FrameGenerationActivity::Fsr {
+            configured: true,
+            ml: true,
+        },
+        _ => FrameGenerationActivity::Unprepared,
+    };
+    FrameGenerationState { requested, activity }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameGenerationChange {
+    /// The presenter can take the request on a later present.
+    Queued,
+    /// The running swap chain cannot take this request.
+    RestartRequired,
+}
+
+fn save_frame_generation(
+    choice: FrameGeneration,
+    state: &mut Option<FrameGeneration>,
+    path: &std::path::Path,
+    apply: Option<impl FnOnce(u32)>,
+) -> std::io::Result<FrameGenerationChange> {
+    write_settings(path, std::iter::once((FRAMEGEN, choice.value())))?;
+    *state = Some(choice);
+    if let Some(apply) = apply {
+        apply(choice.multiplier());
+        Ok(FrameGenerationChange::Queued)
+    } else {
+        Ok(FrameGenerationChange::RestartRequired)
+    }
+}
+
+/// Validates and saves through the launcher settings path before asking the presenter.
+pub fn request_frame_generation(choice: FrameGeneration) -> std::io::Result<FrameGenerationChange> {
+    let mut state = lock_settings();
+    let provider = state.restart_value(FG_TYPE);
+    if choice as usize >= frame_generation_option_count_for(&provider) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "the selected frame generation provider or device does not support this multiplier"));
+    }
+    let active = crate::streamline::framegen_kind();
+    let can_apply = FrameGenProvider::from_stored(&provider).unwrap_or_default().matches_presenter(active)
+        || (choice == FrameGeneration::Off && active.is_some());
+    let apply = can_apply.then_some(crate::streamline::set_framegen);
+    log_graphics_memory("requesting frame generation");
+    save_frame_generation(choice, &mut state.framegen, &settings_path()?, apply)
+}
+
 /// The first start of a new victory.exe: the seconds it plays before it starts
 /// again by itself (`VICTORY_WARMUP_RESTART`, set by the launcher while the exe
 /// has no mark under `%LOCALAPPDATA%\victory\warmed`). On the RTX 5070, every
@@ -689,7 +1195,7 @@ fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Re
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
 fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+    item.live || (item.var == FRAMEGEN && crate::streamline::framegen_live())
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
@@ -915,6 +1421,7 @@ pub(super) struct Menu {
     /// The line picked: an item, or an action after them.
     at: usize,
     note: String,
+    frame_generation_activity: FrameGenerationActivity,
     changed: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
@@ -936,7 +1443,7 @@ impl Menu {
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
-        }
+         }
         let values: Vec<String> = ITEMS
             .iter()
             .map(|i| {
@@ -948,7 +1455,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -963,7 +1470,13 @@ impl Menu {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        let provider = self.value(UPSCALER);
+        ITEMS.get(row).is_some_and(|item| match item.var {
+            X_RES => series_s,
+            S_RES => !series_s,
+            DLSS => provider == "title",
+            _ => false,
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -1058,6 +1571,21 @@ impl Menu {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
+        if ITEMS.get(self.at).is_some_and(|item| item.var == FRAMEGEN) {
+            let status = match self.frame_generation_activity {
+                FrameGenerationActivity::Unprepared => None,
+                FrameGenerationActivity::Dlss { reported_per_rendered } => {
+                    Some(format!("DLSS REPORTS {reported_per_rendered}X"))
+                }
+                FrameGenerationActivity::Fsr { configured, ml } => {
+                    Some(format!("FSR {} GENERATION {}", if ml { 4 } else { 3 },
+                        if configured { "CONFIGURED" } else { "INACTIVE" }))
+                }
+            };
+            if let Some(status) = status {
+                out[3 + ROWS + 1] = status;
+            }
+        }
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
@@ -1129,17 +1657,23 @@ impl Menu {
         out
     }
 
-    /// Changes item `i` by `step` (+1 / -1) through its values.
+    /// Stages the next choice. Saving and live updates are done by the caller.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values().len() as isize;
-        let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
+        let values = if item.var == FRAMEGEN { frame_generation_options() } else { item.values() };
+        let n = values.len() as isize;
+        let now = if item.var == FRAMEGEN {
+            values.iter().position(|(value, _)| *value == self.values[i])
+        } else {
+            index_of(item, &self.values[i])
+        }
+        .map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
-        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+        // No DLAA on Series S: the title stops at the native 1080p scene size.
+        if item.var == DLSS && values[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
         }
-        self.values[i] = item.values()[next as usize].0.to_owned();
+        self.values[i] = values[next as usize].0.to_owned();
         if live(item) {
             self.apply_live(i);
         }
@@ -1191,8 +1725,6 @@ impl Menu {
             }
         }
         match var {
-            // Off (0) or the frames shown for each one rendered, from the next present on.
-            "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
@@ -1202,33 +1734,19 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
-            return false;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let mut shared = lock_settings();
+        let edits: Vec<_> = ITEMS.iter().enumerate().filter_map(|(index, item)| {
+            (item.var != FRAMEGEN && self.values[index] != self.started[index])
+                .then_some((item.var, self.values[index].as_str()))
+        }).collect();
+        let result = settings_path().and_then(|path| write_settings(&path, edits.iter().copied()));
+        if result.is_ok() {
+            shared.update_restart(&edits);
         }
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
-            .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
-                continue;
-            }
-            kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
-        }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
-        match std::fs::write(&path, text) {
+        drop(shared);
+        match result {
             Ok(()) => {
-                tracing::info!(path = %path.display(), "settings menu: saved");
+                tracing::info!("settings menu: saved");
                 self.started = self.values.clone();
                 self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
                     "SAVED. APPLIES AT THE NEXT START"
@@ -1406,17 +1924,77 @@ impl Menu {
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
-        if let Some(path) = settings_file() {
-            let _ = std::fs::remove_file(path);
+        let _shared = lock_settings();
+        let result = settings_path().and_then(std::fs::remove_file);
+        self.note = match result {
+            Ok(()) => "RESET. PLAY DEFAULTS AT THE NEXT START",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "RESET. PLAY DEFAULTS AT THE NEXT START"
+            }
+            Err(error) => {
+                tracing::warn!(%error, "settings menu: reset failed");
+                "COULD NOT RESET THE SETTINGS FILE"
+            }
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        .to_owned();
     }
 
-    /// Changes a setting and saves it at once: many players changed settings and closed the
-    /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
+    /// Reflects a change from the native screen without restaging a preference.
+    fn sync_frame_generation(&mut self) {
+        {
+            let shared = lock_settings();
+            for &(key, ref value) in &shared.restart {
+                if let Some(index) = ITEMS.iter().position(|item| item.var == key)
+                    && self.values[index] != *value
+                {
+                    self.values[index].clone_from(value);
+                    self.started[index].clone_from(value);
+                    self.changed = true;
+                }
+            }
+        }
+        let state = frame_generation_state();
+        let choice = state.requested;
+        if state.activity != self.frame_generation_activity {
+            self.frame_generation_activity = state.activity;
+            self.changed = true;
+        }
+        let i = ITEMS.iter().position(|item| item.var == FRAMEGEN).unwrap();
+        if choice.value() != self.values[i] {
+            choice.value().clone_into(&mut self.values[i]);
+            choice.value().clone_into(&mut self.started[i]);
+            self.changed = true;
+        }
+    }
+
+    /// Changes a setting, then saves it before publishing any live change.
     fn change_and_save(&mut self, i: usize, step: isize) {
+        self.sync_frame_generation();
+        let previous = self.values.clone();
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
+        if ITEMS[i].var == FRAMEGEN {
+            let selection = FrameGeneration::parse(&self.values[i]);
+            match request_frame_generation(selection) {
+                Ok(outcome) => {
+                    self.started[i].clone_from(&self.values[i]);
+                    self.note = match outcome {
+                        FrameGenerationChange::Queued => "SAVED. REQUESTED FOR THE NEXT PRESENT",
+                        FrameGenerationChange::RestartRequired => "SAVED. RESTART REQUIRED FOR FRAME GENERATION",
+                    }
+                    .to_owned();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "frame generation choice rejected");
+                    self.values = previous;
+                    self.note = "COULD NOT CHANGE FRAME GENERATION".to_owned();
+                }
+            }
+            return;
+        }
+        if !self.save() {
+            self.values = previous;
+        } else if live(&ITEMS[i]) {
+            self.apply_live(i);
             self.note = "SAVED. ON NOW".to_owned();
         }
     }
@@ -1424,6 +2002,9 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        if Self::open() {
+            self.sync_frame_generation();
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -1462,6 +2043,7 @@ impl Menu {
                 self.picking = false;
                 self.binds = None;
                 if !open {
+                    self.sync_frame_generation();
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
@@ -1863,7 +2445,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { frame_generation_activity: FrameGenerationActivity::Unprepared, started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None  };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -1880,6 +2462,71 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
         menu.change_and_save(row, -1);
         assert_eq!(crate::compose::shadow_lift(), 0.3);
+    }
+
+    #[test]
+    fn upscaler_quality_rows_follow_the_requested_provider() {
+        assert!(!dlss_selected("auto", "off"));
+        assert!(dlss_selected("auto", "quality"));
+        assert!(dlss_selected("auto", "ultraperformance"));
+        assert!(dlss_selected("dlss", "off"));
+        assert!(!dlss_selected("title", "quality"));
+        let mut shared = SharedSettings::default();
+        shared.update_restart(&[(CONSOLE, "series-s"), (UPSCALER, "title"), (DLSS, "quality")]);
+        assert!(!requirements_met::<DlssQuality>(&shared));
+        assert!(!requirements_met::<SeriesSResolution>(&shared));
+        assert!(!requirements_met::<SeriesXResolution>(&shared));
+
+        shared.update_restart(&[(UPSCALER, "dlss")]);
+        assert!(requirements_met::<DlssQuality>(&shared));
+        assert!(requirements_met::<SeriesSResolution>(&shared));
+
+        shared.update_restart(&[(CONSOLE, "series-x")]);
+        assert!(requirements_met::<SeriesXResolution>(&shared));
+        assert!(!requirements_met::<SeriesSResolution>(&shared));
+    }
+
+    #[test]
+    fn legacy_dlss_and_series_s_choices_remain_available() {
+        assert_eq!(
+            DlssQuality::from_stored("ultraperformance"),
+            Some(DlssQuality::UltraPerformance),
+        );
+        assert_eq!(
+            SeriesSResolution::from_stored("360"),
+            Some(SeriesSResolution::Render360),
+        );
+        assert_eq!(SeriesSResolution::from_stored("1080"), None);
+        assert!(DlssQuality::VALUES.contains(&("ultraperformance", "ULTRA PERFORMANCE")));
+        assert!(SeriesSResolution::VALUES.contains(&("360", "640X360 (FASTEST)")));
+        assert_eq!(series_s_size("ultraperformance"), "360");
+        assert_eq!(series_s_mode("360", "quality"), Some("ultraperformance"));
+        assert_eq!(
+            series_s_companion(DLSS, "ultraperformance", "quality"),
+            Some((S_RES, "360")),
+        );
+        assert_eq!(
+            series_s_companion(S_RES, "360", "quality"),
+            Some((DLSS, "ultraperformance")),
+        );
+        assert!(dlss_selected("auto", "ultraperformance"));
+    }
+
+    #[test]
+    fn frame_generation_range_respects_provider_and_device_limit() {
+        assert_eq!(frame_generation_option_count_with("dlss", Some("FSR 3"), 2), 6);
+        assert_eq!(frame_generation_option_count_with("auto", Some("FSR 3"), 6), 2);
+        assert_eq!(frame_generation_option_count_with("fsr", Some("DLSS"), 6), 2);
+        assert_eq!(frame_generation_option_count_with("dlss", None, 2), 6);
+        assert_eq!(frame_generation_option_count_with("auto", None, 2), 2);
+        assert_eq!(frame_generation_option_count_with("dlss", Some("DLSS"), 4), 4);
+        assert_eq!(frame_generation_option_count_with("dlss", Some("DLSS"), 6), 6);
+        assert!(!FrameGenProvider::Dlss.matches_presenter(Some("FSR 3")));
+        assert!(FrameGenProvider::Dlss.matches_presenter(Some("DLSS")));
+        assert_eq!(frame_generation_option_count_with("fsr4", Some("FSR 4"), 6), 2);
+        assert_eq!(frame_generation_option_count_with("auto", Some("FSR 4"), 6), 2);
+        assert!(!FrameGenProvider::Fsr4.matches_presenter(Some("FSR 3")));
+        assert!(FrameGenProvider::Fsr4.matches_presenter(Some("FSR 4")));
     }
 
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
@@ -1975,7 +2622,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2003,7 +2650,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -2018,7 +2665,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2109,7 +2756,6 @@ mod tests {
         menu.values[fg] = "0".to_owned();
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
-        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
         let lines = menu.lines();
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
         menu.change(fg, -1);
@@ -2119,20 +2765,66 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_saves_before_it_calls_the_presenter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        std::fs::write(&path, "# keep this\r\nVICTORY_OTHER=1\r\nVICTORY_MENU_FRAMEGEN=2").unwrap();
+        let mut state = Some(FrameGeneration::X2);
+        let outcome = save_frame_generation(FrameGeneration::Off, &mut state, &path, Some(|times| {
+            assert_eq!(times, 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),
+                "# keep this\r\nVICTORY_OTHER=1\r\nVICTORY_MENU_FRAMEGEN=0\r\n");
+        })).unwrap();
+        assert_eq!(outcome, FrameGenerationChange::Queued);
+        assert_eq!(state, Some(FrameGeneration::Off));
+    }
+
+    #[test]
+    fn a_failed_frame_generation_save_leaves_the_choice_and_presenter_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        std::fs::write(&path, "VICTORY_MENU_FRAMEGEN=2").unwrap();
+        let temporary = path.with_extension(format!("settings.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        let mut state = Some(FrameGeneration::X2);
+        let result = save_frame_generation(FrameGeneration::Off, &mut state, &path,
+            Some(|_| panic!("presenter called after failed save")));
+        assert!(result.is_err());
+        assert_eq!(state, Some(FrameGeneration::X2));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "VICTORY_MENU_FRAMEGEN=2");
+    }
+
+    #[test]
+    fn an_unprepared_presenter_leaves_the_saved_choice_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        let mut state = None;
+        let outcome = save_frame_generation(
+            FrameGeneration::X2, &mut state, &path, None::<fn(u32)>,
+        ).unwrap();
+        assert_eq!(outcome, FrameGenerationChange::RestartRequired);
+        assert_eq!(state, Some(FrameGeneration::X2));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "VICTORY_MENU_FRAMEGEN=2\r\n");
+    }
+
+    #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
+        menu.at = x;
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
         menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
+        menu.at = s;
         assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
+        menu.at = console;
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
         // the size and DLSS's mode follow each other on Series S
@@ -2184,7 +2876,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2206,7 +2898,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2241,7 +2933,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), frame_generation_activity: FrameGenerationActivity::Unprepared, changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

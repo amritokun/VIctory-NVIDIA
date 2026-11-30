@@ -6314,6 +6314,12 @@ mod membench;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
+pub use menu::{
+    ConsoleProfile, DlssQuality, FrameGenProvider, FrameGeneration, FrameGenerationActivity,
+    FrameGenerationChange, FrameGenerationState, GraphicsChoice, GraphicsUpscaler, Requirement,
+    SeriesSResolution, SeriesXResolution, frame_generation_option_count,
+    frame_generation_provider_ready, frame_generation_state, log_graphics_memory, request_frame_generation,
+};
 mod panel;
 pub(crate) mod place;
 mod pacing;
@@ -8771,11 +8777,11 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut submission = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
-                timing.next(name);
+            if let Some(submission) = &mut submission {
+                submission.next(name);
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());

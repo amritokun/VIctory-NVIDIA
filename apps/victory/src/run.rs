@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "monitor.rs"]
+mod monitor;
 
 #[path = "heap_budget.rs"]
 mod heap_budget;
@@ -577,6 +579,10 @@ pub fn run(
     let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
+    #[cfg(feature = "diagnostics")]
+    if execute {
+        crate::menu_trace::start(&image)?;
+    }
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(
