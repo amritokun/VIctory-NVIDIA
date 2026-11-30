@@ -317,7 +317,38 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let made = CARD_BYTES[0].load(Ordering::Relaxed);
+    if card_room_settled(made, crate::host::now_ms()) {
+        return 0;
+    }
+    card_limits().1.min(SEEN).saturating_sub(made + CARD_REFUSED[1].load(Ordering::Relaxed))
+}
+
+/// Whether the room [`card_room_kept`] keeps is given up: the copies made
+/// (`made` bytes, some) have not changed by 16 MiB for
+/// `VICTORY_CARD_ROOM_FOR_BUFFERS_SETTLE_MS` (20,000; 0: kept for the run,
+/// as before). On an RTX 3070 Ti with 4.9 GB of budget 726 MB stayed kept
+/// for copies that never came, whole sessions long, while the texture
+/// queue said "no room" and foliage drew white (2026-11-30). It comes back
+/// when the copies change again (a new area's burst).
+fn card_room_settled(made: u64, now: u64) -> bool {
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_BUFFERS_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20_000)
+    });
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let (last, since) = (SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed));
+    let (last, since) = settled_seen(last, since, made, now);
+    SEEN[0].store(last, Ordering::Relaxed);
+    SEEN[1].store(since, Ordering::Relaxed);
+    settle > 0 && made > 0 && now.saturating_sub(since) >= settle
+}
+
+/// [`card_room_settled`]'s record of the copies' bytes (`last`) and of
+/// when they last changed by 16 MiB or more (`since`, ms), with `made` now.
+fn settled_seen(last: u64, since: u64, made: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 16 << 20;
+    if made.abs_diff(last) >= STEP || (since == 0 && made > 0) { (made, now) } else { (last, since) }
 }
 
 /// The copies in the card's memory.
