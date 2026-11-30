@@ -75,8 +75,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
-    ("VICTORY_HELPER_PRIORITY", "1"),
+    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms).
+    // "on", not a number: a number is also given to the eight threads that translate lists (`cores::ask`),
+    // level with the submitting thread; "on" raises only the helpers (`cores::helpers_raised`).
+    ("VICTORY_HELPER_PRIORITY", "on"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
@@ -173,6 +175,12 @@ fn stale_switch(name: &str) -> bool {
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
+
+/// Own memory up to which a card plays without the texture pool (`VICTORY_TEXTURE_POOL=0`): on
+/// 8 GB cards the pool's 64 MB blocks held 1 to 1.7 GB of holes and the card ran out of memory,
+/// then the device was lost (#597, #196); a 12 GB card played 47 minutes with it (#604).
+const POOL_MEMORY: u64 = 8 << 30;
+
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -408,7 +416,13 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
-fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+/// `card_memory`: the playing card's own memory (`hardware_adapter`), None when not known.
+fn settings(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    card_memory: Option<u64>,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
@@ -444,6 +458,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // Before the menu's and `--set`'s switches, which still win.
+    if card_memory.is_some_and(|m| m <= POOL_MEMORY) {
+        set("VICTORY_TEXTURE_POOL", "0");
+    }
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -541,6 +559,35 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     (s, series_s)
+}
+
+/// Physical memory up to which the host copies of title memory are cut finer, as
+/// `scripts/play-foxhound.ps1` does (5e6a8163): on a PC of 16 GB the game committed 17 to
+/// 18 GB and paged up to 270,000 times a second (docs/test-results-2026-11-29.md, runs F, G).
+const SMALL_RAM: u64 = 16_896 << 20;
+
+/// `VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1` on a PC with [`SMALL_RAM`] or less, unless
+/// the menu or `--set` named them.
+fn small_ram_windows(s: &mut BTreeMap<String, String>, ram: Option<u64>) {
+    if ram.is_some_and(|r| r <= SMALL_RAM) {
+        s.entry("VICTORY_WINDOW_KB".to_owned()).or_insert_with(|| "1024".to_owned());
+        s.entry("VICTORY_WINDOW_TAILS".to_owned()).or_insert_with(|| "1".to_owned());
+    }
+}
+
+/// The PC's physical memory.
+fn pc_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+/// The own memory of the card the layer plays on.
+fn card_memory() -> Option<u64> {
+    victory_shader::emit::host::hardware_adapter().map(|(_, _, own)| own)
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1205,14 +1252,15 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
+    let (planned, _) = settings(o, &menu, Some(Path::new(".")), None);
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let (mut s, series_s) = settings(o, &menu, streamline.as_deref(), card_memory());
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    small_ram_windows(&mut s, pc_ram());
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -1572,7 +1620,7 @@ mod tests {
     #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
-        let (s, series_s) = settings(&options(), &[], Some(dir));
+        let (s, series_s) = settings(&options(), &[], Some(dir), None);
         assert!(!series_s);
         for (k, v) in SETTINGS {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
@@ -1587,7 +1635,7 @@ mod tests {
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
-        let (s, _) = settings(&o, &[], Some(dir));
+        let (s, _) = settings(&o, &[], Some(dir), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
@@ -1599,7 +1647,7 @@ mod tests {
 
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
-        let (s, _) = settings(&options(), &[], None);
+        let (s, _) = settings(&options(), &[], None, None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
@@ -1611,7 +1659,7 @@ mod tests {
         // game (#331, #459)
         let mut o = options();
         o.framegen_ready = true;
-        let (s, _) = settings(&o, &[], None);
+        let (s, _) = settings(&o, &[], None, None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
     }
 
@@ -1620,11 +1668,11 @@ mod tests {
         let mut o = options();
         o.dlss = "off".into();
         let menu = parse_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_DLSS=balanced\r\n");
-        let (missing, _) = settings(&o, &menu, None);
+        let (missing, _) = settings(&o, &menu, None, None);
         assert_eq!(missing["VICTORY_MENU_DLSS"], "balanced");
         assert!(!missing.contains_key("VICTORY_DLSS"));
         assert!(!missing.contains_key("VICTORY_DLSS_MODE"));
-        let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")));
+        let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")), None);
         assert_eq!(installed["VICTORY_DLSS_MODE"], "balanced");
         assert_eq!(installed["VICTORY_DLSS"], "1");
     }
@@ -1634,7 +1682,7 @@ mod tests {
         let mut options = options();
         options.fg_type = "fsr4".to_owned();
         options.framegen = Some(2);
-        let (settings, _) = settings(&options, &[], None);
+        let (settings, _) = settings(&options, &[], None, None);
         assert_eq!(settings["VICTORY_PC_FSR"], "1");
         assert_eq!(settings["VICTORY_FSR_FRAMEGEN"], "4");
         assert_eq!(settings["VICTORY_DLSS_MODE"], "quality");
@@ -1645,7 +1693,7 @@ mod tests {
 
     #[test]
     fn what_dlss_off_turns_off_is_said() {
-        let note = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.remove(NO_DLSS_NOTE);
+        let note = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir, None).0.remove(NO_DLSS_NOTE);
         let mut o = options();
         assert_eq!(note(&o, "", None), None);
         (o.series_s, o.framegen, o.dlss) = (true, Some(2), "performance".to_owned());
@@ -1662,14 +1710,14 @@ mod tests {
         let mut o = options();
         o.framegen = Some(3);
         let menu = parse_menu("VICTORY_MENU_FG_TYPE=fsr\r\n");
-        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), None));
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("3")));
         assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
         // dlss: no FSR 3
         o.fg_type = "dlss".to_owned();
-        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
     }
 
@@ -1680,7 +1728,7 @@ mod tests {
         let mut o = options();
         o.dlss = "dlaa".to_owned();
         o.framegen = Some(3);
-        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_DLSS"), Some("1"));
         assert_eq!(get("VICTORY_DLSS_MODE"), Some("dlaa"));
@@ -1697,7 +1745,7 @@ mod tests {
              VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=\r\n\
              VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
         );
-        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(series_s);
         // the Series S profile has no picture size of its own
@@ -1716,46 +1764,46 @@ mod tests {
         let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
         let s_menu = |more: &str| parse_menu(&format!("VICTORY_MENU_CONSOLE=series-s\r\n{more}"));
         // not saved yet: the DLSS mode's size, and the mode as it was
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")), None);
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("626"));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("balanced"));
         // 540 with DLSS: its performance mode, whatever the DLSS line held
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")), None);
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_FSR_PATH"), None);
         // 360 with DLSS: ultra performance
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality
 VICTORY_MENU_S_RES=360
-"), Some(Path::new("x")));
+"), Some(Path::new("x")), None);
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
         // no DLAA on Series S (its game stops at that scene size): 720 at quality, from the
         // DLSS line, a 1080 saved before, or --dlss dlaa
         for more in ["VICTORY_MENU_DLSS=dlaa\r\n", "VICTORY_MENU_DLSS=dlaa\r\nVICTORY_MENU_S_RES=1080\r\n"] {
-            let (s, _) = settings(&options(), &s_menu(more), Some(Path::new("x")));
+            let (s, _) = settings(&options(), &s_menu(more), Some(Path::new("x")), None);
             assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"), "{more}");
             assert_eq!((get(&s, "VICTORY_MENU_S_RES").as_deref(), get(&s, "VICTORY_MENU_DLSS").as_deref()), (Some("720"), Some("quality")));
         }
         let mut o = options();
         (o.series_s, o.dlss) = (true, "dlaa".to_owned());
-        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")), None);
         assert!(series_s);
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
         // Series X keeps it
-        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")), None);
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("dlaa"));
         // without DLSS (off, or no NVIDIA files): the game's 720, never the title's FidelityFX path
         for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=540\r\n", None)] {
-            let (s, _) = settings(&options(), &s_menu(more), dir);
+            let (s, _) = settings(&options(), &s_menu(more), dir, None);
             assert_eq!((get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None, None));
             assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
         }
         // 720 without DLSS: the game as it is
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n"), None);
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n"), None, None);
         assert_eq!((get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None));
         // Series X: the Series S size changes nothing
-        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")), None);
         assert!(!series_s);
         assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
     }
@@ -1764,23 +1812,62 @@ VICTORY_MENU_S_RES=360
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
-        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned(), "VICTORY_HELPER_PRIORITY=1".to_owned()];
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
         // no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        // a value of the user's wins over the launcher's "on"
+        assert_eq!(get("VICTORY_HELPER_PRIORITY"), Some("1"));
     }
 
     #[test]
     fn an_explicit_texture_room_limit_is_not_marked_as_a_frame_generation_reserve() {
         let mut o = options();
         o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
-        let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
+        let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")), None);
         assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+    }
+
+    #[test]
+    fn pcs_of_16_gb_or_less_cut_host_copies_finer() {
+        let windows = |ram: Option<u64>, mine: Option<&str>| {
+            let mut s = BTreeMap::new();
+            if let Some(v) = mine {
+                s.insert("VICTORY_WINDOW_KB".to_owned(), v.to_owned());
+            }
+            small_ram_windows(&mut s, ram);
+            (s.get("VICTORY_WINDOW_KB").cloned(), s.get("VICTORY_WINDOW_TAILS").cloned())
+        };
+        // 16 GB says 15.1 to 16 GiB; 32 GB or unknown: as before
+        assert_eq!(windows(Some(15_507 << 20), None), (Some("1024".to_owned()), Some("1".to_owned())));
+        assert_eq!(windows(Some(32 << 30), None), (None, None));
+        assert_eq!(windows(None, None), (None, None));
+        // the menu's or --set's value wins
+        assert_eq!(windows(Some(15_507 << 20), Some("4096")).0.as_deref(), Some("4096"));
+    }
+
+    #[test]
+    fn cards_of_8_gb_or_less_play_without_the_texture_pool() {
+        let pool = |memory: Option<u64>, more: &[&str]| {
+            let mut o = options();
+            o.more = more.iter().map(|m| (*m).to_owned()).collect();
+            settings(&o, &[], None, memory).0.get("VICTORY_TEXTURE_POOL").cloned()
+        };
+        // an RTX 5060 8 GB says 7895 MB; unknown or 12 GB: the pool, as before
+        assert_eq!(pool(Some(7895 << 20), &[]).as_deref(), Some("0"));
+        assert_eq!(pool(Some(8 << 30), &[]).as_deref(), Some("0"));
+        assert_eq!(pool(Some(12 << 30), &[]).as_deref(), Some("1"));
+        assert_eq!(pool(None, &[]).as_deref(), Some("1"));
+        // asked for, it is on: `--set`, or what the menu saved
+        assert_eq!(pool(Some(7895 << 20), &["VICTORY_TEXTURE_POOL=1"]).as_deref(), Some("1"));
+        let menu = parse_menu("VICTORY_TEXTURE_POOL=1
+");
+        assert_eq!(settings(&options(), &menu, None, Some(4 << 30)).0["VICTORY_TEXTURE_POOL"], "1");
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).
@@ -1857,7 +1944,7 @@ VICTORY_MENU_S_RES=360
     fn mfg_unlocker_is_loaded_only_with_dlss_frame_generation() {
         let dir = Path::new(r"C:\nvidia");
         let on = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
-        let loaded = |o: &Play, menu: &[(String, String)]| mfg_loaded(&settings(o, menu, Some(dir)).0);
+        let loaded = |o: &Play, menu: &[(String, String)]| mfg_loaded(&settings(o, menu, Some(dir), None).0);
         let mut o = options();
         // frame generation off and not made ready, the default
         assert!(!loaded(&o, &on));
@@ -1872,7 +1959,7 @@ VICTORY_MENU_S_RES=360
         o.framegen_ready = true;
         assert!(loaded(&o, &on));
         // without NVIDIA's files there is no DLSS, nor its frame generation
-        assert!(!mfg_loaded(&settings(&o, &on, None).0));
+        assert!(!mfg_loaded(&settings(&o, &on, None, None).0));
     }
 
     /// Settings read again after `prepare` clears the others survive it.

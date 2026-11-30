@@ -859,6 +859,58 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_all() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+
+/// Why a draw or dispatch was dropped ([`take_drop_causes`]), in the order
+/// of [`DROP_CAUSES`]: set where it fails, read where it is counted.
+pub(crate) const WHY_NULL: u8 = 0;
+pub(crate) const WHY_LEFT_OUT: u8 = 1;
+pub(crate) const WHY_MAKING: u8 = 2;
+pub(crate) const WHY_UNTRANSLATED: u8 = 3;
+pub(crate) const WHY_REFUSED: u8 = 4;
+const WHY_KIND: u8 = 5;
+const WHY_BIND: u8 = 6;
+const WHY_ROOT_SLOTS: u8 = 7;
+const WHY_INDEX: u8 = 8;
+const WHY_BUILDER: u8 = 9;
+const WHY_OTHER: u8 = 10;
+
+/// What each cause is called in the line.
+pub(crate) const DROP_CAUSES: [&str; 11] = [
+    "no pipeline bound",
+    "pipeline left out on purpose",
+    "pipeline being made",
+    "a shader that does not translate",
+    "pipeline refused by the host",
+    "pipeline of another kind",
+    "binding failed (tables, views, title memory)",
+    "no free slot for a root view",
+    "index buffer without a host copy",
+    "ray-tracing builder off",
+    "other (rectangles, mesh tests)",
+];
+
+static DROP_COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+thread_local! {
+    static WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(WHY_OTHER) };
+}
+
+/// Notes why the draw being prepared on this thread fails; `false`.
+fn why(cause: u8) -> bool {
+    WHY.set(cause);
+    false
+}
+
+/// Counts a dropped draw or dispatch, by the cause last noted on this thread.
+fn count_drop() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    DROP_COUNTS[usize::from(WHY.replace(WHY_OTHER))].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The dropped draws and dispatches by cause since the last call.
+pub(crate) fn take_drop_causes() -> [u64; 11] {
+    std::array::from_fn(|i| DROP_COUNTS[i].swap(0, Ordering::Relaxed))
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -1315,6 +1367,15 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_HELD_HOT=1` (off by default; needs `VICTORY_SAMPLED_MARKS=1`):
+/// while the card has no room, every eighth frame the slots held back for
+/// it that a shader sampled in the last 60 frames are due again at once
+/// (`HostHeap::texture_slots_hot_back`), instead of after their hold of
+/// about four seconds or once the card has room.
+fn held_hot() -> bool {
+    crate::asked_for!("VICTORY_HELD_HOT")
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -2503,6 +2564,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        WHY.set(WHY_OTHER);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2515,11 +2577,11 @@ impl State {
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
-            return false;
+            return why(crate::pipeline::why_no_host(self.pipeline as This));
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return why(WHY_KIND);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2540,6 +2602,9 @@ impl State {
             }
         }
         if !self.bind(list, p, false) {
+            if WHY.get() == WHY_OTHER {
+                why(WHY_BIND);
+            }
             return false;
         }
         let l = &list.list;
@@ -2573,7 +2638,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return why(WHY_INDEX);
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -3077,7 +3142,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return why(WHY_ROOT_SLOTS);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
@@ -3153,7 +3218,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return why(WHY_ROOT_SLOTS);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
@@ -3983,33 +4048,33 @@ impl State {
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
+        let frame_cap = if frame_pass { texspk_pass_ms() } else { None };
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
-        // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
-        // queue prep and due snapshot when this frame's pass time ceiling is
-        // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
-        if crate::descriptor::host::due_index()
-            && frame_pass
-            && let Some(cap) = texspk_pass_ms()
-            && PASS_FRAME.load(Ordering::Relaxed) == frame
-        {
+        // Before counting the due slots, use the largest cap this pass could
+        // get, including catch-up when there is room and RAM is not pressured.
+        let cap_spent = frame_cap.is_some_and(|cap| {
             let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
-            if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
-                before(1, || {
-                    host.texture_views_remade();
-                    host.texture_slots_flip();
-                });
-                return false;
-            }
+            PASS_FRAME.load(Ordering::Relaxed) == frame
+                && PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000)
+        });
+        if cap_spent && crate::descriptor::host::due_index() {
+            before(1, || {
+                host.texture_views_remade();
+                host.texture_slots_flip();
+            });
+            return false;
         }
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+            } else if held_hot() && frame.is_multiple_of(8) {
+                // No room: those a shader samples now come back all the same.
+                host.texture_slots_hot_back(frame);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -4032,9 +4097,14 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
+        // The flat queue still processes remaps and publishes completed views,
+        // but an exhausted frame cannot use the due snapshot or its ordering.
+        if cap_spent {
+            return false;
+        }
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }, frame_pass && !room));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4042,7 +4112,7 @@ impl State {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
                 let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16, false);
                 for (slot, knew) in ahead.into_iter().zip(ahead_known) {
                     if !taken.contains(&slot.0) {
                         due.push(slot);
@@ -4119,8 +4189,8 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
+        let span = match frame_cap {
+            Some(cap) => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
@@ -4642,7 +4712,7 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
+        if frame_cap.is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
@@ -4690,13 +4760,15 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
+        WHY.set(WHY_OTHER);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(WHY_BUILDER);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4709,7 +4781,8 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(crate::pipeline::why_no_host(self.pipeline as This));
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4725,7 +4798,10 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            if WHY.get() == WHY_OTHER {
+                why(WHY_BIND);
+            }
+            count_drop();
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4797,12 +4873,19 @@ impl State {
     /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// reflections hold earlier frames' bytes. An explicitly requested reflection estimate
+    /// also needs the miss output for the layers it can use.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || crate::ambient::raymiss_sky().is_some()
+            || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !crate::ambient::keep_miss_for_specular(layer)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4827,10 +4910,7 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
+        if role == Role::Miss && !crate::ambient::specular_layer(layer) {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
@@ -4948,6 +5028,14 @@ impl State {
                 _ => false,
             }
         };
+        // `VICTORY_RAYMISS_SKY`: the sky the miss program gave, scaled; no
+        // depth needed, and nothing else of the estimate.
+        if role == Role::Miss
+            && let Some((desc, handle)) = image.as_ref()
+            && crate::ambient::sky_after(list, layer, desc, *handle)
+        {
+            return true;
+        }
         if role == Role::Resolve && crate::ambient::neutral_level().is_some() && neutral_view()
             && let Some((desc, handle)) = image.as_ref()
             && crate::ambient::neutral_after(list, role, desc, *handle)
@@ -5456,7 +5544,7 @@ impl State {
             false
         };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6127,7 +6215,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6311,7 +6399,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7999,6 +8087,21 @@ mod tests {
         assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
         assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
         assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
+    }
+
+    /// Each drop counts under the cause noted last on its thread, and a
+    /// drop with none noted under "other". (Other tests may drop draws too:
+    /// at least these.)
+    #[test]
+    fn drops_are_counted_by_the_cause_noted_last() {
+        use super::{WHY_INDEX, WHY_OTHER, count_drop, take_drop_causes, why};
+        assert!(!why(WHY_INDEX));
+        count_drop();
+        count_drop();
+        let causes = take_drop_causes();
+        assert!(causes[usize::from(WHY_INDEX)] >= 1);
+        assert!(causes[usize::from(WHY_OTHER)] >= 1);
+        assert_eq!(super::DROP_CAUSES.len(), causes.len());
     }
 
     #[test]

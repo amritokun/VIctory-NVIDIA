@@ -73,6 +73,16 @@ pub(crate) struct Shadow {
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
     merging: RwLock<()>,
+    /// Held while the copy is refreshed ([`Shadow::update`]) and while
+    /// shaders are first said to write it ([`Shadow::gpu_writes`]): a refresh
+    /// at the title's submit (`crate::host::early_refresh`) runs beside the
+    /// submitting thread's, and must never be copying while the copy becomes
+    /// one that shaders write.
+    refreshing: Mutex<()>,
+    /// Refreshes at the title's submit of this copy so far, and whether the
+    /// last refresh was one (for `VICTORY_REFRESH_CHECK`'s word on it).
+    ahead_refreshes: AtomicU64,
+    last_ahead: std::sync::atomic::AtomicBool,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -122,6 +132,10 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_MEM_ATTRS=1`: the attribute class of the title memory
+    /// at `start` (`crate::memattrs`), and whether a refresh copied anything yet.
+    pub(crate) attr: u8,
+    uploaded: std::sync::atomic::AtomicBool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -142,6 +156,13 @@ impl CardCpu {
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if Self::private_enabled()
+            && lazy_mirror::on()
+            && let Some(data) = usize::try_from(size).ok().and_then(lazy_mirror::reserve)
+        {
+            PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+            return Some((Self::Private { address: data as usize, size }, data));
+        }
         if Self::private_enabled() {
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -163,6 +184,8 @@ impl Drop for CardCpu {
     fn drop(&mut self) {
         if let Self::Private { address, size } = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // Out of the lazy table first: no fault may commit into it once released.
+            lazy_mirror::forget(*address);
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
@@ -2529,10 +2552,23 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// This thread does its own work only ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on [`wide`] work asked on this thread is done on it, and it never
+/// takes other threads' jobs: a refresh at the title's submit holds a copy's
+/// lock while it refreshes, and a job of the submission's waiting for that
+/// lock would wait for itself.
+pub(crate) fn alone() {
+    ALONE.set(true);
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || ALONE.get() {
         for job in jobs {
             job();
         }
@@ -2627,6 +2663,15 @@ pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
         return Beside(None);
     }
     Beside(Some(queued(copy_jobs(copies, false), 0)))
+}
+
+/// [`wide_run`] without the wait: `jobs` begun on the kept threads, done
+/// when the result is dropped (`crate::host`'s `VICTORY_REFRESH_BESIDE`).
+pub(crate) fn run_beside(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Beside {
+    if jobs.is_empty() {
+        return Beside(None);
+    }
+    Beside(Some(queued(jobs, 0)))
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -3539,6 +3584,22 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
+
+/// Why a refresh at the title's submit leaves a copy to the submission
+/// ([`Shadow::not_ahead`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum NotAhead {
+    /// Shaders write it (or the card reads title memory itself).
+    Written,
+    /// In the card's memory.
+    Card,
+    /// Guarded view memory.
+    Guarded,
+    /// Not write-watched, or not known yet.
+    Unwatched,
+    /// A window of title memory outside buffers.
+    Window,
+}
 
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
@@ -4484,6 +4545,76 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For `VICTORY_REFRESH_CHECK` ([`Shadow::refresh_check`]): the refreshes in a
+/// row that found a block of a copy differing from title memory, the block
+/// found so again with `before` before, of the same copy or not, and whether
+/// the copy's bytes there moved since.
+///
+/// Copies can overlap at the same address: a new copy starts its own count.
+/// And a copy whose bytes moved was brought up to date by the refresh: title
+/// memory was written again between it and the look (in play log
+/// 20261129-150547, 65 warnings of one 50 MB copy, every one with the copy
+/// and title memory moved, as the intro's transitions rewrote it). A block
+/// that stays stale keeps its bytes while title memory has others.
+fn mismatches_in_a_row(before: u32, same_copy: bool, copy_moved: bool) -> u32 {
+    if same_copy && !copy_moved { before.saturating_add(1) } else { 1 }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::mismatches_in_a_row as next;
+
+    /// Only a block whose copy holds still while title memory differs counts
+    /// up to the warning; another copy, or one the refresh moved, starts over.
+    #[test]
+    fn only_a_copy_that_holds_still_counts_up() {
+        assert_eq!(next(next(next(0, true, false), true, false), true, false), 3);
+        assert_eq!(next(2, true, true), 1, "the refresh took new bytes: a write after it");
+        assert_eq!(next(2, false, false), 1, "another copy at the same address");
+    }
+}
+
+/// Bytes of the snapshots copies in the PC's memory hold now (the copy's
+/// bytes from before shaders write it, to compare with once they have).
+static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The memory host copies of title memory take, in bytes ([`live_bytes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveBytes {
+    /// Host copies alive.
+    pub(crate) copies: u64,
+    /// In the PC's memory: the copies' own bytes (for copies in the card's
+    /// memory, their CPU side), but windows mapped from the card.
+    pub(crate) ram: u64,
+    /// Of the PC's memory, what only serves to compare: snapshots in use,
+    /// and the snapshot buffers kept for reuse.
+    pub(crate) ram_compare: u64,
+    /// In the card's memory: copies' card sides (and windows and
+    /// write-combined copies mapped from it).
+    pub(crate) card: u64,
+    /// Of the card's memory, what only serves to compare: the hashes of
+    /// pieces of copies there.
+    pub(crate) card_compare: u64,
+}
+
+/// The memory host copies of title memory take now: in the PC's memory,
+/// on the card, and of each what only serves to compare. Counters, and one
+/// short lock over the snapshot buffers kept.
+///
+/// shortcut: a write-combined copy mapped from the card (`VICTORY_WC_BAR`)
+/// counts in `ram` as well as in `card`; a counter of its own if they matter.
+pub(crate) fn live_bytes() -> LiveBytes {
+    let pool: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let ram_compare = SNAPSHOT_BYTES.load(Ordering::Relaxed) + pool;
+    LiveBytes {
+        copies: LIVE[0].load(Ordering::Relaxed),
+        ram: LIVE[1].load(Ordering::Relaxed).saturating_sub(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)) + ram_compare,
+        ram_compare,
+        card: CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        card_compare: CARD_BYTES[1].load(Ordering::Relaxed),
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -4493,6 +4624,10 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        crate::memattrs::copy_gone(self.attr, self.len);
+        if self.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5214,6 +5349,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        crate::memattrs::copy_gone(shadow.attr, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -5304,6 +5440,9 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
+            refreshing: Mutex::new(()),
+            ahead_refreshes: AtomicU64::new(0),
+            last_ahead: std::sync::atomic::AtomicBool::new(false),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
@@ -5322,6 +5461,8 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            attr: crate::memattrs::copy_made(start as usize, len),
+            uploaded: Default::default(),
         }
     }
 
@@ -5356,6 +5497,9 @@ impl Shadow {
             list.note_batch_write(address, len);
             return;
         }
+        // Not while a refresh at the title's submit copies into it: from here
+        // on none does.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -5463,6 +5607,9 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Not while a refresh at the title's submit copies into it: it looks
+        // at the ranges shaders may be writing under this lock.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -5509,6 +5656,9 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_none() {
+            SNAPSHOT_BYTES.fetch_add(self.len, Ordering::Relaxed);
+        }
         let snapshot = before.get_or_insert_with(|| pooled(total));
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
@@ -5856,6 +6006,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            SNAPSHOT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
             give_back(bytes);
         }
     }
@@ -6245,6 +6396,74 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // (Only with the switch: nothing else refreshes beside the submission.)
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
+        self.last_ahead.store(false, Ordering::Relaxed);
+        self.update_held(address, len)
+    }
+
+    /// [`Shadow::update`] at the title's submit (`crate::host::early_refresh`),
+    /// of a copy that shaders never write: `None` if another thread is
+    /// refreshing it, or it is not such a copy (any more): in the card's
+    /// memory, not write-watched by the kernel, written by shaders, or with
+    /// ranges shaders may be writing are left to the submission.
+    /// `cards`: copies in the card's memory too (`VICTORY_REFRESH_AT_SUBMIT=2`).
+    pub(crate) fn update_ahead(&self, address: usize, len: usize, cards: bool) -> Option<usize> {
+        let _refreshing = self.refreshing.try_lock().ok()?;
+        // (Looked at under the lock: `gpu_writes` and `writing` take it before
+        // they say so.)
+        if self.not_ahead(cards).is_some() || self.writes_pending() {
+            return None;
+        }
+        self.ahead_refreshes.fetch_add(1, Ordering::Relaxed);
+        self.last_ahead.store(true, Ordering::Relaxed);
+        Some(self.update_held(address, len))
+    }
+
+    /// Whether a refresh at the title's submit may take the copy: never
+    /// written by shaders, write-watched by the kernel, on the CPU's side alone
+    /// or, with `cards`, in the card's memory (whose CPU side it then brings up
+    /// to date, and notes to go up, as the submission's refresh does). Else
+    /// why not.
+    ///
+    /// Not guarded view memory: the submitting thread opens a block's guards
+    /// before it copies into title memory there, and a refresh beside it could
+    /// guard the block again in between and never hear of that copy. The
+    /// kernel's dirty bits see every write.
+    pub(crate) fn not_ahead(&self, cards: bool) -> Option<NotAhead> {
+        if self.place.is_some() || self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed) {
+            return Some(NotAhead::Written);
+        }
+        if self.window && !crate::host::early_refresh::windows() {
+            return Some(NotAhead::Window);
+        }
+        if let Some(card) = &self.card {
+            if !cards || crate::host::upcheck::on() {
+                return Some(NotAhead::Card);
+            }
+            // Compared on the card (declared or looked at through views picked
+            // by index: `Host::card_before`), or landed in: what the card wrote
+            // comes back into its CPU side beside the submission.
+            if self.landing.load(Ordering::Acquire) || card.before.get().is_some() {
+                return Some(NotAhead::Written);
+            }
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            1 => None,
+            GUARDED if crate::host::early_refresh::guarded() => None,
+            GUARDED => Some(NotAhead::Guarded),
+            _ => Some(NotAhead::Unwatched),
+        }
+    }
+
+    /// [`Shadow::update`] with `refreshing` held.
+    fn update_held(&self, address: usize, len: usize) -> usize {
+        let n = self.update_held_ranges(address, len);
+        crate::memattrs::refreshed(self.attr, &self.uploaded, n);
+        n
+    }
+
+    fn update_held_ranges(&self, address: usize, len: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6496,8 +6715,16 @@ impl Shadow {
             return;
         }
         const SAMPLE: usize = 256;
-        // Blocks found differing: how many refreshes in a row.
-        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+        // Blocks found differing: how many refreshes in a row, and at the
+        // last of them the copy, and hashes of its sample and title memory's.
+        type Seen = (u32, u64, u64, u64);
+        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, Seen>>> = Mutex::new(None);
+        let hash = |bytes: &[u8]| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        };
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
         let mut title = [0u8; SAMPLE];
@@ -6513,9 +6740,16 @@ impl Shadow {
                 if copy == &title[..n] {
                     map.remove(&at);
                 } else {
-                    let times = map.entry(at).or_insert(0);
-                    *times += 1;
-                    if *times == 3 {
+                    let (copy_hash, title_hash) = (hash(copy), hash(&title[..n]));
+                    let seen = map.entry(at).or_insert((0, self.id, copy_hash, title_hash));
+                    // Which side moved since the last refresh that found it so
+                    // (of the same copy): the copy (something wrote it that is
+                    // no refresh: the card, in place or through an undeclared
+                    // view) or title memory (a write nothing told of).
+                    let (same_copy, copy_moved, title_moved) = (seen.1 == self.id, seen.2 != copy_hash, seen.3 != title_hash);
+                    let times = mismatches_in_a_row(seen.0, same_copy, copy_moved);
+                    *seen = (times, self.id, copy_hash, title_hash);
+                    if times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
                             tracing::warn!(
@@ -6527,6 +6761,17 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
+                                // How it is watched (1 the kernel, 2 not, 3
+                                // guarded), and the refreshes at the title's
+                                // submit: of it so far, whether this was one,
+                                // and on which thread this one ran.
+                                watched = self.watched.load(Ordering::Relaxed),
+                                ahead_refreshes = self.ahead_refreshes.load(Ordering::Relaxed),
+                                this_one_ahead = self.last_ahead.load(Ordering::Relaxed),
+                                thread = std::thread::current().name().unwrap_or("?"),
+                                same_copy,
+                                copy_moved,
+                                title_moved,
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
@@ -6845,6 +7090,9 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
+            if self.card.is_some() {
+                lazy_mirror::before_kernel_write(at, to.saturating_sub(from));
+            }
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
@@ -6984,6 +7232,9 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
+        // Not while a refresh at the title's submit copies into it: a copy with
+        // its bytes from before is left to the submission from now on.
+        let _refreshing = crate::host::early_refresh::on().then(|| self.refreshing.lock().unwrap_or_else(|e| e.into_inner()));
         if card.before.get().is_some() {
             return false;
         }
@@ -9976,3 +10227,219 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+/// CPU mirrors committed only where touched (`VICTORY_CARD_CPU_LAZY=1`; off
+/// by default, and only with `VICTORY_CARD_CPU_HEAP=1`, whose mirrors the
+/// card never reads). Run H (2026-11-29, `docs/ram-prive-2026-11-29.md`):
+/// 21.2 GB private on a 16 GB PC, 1.14 GB of it the CPU sides of copies in
+/// the card's memory, which hold the title's bytes again; and of windows, of
+/// which these are many, 1,988 of 3,236 MB were ever copied (run of
+/// `docs/unified-memory-audit.md`, U4). A mirror is reserved, and each 64 KiB
+/// of it committed when it is first touched: by a fault our handler takes
+/// (the first in the process once a mirror is made), or ahead of the
+/// kernel's copies into it ([`Shadow::copy`]), which report a page that is
+/// not there instead of faulting. A page committed so reads zeros, as a
+/// fresh committed mirror's does, so nothing that reads it sees otherwise.
+/// shortcut: what was committed stays so until the mirror goes; decommit
+/// what was sent if this one shows a gain.
+pub(crate) mod lazy_mirror {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// What is committed at a time.
+    pub(crate) const GRAIN: usize = 64 << 10;
+    /// Each lazy mirror by its base: its end, and a bit per grain committed.
+    static MIRRORS: Mutex<BTreeMap<usize, (usize, Vec<u64>)>> = Mutex::new(BTreeMap::new());
+    /// Whether a lazy mirror was ever made (the handler's and copies' quick no).
+    static ANY: AtomicBool = AtomicBool::new(false);
+    /// Of the lazy mirrors alive, the bytes reserved and committed.
+    pub(crate) static RESERVED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn on() -> bool {
+        crate::asked_for!("VICTORY_CARD_CPU_LAZY")
+    }
+
+    /// Reserves a mirror of `size` bytes, committed only as it is touched.
+    pub(crate) fn reserve(size: usize) -> Option<*mut u8> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        install();
+        // SAFETY: a fresh reservation, ours until `forget` and its release.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        if base == 0 {
+            return None;
+        }
+        let grains = size.div_ceil(GRAIN);
+        MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (base + size, vec![0; grains.div_ceil(64)]));
+        RESERVED.fetch_add(size as u64, Ordering::Relaxed);
+        ANY.store(true, Ordering::Release);
+        Some(base as *mut u8)
+    }
+
+    /// Commits the grains of `[at, at + len)` (cut to its mirror's end):
+    /// `None` when `at` lies in no lazy mirror, else whether all of it is
+    /// committed now.
+    pub(crate) fn commit(at: usize, len: usize) -> Option<bool> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        if !ANY.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut map = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let (&base, (end, bits)) = map.range_mut(..=at).next_back()?;
+        if at >= *end {
+            return None;
+        }
+        let to = (at + len.max(1)).min(*end);
+        for g in (at - base) / GRAIN..=(to - 1 - base) / GRAIN {
+            if (bits[g / 64] >> (g % 64)) & 1 != 0 {
+                continue;
+            }
+            let from = base + g * GRAIN;
+            let n = GRAIN.min(*end - from);
+            // SAFETY: inside this mirror's reservation, which the lock keeps alive.
+            if unsafe { VirtualAlloc(from as *const _, n, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Some(false);
+            }
+            bits[g / 64] |= 1 << (g % 64);
+            COMMITTED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Some(true)
+    }
+
+    /// Commits ahead of a write the kernel makes into `[at, at + len)`.
+    pub(crate) fn before_kernel_write(at: *mut u8, len: usize) {
+        if len != 0 {
+            commit(at as usize, len);
+        }
+    }
+
+    /// The bytes committed of the lazy mirror at `base` (0: none there).
+    #[cfg(test)]
+    pub(crate) fn committed_of(base: usize) -> u64 {
+        let map = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&base).map_or(0, |(end, bits)| committed_bytes(base, *end, bits))
+    }
+
+    fn committed_bytes(base: usize, end: usize, bits: &[u64]) -> u64 {
+        (0..(end - base).div_ceil(GRAIN))
+            .filter(|g| (bits[g / 64] >> (g % 64)) & 1 != 0)
+            .map(|g| GRAIN.min(end - base - g * GRAIN) as u64)
+            .sum()
+    }
+
+    /// The mirror at `base` is about to be released.
+    pub(crate) fn forget(base: usize) {
+        if !ANY.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some((end, bits)) = MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base) {
+            COMMITTED.fetch_sub(committed_bytes(base, end, &bits), Ordering::Relaxed);
+            RESERVED.fetch_sub((end - base) as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn install() {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // The guards' handler first, so ours goes in front of it: a fault on a
+            // mirror inside a safe copy must be committed, not sent to its failing exit.
+            let _ = crate::safecopy::on();
+            // SAFETY: the handler only commits pages of the mirrors kept here.
+            unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+        });
+    }
+
+    unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        // No allocation here, and only MIRRORS' lock, which no thread holds while touching a mirror: then VirtualAlloc(MEM_COMMIT) and return.
+        // (8: an execute fault, which no commit cures.)
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] == 8 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        match commit(r.ExceptionInformation[1], 1) {
+            Some(true) => EXCEPTION_CONTINUE_EXECUTION,
+            _ => EXCEPTION_CONTINUE_SEARCH,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_lazy_mirror_commits_only_the_grains_it_touches() {
+            let size = 4 * GRAIN + 4096;
+            let data = reserve(size).expect("reserve");
+            let base = data as usize;
+            assert_eq!(committed_of(base), 0);
+            // SAFETY: inside the reservation; the handler commits the grain.
+            unsafe { data.add(2 * GRAIN + 5).write_volatile(7) };
+            assert_eq!(committed_of(base), GRAIN as u64);
+            // SAFETY: as above; a grain never written reads zeros.
+            let read = |at: usize| unsafe { data.add(at).read_volatile() };
+            assert_eq!(read(GRAIN / 2), 0);
+            assert_eq!(read(2 * GRAIN + 5), 7);
+            assert_eq!(committed_of(base), 2 * GRAIN as u64);
+            // Ahead of a kernel copy over the end: the short tail grain too.
+            assert_eq!(commit(base + 3 * GRAIN + 10, GRAIN + 100), Some(true));
+            assert_eq!(committed_of(base), (3 * GRAIN + 4096) as u64, "grain 1 never touched");
+            assert_eq!(commit(base + size, 1), None, "past the mirror");
+            let mut copied = 0;
+            let src = [9u8; 64];
+            // SAFETY: the kernel writes committed pages of our own process.
+            let ok = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    data.add(3 * GRAIN) as *const _,
+                    src.as_ptr().cast(),
+                    src.len(),
+                    &mut copied,
+                )
+            };
+            assert!(ok != 0 && copied == 64);
+            forget(base);
+            assert_eq!(committed_of(base), 0);
+            // SAFETY: the reservation, released once.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(data.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+
+        /// As the kept threads' copies of a send read it (`copy_beside`): on
+        /// another thread, through `copy_snapshot` (its AVX2 path, 64 KiB and
+        /// up), from grains not committed yet and one written.
+        #[test]
+        fn another_thread_reads_a_lazy_mirror_through_copy_snapshot() {
+            let size = 4 * GRAIN;
+            let data = reserve(size).expect("reserve");
+            let base = data as usize;
+            // SAFETY: inside the reservation; the handler commits the grain.
+            unsafe { data.add(GRAIN + 3).write_volatile(5) };
+            let got = std::thread::spawn(move || {
+                let mut out = vec![1u8; 3 * GRAIN];
+                // SAFETY: the mirror's first three grains and a buffer of theirs.
+                unsafe { super::super::copy_snapshot(base as *const u8, out.as_mut_ptr(), out.len()) };
+                out
+            })
+            .join()
+            .expect("the reading thread");
+            assert!(got[..GRAIN].iter().all(|&b| b == 0), "never written: zeros");
+            assert_eq!(got[GRAIN + 3], 5);
+            assert_eq!(got.iter().filter(|&&b| b != 0).count(), 1);
+            assert_eq!(committed_of(base), 3 * GRAIN as u64);
+            // A safe copy faulting on the last grain is committed, not failed:
+            // our handler is in front of the guards'.
+            let mut tail = [1u8; 256];
+            // SAFETY: the mirror's last grain and a buffer of ours.
+            assert!(unsafe { crate::safecopy::copy(tail.as_mut_ptr(), (base + 3 * GRAIN) as *const u8, tail.len()) });
+            assert!(tail.iter().all(|&b| b == 0));
+            assert_eq!(committed_of(base), 4 * GRAIN as u64);
+            forget(base);
+            // SAFETY: the reservation, released once.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(data.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    }
+}

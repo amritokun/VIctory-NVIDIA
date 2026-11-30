@@ -1959,6 +1959,20 @@ struct Due {
 const _: () = assert!(std::mem::size_of::<(u32, u64, u32)>() == 16);
 const _: () = assert!(std::mem::size_of::<(u32, u64)>() == 16);
 
+/// Give recent shader use priority when a regular texture pass hits its
+/// residency limit. Background rechecks can otherwise consume the pass
+/// before it reaches visible textures. The override keeps comparisons
+/// possible (`VICTORY_DUE_HOT_FIRST=0` or `=1`).
+fn due_hot_first(under_pressure: bool) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var_os("VICTORY_DUE_HOT_FIRST").as_deref() {
+        Some(value) if value == "0" => Some(false),
+        Some(value) if value == "1" => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or(under_pressure)
+}
+
 impl Due {
     fn with_capacity(again: usize, fresh: usize, checked: usize) -> Self {
         Due {
@@ -1971,45 +1985,83 @@ impl Due {
     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
     #[cfg(test)]
     fn order(self, max: usize) -> Vec<(u32, u64)> {
-        self.ordered(max).0
+        self.ordered(max, false).0
     }
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
-    fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+    fn ordered(self, max: usize, under_pressure: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_by(max, due_hot_first(under_pressure), |index| {
+            crate::sampled::sampled_lately(index, 60) == Some(true)
+        })
+    }
+
+    /// [`Due::ordered`], with which slots a shader sampled lately (`hot`)
+    /// and whether they go before those looked at before (`hot_first`).
+    fn ordered_by(self, max: usize, hot_first: bool, hot: impl Fn(u32) -> bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        // By the number of the write, counted over the run.
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
-        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        let take_hot = |fresh: &mut Vec<(u32, u64)>| {
+            let mut out = Vec::new();
+            fresh.retain(|&(index, write)| {
+                if hot(index) {
+                    out.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            out.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            out
+        };
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+        if hot_first {
+            let mut visible = Vec::new();
+            again.retain(|&item| {
+                if !hot(item.0) {
+                    return true;
+                }
+                visible.push(item);
+                false
+            });
+            fresh.retain(|&(index, write)| {
+                if !hot(index) {
+                    return true;
+                }
+                visible.push((index, write, NO_CHECKED));
+                false
+            });
+            if visible.len() > max {
+                visible.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
+                visible.truncate(max);
+            }
+            visible.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for (index, write, checked_pos) in visible {
+                order.push((index, write));
+                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+            }
+        }
+        // By the number of the write, counted over the run.
+        let room = max - order.len();
+        if again.len() > room {
+            again.select_nth_unstable_by_key(room, |e| std::cmp::Reverse(e.1));
+            again.truncate(room);
+        }
+        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         for &(index, write, checked_pos) in &again {
             order.push((index, write));
             known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
-            let mut hot = Vec::new();
-            fresh.retain(|&(index, write)| {
-                if crate::sampled::sampled_lately(index, 60) == Some(true) {
-                    hot.push((index, write));
-                    false
-                } else {
-                    true
-                }
-            });
-            if !hot.is_empty() {
-                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                for item in hot.into_iter().take(max - order.len()) {
-                    order.push(item);
-                }
+            // In hot-first mode all fresh entries were classified before
+            // the rechecks. A second scan would only revisit cold entries.
+            if !hot_first {
+                order.extend(take_hot(&mut fresh).into_iter().take(need));
             }
             let need = max - order.len();
             if need > 0 && !fresh.is_empty() {
@@ -2141,6 +2193,31 @@ impl TextureQueue {
             }
         }
         back
+    }
+
+    /// The card still has no room at `frame`, but of the slots held back for
+    /// lack of it those a shader sampled lately (`hot`) are due now: the
+    /// pass's first-upload allowance takes a slot on screen past the line,
+    /// and a held one waited out its hold (some 4 s) or the card's room,
+    /// which on an RTX 5060 8 GB did not come back for minutes (run of
+    /// 2026-11-29 15:20, up to 21,251 slots due, textures missing on
+    /// screen). Returns how many.
+    fn hot_back(&mut self, frame: u64, hot: impl Fn(u32) -> bool) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
+        let back: Vec<(u32, u64)> = self.held.iter().filter(|&(&index, _)| hot(index)).map(|(&i, &w)| (i, w)).collect();
+        let mut n = 0;
+        for (index, write) in back {
+            self.held.remove(&index);
+            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
+                n += 1;
+            }
+        }
+        if self.held.is_empty() {
+            self.marks.set_held(false);
+        }
+        n
     }
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
@@ -3372,7 +3449,7 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
-        let (order, _, census) = self.texture_slots_due_known(frame, max);
+        let (order, _, census) = self.texture_slots_due_known(frame, max, false);
         (order, census)
     }
 
@@ -3382,7 +3459,12 @@ impl HostHeap {
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+    pub(crate) fn texture_slots_due_known(
+        &self,
+        frame: u64,
+        max: usize,
+        under_pressure: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         if max == 0 {
             let census = self.queue(super::queue_site::DUE).census(frame);
             return (Vec::new(), Vec::new(), census);
@@ -3397,7 +3479,7 @@ impl HostHeap {
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
+        let (order, known) = due.ordered(max, under_pressure);
         (order, known, census)
     }
 
@@ -3543,6 +3625,16 @@ impl HostHeap {
             return 0;
         }
         self.queue(super::queue_site::MADE_DUE).room(frame)
+    }
+
+    /// See [`TextureQueue::hot_back`]; the slots a shader marked in the last
+    /// 60 frames (`crate::sampled`).
+    pub(crate) fn texture_slots_hot_back(&self, frame: u64) -> usize {
+        if queue_marks() && !self.marks.has_held() {
+            return 0;
+        }
+        self.queue(super::queue_site::MADE_DUE)
+            .hot_back(frame, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -8352,6 +8444,30 @@ void main() {
         assert_eq!(q.room(6), 0);
     }
 
+    /// With no room yet, the held slots a shader samples come back at once;
+    /// the others stay held until their frame or the card's room.
+    #[test]
+    fn held_slots_on_screen_come_back_without_room() {
+        let mut q = TextureQueue::default();
+        for i in 0..4u32 {
+            q.written(30 + i, 1, 0, false);
+        }
+        for (index, write) in q.due(1, 100) {
+            q.hold(index, write, 500);
+        }
+        assert!(q.due(2, 100).is_empty());
+        // Slots 31 and 33 are on screen.
+        assert_eq!(q.hot_back(8, |i| i == 31 || i == 33), 2);
+        let now: Vec<u32> = q.due(8, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(now.len(), 2);
+        assert!(now.contains(&31) && now.contains(&33));
+        // Asked again: nothing more on screen is held.
+        assert_eq!(q.hot_back(16, |i| i == 31 || i == 33), 0);
+        // The others come back with the room, as before.
+        assert_eq!(q.room(20), 2);
+        assert_eq!(q.room(21), 0);
+    }
+
     /// Textures smaller than the 4 KiB head, back to back: the colour tables
     /// far buildings take their walls' tint from are 256 bytes each (three of
     /// a run's log, where writing one made its neighbours null and the walls
@@ -8960,14 +9076,14 @@ void main() {
         q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
+        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100, false);
         assert_eq!(order, q.due(u64::MAX, 100));
         assert_eq!(known.len(), order.len());
         for (&(index, _), knew) in order.iter().zip(&known) {
             assert_eq!(*knew, q.checked(index));
         }
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
+        let (order, known) = q.due_and_census(u64::MAX).0.ordered(1, false);
         assert_eq!((order.len(), known.len()), (1, 1));
     }
 
@@ -9122,7 +9238,7 @@ void main() {
         q.partly(10, w10, 9, 8192);
         assert_eq!(q.mapped(10), 8192);
         assert_eq!(q.checked(10), None);
-        let (due, known) = q.due_and_census(9).0.ordered(100);
+        let (due, known) = q.due_and_census(9).0.ordered(100, false);
         let pos = due.iter().position(|&(slot, _)| slot == 10).unwrap();
         assert_eq!(known[pos], None);
         check_invariants(&q);
@@ -9190,6 +9306,53 @@ void main() {
         check_invariants(&q);
     }
 
+    /// `VICTORY_DUE_HOT_FIRST=1`: slots a shader sampled lately go before
+    /// those looked at before, which still go before the other fresh ones;
+    /// off, the order is as before (looked at before first).
+    #[test]
+    fn due_hot_first_serves_sampled_slots_before_rechecks() {
+        let due = || Due {
+            again: vec![(1, 10, NO_CHECKED), (2, 11, NO_CHECKED)],
+            fresh: vec![(3, 12), (4, 13), (5, 14)],
+            checked: Vec::new(),
+        };
+        let calls = std::cell::Cell::new(0);
+        let hot = |index: u32| {
+            calls.set(calls.get() + 1);
+            index == 4
+        };
+        let (order, known) = due().ordered_by(4, true, hot);
+        assert_eq!(order, [(4, 13), (2, 11), (1, 10), (5, 14)]);
+        assert_eq!(known.len(), order.len());
+        assert_eq!(calls.get(), 5);
+        let (order, _) = due().ordered_by(4, false, hot);
+        assert_eq!(order, [(2, 11), (1, 10), (4, 13), (5, 14)]);
+        // A hot burst bigger than `max` leaves no room for background slots.
+        let (order, _) = due().ordered_by(1, true, hot);
+        assert_eq!(order, [(4, 13)]);
+    }
+
+    #[test]
+    fn sampled_rechecks_keep_their_fingerprints_ahead_of_background_slots() {
+        let mut queue = TextureQueue::default();
+        queue.written(10, 1, 1, true);
+        let write = queue.entry(10).unwrap().write;
+        queue.recheck(10, write, 2, (0x1000, 64), 7, 0, 1);
+        let checked = queue.checked(10).unwrap();
+        let due = || Due {
+            again: vec![(10, write, 0), (11, write + 3, NO_CHECKED)],
+            fresh: vec![(12, write + 1), (13, write + 2)],
+            checked: vec![checked],
+        };
+        let (order, known) = due().ordered_by(3, true, |index| index == 10 || index == 12);
+        assert_eq!(order, [(12, write + 1), (10, write), (11, write + 3)]);
+        assert_eq!(known, [None, Some(checked), None]);
+
+        let (order, known) = due().ordered_by(1, true, |index| index == 10 || index == 12);
+        assert_eq!(order, [(12, write + 1)]);
+        assert_eq!(known, [None]);
+    }
+
     /// `Due::ordered` truncation matches a naive full-sort reference across
     /// `again.len() > max`, `fresh.len() > max`, mixed queues, and edge `max`.
     #[test]
@@ -9244,7 +9407,7 @@ void main() {
             }
         }
         for max in 0..=32 {
-            let got = mixed.due_and_census(20).0.ordered(max);
+            let got = mixed.due_and_census(20).0.ordered(max, false);
             let want = reference(&mixed, 20, max);
             assert_eq!(got, want, "mixed mismatch at max={max}");
         }
@@ -9255,7 +9418,7 @@ void main() {
             fresh_only.written(200 + ((i * 7) % 23), 1, 0, false);
         }
         for max in 0..=25 {
-            let got = fresh_only.due_and_census(10).0.ordered(max);
+            let got = fresh_only.due_and_census(10).0.ordered(max, false);
             let want = reference(&fresh_only, 10, max);
             assert_eq!(got, want, "fresh-only mismatch at max={max}");
         }
@@ -9268,7 +9431,7 @@ void main() {
             again_only.recheck(300 + i, w, 4, (0x8000, 4096), u64::from(i) + 1, 0, 1);
         }
         for max in 0..=17 {
-            let got = again_only.due_and_census(10).0.ordered(max);
+            let got = again_only.due_and_census(10).0.ordered(max, false);
             let want = reference(&again_only, 10, max);
             assert_eq!(got, want, "again-only mismatch at max={max}");
         }
@@ -9344,8 +9507,8 @@ void main() {
         heap_batch.flush(&a);
 
         for at in [50, 60, 100, u64::MAX] {
-            let (oa, ka, ca) = a.texture_slots_due_known(at, 200);
-            let (ob, kb, cb) = b.texture_slots_due_known(at, 200);
+            let (oa, ka, ca) = a.texture_slots_due_known(at, 200, false);
+            let (ob, kb, cb) = b.texture_slots_due_known(at, 200, false);
             assert_eq!(oa, ob, "order mismatch at frame {at}");
             assert_eq!(ka, kb, "known mismatch at frame {at}");
             assert_eq!(ca, cb, "census mismatch at frame {at}");
@@ -9492,10 +9655,10 @@ void main() {
                     let (di, ci) = idx.due_and_census(probe);
                     assert_eq!(cf, ci, "census mismatch at step {step} probe {probe}");
                     assert_eq!(flat.census(probe), idx.census(probe), "census() mismatch at step {step}");
-                    assert_eq!(df.ordered(17), di.ordered(17), "ordered(17) mismatch at step {step}");
+                    assert_eq!(df.ordered(17, false), di.ordered(17, false), "ordered(17) mismatch at step {step}");
                     let (df2, _) = flat.due_and_census(probe);
                     let (di2, _) = idx.due_and_census(probe);
-                    assert_eq!(df2.ordered(200), di2.ordered(200), "ordered(200) mismatch at step {step}");
+                    assert_eq!(df2.ordered(200, false), di2.ordered(200, false), "ordered(200) mismatch at step {step}");
                     let mut af = flat.all_due(probe);
                     let mut ai = idx.all_due(probe);
                     af.sort_unstable();

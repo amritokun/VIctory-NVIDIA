@@ -173,6 +173,12 @@ $ramGb = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhy
 if ($ramGb -gt 0 -and $ramGb -le 16.5) {
     $settings.VICTORY_WINDOW_KB = '1024'; $settings.VICTORY_WINDOW_TAILS = '1'
 }
+# Cards of 8 GB or less play without the texture pool: its blocks' holes ran the card out of memory (#597, #196).
+# shortcut: the largest card's memory from the registry, not the monitor's card the layer plays on; differs only on
+# a PC with an 8 GB card beside a bigger one.
+$cardMemory = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue |
+    ForEach-Object { [uint64]$_.'HardwareInformation.qwMemorySize' } | Measure-Object -Maximum
+if ($cardMemory.Count -gt 0 -and $cardMemory.Maximum -le 8GB) { $settings.VICTORY_TEXTURE_POOL = '0' }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }

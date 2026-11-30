@@ -275,6 +275,13 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    let attr_key = victory_gpu::memattrs::virtual_key(
+        protect,
+        kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M,
+        kind & PAGES_64K == PAGES_64K,
+        kind & MEM_COMMIT != 0,
+        flags & ADDRESS_32BIT != 0,
+    );
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -446,6 +453,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        victory_gpu::memattrs::allocated(at as usize, size, attr_key);
+        victory_gpu::procmem::title_virtual_asked(kind & MEM_COMMIT != 0, kind & MEM_RESERVE_PLACEHOLDER != 0, size as u64);
+    }
     at
 }
 
@@ -607,7 +618,11 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            if !at.is_null() {
+                victory_gpu::memattrs::allocated(at as usize, size, victory_gpu::memattrs::alloc_key(attributes));
+            }
+            at
         }
     }
 }
@@ -619,6 +634,7 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
         hook => {
             // SAFETY: the title's own routine of this type.
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
+            victory_gpu::memattrs::freed_block(address as usize);
             free(address, attributes)
         }
     }
@@ -628,6 +644,9 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// `XALLOC_MEMTYPE_HEAP_CACHEABLE`, every other type graphics or physical
 /// memory.
 const MEMORY_TYPE_SHIFT: u64 = 29;
+const MEMORY_TYPE_MASK: u64 = 0xf;
+const GRAPHICS_WRITECOMBINE_GPU_READONLY: u64 = 0x2;
+const GRAPHICS_CACHEABLE_NONCOHERENT_GPU_READONLY: u64 = 0x4;
 /// `XALLOC_ATTRIBUTES.PageSize` (2 bits at 14): `XALLOC_PAGESIZE_2MB`.
 const PAGE_SIZE_SHIFT: u64 = 14;
 const PAGE_SIZE_2MB: u64 = 2;
@@ -646,17 +665,27 @@ fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
 /// [`XMemVirtualAlloc`]: graphics and physical memory types, and 32-bit
 /// addresses; heap memory comes from the host heap.
 fn virtual_block(attributes: u64) -> bool {
-    attributes >> MEMORY_TYPE_SHIFT & 0xf != 0 || attributes & ALLOC_32BIT != 0
+    attributes >> MEMORY_TYPE_SHIFT & MEMORY_TYPE_MASK != 0 || attributes & ALLOC_32BIT != 0
 }
 
-/// A block of graphics (or physical, or 32-bit) memory: committed through
-/// [`XMemVirtualAlloc`], so the GPU side tracks it as title memory and
-/// watches its writes, at the asked alignment (a reservation is aligned to
-/// 64 KiB, or to 2 MiB for more; none above 512 KiB is named) and in
-/// 2 MiB pages if asked.
-// shortcut: the cache attributes of the memory types (write-combined,
-// uncached, GPU read-only, non-coherent, executable) are not applied: the
-// block is cacheable read-write host memory, as `XMemVirtualAlloc`'s is.
+/// The GPU read-only memory types in GDKX `XALLOC_ATTRIBUTES` still allow
+/// CPU writes. Use the same GPU protection tracking as explicit virtual
+/// allocations, so shader write declarations exclude these pages.
+fn allocation_protection(attributes: u64) -> u32 {
+    let memory_type = (attributes >> MEMORY_TYPE_SHIFT) & MEMORY_TYPE_MASK;
+    match memory_type {
+        GRAPHICS_WRITECOMBINE_GPU_READONLY | GRAPHICS_CACHEABLE_NONCOHERENT_GPU_READONLY => {
+            PAGE_READWRITE | PAGE_GRAPHICS_READONLY
+        }
+        _ => PAGE_READWRITE,
+    }
+}
+
+/// A block of graphics (or physical, or 32-bit) memory committed through
+/// [`XMemVirtualAlloc`], aligned as requested and using 2 MiB pages if asked.
+///
+/// Host memory stays CPU-writable and write-watched. The cache and execution
+/// attributes of these types still use the host's normal allocation policy.
 fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     const ALLOCATION_GRANULARITY: usize = 64 << 10;
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
@@ -676,9 +705,17 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
         kind |= PAGES_2M;
     }
     let size = size.max(1);
-    let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
+    let at = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        size,
+        kind,
+        flags,
+        allocation_protection(attributes),
+    );
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
+        // The same range as `XMemVirtualAlloc`'s: re-keyed to the attributes.
+        victory_gpu::memattrs::allocated(at as usize, size, victory_gpu::memattrs::alloc_key(attributes));
     }
     at
 }
@@ -714,13 +751,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     victory_gpu::procmem::heap_block(layout.size(), true);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<AllocHeader>()
             .write(AllocHeader { layout, reservation });
-        user.cast()
-    }
+        user
+    };
+    victory_gpu::memattrs::allocated(user as usize, size, victory_gpu::memattrs::alloc_key(attributes));
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned: a reservation it made is
@@ -741,6 +780,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         let user = address.cast::<u8>();
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
         victory_gpu::procmem::heap_block(header.layout.size(), false);
+        victory_gpu::memattrs::freed(user as usize, header.layout.size() - header.layout.align());
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
@@ -3693,6 +3733,7 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {
         note_gpu_protection(address as usize, size, protect);
+        victory_gpu::memattrs::protected(address as usize, size, protect);
     }
     ok
 }
@@ -3946,7 +3987,13 @@ mod tests {
         };
         // Write-combined, GPU uncached, physical uncached; 16 bytes, 512
         // KiB and 64 KiB aligned; the last in 2 MiB pages.
-        for (memory_type, alignment, page_size) in [(0x1, 0x4, 0), (0xA, 0x13, 0), (0x9, 0x10, 2)] {
+        for (memory_type, alignment, page_size) in [
+            (0x1, 0x4, 0),
+            (0x2, 0x4, 0),
+            (0x4, 0x4, 0),
+            (0xA, 0x13, 0),
+            (0x9, 0x10, 2),
+        ] {
             let attributes = memory_type << MEMORY_TYPE_SHIFT
                 | alignment << ALIGNMENT_SHIFT
                 | page_size << PAGE_SIZE_SHIFT;
@@ -5583,6 +5630,21 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_allocation_gpu_readonly_is_separate_from_cpu_protection() {
+        for memory_type in 0..=MEMORY_TYPE_MASK {
+            let attributes = (memory_type << MEMORY_TYPE_SHIFT) | ALLOC_32BIT | (2 << PAGE_SIZE_SHIFT);
+            let protection = allocation_protection(attributes);
+            assert_eq!(protection & HOST_PROTECTION, PAGE_READWRITE);
+            let expected = if matches!(memory_type, 0x2 | 0x4) {
+                GpuProtection::ReadOnly
+            } else {
+                GpuProtection::Clear
+            };
+            assert_eq!(classify_gpu_protection(protection), expected, "memory type {memory_type:#x}");
+        }
     }
 
     #[test]

@@ -814,13 +814,27 @@ fn never_load() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
 }
 
+/// The maker retries a deferred build later. A driver error is a completed
+/// attempt, even if its HRESULT also indicates a shortage of memory.
+#[derive(Debug)]
+pub(crate) enum BuildError {
+    Deferred,
+    Driver(windows::core::Error),
+}
+
+impl From<windows::core::Error> for BuildError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Driver(error)
+    }
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, BuildError> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         // The driver's compiler takes gigabytes for a big program, and where
@@ -828,10 +842,10 @@ pub(crate) fn pipeline(
         // short (`crate::compilemem`); the maker is told, and makes the
         // pipeline again later.
         let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
+            return Err(BuildError::Deferred);
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return create().map_err(BuildError::Driver);
     };
     let began = std::time::Instant::now();
     let (loaded, named, held, during_save) = if never_load() {
@@ -890,7 +904,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
+            return Err(BuildError::Deferred);
         };
         let _call = call("make", name);
         create()?

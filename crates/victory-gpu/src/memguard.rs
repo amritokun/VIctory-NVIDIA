@@ -157,14 +157,9 @@ pub(crate) fn take_deferred() -> bool {
 
 /// Whether a compile on this thread was refused since [`take_deferred`]
 /// (looked at, not taken).
+#[cfg(test)]
 pub(crate) fn deferred() -> bool {
     DEFERRED.get()
-}
-
-/// The error a refused compile gives: what the driver itself gives when it
-/// finds no memory.
-pub(crate) fn refusal() -> windows::core::Error {
-    windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
 }
 
 #[cfg(test)]

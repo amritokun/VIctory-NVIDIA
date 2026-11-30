@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::library::BuildError;
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -686,11 +687,12 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
-                Err(e) => {
+                Err(BuildError::Deferred) => return None,
+                Err(BuildError::Driver(e)) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
                     // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
+                    super::refused::retry(&name, shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
             };
             tracing::info!(?shaders, "host pipeline");
@@ -771,7 +773,8 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
-                Err(e) => {
+                Err(BuildError::Deferred) => return None,
+                Err(BuildError::Driver(e)) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
                     return None;
@@ -840,7 +843,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let pipeline_name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
@@ -866,25 +869,28 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
+        let mut name = pipeline_name(rect_gs.as_ref());
+        let mut made = make(&desc, &name);
+        if matches!(&made, Err(BuildError::Driver(_))) && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            name = pipeline_name(None);
+            made = make(&desc, &name);
         }
         let pso = match made {
             Ok(pso) => pso,
-            Err(e) => {
+            Err(BuildError::Deferred) => return None,
+            Err(BuildError::Driver(e)) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("graphics", shaders, &e, &dxils);
                 if depth_bounds {
                     return None;
                 }
                 // SAFETY: as above.
-                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
+                super::refused::retry(&name, shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
             }
         };
         tracing::info!(?shaders, "host pipeline");
@@ -949,7 +955,7 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, BuildError> {
     use windows::core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
@@ -974,7 +980,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, BuildError> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream {
@@ -1047,7 +1053,7 @@ fn mesh_pipeline(
     g: &GraphicsState,
     depth_bounds: bool,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, BuildError> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {

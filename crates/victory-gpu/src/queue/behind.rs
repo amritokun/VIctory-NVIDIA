@@ -74,6 +74,9 @@ pub(super) trait Work: Send {
     {
         vec![self]
     }
+    /// Just before a folded one is unfolded, outside the line's lock: what
+    /// works on it beside the line lets go of it.
+    fn claim(&self) {}
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
@@ -438,6 +441,9 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
+            // (Not under the line's lock: it may wait for a refresh at the
+            // title's submit to stop.)
+            entry.what.claim();
             let mut state = self.lock();
             state.running = None;
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
@@ -460,6 +466,9 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                if free {
+                    next.what.claim();
+                }
                 let mut state = self.lock();
                 if free {
                     Self::unfold(&mut state, at, next);
@@ -556,6 +565,12 @@ impl Work for Job {
 
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..))
+    }
+
+    fn claim(&self) {
+        if let Job::Lists(_, recordings) = self {
+            crate::host::early_refresh::claim(recordings);
+        }
     }
 
     fn unfold(self) -> Vec<Self> {
@@ -935,6 +950,8 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        // Its copies refreshed while it waits in the line (`VICTORY_REFRESH_AT_SUBMIT`).
+        crate::host::early_refresh::post(&recordings);
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);

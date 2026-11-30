@@ -1,5 +1,6 @@
-//! What holds the process's memory, said in the log every five seconds, in
-//! every build.
+//! What holds the process's memory, logged in every build. The system
+//! counters are sampled every five seconds. On small hosts under memory
+//! pressure, the full address-space walk runs at most every fifteen seconds.
 //!
 //! `copystat`'s memory lines (diagnostics builds) sort the process's memory
 //! by what the layer's own counters say. This looks at the address space
@@ -197,16 +198,28 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+fn census_due(last: Option<u64>, now: u64, memory_tight: bool) -> bool {
+    !memory_tight || last.is_none_or(|last| now.saturating_sub(last) >= 15_000)
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    static LAST_CENSUS: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !tracing::event_enabled!(tracing::Level::INFO) || !on() || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
-        log();
+        let last = LAST_CENSUS.load(Relaxed);
+        let now = crate::host::now_ms();
+        let memory_tight = crate::residency::small_host_ram() && crate::residency::pressured();
+        if census_due((last != u64::MAX).then_some(last), now, memory_tight) {
+            LAST_CENSUS.store(now, Relaxed);
+            log();
+        }
+        log_beside();
         WALKING.store(false, Relaxed);
     });
     if started.is_err() {
@@ -232,7 +245,13 @@ fn log() {
     let mapped_other = census.mapped[1].saturating_sub(library);
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
-    let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
+    // Lazy CPU mirrors (`VICTORY_CARD_CPU_LAZY`) are counted whole with the
+    // copies: only their committed part is commit.
+    let lazy = [
+        crate::shadow::lazy_mirror::RESERVED.load(Relaxed),
+        crate::shadow::lazy_mirror::COMMITTED.load(Relaxed),
+    ];
+    let ours = shader_bytes + translated_bytes + copies[1].saturating_sub(lazy[0].saturating_sub(lazy[1])) + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
@@ -258,7 +277,7 @@ fn log() {
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
+         heap blocks {} ({} MB), lazy CPU mirrors {} MB reserved and {} MB committed; the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
         mb(private),
@@ -283,6 +302,8 @@ fn log() {
         mb(copies[1]),
         heap[0],
         mb(heap[1]),
+        mb(lazy[0]),
+        mb(lazy[1]),
         mb(library),
         mb(saved),
         mb(trimmed),
@@ -295,9 +316,105 @@ fn log() {
     );
 }
 
+/// What the title asked of `XMemVirtualAlloc` since the start, in bytes:
+/// committed (at once, or into a reservation), placeholders (64 KiB page
+/// reservations its physical pages are mapped into later: no commit of
+/// their own) and other reservations. Its frees go to Windows without us,
+/// so these only grow. (Run 2026-11-29 11:08: 16,594 MB in 256 calls and
+/// 16,384 MB in one were placeholders; some 2.7 GB was committed at once.)
+static TITLE_VIRTUAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `XMemVirtualAlloc` gave the title `size` bytes: committed, or a
+/// placeholder reservation, or another reservation.
+pub fn title_virtual_asked(committed: bool, placeholder: bool, size: u64) {
+    let kind = if committed {
+        0
+    } else if placeholder {
+        1
+    } else {
+        2
+    };
+    TITLE_VIRTUAL[kind].fetch_add(size, Relaxed);
+}
+
+/// Page faults a second from two readings of the process's count
+/// (`(ms, count)`), 0 without an earlier one.
+fn faults_per_second(before: Option<(u64, u32)>, now: (u64, u32)) -> u64 {
+    match before {
+        Some((ms, count)) if now.0 > ms => u64::from(now.1.wrapping_sub(count)) * 1000 / (now.0 - ms),
+        _ => 0,
+    }
+}
+
+/// Beside the census: what the system says of the process and the PC, and
+/// the card's two memory groups. D3D12 resources count in the private bytes
+/// wherever they are (run 2026-11-29 11:08: 18 GB private with the card's
+/// memory and the PC's memory it uses in it), and the title's physical pages
+/// are sections, in the PC's commit but not in the private bytes.
+fn log_beside() {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static LAST: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None);
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure, which the call reads `cb` of.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) } == 0 {
+        return;
+    }
+    let mut p = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: a sized structure.
+    let pc = unsafe { K32GetPerformanceInfo(&mut p, p.cb) } != 0;
+    let pages = |n: usize| if pc { (n as u64 * p.PageSize as u64) >> 20 } else { 0 };
+    let now = (crate::host::now_ms(), c.PageFaultCount);
+    let faults = faults_per_second(LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now), now);
+    let card = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+    let asked = TITLE_VIRTUAL.each_ref().map(|v| v.load(Relaxed) >> 20);
+    // `crate::shadow::live_bytes()` (host copies' RAM, of it what only compares, their card sides)
+    // has its own line, "host copies of title memory now"; `live_copies` is in the line above.
+    tracing::info!(
+        "process memory beside the census: {} MB of sections shared (the title's physical pages among them), \
+         {} MB of the working set private, {faults} page faults a second (soft and hard); the PC: {} of {} MB \
+         committed, {} of {} MB of physical memory free; the card's memory in use {} MB and the PC's memory \
+         the card uses {} MB (both in the private bytes); the title asked since the start {} MB committed, {} MB \
+         of placeholders, {} MB reserved",
+        c.SharedCommitUsage >> 20,
+        c.PrivateWorkingSetSize >> 20,
+        pages(p.CommitTotal),
+        pages(p.CommitLimit),
+        pages(p.PhysicalAvailable),
+        pages(p.PhysicalTotal),
+        card[1] >> 20,
+        card[3] >> 20,
+        asked[0],
+        asked[1],
+        asked[2],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_small_host_under_pressure_limits_the_memory_census() {
+        assert!(census_due(None, 5_000, true));
+        assert!(!census_due(Some(5_000), 10_000, true));
+        assert!(!census_due(Some(5_000), 19_999, true));
+        assert!(census_due(Some(5_000), 20_000, true));
+        assert!(census_due(Some(5_000), 10_000, false));
+    }
+
+    #[test]
+    fn page_faults_a_second() {
+        assert_eq!(faults_per_second(None, (5_000, 900)), 0);
+        assert_eq!(faults_per_second(Some((0, 100)), (5_000, 600)), 100);
+        // The count wraps at 32 bits.
+        assert_eq!(faults_per_second(Some((0, u32::MAX - 99)), (1_000, 400)), 500);
+        // No time gone: nothing said.
+        assert_eq!(faults_per_second(Some((5_000, 100)), (5_000, 600)), 0);
+    }
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }

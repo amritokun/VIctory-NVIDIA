@@ -110,6 +110,8 @@ mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+pub mod memattrs;
+#[cfg(windows)]
 pub mod procmem;
 #[cfg(windows)]
 mod primitive;

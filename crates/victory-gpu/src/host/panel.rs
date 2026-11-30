@@ -609,6 +609,30 @@ pub(super) struct Notice {
     done: bool,
 }
 
+/// Small static label for the startup texture loading screen.
+#[derive(Default)]
+pub(super) struct LoadingLabel(Option<Buffers>);
+
+impl LoadingLabel {
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        const TEXT: &str = "LOADING SCENE TEXTURES";
+        let shape = Shape { columns: TEXT.len() as u32, lines: 1, graphs: 0 };
+        let scale = scale(height);
+        if self.0.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            self.0 = Buffers::new(host, shape, format, scale);
+            if let Some(buffers) = &mut self.0 {
+                buffers.write(&[TEXT.to_owned()], &[]);
+            }
+        }
+        if let Some(buffers) = &mut self.0 {
+            let (w, h) = size(shape, scale);
+            list.keep(&buffers.card);
+            list.keep(&buffers.uploads[buffers.turn].0);
+            buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2), (width, height));
+        }
+    }
+}
+
 impl Notice {
     pub(super) fn new() -> Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
