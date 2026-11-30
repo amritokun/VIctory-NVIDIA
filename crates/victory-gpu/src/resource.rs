@@ -3067,9 +3067,32 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    let_go_idle_at(false);
+}
+
+/// [`let_go_idle`] on the sweep's own thread (`VICTORY_SWEEP_ASIDE=1`,
+/// `crate::host`): no flush (F7/F8 is left for a sweep on the thread that
+/// submits) and no [`slot_evict`]. That one empties title slots before it
+/// takes a copy, and when the take fails (a list took the copy meanwhile)
+/// the slots are made again only "before the next submission"
+/// (`crate::descriptor::make_waiting`): beside a submission being prepared,
+/// past its `make_waiting`, its lists would run with the slots empty.
+#[cfg(windows)]
+pub(crate) fn let_go_idle_aside() {
+    let_go_idle_at(true);
+}
+
+/// Whether F7/F8 asked for a flush not yet done ([`let_go_idle`]).
+#[cfg(windows)]
+pub(crate) fn flush_asked() -> bool {
+    FLUSH_ASKED.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+#[cfg(windows)]
+fn let_go_idle_at(aside: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let flush = FLUSH_ASKED.swap(0, Relaxed);
+    let flush = if aside { 0 } else { FLUSH_ASKED.swap(0, Relaxed) };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -3378,7 +3401,7 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
-    let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    let (slot_went, slot_bytes) = if aside { (0, 0) } else { slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush) };
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();

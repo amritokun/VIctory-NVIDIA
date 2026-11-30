@@ -5180,6 +5180,14 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the copy's memory was write-watched by the kernel when last
+    /// asked about (not guarded, not copied whole): its refresh asks the
+    /// journal and reads what was written, without a guard to set again
+    /// (`crate::host::refresh_inline`).
+    pub(crate) fn kernel_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 1
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).

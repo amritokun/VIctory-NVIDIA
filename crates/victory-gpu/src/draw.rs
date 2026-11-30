@@ -4868,7 +4868,9 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too =
+            *ALPHA_TOO.get_or_init(|| !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0"));
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {

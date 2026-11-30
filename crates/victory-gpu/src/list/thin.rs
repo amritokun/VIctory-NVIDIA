@@ -487,8 +487,23 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// `VICTORY_THIN_THREADS`: a number (1 to 32), or `auto`, the physical cores
+/// but two, at least two (the submitting thread and the title's recording
+/// keep the rest); unset, 8 as before. `auto` on 6 cores is 4: with about
+/// 300 ms of translation a frame (81,000 calls at 3.5-4 us) that is 75 ms a
+/// frame on each, which puts translation on the frame's path once the
+/// submitting thread is faster, so it is not the default.
+fn threads_for(asked: Option<&str>, physical: impl FnOnce() -> usize) -> usize {
+    match asked.map(str::trim) {
+        Some("auto") => physical().saturating_sub(2).clamp(2, 32),
+        Some(v) => v.parse().ok().unwrap_or(8usize).clamp(1, 32),
+        None => 8,
+    }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let asked = std::env::var("VICTORY_THIN_THREADS").ok();
+    let threads = threads_for(asked.as_deref(), crate::cores::physical_cores);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
@@ -513,7 +528,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        threads,
+        asked = asked.as_deref().unwrap_or("unset"),
+        "list calls are written down and translated by threads of ours (VICTORY_THIN=1; VICTORY_THIN_THREADS=auto: physical cores but two)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1440,6 +1459,17 @@ mod tests {
         assert!(log[3..].contains(&(4, false)) && log[3..].contains(&(5, false)));
         stop.store(true, Release);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn threads_by_cores() {
+        assert_eq!(super::threads_for(None, || 6), 8);
+        assert_eq!(super::threads_for(Some("auto"), || 6), 4);
+        assert_eq!(super::threads_for(Some(" auto "), || 2), 2);
+        assert_eq!(super::threads_for(Some("auto"), || 0), 2);
+        assert_eq!(super::threads_for(Some("12"), || 6), 12);
+        assert_eq!(super::threads_for(Some("bad"), || 6), 8);
+        assert_eq!(super::threads_for(Some("99"), || 6), 32);
     }
 
     /// Every method of the tables that records is written down too: what is

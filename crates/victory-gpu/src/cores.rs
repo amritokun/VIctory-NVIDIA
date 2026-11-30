@@ -411,20 +411,10 @@ fn stage() -> u32 {
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
     };
     keep_on_fast_cores(what);
-    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
-                THREAD_PRIORITY_HIGHEST
-            } else {
-                THREAD_PRIORITY_ABOVE_NORMAL
-            }
-        }
-    };
+    let prio = submit_priority();
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
@@ -472,14 +462,68 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
     }
 }
 
+/// The priority `victory-submit` runs at (`VICTORY_SUBMIT_PRIORITY`, else
+/// `HIGHEST` when it has a core of its own, `ABOVE_NORMAL` otherwise).
+fn submit_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None => {
+            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+        }
+    }
+}
+
+/// `VICTORY_LIST_BELOW_SUBMIT` (on unless `0`): a translator priority
+/// (`None`: normal) not below the submitting thread's is put one below it.
+/// With `VICTORY_HELPER_PRIORITY=1` and no placing, the eight translators ran
+/// at `ABOVE_NORMAL`, the submitting thread's own, on a 6-core/12-thread
+/// part: 653 ms of translation a frame, off the frame's path (the
+/// submitting thread worked 99.5 of 108 ms, the title never waited for room
+/// in the line), competing with that thread and its refresh helpers.
+fn below_submit(priority: Option<i32>, submit: i32) -> Option<i32> {
+    if priority.unwrap_or(0) >= submit { Some((submit - 1).max(-2)) } else { priority }
+}
+
+/// The physical cores of group 0's logical processors (0 if not known).
+pub(crate) fn physical_cores() -> usize {
+    let mut cores: Vec<u8> = cpu_sets().iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
 /// Priority and core selection for command-list translators (`victory-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+/// Below the submitting thread ([`below_submit`]) unless `VICTORY_LIST_PRIORITY` says.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     select_fast_cores(what, 3);
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+    let mut priority = list_priority_for(placed_now, env.as_deref(), helper_priority());
+    let explicit = env.as_deref().is_some_and(|v| v.trim().parse::<i32>().is_ok());
+    if !explicit && std::env::var_os("VICTORY_LIST_BELOW_SUBMIT").is_none_or(|v| v != "0") {
+        let submit = submit_priority();
+        let capped = below_submit(priority, submit);
+        if capped != priority {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    was = priority.unwrap_or(0),
+                    now = capped.unwrap_or(0),
+                    submit,
+                    "list translators run below the submitting thread (VICTORY_LIST_BELOW_SUBMIT=0: as before)"
+                );
+            });
+            priority = capped;
+        }
+    }
+    if let Some(priority) = priority {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
@@ -763,6 +807,13 @@ mod tests {
         assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
         assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
         assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        // Below the submitting thread unless already so.
+        assert_eq!(below_submit(Some(1), 1), Some(0));
+        assert_eq!(below_submit(None, 1), None);
+        assert_eq!(below_submit(None, 0), Some(-1));
+        assert_eq!(below_submit(Some(THREAD_PRIORITY_BELOW_NORMAL), 2), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(below_submit(Some(2), 2), Some(1));
+        assert_eq!(below_submit(Some(-2), -2), Some(-2));
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

@@ -933,6 +933,27 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     })
 }
 
+/// Fewest slots a submission's steps write that are written on several
+/// threads, eight parts (`VICTORY_CARD_STEPS_SLOT_PARTS_MIN=<n>`; 64, was
+/// 256). Each slot is still written by one part alone, in the steps' order,
+/// as with 256 and more: only which submissions split changes.
+///
+/// Why: run 20261129-141314 wrote 5,000 slots a frame in 21 submissions
+/// (some 240 each, under the old 256), two descriptors each, one after the
+/// other on the submitting thread; "planning steps done on the card" was
+/// 5-12 ms a frame of it.
+fn slot_parts_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_SLOT_PARTS_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64usize).max(1)
+    })
+}
+
+/// The submitting thread's time in the steps done on the card, in
+/// nanoseconds: the look at what is in the way, the plan, what holds the
+/// places read, our list recorded, the slots written.
+static SPENT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
@@ -1487,6 +1508,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let began = std::time::Instant::now();
         let (written, copies) = {
             let line = line();
             if line.blocking().is_empty() {
@@ -1503,6 +1525,7 @@ impl Host {
         if !blocked && seen.is_none() && forwards.is_empty() {
             return None;
         }
+        SPENT[0].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let taken = match seen {
             Some(seen) => Err(seen.why()),
             None => self.take_steps(&written, runs, forwards, later),
@@ -1522,6 +1545,11 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], forwards: Vec<Forward>, later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        let split = std::cell::Cell::new(std::time::Instant::now());
+        let part = |i: usize| {
+            let now = std::time::Instant::now();
+            SPENT[i].fetch_add((now - split.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+        };
         let (mut does, steps) = does_of(written, runs);
         let serve = placed_fills();
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
@@ -1556,6 +1584,7 @@ impl Host {
         // that copy's host copy on the card they are. Checked before anything
         // is recorded or written.
         let shown = show_placed(written, runs, &does, &steps, &served)?;
+        part(1);
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -1668,6 +1697,7 @@ impl Host {
             forwarded.push(end);
             end = (end + len).next_multiple_of(256);
         }
+        part(2);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -1758,8 +1788,9 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        part(3);
         spent.next("steps on the card: the slots");
-        let parts = if ops.len() < 256 { 1 } else { 8 };
+        let parts = if ops.len() < slot_parts_min() { 1 } else { 8 };
         // With `later` (`VICTORY_OFF_LINE`): kept for the thread that sends
         // the submission ([`Slots::write`]); else written here, as always.
         let slots = if later {
@@ -1795,6 +1826,7 @@ impl Host {
         for s in &shown {
             crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
         }
+        part(4);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1901,6 +1933,18 @@ pub(super) fn log(frames: f64) {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
     }
+    let ms: Vec<f64> = SPENT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    tracing::info!(
+        "the planning of steps done on the card, ms per frame of the submitting thread: {:.2} the look at what is in the way, \
+         {:.2} the plan, {:.2} what holds the places read, {:.2} our list recorded, {:.2} the slots written (on eight threads \
+         from {} a submission, VICTORY_CARD_STEPS_SLOT_PARTS_MIN)",
+        ms[0],
+        ms[1],
+        ms[2],
+        ms[3],
+        ms[4],
+        slot_parts_min()
+    );
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
