@@ -3254,6 +3254,18 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// then shared buffers, by size class.
 static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
+/// The bytes [`UPLOAD_SPARE`] keeps, upload then shared, for the process
+/// memory line.
+pub(crate) fn upload_spare_bytes() -> [u64; 2] {
+    UPLOAD_SPARE.each_ref().map(|spare| spare.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+}
+
+/// The bytes the submissions' send memories that have run keep
+/// ([`send::give_back`]), for the process memory line.
+pub(crate) fn send_spare_bytes() -> u64 {
+    send::spare_bytes()
+}
+
 /// The most bytes [`UPLOAD_SPARE`] keeps of each kind
 /// (`VICTORY_UPLOAD_POOL_MB`, 1024, 128 on a small host; 0: no pool, a
 /// buffer per copy as before). Every copy a list recorded made a buffer of

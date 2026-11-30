@@ -71,6 +71,14 @@ pub(crate) struct Region {
     pub(crate) base: usize,
     pub(crate) size: u64,
     pub(crate) kind: Kind,
+    /// Write-combined or uncached pages (`PAGE_WRITECOMBINE`,
+    /// `PAGE_NOCACHE`): the card driver's upload memory, and with Resizable
+    /// BAR the card's own memory it maps for the CPU (see
+    /// [`Census::host_uncached_present`]).
+    pub(crate) uncached: bool,
+    /// Of an uncached region, the bytes in the process's physical memory
+    /// ([`present_uncached`]; 0 when not asked).
+    pub(crate) present: u64,
 }
 
 /// The committed bytes of the address space by owner.
@@ -84,6 +92,19 @@ pub(crate) struct Census {
     pub(crate) image: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
+    /// Private bytes at host addresses that are write-combined or uncached.
+    pub(crate) host_uncached: u64,
+    /// Of those, the bytes in the process's physical memory: upload heaps
+    /// (the PC's memory) and card memory the CPU wrote through the BAR. The
+    /// rest is the card's own memory, which the driver maps write-combined
+    /// for every allocation in it on a PC with Resizable BAR (an RTX 4060
+    /// with BAR1 at 8 GiB: a `DEFAULT` buffer of 256 MiB adds 256 MiB here
+    /// and to the private bytes, and 0 MB in memory; `examples/wc_probe.rs`).
+    pub(crate) host_uncached_present: u64,
+    /// Private regions at host addresses by size, as (regions, bytes):
+    /// under 1 MiB (heap segments, stacks, small driver blocks: what
+    /// fragments), 1 MiB to 64 MiB, 64 MiB and more.
+    pub(crate) host_sizes: [[u64; 2]; 3],
 }
 
 /// Sorts committed `regions` by owner; `in_title` says whether an address
@@ -95,7 +116,16 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
         let title = r.kind != Kind::Image && in_title(r.base);
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
-            (Kind::Private, false) => c.private[1] += r.size,
+            (Kind::Private, false) => {
+                c.private[1] += r.size;
+                if r.uncached {
+                    c.host_uncached += r.size;
+                    c.host_uncached_present += r.present.min(r.size);
+                }
+                let class = usize::from(r.size >= 1 << 20) + usize::from(r.size >= 64 << 20);
+                c.host_sizes[class][0] += 1;
+                c.host_sizes[class][1] += r.size;
+            }
             (Kind::Mapped, true) => c.mapped[0] += r.size,
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
@@ -114,7 +144,8 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
 /// The committed regions of this process, by a walk over the address space.
 fn committed_regions() -> Vec<Region> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOCACHE, PAGE_WRITECOMBINE,
+        VirtualQuery,
     };
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -134,7 +165,8 @@ fn committed_regions() -> Vec<Region> {
                 _ => None,
             };
             if let Some(kind) = kind {
-                out.push(Region { base: info.BaseAddress as usize, size: info.RegionSize as u64, kind });
+                let uncached = info.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE) != 0;
+                out.push(Region { base: info.BaseAddress as usize, size: info.RegionSize as u64, kind, uncached, present: 0 });
             }
         }
         match (info.BaseAddress as usize).checked_add(info.RegionSize) {
@@ -143,6 +175,64 @@ fn committed_regions() -> Vec<Region> {
         }
     }
     out
+}
+
+/// Whether the write-combined bytes are split by what of them is in the
+/// PC's memory (`VICTORY_PROCMEM_WC_SPLIT=0`: not; on by default). One page
+/// in sixteen of each such region is asked about, on the line's own thread.
+fn wc_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCMEM_WC_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// Fills [`Region::present`] of the uncached private regions whose base
+/// `asked_at` takes (the log: host addresses): one 4 KiB page asked about in
+/// each 64 KiB, standing for it.
+/// Upload heaps are the PC's memory and in the working set from their
+/// creation; the card's own memory the driver maps is not, until the CPU
+/// touches it through the BAR.
+fn present_uncached(regions: &mut [Region], asked_at: impl Fn(usize) -> bool) {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const STEP: u64 = 64 << 10;
+    // Small batches: each call holds the working set's lock a short while.
+    const BATCH: usize = 512;
+    let mut asked: Vec<[usize; 2]> = Vec::with_capacity(BATCH);
+    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(BATCH);
+    let flush = |asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, regions: &mut [Region]| {
+        if asked.is_empty() {
+            return;
+        }
+        // SAFETY: our own process; `asked` holds that many entries of two
+        // words each (address, attributes), as the call fills them in.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) } != 0;
+        if ok {
+            for (a, &(i, bytes)) in asked.iter().zip(stands.iter()) {
+                // Bit 0: the page is valid in the process's working set.
+                if a[1] & 1 != 0 {
+                    regions[i].present += bytes;
+                }
+            }
+        }
+        asked.clear();
+        stands.clear();
+    };
+    for i in 0..regions.len() {
+        let r = regions[i];
+        if !(r.uncached && r.kind == Kind::Private && asked_at(r.base)) {
+            continue;
+        }
+        let mut offset = 0;
+        while offset < r.size {
+            asked.push([r.base + offset as usize, 0]);
+            stands.push((i, STEP.min(r.size - offset)));
+            if asked.len() == BATCH {
+                flush(&mut asked, &mut stands, regions);
+            }
+            offset += STEP;
+        }
+    }
+    flush(&mut asked, &mut stands, regions);
 }
 
 /// The process's memory in bytes: in physical memory, and committed
@@ -218,7 +308,12 @@ fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
-    let census = tally(committed_regions(), |at| at < HOST);
+    let mut regions = committed_regions();
+    let split = wc_split();
+    if split {
+        present_uncached(&mut regions, |at| at >= HOST);
+    }
+    let census = tally(regions, |at| at < HOST);
     let walked = started.elapsed();
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
@@ -246,6 +341,27 @@ fn log() {
     } else {
         String::new()
     };
+    let wc = if split {
+        format!(
+            " ({} MB of it in the PC's memory: upload heaps, and card memory the CPU wrote through the BAR; {} MB not in the working set: \
+             the card's own memory, which the driver maps for the CPU (VICTORY_PROCMEM_WC_SPLIT))",
+            mb(census.host_uncached_present),
+            mb(census.host_uncached.saturating_sub(census.host_uncached_present))
+        )
+    } else {
+        String::new()
+    };
+    let [chunks, chunk_bytes, spare_chunks, spare_chunk_bytes] = [1, 2, 3, 4].map(|i| crate::host::ALIVE[i].load(Relaxed));
+    let [sources, shared_sources] = crate::host::upload_spare_bytes();
+    let uploads = format!(
+        "; the layer's upload pools: list scratch chunks {chunks} ({} MB; {spare_chunks} of them, {} MB, kept for the next \
+         list), copy sources kept {} MB (and {} MB shared), sends' spares {} MB",
+        mb(chunk_bytes),
+        mb(spare_chunk_bytes),
+        mb(sources),
+        mb(shared_sources),
+        mb(crate::host::send_spare_bytes())
+    );
     let biggest: Vec<String> = census
         .biggest
         .iter()
@@ -260,7 +376,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}; private at host addresses by region: {} under 1 MiB ({} MB), {} of 1-64 MiB ({} MB), {} of 64 MiB or more ({} MB), {} MB write-combined or uncached{wc}{uploads}{heaps}",
         mb(private),
         mb(working),
         mb(seen),
@@ -292,6 +408,13 @@ fn log() {
         mb(found),
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
+        census.host_sizes[0][0],
+        mb(census.host_sizes[0][1]),
+        census.host_sizes[1][0],
+        mb(census.host_sizes[1][1]),
+        census.host_sizes[2][0],
+        mb(census.host_sizes[2][1]),
+        mb(census.host_uncached),
     );
 }
 
@@ -300,7 +423,7 @@ mod tests {
     use super::*;
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
-        Region { base, size, kind }
+        Region { base, size, kind, uncached: false, present: 0 }
     }
 
     #[test]
@@ -321,6 +444,60 @@ mod tests {
         assert_eq!(c.mapped, [20, 40]);
         assert_eq!(c.image, 110, "an image is an image wherever it lies");
         assert_eq!(c.regions, 6);
+        assert_eq!(c.host_sizes, [[1, 30], [0, 0], [0, 0]], "only private regions at host addresses");
+    }
+
+    #[test]
+    fn private_regions_at_host_addresses_are_split_by_size_and_caching() {
+        let mut big = region(0x100_0000, 64 << 20, Kind::Private);
+        big.uncached = true;
+        let c = tally(
+            [region(0x1000, 4096, Kind::Private), region(0x2000, 2 << 20, Kind::Private), big, region(0x9000, 1 << 30, Kind::Mapped)],
+            |_| false,
+        );
+        assert_eq!(c.host_sizes, [[1, 4096], [1, 2 << 20], [1, 64 << 20]]);
+        assert_eq!(c.host_uncached, 64 << 20);
+        assert_eq!(c.host_uncached_present, 0);
+    }
+
+    /// Of the write-combined bytes, those in the working set are told from
+    /// those not (the card's own memory the driver maps); a cached region's
+    /// pages are never counted there.
+    #[test]
+    fn write_combined_bytes_in_memory_are_told_apart() {
+        let mut upload = region(0x100_0000, 4 << 20, Kind::Private);
+        upload.uncached = true;
+        upload.present = 4 << 20;
+        let mut card = region(0x200_0000, 256 << 20, Kind::Private);
+        card.uncached = true;
+        let mut cached = region(0x300_0000, 8 << 20, Kind::Private);
+        cached.present = 8 << 20;
+        let c = tally([upload, card, cached], |_| false);
+        assert_eq!(c.host_uncached, 260 << 20);
+        assert_eq!(c.host_uncached_present, 4 << 20);
+    }
+
+    /// The working-set query finds a written write-combined allocation of
+    /// our own in memory.
+    #[test]
+    fn present_uncached_finds_written_write_combined_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualFree,
+        };
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a fresh allocation of our own, written whole and freed below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE) };
+        assert!(!at.is_null());
+        // SAFETY: the allocation just made.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 1, SIZE) };
+        let mut regions = committed_regions();
+        present_uncached(&mut regions, |_| true);
+        let mine = regions.iter().find(|r| r.base == at as usize).copied();
+        // SAFETY: the base of the reservation above, released once.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+        let mine = mine.expect("the allocation is walked");
+        assert!(mine.uncached);
+        assert_eq!(mine.present, SIZE as u64, "written pages are in the working set");
     }
 
     #[test]

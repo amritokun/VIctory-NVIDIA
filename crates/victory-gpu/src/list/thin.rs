@@ -502,8 +502,13 @@ fn threads_for(asked: Option<&str>, physical: impl FnOnce() -> usize) -> usize {
 }
 
 fn start() {
+    // An explicit `VICTORY_THIN_THREADS` (a number, or `auto`) wins; else
+    // `VICTORY_THREADS_BY_CORES=1`: one a physical core, 2 to 8.
     let asked = std::env::var("VICTORY_THIN_THREADS").ok();
-    let threads = threads_for(asked.as_deref(), crate::cores::physical_cores);
+    let threads = match asked.as_deref() {
+        None => crate::cores::sized("victory-list", 8usize, |cores| cores.clamp(2, 8)),
+        asked => threads_for(asked, crate::cores::physical_cores),
+    };
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
