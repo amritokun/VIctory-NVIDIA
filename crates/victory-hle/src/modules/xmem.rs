@@ -5020,7 +5020,7 @@ mod tests {
     /// never meets its gap.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
         let mut n = 6;
@@ -5037,14 +5037,16 @@ mod tests {
             ((y + PAGE + 5) as *mut u8).write(2);
         }
         let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let refused = std::sync::Arc::new(AtomicU64::new(0));
         let apart = {
-            let (stop, refused) = (stop.clone(), refused.clone());
+            let stop = stop.clone();
             std::thread::spawn(move || {
                 let mut reads = 0u64;
                 while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    // (Refused while any change of mapping meets `x`: the
+                    // whole-memory ones of this module's other tests too,
+                    // which run beside this one. Not counted here: see below.)
                     let Some(_reading) = victory_gpu::title_memory_reading_of_now(x, 3 * PAGE) else {
-                        refused.fetch_add(1, Ordering::Relaxed);
+                        std::hint::spin_loop();
                         continue;
                     };
                     // SAFETY: the view is never changed.
@@ -5073,7 +5075,22 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert!(apart.join().expect("the reader apart never faulted") > 0);
         assert!(meeting.join().expect("the reader of the remapped view never faulted") > 0);
-        assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        // What `XMemMapPhysicalPages` of `y` holds, held here: writers take
+        // turns (`RangeLock::write`), so meanwhile no other test's change of
+        // mapping can be what a read waits for. (Counting the reader's
+        // refusals during the loop above counted those too: 8610 in one run
+        // of the whole suite, none when this test ran alone.)
+        {
+            let (_changing, _held) = remapping_and_views(&[(y, 3 * PAGE)]);
+            assert!(
+                victory_gpu::title_memory_reading_of_now(x, 3 * PAGE).is_some(),
+                "a read apart from the remapping had to wait"
+            );
+            assert!(
+                victory_gpu::title_memory_reading_of_now(y + PAGE + 5, 1).is_none(),
+                "a read of the view being remapped did not wait"
+            );
+        }
         assert_eq!(XMemMapPhysicalPages(a, 6, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
