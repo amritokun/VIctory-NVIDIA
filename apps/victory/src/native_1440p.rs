@@ -168,6 +168,14 @@ fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// The UI pool: two legacy UI surfaces and two UI targets of the default
+/// output size (see [`prepare`]), rounded up to 2 MiB. The same for every
+/// output size.
+fn ui_pool_bytes() -> Result<u64> {
+    Ok((ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
+        .next_multiple_of(2 << 20))
+}
+
 /// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
 fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
@@ -205,10 +213,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
     // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
     // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    let pool_size = u32::try_from(ui_pool_bytes()?)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -344,9 +349,13 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 mod tests {
     use super::*;
 
-    /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
-    /// (not part of the repository): the four fields hold what a 1440p
-    /// output needs, for both scene sizes; without it, nothing is checked.
+    #[test]
+    fn the_ui_pool_is_the_same_for_every_output_size() {
+        // 0x5E00000: what the title's UI setup leaves less than 2 MiB of
+        // (its assert at 0x247AF25), as with a 2560x1440 output.
+        assert_eq!(ui_pool_bytes().unwrap(), 0x5e0_0000);
+    }
+
     #[test]
     fn the_output_follows_the_monitor_shape() {
         assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
@@ -366,6 +375,9 @@ mod tests {
         assert_eq!(for_monitor((3840, 2400)), (2560, 1440));
     }
 
+    /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
+    /// (not part of the repository): the four fields hold what a 1440p
+    /// output needs, for both scene sizes; without it, nothing is checked.
     #[test]
     fn patches_the_retail_image_for_1440p() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
