@@ -72,6 +72,11 @@ pub(crate) mod queue_site {
 pub(crate) static QUEUE_LOCK: [[std::sync::atomic::AtomicU64; queue_site::COUNT]; 4] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; queue_site::COUNT] }; 4];
 
+/// Since the last 5-second line, of the changes to the texture queue noted
+/// without waiting for its lock (`VICTORY_QUEUE_POST`): left to be made,
+/// of them found the lock held (made by its holder), and made.
+pub(crate) static QUEUE_POSTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,

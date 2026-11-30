@@ -256,6 +256,14 @@ pub(crate) struct HostHeap {
     /// on every `TextureQueue` state change so published [`QueueBatch`] flushes
     /// drop superseded ops and stay linearizable with lock-free `marks` skips.
     slot_state: Box<[std::sync::atomic::AtomicU32]>,
+    /// Changes to `textures` noted while its lock was held, left for the
+    /// next to hold it, which makes them before anything else
+    /// (`VICTORY_QUEUE_POST`, [`HostHeap::post`]); `posted_len`: how many.
+    posted_ops: Mutex<Vec<QueueOp>>,
+    posted_len: std::sync::atomic::AtomicUsize,
+    /// Per title slot, how many of `posted_ops` are its: while any are, its
+    /// marks are not read and a new note of it waits for them to be made.
+    posted: Box<[std::sync::atomic::AtomicU16]>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
     /// before taking `textures`'s lock so steady-state passes avoid reallocs
     /// inside the critical section.
@@ -1341,6 +1349,14 @@ fn queue_marks() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a note of a slot's record that finds the queue's lock held
+/// leaves its change for the holder instead of waiting for it
+/// (`VICTORY_QUEUE_POST=0`: it waits, as before; [`HostHeap::post`]).
+fn queue_post() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_POST").is_none_or(|v| v != "0"))
+}
+
 /// The queue's lock was not taken at place `site` (`super::queue_site`), as
 /// nothing would have changed: counted in `super::QUEUE_LOCK`, by the
 /// thread in batches (these happen hundreds of thousands of times in five
@@ -2391,6 +2407,13 @@ impl QueueBatch {
     }
 
     fn apply(&mut self, textures: &mut TextureQueue, slot_state: &[std::sync::atomic::AtomicU32]) {
+        self.seen_bits = 0;
+        Self::apply_ops(&self.ops, textures, slot_state);
+        self.ops.clear();
+    }
+
+    /// [`QueueBatch::apply`] of `ops`, in order, leaving them in place.
+    fn apply_ops(ops: &[QueueOp], textures: &mut TextureQueue, slot_state: &[std::sync::atomic::AtomicU32]) {
         use std::sync::atomic::Ordering::{Acquire, SeqCst};
         #[derive(Clone, Copy)]
         enum Applied {
@@ -2424,10 +2447,9 @@ impl QueueBatch {
             }
             *count = 0;
         };
-        self.seen_bits = 0;
         let mut applied = [None; Self::LIMIT];
         let mut count = 0usize;
-        for op in self.ops.drain(..) {
+        for &op in ops {
             let atom = slot_state.get(op.index() as usize);
             match op {
                 QueueOp::Write { index, state, frame, due, seen } => {
@@ -2460,6 +2482,13 @@ impl QueueBatch {
 
     pub(crate) fn flush(&mut self, host: &HostHeap) {
         if self.ops.is_empty() {
+            return;
+        }
+        // Left for the queue's lock's holder, when it is held
+        // (`VICTORY_QUEUE_POST`, [`HostHeap::post`]).
+        if host.posts(&self.ops) {
+            self.seen_bits = 0;
+            host.post(&mut self.ops);
             return;
         }
         let mut textures = host.queue(super::queue_site::WRITE);
@@ -3212,6 +3241,11 @@ impl HostHeap {
             slot_state: (0..if sampler { 0 } else { count as usize })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            posted_ops: Mutex::new(Vec::new()),
+            posted_len: std::sync::atomic::AtomicUsize::new(0),
+            posted: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU16::new(0))
+                .collect(),
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -3318,6 +3352,9 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 struct QueueGuard<'a> {
     queue: std::sync::MutexGuard<'a, TextureQueue>,
     held: Option<(usize, std::time::Instant)>,
+    /// The heap whose changes left for the holder are made when the lock is
+    /// taken and again before it is let go ([`HostHeap::post`]).
+    host: &'a HostHeap,
 }
 
 impl std::ops::Deref for QueueGuard<'_> {
@@ -3335,6 +3372,7 @@ impl std::ops::DerefMut for QueueGuard<'_> {
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
+        self.host.make_posted(&mut self.queue);
         if let Some((site, since)) = self.held {
             super::QUEUE_LOCK[2][site].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3349,7 +3387,7 @@ impl HostHeap {
     fn queue(&self, site: usize) -> QueueGuard<'_> {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
-        let queue = match self.textures.try_lock() {
+        let mut queue = match self.textures.try_lock() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -3360,15 +3398,107 @@ impl HostHeap {
             }
         };
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
+        // What was left for the holder comes before anything this one
+        // asks or changes.
+        self.make_posted(&mut queue);
         let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
-        QueueGuard { queue, held }
+        QueueGuard { queue, held, host: self }
+    }
+
+    /// Whether `ops` can be left for the queue's lock's holder
+    /// (`VICTORY_QUEUE_POST`, [`HostHeap::post`]): every slot of theirs
+    /// has its count of changes left.
+    fn posts(&self, ops: &[QueueOp]) -> bool {
+        queue_post() && ops.iter().all(|op| (op.index() as usize) < self.posted.len())
+    }
+
+    /// Makes `ops` (as [`QueueBatch`] does, the slot's state checked when
+    /// made) without waiting for the queue's lock: they join the changes
+    /// left for its holder, then the lock is tried; taken, they are made
+    /// now, else by whoever holds it before letting it go or by the next to
+    /// take it before it asks or changes anything. While a slot's change
+    /// waits, its marks are not read ([`HostHeap::queued`]) and a new note
+    /// of the slot takes the lock first ([`HostHeap::queue_texture_inner`]),
+    /// so what is asked of the queue is as if the change had been made at
+    /// once. The caller checked [`HostHeap::posts`].
+    fn post(&self, ops: &mut Vec<QueueOp>) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if ops.is_empty() {
+            return;
+        }
+        let n = ops.len() as u64;
+        {
+            let mut posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+            for op in ops.iter() {
+                self.posted[op.index() as usize].fetch_add(1, Relaxed);
+            }
+            posted.append(ops);
+            self.posted_len.store(posted.len(), Release);
+        }
+        super::QUEUE_POSTED[0].fetch_add(n, Relaxed);
+        let queue = match self.textures.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                super::QUEUE_POSTED[1].fetch_add(n, Relaxed);
+                return;
+            }
+        };
+        super::QUEUE_LOCK[0][super::queue_site::WRITE].fetch_add(1, Relaxed);
+        // Made as the guard is let go.
+        drop(QueueGuard { queue, held: None, host: self });
+    }
+
+    /// Makes the changes left for the queue's lock's holder, in the order
+    /// they were left ([`HostHeap::post`]); `textures` is the locked queue.
+    // (Test hook below: `race_hook`.)
+    fn make_posted(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.posted_len.load(Acquire) == 0 {
+            return;
+        }
+        // The count stays non-zero until the changes are in the queue: a reader
+        // that sees it zero (`texture_news`, `texture_slots_room`) skips the
+        // lock, and between the take and the apply it would read the marks
+        // without these changes and pass over a slot for a frame.
+        let ops = std::mem::take(&mut *self.posted_ops.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(test)]
+        race_hook::window();
+        QueueBatch::apply_ops(&ops, textures, &self.slot_state);
+        {
+            let posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.posted_len.store(posted.len(), Release);
+        }
+        // Only once they are made may their slots' marks be read again.
+        for op in &ops {
+            if let Some(n) = self.posted.get(op.index() as usize) {
+                n.fetch_sub(1, Release);
+            }
+        }
+        super::QUEUE_POSTED[2].fetch_add(ops.len() as u64, Relaxed);
+        // The buffer back for the next changes, if none came meanwhile.
+        let mut ops = ops;
+        ops.clear();
+        let mut posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if posted.is_empty() && posted.capacity() < ops.capacity() {
+            std::mem::swap(&mut *posted, &mut ops);
+        }
+    }
+
+    /// Whether changes of title slot `index` wait for the queue's lock's
+    /// holder ([`HostHeap::post`]).
+    fn slot_posted(&self, index: u32) -> bool {
+        self.posted
+            .get(index as usize)
+            .is_some_and(|n| n.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     /// Whether the queue holds title slot `index`, by its marks
     /// ([`QueueMarks`]), without its lock; `None`: ask the queue (the marks
-    /// are not used, or do not reach the slot).
+    /// are not used, or do not reach the slot, or a change of the slot
+    /// waits for the lock's holder, [`HostHeap::post`]).
     fn queued(&self, index: u32) -> Option<bool> {
-        if !queue_marks() {
+        if !queue_marks() || self.slot_posted(index) {
             return None;
         }
         self.marks.get(index).map(|write| write != 0)
@@ -3459,7 +3589,8 @@ impl HostHeap {
     /// The write of the entry the queue holds for title slot `index`, by its
     /// marks (0: none; [`QueueMarks`]); `None`: not known so (ask the queue).
     pub(crate) fn texture_slot_write(&self, index: u32) -> Option<u64> {
-        if !queue_marks() {
+        // (Nor while a change of it waits for the lock's holder.)
+        if !queue_marks() || self.slot_posted(index) {
             return None;
         }
         self.marks.get(index)
@@ -3517,6 +3648,11 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since this heap's pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
+        // Changes left for the lock's holder are made first: the marks then
+        // count them ([`HostHeap::post`]).
+        if self.posted_len.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            drop(self.queue(super::queue_site::OTHER));
+        }
         let writes = if queue_marks() {
             self.marks.writes()
         } else {
@@ -3594,7 +3730,7 @@ impl HostHeap {
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
-        if queue_marks() && !self.marks.has_held() {
+        if queue_marks() && !self.marks.has_held() && self.posted_len.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return 0;
         }
         self.queue(super::queue_site::MADE_DUE).room(frame)
@@ -4556,6 +4692,12 @@ impl HostHeap {
         let Some(atom) = self.slot_state.get(index as usize) else {
             return u32::from(keeps);
         };
+        // A change of the slot left for the queue's lock's holder is made
+        // first, as of the state it was noted in ([`HostHeap::post`]).
+        // (Never called with the queue's lock held.)
+        if self.slot_posted(index) {
+            drop(self.queue(super::queue_site::WRITE));
+        }
         let mut prev = atom.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let next = (prev.wrapping_add(2) & !1) | u32::from(keeps);
@@ -4590,6 +4732,11 @@ impl HostHeap {
             && batch.has_slot(index)
         {
             batch.flush(self);
+        }
+        // Likewise for a change of it left for the queue's lock's holder
+        // ([`HostHeap::post`]): made before this one is decided.
+        if self.slot_posted(index) {
+            drop(self.queue(super::queue_site::WRITE));
         }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
@@ -4645,6 +4792,31 @@ impl HostHeap {
                     return;
                 }
                 None => {}
+            }
+        } else if self.posts(&[QueueOp::RemoveIf { index, state, write: 0, frame }]) {
+            // Not waiting for the queue's lock: as a batch of one, left for
+            // its holder when it is held ([`HostHeap::post`]).
+            let op = if keeps {
+                let due = if lately && !seen {
+                    TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    frame + TABLED_GRACE
+                } else {
+                    0
+                };
+                Some(QueueOp::Write { index, state, frame, due, seen })
+            } else {
+                match self.texture_slot_write(index) {
+                    Some(0) => {
+                        not_taken(super::queue_site::WRITE);
+                        return;
+                    }
+                    Some(write) => Some(QueueOp::RemoveIf { index, state, write, frame }),
+                    None => None,
+                }
+            };
+            if let Some(op) = op {
+                self.post(&mut vec![op]);
+                return;
             }
         }
         let mut textures = self.queue(super::queue_site::WRITE);
@@ -9321,9 +9493,12 @@ void main() {
 
         // Full batched vs unbatched parity through `HostHeap::queue_texture_inner`
         // across > `QueueBatch::LIMIT` ops including same-slot transitions.
-        let (Some(a), Some(b)) = (HostHeap::new(false, 128), HostHeap::new(false, 128)) else {
+        let (Some(a), Some(mut b)) = (HostHeap::new(false, 128), HostHeap::new(false, 128)) else {
             return; // no host GPU
         };
+        // `b` takes the queue's lock for each note, as before
+        // `VICTORY_QUEUE_POST` (no slot can be posted).
+        b.posted = Box::new([]);
         let mut heap_batch = QueueBatch::default();
         for i in 0..100u32 {
             let slot = i % 80;
@@ -9357,6 +9532,124 @@ void main() {
         assert_eq!(a.texture_news().0, b.texture_news().0);
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
+        }
+    }
+
+    /// `VICTORY_QUEUE_POST`: notes made while the queue's lock is held are
+    /// left for its holder, the slot then reads as unknown by its marks, and
+    /// once anything takes the lock the queue is what notes that waited for
+    /// the lock each would have made it (same order, writes and census).
+    #[test]
+    fn queue_posts_left_while_held_match_notes_that_wait() {
+        if !queue_post() {
+            return;
+        }
+        let (Some(a), Some(mut b)) = (HostHeap::new(false, 256), HostHeap::new(false, 256)) else {
+            return; // no host GPU
+        };
+        b.posted = Box::new([]);
+        let plan = |i: u32| (i % 97, !i.is_multiple_of(5), i.is_multiple_of(7), 50 + u64::from(i / 40));
+        for round in 0..4u32 {
+            // Each slot once a round while the lock is held elsewhere (a new
+            // note of a posted slot takes the lock first, which would wait
+            // for this very thread here).
+            let held = a.textures.lock().unwrap();
+            for i in round * 97..round * 97 + 97 {
+                let (slot, texture, seen, frame) = plan(i);
+                a.queue_texture_inner(slot, texture, seen, frame, None);
+                b.queue_texture_inner(slot, texture, seen, frame, None);
+            }
+            let posted = (0..97).filter(|&s| a.slot_posted(s)).count();
+            assert!(posted > 0, "nothing was left for the holder in round {round}");
+            for slot in (0..97).filter(|&s| a.slot_posted(s)) {
+                assert_eq!(a.queued(slot), None, "a posted slot's marks are read");
+            }
+            drop(held);
+            // A batch's ops posted while the lock is free are made at once.
+            let mut batch = QueueBatch::default();
+            for i in 0..20u32 {
+                let (slot, texture, seen, frame) = plan(i * 13 + round);
+                let slot = 100 + slot % 100;
+                a.queue_texture_inner(slot, texture, seen, frame, Some(&mut batch));
+                b.queue_texture_inner(slot, texture, seen, frame, None);
+            }
+            batch.flush(&a);
+            for at in [50, 52, 60, u64::MAX] {
+                assert_eq!(a.texture_slots_due_known(at, 300), b.texture_slots_due_known(at, 300), "round {round}, frame {at}");
+            }
+            assert!((0..256).all(|s| !a.slot_posted(s)));
+            assert_eq!(a.texture_news().0, b.texture_news().0);
+            for slot in 0..256u32 {
+                assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot), "slot {slot}");
+            }
+        }
+    }
+
+    /// `VICTORY_QUEUE_POST`: notes from many threads, each its own slots,
+    /// while another thread takes the lock over and over, leave the queue
+    /// holding each slot as the same notes made one at a time would.
+    #[test]
+    fn queue_posts_from_threads_match_notes_one_at_a_time() {
+        if !queue_post() {
+            return;
+        }
+        let (Some(a), Some(mut b)) = (HostHeap::new(false, 4096), HostHeap::new(false, 4096)) else {
+            return; // no host GPU
+        };
+        b.posted = Box::new([]);
+        const THREADS: u32 = 6;
+        let plan = |t: u32, i: u32| {
+            let slot = t * 600 + (i * 7) % 600;
+            (slot, !(i + t).is_multiple_of(3), i.is_multiple_of(11), 10 + u64::from(i / 100))
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let mut takes = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let q = a.queue(super::super::queue_site::DUE);
+                    std::hint::black_box(q.census(12));
+                    drop(q);
+                    takes += 1;
+                }
+                takes
+            });
+            let notes: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let a = &a;
+                    s.spawn(move || {
+                        for i in 0..3000u32 {
+                            let (slot, texture, seen, frame) = plan(t, i);
+                            if i % 4 == 0 {
+                                let mut batch = QueueBatch::default();
+                                a.queue_texture_inner(slot, texture, seen, frame, Some(&mut batch));
+                                batch.flush(a);
+                            } else {
+                                a.queue_texture_inner(slot, texture, seen, frame, None);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for n in notes {
+                n.join().unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(holder.join().unwrap() > 0);
+        });
+        for t in 0..THREADS {
+            for i in 0..3000u32 {
+                let (slot, texture, seen, frame) = plan(t, i);
+                b.queue_texture_inner(slot, texture, seen, frame, None);
+            }
+        }
+        // Anything left is made by the next take.
+        drop(a.queue(super::super::queue_site::OTHER));
+        assert!((0..4096).all(|s| !a.slot_posted(s)));
+        for slot in 0..THREADS * 600 {
+            assert_eq!(a.queued(slot), b.queued(slot), "slot {slot}");
+            let due = |h: &HostHeap| h.queue(super::super::queue_site::OTHER).entry(slot).map(|e| e.due);
+            assert_eq!(due(&a), due(&b), "slot {slot}");
         }
     }
 
@@ -10858,4 +11151,67 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only pause between taking the posted changes and making them
+/// ([`HostHeap::make_posted`]), so a test can read in that window.
+#[cfg(test)]
+pub(super) mod race_hook {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    /// 0 off, 1 armed, 2 paused in the window, 3 go on.
+    pub(super) static STATE: AtomicU8 = AtomicU8::new(0);
+    pub(super) fn window() {
+        if STATE.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+            while STATE.load(SeqCst) != 3 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            STATE.store(0, SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod posted_race_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// A reader of `texture_news` while posted changes are being made must
+    /// see them (it waits for the lock), never the marks from before them:
+    /// otherwise the texture pass sees no news and passes over a slot for a frame.
+    #[test]
+    fn news_read_while_posted_changes_are_made_includes_them() {
+        if !queue_post() || !queue_marks() {
+            return;
+        }
+        let Some(a) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        // Post a change: the lock is held, so the note is left for the holder.
+        let before = {
+            let held = a.textures.lock().unwrap();
+            let before = a.marks.writes();
+            a.queue_texture_inner(5, true, false, 50, None);
+            assert!(a.slot_posted(5), "the note was not posted");
+            drop(held);
+            before
+        };
+        let a = &a;
+        race_hook::STATE.store(1, SeqCst);
+        std::thread::scope(|s| {
+            // The next taker of the lock makes the posted changes, and pauses in the window.
+            let maker = s.spawn(move || drop(a.queue(super::super::queue_site::OTHER)));
+            while race_hook::STATE.load(SeqCst) != 2 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = s.spawn(move || tx.send(a.texture_news().0).unwrap());
+            // With the window closed the reader waits for the lock; let it try for a while.
+            let early = rx.recv_timeout(std::time::Duration::from_millis(200)).ok();
+            race_hook::STATE.store(3, SeqCst);
+            maker.join().unwrap();
+            let news = early.unwrap_or_else(|| rx.recv().unwrap());
+            reader.join().unwrap();
+            assert!(news > before, "texture_news read in the window missed the posted change (writes {news}, before {before})");
+        });
+    }
 }

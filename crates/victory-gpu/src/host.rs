@@ -14586,6 +14586,8 @@ impl Meter {
                 // The queue's lock by place (`crate::descriptor::queue_site`).
                 let lock = crate::descriptor::QUEUE_LOCK.each_ref().map(|row| row.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
                 let [taken, waited, held, skipped] = lock;
+                let [posted, posted_held, posted_made] =
+                    crate::descriptor::QUEUE_POSTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if taken.iter().sum::<u64>() + skipped.iter().sum::<u64>() > 0 {
                     let ms = |ns: u64| ns / 1_000_000;
                     tracing::info!(
@@ -14595,7 +14597,8 @@ impl Meter {
                          taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
                          have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
                          taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
-                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
+                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0); changes noted without waiting \
+                         (VICTORY_QUEUE_POST): {posted}, {posted_held} of them left for the lock's holder, {posted_made} made",
                         taken.iter().sum::<u64>(),
                         taken[0],
                         taken[1],
