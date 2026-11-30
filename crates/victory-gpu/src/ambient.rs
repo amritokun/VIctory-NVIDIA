@@ -89,26 +89,53 @@ pub(crate) enum Role {
 }
 
 /// The program's part in this, by its name in the container.
+///
+/// One pass over the container, looking only where `CS_` starts. It was
+/// four, one per name, each comparing a whole name at every byte: 73 us for
+/// a 16 KiB container and 1.25 ms for a 256 KiB one, now 4 and 93 us (Ryzen 9
+/// 5900X, release build, 2026-11-29). It runs once for each new compute
+/// container, on the thread that creates the pipeline and under the shader
+/// table's lock (`crate::pipeline::shader`). The first name in the order
+/// below that is anywhere in the container wins, as before.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
-    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
-        Some(Role::Resolve)
-    } else if has(b"CS_CacheScreenSpaceRadiance") {
-        Some(Role::Radiance)
-    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
-        Some(Role::Air)
-    } else if is_miss(container) {
-        Some(Role::Miss)
-    } else {
-        None
+    let mut found = [false; 4];
+    for rest in tails(container, b"CS_") {
+        found[0] |= rest.starts_with(b"CS_ScreenProbes_TemporalResolve");
+        if found[0] {
+            break;
+        }
+        found[1] |= rest.starts_with(b"CS_CacheScreenSpaceRadiance");
+        found[2] |= rest.starts_with(b"CS_AccumulateLocalLightInscatteringVolume");
+        found[3] |= is_miss(rest);
     }
+    let roles = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss];
+    found.iter().zip(roles).find_map(|(&found, role)| found.then_some(role))
 }
 
-/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
+/// Whether `rest` starts with `CS_RayMiss_` and the eight hex digits of a
+/// variant's hash.
+fn is_miss(rest: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_RayMiss_";
-    container.windows(NAME.len() + 9).any(|w| {
-        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+    rest.len() >= NAME.len() + 9
+        && rest.starts_with(NAME)
+        && rest[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit)
+        && rest[NAME.len() + 8] == b'_'
+}
+
+/// Each tail of `container` that starts with `prefix` (not empty), in
+/// order: the names a program is known by, looked for in one pass.
+pub(crate) fn tails<'a>(container: &'a [u8], prefix: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let first = prefix[0];
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(i) = container.get(at..)?.iter().position(|&b| b == first) {
+            let rest = &container[at + i..];
+            at += i + 1;
+            if rest.starts_with(prefix) {
+                return Some(rest);
+            }
+        }
+        None
     })
 }
 
@@ -1196,6 +1223,113 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scans of [`role`] and `crate::mirror::part` as they were: every
+    /// name compared at every byte.
+    fn role_before(container: &[u8]) -> Option<Role> {
+        let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+        const NAME: &[u8] = b"CS_RayMiss_";
+        let miss = container.windows(NAME.len() + 9).any(|w| {
+            w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+        });
+        if has(b"CS_ScreenProbes_TemporalResolve") {
+            Some(Role::Resolve)
+        } else if has(b"CS_CacheScreenSpaceRadiance") {
+            Some(Role::Radiance)
+        } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+            Some(Role::Air)
+        } else if miss {
+            Some(Role::Miss)
+        } else {
+            None
+        }
+    }
+
+    fn part_before(container: &[u8]) -> Option<crate::mirror::Part> {
+        let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+        if has(b"ps_mirror_volumetric_sky") {
+            Some(crate::mirror::Part::Sky)
+        } else if has(b"ps_generate_material_mask") {
+            Some(crate::mirror::Part::Mask)
+        } else {
+            None
+        }
+    }
+
+    /// The one-pass scans answer as the old ones did: on bytes made mostly of
+    /// the names' own letters, with names (whole, cut short, or a miss with a
+    /// digit that is not hex) put in anywhere, overlapping, or at the very end.
+    #[test]
+    fn names_are_found_as_before() {
+        const NAMES: [&[u8]; 11] = [
+            b"CS_ScreenProbes_TemporalResolve",
+            b"CS_CacheScreenSpaceRadiance",
+            b"CS_AccumulateLocalLightInscatteringVolume",
+            b"CS_RayMiss_0123abCD_x",
+            b"CS_RayMiss_0123abcg_x",
+            b"CS_RayMiss_0123abcd",
+            b"ps_mirror_volumetric_sky",
+            b"ps_generate_material_mask",
+            b"CS_",
+            b"ps_",
+            b"CS_CS_RayMiss_ffffffff_",
+        ];
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..20_000 {
+            let len = (next() % 400) as usize;
+            let mut c: Vec<u8> = (0..len).map(|_| b"CSps_RayMis0aZ"[(next() % 14) as usize]).collect();
+            for _ in 0..round % 4 {
+                let name = NAMES[(next() % NAMES.len() as u64) as usize];
+                let at = next() as usize % (c.len() + 1);
+                c.splice(at..at, name.iter().copied());
+            }
+            if round % 7 == 0 {
+                c.truncate(c.len().saturating_sub((next() % 5) as usize));
+            }
+            assert_eq!(role(&c), role_before(&c), "role of {:?}", String::from_utf8_lossy(&c));
+            assert_eq!(crate::mirror::part(&c), part_before(&c), "part of {:?}", String::from_utf8_lossy(&c));
+        }
+        assert_eq!(role(b""), None);
+        assert_eq!(role(b"CS_RayMiss_0123abcd_"), Some(Role::Miss));
+        assert_eq!(role(b"CS_RayMiss_0123abcd"), None);
+        assert_eq!(role(b"..CS_RayMiss_00000000_..CS_CacheScreenSpaceRadiance"), Some(Role::Radiance));
+        assert_eq!(crate::mirror::part(b"ps_generate_material_mask ps_mirror_volumetric_sky"), Some(crate::mirror::Part::Sky));
+    }
+
+    /// The scans on 256 KiB of bytes that name nothing, before and now.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn name_scans_time() {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let c: Vec<u8> = (0..256 << 10)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let time = |f: &dyn Fn(&[u8]) -> bool| {
+            let began = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(f(std::hint::black_box(&c)));
+            }
+            began.elapsed().as_secs_f64() * 1e4
+        };
+        println!(
+            "compute: {:.1} us before, {:.1} us now; pixel: {:.1} us before, {:.1} us now",
+            time(&|c| role_before(c).is_some()),
+            time(&|c| role(c).is_some()),
+            time(&|c| part_before(c).is_some()),
+            time(&|c| crate::mirror::part(c).is_some()),
+        );
+    }
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).
