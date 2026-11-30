@@ -61,7 +61,7 @@ param(
     # earlier runs used: scenes not seen yet then have theirs too. Long the first time (tens of thousands).
     [switch]$PreloadAll,
     # Without ray tracing: skip BVH-skinning, probe-trace, and probe-gather compute passes that only feed ray
-    # tracing when VICTORY_BVH_BUILDER != '1' (sets VICTORY_RT_SKIP_DEAD=1 and VICTORY_RT_SKIP_GATHER_COPY=1).
+    # tracing (sets VICTORY_RT_SKIP_DEAD=1 and VICTORY_RT_SKIP_GATHER_COPY=1; ignored while VICTORY_BVH_BUILDER=1).
     [switch]$SkipRayWork,
     # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
     # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
@@ -250,7 +250,9 @@ foreach ($k in $menu.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
-if ($SkipRayWork -and $settings.VICTORY_BVH_BUILDER -ne '1') {
+# Set whatever the builder: -More below may still turn it off, and the runtime ignores both skips while
+# VICTORY_BVH_BUILDER=1 is in force (DeadRtPolicy::from_env), so the final setting decides.
+if ($SkipRayWork) {
     $settings.VICTORY_RT_SKIP_DEAD = '1'
     $settings.VICTORY_RT_SKIP_GATHER_COPY = '1'
 }
