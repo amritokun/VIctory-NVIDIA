@@ -2,3 +2,4 @@
 # are described at its top).
 #   scripts\play-nvidia.ps1 -Exe <path of your own copy's executable>
 & "$PSScriptRoot\play-foxhound.ps1" @args
+exit $LASTEXITCODE
