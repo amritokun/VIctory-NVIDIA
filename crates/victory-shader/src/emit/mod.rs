@@ -113,6 +113,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod seam_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -304,6 +306,68 @@ pub fn memory_near() -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// What [`seam_loads`] does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seams {
+    /// As before: one page for all the dwords of an access.
+    Off,
+    /// (Diagnostic builds.) As before, and the accesses that cross a page
+    /// are counted.
+    Count,
+    /// Each dword from its own page (and, in diagnostic builds, counted).
+    On,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`seam_loads`] for the tests of one thread.
+    pub(crate) static SEAM_LOADS_FOR_TESTS: std::cell::Cell<Option<Seams>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SEAM_LOADS=1` (off by default, being measured): a load or store
+/// of several dwords by title address (`global_load_dwordx2..x4`,
+/// `global_store_dwordx2..x4`, a scalar load's pieces of four, a global load
+/// through a root view by address, a walking program's shared looks of
+/// [`memory_near`]) finds the copy of its first byte's 64 KiB page and takes
+/// every dword from there. In an arena the next 64 KiB is whatever page has
+/// the next place, not the next title page, so an access that crosses the
+/// page's end reads (or writes) its last dwords in another title page
+/// (`seam_tests` shows it on WARP). With the switch an access that crosses
+/// takes each dword from its own page, in a branch only such lanes run; the
+/// others are as before. `=count` (diagnostic builds): as before, and only
+/// counted. In diagnostic builds both count each crossing access (an atomic
+/// addition into dword 0 of the faults buffer, `SLOT_FAULTS`, whose dword 0
+/// no fault's place uses), which the host reads once a frame. Part of the
+/// translation: the shader cache keys on it while it is set.
+/// shortcut: buffer loads and stores through root views by address
+/// (`buffer_load_*`, `buffer_store_*`) are left as they were.
+///
+/// Ported from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0d (GPL-3.0-or-later).
+pub fn seam_loads() -> Seams {
+    #[cfg(test)]
+    if let Some(mode) = SEAM_LOADS_FOR_TESTS.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<Seams> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_seams(std::env::var("VICTORY_SEAM_LOADS").ok().as_deref(), cfg!(feature = "diagnostics")))
+}
+
+/// [`seam_loads`] of the switch's value, in a build with or without the
+/// diagnostics.
+fn parse_seams(value: Option<&str>, diagnostics: bool) -> Seams {
+    match value.map(str::trim) {
+        Some("1") => Seams::On,
+        Some("count") if diagnostics => Seams::Count,
+        _ => Seams::Off,
+    }
+}
+
+/// Whether the translations count the accesses that cross a page
+/// ([`seam_loads`]) into dword 0 of the faults buffer.
+pub fn seam_count() -> bool {
+    cfg!(feature = "diagnostics") && seam_loads() != Seams::Off
 }
 
 /// Whether ray-tracing node tests answer "no hit" and read nothing
