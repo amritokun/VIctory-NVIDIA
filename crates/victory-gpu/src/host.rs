@@ -2740,6 +2740,107 @@ fn gpu_times() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMES"))
 }
 
+/// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
+/// queue as one ExecuteCommandLists per N of its runs (each run with its
+/// prelude) instead of one call for all, still followed by one signal.
+/// Ported from `readmet3xt-lab/foxhound@6c67166` (PR #30, Ingenioeren).
+fn split_submit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SPLIT_SUBMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(runs_per_call = n, "submissions split into one ExecuteCommandLists per {n} runs (VICTORY_SPLIT_SUBMIT)");
+        }
+        n
+    })
+}
+
+/// Where a submission's lists are cut into ExecuteCommandLists calls: at the
+/// first list of each run that begins another part (`parts`, run numbers),
+/// and with `per` > 0 ([`split_submit`]) at every `per`-th run as well.
+/// `firsts` says where each run's lists begin in the `lists` lists, its
+/// prelude first, so no cut parts a run from its prelude; what follows the
+/// last run (the compare of copies in the card's memory, a timeline stamp)
+/// goes with the last call, and the one signal follows that. One place for
+/// all three ways a submission is sent: [`Host::submit`]'s send-ahead and
+/// in-order paths, and [`Host::send_published`] with `VICTORY_SUBMIT_SPLIT=1`,
+/// which cut only at parts while the other two split, so four published runs
+/// with `VICTORY_SPLIT_SUBMIT=2` still went as one call. With `per` = 0 the
+/// cuts are the parts', exactly as before the switch.
+fn send_cuts(firsts: &[usize], parts: &[usize], lists: usize, per: usize) -> Vec<usize> {
+    let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+    if per > 0 {
+        cuts.extend(firsts.iter().copied().skip(per).step_by(per));
+        cuts.retain(|&c| c > 0 && c < lists);
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod send_cuts_tests {
+    use super::send_cuts;
+
+    /// The calls the cuts make of `lists` lists, as the senders loop them.
+    fn calls(cuts: &[usize], lists: usize) -> Vec<std::ops::Range<usize>> {
+        let mut from = 0;
+        cuts.iter()
+            .copied()
+            .chain([lists])
+            .map(|to| {
+                let call = from..to;
+                from = to;
+                call
+            })
+            .collect()
+    }
+
+    /// Four runs by two, with no parts, go as two calls; a run's prelude
+    /// goes in its run's call, and the compare behind the last run in the
+    /// last call, so the one signal behind the calls follows every list.
+    #[test]
+    fn four_runs_by_two_go_as_two_calls_each_run_with_its_prelude() {
+        // Preludes ahead of runs 0 and 2, the compare behind run 3:
+        // [p0, l0, l1, p2, l2, l3, check].
+        let firsts = [0, 2, 3, 5];
+        let cuts = send_cuts(&firsts, &[], 7, 2);
+        assert_eq!(cuts, [3]);
+        let made = calls(&cuts, 7);
+        assert_eq!(made, [0..3, 3..7]);
+        assert!(made.iter().all(|call| !call.is_empty()));
+        // Switched off, or more runs a call than there are: one call.
+        assert!(send_cuts(&firsts, &[], 7, 0).is_empty());
+        assert!(send_cuts(&firsts, &[], 7, 4).is_empty());
+        // By one: every run but the first begins a call.
+        assert_eq!(calls(&send_cuts(&firsts, &[], 7, 1), 7), [0..2, 2..3, 3..5, 5..7]);
+    }
+
+    /// Part boundaries stay, alone exactly as before the switch, and a run
+    /// that is both a part's first and an N-th is cut at once.
+    #[test]
+    fn part_boundaries_stay_and_meet_the_nth_runs_once() {
+        let firsts = [0, 2, 3, 5];
+        assert_eq!(send_cuts(&firsts, &[2], 7, 0), [3]);
+        assert_eq!(send_cuts(&firsts, &[2], 7, 2), [3]);
+        assert_eq!(send_cuts(&firsts, &[1], 7, 2), [2, 3]);
+        assert_eq!(send_cuts(&firsts, &[3], 7, 2), [3, 5]);
+        // A part past the runs is no cut.
+        assert_eq!(send_cuts(&firsts, &[9], 7, 2), [3]);
+    }
+
+    /// The timeline's lists ahead of and behind a submission (diagnostics)
+    /// move every run's first list by one: the one ahead goes with the
+    /// first run, the one behind with the last.
+    #[test]
+    fn a_list_ahead_of_the_runs_goes_with_the_first_call() {
+        // [front, p0, l0, l1, p2, l2, l3, check, behind].
+        let firsts = [1, 3, 4, 6];
+        let cuts = send_cuts(&firsts, &[], 9, 2);
+        assert_eq!(calls(&cuts, 9), [0..4, 4..9]);
+    }
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
@@ -4216,6 +4317,24 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     pieces
 }
 
+type RelayPiece<T> = (std::sync::Arc<T>, usize, usize, u64);
+
+/// `VICTORY_RELAY_COPY_RUNS=1`: joins adjacent `CopyBufferRegion` calls on the
+/// same command list while preserving piece boundaries for CPU merges and alias
+/// bookkeeping. Ported from `stellarr-studio/kelvaroq` (`0032-contiguous-readback-copies.patch`).
+fn relay_copy_runs<T>(pieces: &[RelayPiece<T>], join: bool) -> impl Iterator<Item = (&T, usize, usize, u64)> {
+    pieces
+        .chunk_by(move |left, right| {
+            join && std::sync::Arc::ptr_eq(&left.0, &right.0)
+                && left.2 == right.1
+                && left.3.checked_add((left.2 - left.1) as u64) == Some(right.3)
+        })
+        .map(|run| {
+            let (shadow, start, _, dest) = &run[0];
+            (shadow.as_ref(), *start, run[run.len() - 1].2, *dest)
+        })
+}
+
 struct FlaggedSpan {
     copy: usize,
     id: u64,
@@ -4282,6 +4401,34 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 #[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
+
+    #[test]
+    fn joined_readback_preserves_bytes_order_holes_and_distinct_resources() {
+        use std::sync::Arc;
+        let first = Arc::new([1u8, 2, 3, 4, 5, 6, 7, 8]);
+        let second = Arc::new([11u8, 12, 13, 14, 15, 16, 17, 18]);
+        let pieces = [
+            (first.clone(), 0, 2, 0),
+            (first.clone(), 2, 4, 2),
+            (second.clone(), 4, 6, 4),
+            (second.clone(), 6, 7, 8),
+            (second.clone(), 0, 2, 9),
+            (first.clone(), 3, 5, 0),
+        ];
+        for (join, calls) in [(false, 6), (true, 5)] {
+            let mut bytes = [0xff; 11];
+            let mut count = 0;
+            for (source, lo, hi, dest) in super::relay_copy_runs(&pieces, join) {
+                let at = dest as usize;
+                bytes[at..at + hi - lo].copy_from_slice(&source[lo..hi]);
+                count += 1;
+            }
+            assert_eq!(count, calls);
+            assert_eq!(bytes, [4, 5, 3, 4, 15, 16, 0xff, 0xff, 17, 11, 12]);
+        }
+        let overflow = [(first.clone(), 0, 1, u64::MAX), (first, 1, 2, 0)];
+        assert_eq!(super::relay_copy_runs(&overflow, true).count(), 2);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -7814,8 +7961,9 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let join = crate::asked_for!("VICTORY_RELAY_COPY_RUNS");
+                for (shadow, lo, hi, at) in relay_copy_runs(check.as_ref().map_or(&pieces, |c| &c.copies), join) {
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -8517,7 +8665,7 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = send_cuts(&h.firsts, &h.parts, h.lists.len(), split_submit());
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -9169,7 +9317,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts = send_cuts(&firsts, &parts, lists.len(), split_submit());
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -9237,13 +9385,23 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        let split_cuts = if groups.len() == 1 { send_cuts(&firsts, &[], lists.len(), split_submit()) } else { Vec::new() };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                if split_cuts.is_empty() || group.len() != lists.len() {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(group);
+                } else {
+                    let mut from = 0;
+                    for to in split_cuts.iter().copied().chain([group.len()]) {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&group[from..to]);
+                        from = to;
+                    }
+                }
                 self.card_sent();
                 let waited = self
                     .queue

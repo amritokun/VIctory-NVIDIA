@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 46] = [
+const KEYED: [&str; 47] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_SCALAR_SPLITS",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -81,6 +81,8 @@ const KEYED: [&str; 46] = [
     "VICTORY_RAW_HIGH",
     "VICTORY_LOOPS_WAVE",
     "VICTORY_LDS_FIRST_INIT",
+    // (Apex, kelvaroq 0033: lane masks known empty lowered to zero.)
+    "VICTORY_WAVE_ZERO_MASK",
     "VICTORY_LDS_INIT_HOIST",
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",

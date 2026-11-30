@@ -1163,10 +1163,14 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    d.Alignment = if small_placement() && small_alignment_might_fit(&d) {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else {
+        0
+    };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -1244,6 +1248,30 @@ pub(crate) unsafe fn texture(
             None
         }
     }
+}
+
+/// Rule out only descriptions that cannot use 4 KiB alignment. For the
+/// remaining cases the driver still decides, including its tile rounding.
+/// Ported from `DoubleGhosty/cool_fox@0289d1f` (PR #158, Xyzstk).
+fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.SampleDesc.Count != 1
+        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        return false;
+    }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else {
+        return true;
+    };
+    // One slice is a lower bound even for arrays and volumes. Do not
+    // reject a small slice just because the complete array is large.
+    d.Width
+        .div_ceil(block)
+        .checked_mul(u64::from(d.Height).div_ceil(block))
+        .and_then(|blocks| blocks.checked_mul(bytes))
+        .is_some_and(|minimum| minimum <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
 }
 
 /// Whether upload buffers and shared buffers (the PC's memory, which the
