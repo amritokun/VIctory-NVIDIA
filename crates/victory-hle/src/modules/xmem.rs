@@ -303,6 +303,9 @@ pub extern "system" fn XMemVirtualAlloc(
             // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
             // sub-regions of a shared placed buffer).
             if !base.is_null() {
+                if asked & 0x400 != 0 {
+                    victory_gpu::title_memory_write_combined(base as usize, size);
+                }
                 note_gpu_protection(base as usize, size, asked);
             }
             return base;
@@ -807,6 +810,31 @@ fn trace_sections() -> bool {
     *ON
 }
 
+/// Whether Windows pagefile sections for physical pages are created with
+/// `SEC_COMMIT` in bounded chunks (`VICTORY_XMEM_COMMIT_SECTIONS=1`; off by
+/// default on Windows) so L0-resident loose windows can be opened in place via
+/// `OpenExistingHeapFromFileMapping` with zero duplicate L0 RAM or CPU copies.
+fn commit_sections() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMEM_COMMIT_SECTIONS").is_some_and(|v| v == "1"))
+}
+
+fn commit_chunk_pages_from(raw: Option<&str>) -> usize {
+    let mb = raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(16, 2048);
+    (mb << 20) / PAGE
+}
+
+/// Maximum number of 64 KiB pages per `SEC_COMMIT` chunk when
+/// [`commit_sections`] is enabled (`VICTORY_XMEM_CHUNK_MB`, default 256 MiB,
+/// so <= 256 MiB allocations like the 185 MiB 32-bit heap remain one section).
+fn commit_chunk_pages() -> usize {
+    static PAGES: OnceLock<usize> = OnceLock::new();
+    *PAGES.get_or_init(|| commit_chunk_pages_from(std::env::var("VICTORY_XMEM_CHUNK_MB").ok().as_deref()))
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -850,11 +878,13 @@ impl Section {
             None
         };
         // Wine already implements a committed pagefile section as a sparse
-        // file. On Windows, reserve pagefile-backed sections until mapped.
+        // file. On Windows, reserve pagefile-backed sections until mapped
+        // unless `VICTORY_XMEM_COMMIT_SECTIONS=1` requests `SEC_COMMIT` chunks
+        // for zero-copy `OpenExistingHeapFromFileMapping` L0 views.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
         let flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || commit_sections() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
@@ -991,6 +1021,7 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        victory_gpu::procmem::section_gone((self.pages * PAGE) as u64);
         if trace_sections() {
             tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
         }
@@ -1285,17 +1316,35 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
-        Ok(section) => Arc::new(section),
-        Err(error) => {
-            tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
-            // Requested file backing is fail-closed: never retry this large
-            // allocation against the pagefile and consume the host's RAM.
-            // SAFETY: checked non-null.
-            unsafe { count.write(0) };
-            return 0;
+    let use_chunks = dir.is_none() && commit_sections();
+    let max_chunk_pages = if use_chunks { commit_chunk_pages() } else { n };
+    let mut chunks: Vec<(Arc<Section>, usize, usize)> = Vec::new();
+    let mut remaining = n;
+    while remaining > 0 {
+        let take = remaining.min(max_chunk_pages);
+        let chunk_size = take * PAGE;
+        match Section::new(chunk_size, take, dir) {
+            Ok(section) => chunks.push((Arc::new(section), take, chunk_size)),
+            Err(error) => {
+                tracing::warn!(n, chunk_pages = take, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
+                // Requested file backing is fail-closed: never retry this large
+                // allocation against the pagefile and consume the host's RAM.
+                // SAFETY: checked non-null.
+                unsafe { count.write(0) };
+                return 0;
+            }
         }
-    };
+        remaining -= take;
+    }
+    if use_chunks && chunks.len() > 1 {
+        tracing::info!(
+            pages = n,
+            bytes = size,
+            chunks = chunks.len(),
+            chunk_mb = (max_chunk_pages * PAGE) >> 20,
+            "XMem physical pages backed by SEC_COMMIT chunks (VICTORY_XMEM_COMMIT_SECTIONS=1)"
+        );
+    }
     if dir.is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1311,36 +1360,46 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // Eligibility belongs to this exact section, not an environment flag.
-    // Disk mappings under Wine have returned success from native GPU import
-    // APIs while exposing corrupt bytes, so they are always excluded.
-    victory_gpu::title_memory_section(
-        section.handle as usize,
-        size as u64,
-        section.native_gpu_importable(),
-    );
-    victory_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
-        // SAFETY: checked non-null. The section goes with `section`.
+        // SAFETY: checked non-null. The sections go with `chunks`.
         unsafe { count.write(0) };
         return 0;
     };
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let mut base_index = 0usize;
+    for (section, take, chunk_size) in &chunks {
+        // Eligibility belongs to this exact section, not an environment flag.
+        // Disk mappings under Wine have returned success from native GPU import
+        // APIs while exposing corrupt bytes, so they are always excluded.
+        let importable = section.native_gpu_importable();
+        victory_gpu::title_memory_section(
+            section.handle as usize,
+            *chunk_size as u64,
+            importable,
+        );
+        if importable && !section.reserved {
+            victory_gpu::title_memory_section_committed(section.handle as usize);
+        }
+        victory_gpu::procmem::section_made(*chunk_size as u64);
+        for local_index in 0..*take {
+            let slice = Slice {
+                section: section.clone(),
+                index: local_index,
+            };
+            table.pages.insert(first + (base_index + local_index) * FRAMES, slice);
+        }
+        base_index += *take;
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        for (section, take, _) in &chunks {
+            tracing::info!(section = section.handle as usize, first_page = first, pages = *take, "xmem physical pages allocated");
+        }
     }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
@@ -3692,6 +3751,9 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(address as usize, size);
+        }
         note_gpu_protection(address as usize, size, protect);
     }
     ok
@@ -5690,5 +5752,14 @@ mod abi {
         let tail = WorkingSetTail::with_peak(5 << 30);
         assert_eq!(tail.title_used_peak, 5 << 30);
         assert_eq!(tail.direct_storage_used, 0);
+    }
+
+    #[test]
+    fn commit_chunk_pages_defaults_and_clamps() {
+        assert_eq!(commit_chunk_pages_from(None), (256 << 20) / PAGE);
+        assert_eq!(commit_chunk_pages_from(Some("128")), (128 << 20) / PAGE);
+        assert_eq!(commit_chunk_pages_from(Some("4")), (16 << 20) / PAGE);
+        assert_eq!(commit_chunk_pages_from(Some("9999")), (2048 << 20) / PAGE);
+        assert_eq!(commit_chunk_pages_from(Some("bad")), (256 << 20) / PAGE);
     }
 }

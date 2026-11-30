@@ -3108,10 +3108,10 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
             }
         }
     }
-    // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
-    if allocator_trim().is_some() {
+    // Every ten seconds (unless `VICTORY_ALLOCATOR_TRIM=0` disables it): the
+    // chunks kept all that while and never taken go too (memory stack by
+    // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    if std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0") {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
@@ -3293,12 +3293,14 @@ pub fn trim_spare_chunks() -> u64 {
 /// buffers in the same budget, the PC's memory the card may use, which can run out while the
 /// PC still has memory free. The bytes freed.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    uav_pool::trim_uav_spare_pressure();
+    let mut chunks: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
         spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
+        chunks.append(&mut spare.kept);
+    }
     let count = chunks.len() as u64;
     let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -13971,12 +13973,19 @@ impl Meter {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left + gpu_ro_left > 0.0 {
+            let card_bar_mb = crate::shadow::CARD_BAR_STATS[0].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let card_bar_ranges = crate::shadow::CARD_BAR_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            if passes + compares + wc_left + gpu_ro_left + card_bar_mb > 0.0 {
+                let bar_note = if card_bar_mb > 0.0 {
+                    format!("; {card_bar_mb:.1} MB in {card_bar_ranges:.0} ranges straight to ReBAR (VICTORY_CARD_BAR)")
+                } else {
+                    String::new()
+                };
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP){bar_note}",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

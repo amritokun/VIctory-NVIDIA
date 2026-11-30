@@ -57,6 +57,12 @@ pub fn section_made(bytes: u64) {
     SECTIONS[1].fetch_add(bytes, Relaxed);
 }
 
+/// A section of physical pages of `bytes` bytes was closed.
+pub fn section_gone(bytes: u64) {
+    SECTIONS[0].fetch_sub(1, Relaxed);
+    SECTIONS[1].fetch_sub(bytes, Relaxed);
+}
+
 /// What a committed region of the address space is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {

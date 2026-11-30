@@ -124,9 +124,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
+    let was_once = staging.as_ref().is_some_and(|s| s.once.load(Relaxed));
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
+        if was_once {
+            super::unstage(resource);
+        }
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };

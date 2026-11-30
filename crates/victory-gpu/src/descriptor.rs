@@ -152,6 +152,8 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                #[cfg(windows)]
+                h.set_owner(std::ptr::from_ref::<Heap>(self) as usize);
                 {
                     let mut batch = host::QueueFlusher::new(&h);
                     for i in pending.drain(..) {
@@ -1176,6 +1178,7 @@ impl Drop for Heap {
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|&(_, _, h)| h != at);
         }
+        crate::sampled::forget_heap(at);
         crate::heap_hooks::let_go(self.start);
         if let Some(Some(host)) = self.host.get() {
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
@@ -2093,6 +2096,46 @@ pub(crate) fn sampled_again(at: usize, index: u32) {
     if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
         host.texture_slot_sampled_again(index);
     }
+}
+
+/// Rebuilds every shader-visible view heap buffer slot currently viewing a
+/// shadow marked `taken_over` (promoted/demoted between L0 and VRAM, grown, or
+/// remapped in place) so both active and cold slots immediately switch to the
+/// replacement buffer and release their COM reference to the old one.
+///
+/// Must be called with no `shadow` table locks held (`SHADER_HEAPS` -> `shadow`).
+#[cfg(windows)]
+pub(crate) fn rebind_taken_over() -> u64 {
+    if !crate::shadow::any_taken_over() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut rebound = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` write lock while this caller holds the read lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        let slots = host.buffer_slots().into_iter().chain(host.constant_slots());
+        let mut batch = host::QueueFlusher::new(host);
+        for index in slots {
+            if !host.shows_taken_over(index) {
+                continue;
+            }
+            let Some(handle) = heap.handle(index) else {
+                continue;
+            };
+            host.make_again(index);
+            batch.mirror(index, handle, true);
+            rebound += 1;
+        }
+    }
+    rebound
 }
 
 fn record(handle: u64, view: View) {

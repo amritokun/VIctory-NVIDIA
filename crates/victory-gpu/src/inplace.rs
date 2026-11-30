@@ -35,8 +35,9 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -102,6 +103,15 @@ fn most() -> u64 {
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Diagnostics for `OpenExistingHeapFromFileMapping` section-backed views:
+/// `[0]` heaps opened, `[1]` views placed since start, `[2]` bytes placed since start.
+static SECTION_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Cached `ID3D12Heap` per `(section_handle, generation)` opened via
+/// `OpenExistingHeapFromFileMapping` on `SEC_COMMIT` `xmem` sections.
+/// `None` caches a driver refusal so the same section is not retried.
+static SECTION_HEAPS: Mutex<Option<HashMap<(usize, u64), Option<ID3D12Heap>>>> = Mutex::new(None);
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -212,13 +222,19 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let ss: Vec<u64> = SECTION_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back; \
+         section heaps {} opened, {} views / {} MB placed via OpenExistingHeapFromFileMapping); \
+         turned down: {} view memory or not private memory committed whole, \
          {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        ss[0],
+        ss[1],
+        ss[2] >> 20,
         s[4],
         s[5],
         s[6],
@@ -298,9 +314,11 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, whether native GPU imports are safe, and
-    /// a generation that distinguishes a recycled numeric handle.
-    sections: Vec<(usize, u64, bool, u64)>,
+    /// Sections by handle: bytes, whether native GPU imports are safe,
+    /// generation distinguishing recycled numeric handles, and whether the
+    /// section was created with `SEC_COMMIT` (eligible for
+    /// `OpenExistingHeapFromFileMapping`).
+    sections: Vec<(usize, u64, bool, u64, bool)>,
     next_generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
@@ -339,13 +357,38 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
     v.whole.retain(|w| w.0 != section);
     v.next_generation = v.next_generation.wrapping_add(1).max(1);
     let generation = v.next_generation;
-    v.sections.push((section, bytes, native_importable, generation));
+    v.sections.push((section, bytes, native_importable, generation, false));
+}
+
+/// Marks a registered physical-page section as created with `SEC_COMMIT`,
+/// enabling zero-copy `OpenExistingHeapFromFileMapping` placement for L0 views.
+pub fn title_memory_section_committed(section: usize) {
+    let mut v = views_mut();
+    if let Some(entry) = v.sections.iter_mut().find(|s| s.0 == section) {
+        entry.4 = true;
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    let retired_heaps: Vec<ID3D12Heap> = {
+        let mut cache = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(map) = cache.as_mut() {
+            let keys: Vec<(usize, u64)> = map.keys().copied().filter(|&(h, _)| h == section).collect();
+            for key in keys {
+                if let Some(Some(heap)) = map.remove(&key) {
+                    out.push(heap);
+                }
+            }
+        }
+        out
+    };
+    for heap in retired_heaps {
+        crate::host::retire(heap);
+    }
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -732,6 +775,148 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
     })
 }
 
+/// Checks whether `[at, at + bytes)` (64 KiB aligned) lies inside a single
+/// contiguous run of one registered, native-import-eligible, `SEC_COMMIT`
+/// section, returning `(section_handle, generation, section_offset)`.
+fn committed_run_in(v: &Views, at: usize, bytes: usize) -> Option<(usize, u64, u64)> {
+    let Cover::Run(section, offset) = cover_in(&v.views, at, bytes) else {
+        return None;
+    };
+    let end = at.checked_add(bytes)?;
+    let (&first_base, _) = v.views.range(..=at).next_back()?;
+    let identity = *v.identities.get(&first_base)?;
+    if identity.handle != section || !identity.native_importable {
+        return None;
+    }
+    let &(_, section_bytes, native_importable, generation, committed) =
+        v.sections.iter().find(|s| s.0 == section && s.3 == identity.generation)?;
+    if !native_importable || !committed {
+        return None;
+    }
+    if offset.checked_add(bytes as u64)? > section_bytes {
+        return None;
+    }
+    if v.views
+        .range(first_base..end)
+        .any(|(&base, _)| v.identities.get(&base) != Some(&identity))
+    {
+        return None;
+    }
+    Some((section, generation, offset))
+}
+
+/// Opens (or retrieves from [`SECTION_HEAPS`]) the shared `ID3D12Heap` for a
+/// registered `SEC_COMMIT` section `(section, generation)`.
+fn open_section_heap(device: &ID3D12Device, section: usize, generation: u64) -> Option<ID3D12Heap> {
+    {
+        let cache = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref().and_then(|m| m.get(&(section, generation))) {
+            return entry.clone();
+        }
+    }
+    // Duplicate the section handle while holding `VIEWS` read lock and confirming
+    // the exact `(section, generation)` is still live, native-importable, and committed.
+    let duplicate = {
+        let v = views();
+        let live = v
+            .sections
+            .iter()
+            .any(|s| s.0 == section && s.3 == generation && s.2 && s.4);
+        if !live {
+            return None;
+        }
+        // SAFETY: a process pseudo-handle needs no closing.
+        let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        let mut dup: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        // SAFETY: `section` is registered and still open while `v` is held.
+        let ok = unsafe {
+            windows_sys::Win32::Foundation::DuplicateHandle(
+                process,
+                section as _,
+                process,
+                &mut dup,
+                0,
+                0,
+                windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        dup
+    };
+    let opened = open(device, From::Section(duplicate as usize));
+    // SAFETY: our duplicate handle, no longer needed once D3D12 opened the heap.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(duplicate) };
+    let heap = match opened {
+        Ok(heap) => {
+            SECTION_STATS[0].fetch_add(1, Ordering::Relaxed);
+            Some(heap)
+        }
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(section, generation, error = %e, "SEC_COMMIT section not opened via OpenExistingHeapFromFileMapping");
+            }
+            None
+        }
+    };
+    let mut cache = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(HashMap::new);
+    match map.entry((section, generation)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(heap.clone());
+            heap
+        }
+    }
+}
+
+/// Opens a view of a `SEC_COMMIT` physical-page section in place via
+/// `OpenExistingHeapFromFileMapping`, placing a buffer over the section's
+/// contiguous run at `[start, start + len)`.
+///
+/// Unlike [`place_for`] (`OpenExistingHeapFromAddress1`), this locks zero
+/// working set and allows the title to freely `UnmapViewOfFile` /
+/// `VirtualProtect` its own views. Callers only invoke this on the L0 fallback
+/// path so VRAM-resident buffers stay in VRAM.
+pub(crate) fn place_section_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if level() < if window { 1 } else { 2 } {
+        return None;
+    }
+    let host = crate::host::host()?;
+    place_section_on(&host.device, start, len, window)
+}
+
+fn place_section_on(device: &ID3D12Device, start: u64, len: u64, window: bool) -> Option<Placed> {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let (section, generation, offset) = {
+        let v = views();
+        committed_run_in(&v, at as usize, bytes as usize)?
+    };
+    let heap = open_section_heap(device, section, generation)?;
+    let buffer = match place(device, &heap, offset, bytes) {
+        Ok(buffer) => buffer,
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, offset, error = %e, "section view buffer not placed in heap");
+            }
+            return None;
+        }
+    };
+    // SAFETY: a live placed buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    counted(window, len);
+    SECTION_STATS[1].fetch_add(1, Ordering::Relaxed);
+    SECTION_STATS[2].fetch_add(len, Ordering::Relaxed);
+    Some(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias: start - at,
+    })
+}
+
 /// Another address of the title memory `[at, at + len)`, if it is a view of
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
@@ -758,7 +943,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let &(_, bytes, _, _, _) = v.sections.iter().find(|s| s.0 == section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -1353,7 +1538,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, native_importable, _) in &v.sections {
+    for &(_, bytes, native_importable, _, _) in &v.sections {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
@@ -1733,6 +1918,91 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn committed_run_gates_reserve_nonimportable_bounds_and_generation() {
+        let mut v = Views {
+            views: BTreeMap::new(),
+            identities: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            pages_twice: 0,
+            sections: vec![
+                (10, 4 * K64 as u64, true, 1, false), // SEC_RESERVE: rejected
+                (20, 4 * K64 as u64, false, 2, true), // non-importable: rejected
+                (30, 4 * K64 as u64, true, 3, true),  // SEC_COMMIT + importable: accepted
+            ],
+            next_generation: 3,
+            whole: Vec::new(),
+        };
+        let a = 0x5_0000_0000usize;
+        v.views.insert(a, (2 * K64, 10, 0));
+        v.identities.insert(a, SectionIdentity { handle: 10, generation: 1, native_importable: true });
+        assert_eq!(committed_run_in(&v, a, 2 * K64), None);
+
+        let b = 0x5_1000_0000usize;
+        v.views.insert(b, (2 * K64, 20, 0));
+        v.identities.insert(b, SectionIdentity { handle: 20, generation: 2, native_importable: false });
+        assert_eq!(committed_run_in(&v, b, 2 * K64), None);
+
+        let c = 0x5_2000_0000usize;
+        v.views.insert(c, (2 * K64, 30, K64 as u64));
+        v.views.insert(c + 2 * K64, (K64, 30, 3 * K64 as u64));
+        v.identities.insert(c, SectionIdentity { handle: 30, generation: 3, native_importable: true });
+        v.identities.insert(c + 2 * K64, SectionIdentity { handle: 30, generation: 3, native_importable: true });
+        assert_eq!(committed_run_in(&v, c, 3 * K64), Some((30, 3, K64 as u64)));
+        // Past end of section (offset 3*K64 + 2*K64 > 4*K64): rejected.
+        v.views.insert(c + 3 * K64, (K64, 30, 4 * K64 as u64));
+        v.identities.insert(c + 3 * K64, SectionIdentity { handle: 30, generation: 3, native_importable: true });
+        assert_eq!(committed_run_in(&v, c + 3 * K64, K64), None);
+        // Stale generation view: rejected.
+        v.identities.insert(c + 2 * K64, SectionIdentity { handle: 30, generation: 99, native_importable: true });
+        assert_eq!(committed_run_in(&v, c, 3 * K64), None);
+    }
+
+    #[test]
+    fn warp_committed_section_view_placed_and_read_by_gpu() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let invalid = (-1isize) as windows_sys::Win32::Foundation::HANDLE;
+        let sec_size = 4 * K64;
+        // SAFETY: test-owned pagefile section and view, cleaned up below.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                invalid,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                sec_size as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null(), "CreateFileMappingW(SEC_COMMIT) failed");
+            let base = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, sec_size).Value as usize;
+            assert!(base != 0, "MapViewOfFile failed");
+            title_memory_section(section as usize, sec_size as u64, true);
+            title_memory_section_committed(section as usize);
+            title_memory_view(base, sec_size, section as usize, 0);
+
+            let start = base as u64 + K64 as u64 + 0x400;
+            let len = K64 as u64 + 0x100;
+            let placed = place_section_on(&device, start, len, true).expect("section view placed on WARP");
+            assert_eq!(placed.bias, 0x400);
+            assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x400);
+
+            let mut rig = Rig::new(&device).unwrap();
+            fill(start as *mut u8, len as usize, 41);
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(same(start as *const u8, &got), "GPU reads section bytes through placed view");
+            rig.store(&placed.buffer, placed.bias + 32, &[0x5c; 64]).unwrap();
+            assert!(same((start + 32) as *const u8, &[0x5c; 64]), "GPU writes land in title section");
+
+            drop(placed);
+            gone(true, len);
+            views_gone(base, sec_size);
+            title_memory_section_gone(section as usize);
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void });
+            windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
 }
