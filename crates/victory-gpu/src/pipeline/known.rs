@@ -271,11 +271,16 @@ pub fn count(dir: &Path) -> usize {
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
+    try_keys(dir).unwrap_or_default()
+}
+
+/// Like [`keys`], but preserves I/O errors. A missing journal is a fresh cache.
+pub fn try_keys(dir: &Path) -> io::Result<Vec<String>> {
     let mut all = Vec::new();
-    if walk_pipelines(dir, |_, e| {
+    walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    }).is_err() { all.clear() }
-    all
+    })?;
+    Ok(all)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -601,6 +606,14 @@ mod tests {
         // A short read of a length-validated record is an I/O error, not a
         // torn-tail offset that book() is allowed to truncate the file to.
         assert!(scan_records(BufReader::new(&full[..7]), 17, |_, _| ()).is_err());
+    }
+
+    #[test]
+    fn missing_and_unreadable_pipeline_journals_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(try_keys(dir.path()).unwrap().is_empty());
+        std::fs::create_dir(dir.path().join(PIPELINES)).unwrap();
+        assert!(try_keys(dir.path()).is_err());
     }
 
     #[test]
