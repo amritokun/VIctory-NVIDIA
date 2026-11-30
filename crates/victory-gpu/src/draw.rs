@@ -4450,7 +4450,9 @@ impl State {
                 served = false;
                 break;
             }
-            if pc_room.is_some() && texture.is_none() {
+            // Held while its levels wait for their copy too: what title
+            // memory would upload is not what the host copied there.
+            if pc_room.is_some() && (texture.is_none() || crate::texture::seed_waits(resource)) {
                 tells.tell(index, write, Told::Held(frame + most));
                 continue;
             }
