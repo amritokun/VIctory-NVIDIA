@@ -1059,6 +1059,11 @@ fn worked() -> u64 {
     WORKING[0].load(Ordering::Relaxed) + now
 }
 
+fn ask_inline(ranges: &[(usize, usize)]) {
+    let _phase = gaps::submit_phase(gaps::SubmitPhase::AskInline);
+    crate::watch::ask_once(ranges);
+}
+
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
@@ -8722,7 +8727,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
-                crate::watch::ask_once(ranges);
+                ask_inline(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -8732,7 +8737,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
-        crate::watch::ask_once(ranges);
+        ask_inline(ranges);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -8972,12 +8977,18 @@ impl Host {
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
-                        crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
-                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        ask_inline(&batch.ranges);
+                    } else {
+                        let asked_more = {
+                            let _phase = gaps::submit_phase(gaps::SubmitPhase::AskInline);
+                            crate::watch::ask_more(&batch.ranges)
+                        };
+                        if asked_more {
+                            ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-                None => crate::watch::ask_once(&batch.ranges),
+                None => ask_inline(&batch.ranges),
             }
             split.part(0);
             next("submit: title bytes under flights' writes");
@@ -12549,6 +12560,7 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
@@ -12671,6 +12683,7 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -12763,6 +12776,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        let _phase = gaps::submit_phase(gaps::SubmitPhase::Refresh);
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
