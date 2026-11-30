@@ -5018,8 +5018,35 @@ mod tests {
     /// `VICTORY_RANGE_LOCK`: a read in place of one view never waits for
     /// the remapping of another, and a read of the view being remapped
     /// never meets its gap.
+    ///
+    /// In a process of its own (this test binary again, this test alone):
+    /// the other tests here remap title memory as a whole
+    /// (`title_memory_remapping`), which every read waits for, so beside them
+    /// the read apart was refused and the test failed in every full run of
+    /// `cargo test -p victory-hle --lib` (passing alone); and the range lock
+    /// it turns on is the process's, for those tests too.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        const CHILD: &str = "VICTORY_TEST_RANGE_LOCK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            reads_by_range_wait_only_for_a_remapping_that_meets_them();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout.contains("1 passed"), "the test did not run in the child: {stdout}");
+    }
+
+    fn reads_by_range_wait_only_for_a_remapping_that_meets_them() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
