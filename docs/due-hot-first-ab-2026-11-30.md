@@ -40,6 +40,32 @@ this run measures paging more than the queue's order. The reference runs also ha
 this one does not. Nothing here supports or rules out an effect of `VICTORY_DUE_HOT_FIRST`. The three other runs
 are still to play, with other programs closed.
 
+## Run 2: `VICTORY_DUE_HOT_FIRST=0` (00:46, log `victory-nvidia-play-20261129-234620-31988.log`)
+
+Free RAM 7,721 MiB, Edge open. 45 s window from the first line at 2,000 draws or more:
+
+| 45 s window | Run 1, default | Run 2, `=0` | 37bce66 (23:00) | 4c20058 (22:50) |
+|---|---:|---:|---:|---:|
+| fps p10 / median | 0.2 / 0.7 | 1.5 / 4.2 | 1.9 / 8.3 | 2.6 / 5.6 |
+| copies, ms/frame | 1,344 | 173 | 105 | 85 |
+| submitting thread / refreshes, ms/frame | 750 / 436 | 211 / 96 | 109 / 56 | 206 / 133 |
+| textures due, mean | 14,060 | 19,931 | 27,960 | 27,844 |
+| "changed after its upload", "prelude left out" | 0, 0 | 3, 0 | 0, 0 | 4, 1 |
+
+The spread from RAM and route is far larger than any effect of the setting: not conclusive. No visual note in the
+same shot for these two runs.
+
+## `VICTORY_PORT_CONSTANTS=1` on the same binary (01:06, log `victory-nvidia-play-20261130-000621-18648.log`)
+
+Unattended: Enter sent to the window from 10 s after launch every 15 s until the title left its waiting screen, 60 s
+in the world, closed by its window. Free RAM 8,237 MiB. 0 stale copies, 0 out of VRAM. `xmem::arrange()` gave the
+2,944 pages of the 32-bit graphics heap their section's slices in address order (`not_fresh=0`), the 185 MB heap
+opened in place, and the 174 MB title buffer in it lost its host copy: class 7 went from 174.1 MB of host copies and
+26.4 GB refreshed on the submitting thread (run 2) to 0.1 MB and 0.1 MB; host copies in the PC's memory from about
+4.2 GB to 3.2 GB; refreshes on all threads in the last lines from 77–89 to 56–60 ms a frame. The 45 s window at world
+entry (streaming) does not show a gain yet: one short run. A first try with a single Enter at 10 s stayed on the
+waiting screen for 12 minutes and was closed.
+
 ## A reproducible texture defect: a placed view over a copied texture ("HERO LEAD")
 
 Two lines of run 1:
