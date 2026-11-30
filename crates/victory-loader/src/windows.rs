@@ -538,14 +538,20 @@ impl LoadedImage {
         let stack = usize::try_from(self.info.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(1 << 20);
+        // These markers precede each call into title code so a stalled start
+        // leaves the last stage it reached in the play log.
+        tracing::info!(dll_count = dlls.len(), "creating title main thread");
         std::thread::Builder::new()
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                tracing::info!("title main thread started");
                 for (name, dll) in &dlls {
+                    tracing::info!(dll = %name, "attaching title DLL");
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
                 }
+                tracing::info!("initializing title TLS");
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
@@ -553,8 +559,11 @@ impl LoadedImage {
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
+                tracing::info!("running title entry point");
                 // SAFETY: forwarded from the caller of `spawn_main`.
-                Ok(unsafe { entry(std::ptr::null_mut()) })
+                let code = unsafe { entry(std::ptr::null_mut()) };
+                tracing::info!(code, "title entry point returned");
+                Ok(code)
             })
             .context("spawning title main thread")
     }
