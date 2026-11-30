@@ -66,6 +66,16 @@ opened in place, and the 174 MB title buffer in it lost its host copy: class 7 w
 entry (streaming) does not show a gain yet: one short run. A first try with a single Enter at 10 s stayed on the
 waiting screen for 12 minutes and was closed.
 
+### Longer unattended pair: the cost moves to the GPU (01:10 and 01:15)
+
+Logs `victory-nvidia-play-20261130-001036-22964.log` (without) and `...-001529-31428.log` (with), 180 s still in
+the world each, closed by the window, 0 stale copies, free RAM 9,255 and 10,356 MiB. Steady state (60–180 s): fps
+median 16.5 → **8.5**, CPU copies 96.3 → 23.6 ms, **GPU 3.0 → 50.0 ms**, "changed after its upload" 5 → 63. The
+in-place heap is the PC's RAM, so the shaders reading the 174 MB buffer go over PCIe (about 10 GB/s against about
+430 GB/s from VRAM on this card). **`VICTORY_PORT_CONSTANTS=1` is a regression as it is; do not turn it on.** It does
+show that about three quarters of the steady-state copy time is this one heap. Next: keep the heap in place as a
+source only, and carry the bytes the title wrote into the card copy with the GPU's copy engine.
+
 ## A reproducible texture defect: a placed view over a copied texture ("HERO LEAD")
 
 Two lines of run 1:
