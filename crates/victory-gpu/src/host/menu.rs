@@ -753,13 +753,8 @@ pub trait GraphicsChoice: Choice {
         let current_console = shared.restart_value(CONSOLE);
         let current_upscaler = shared.restart_value(UPSCALER);
         let value = if Self::KEY == DLSS
-            && current_console == "series-s"
-            && requested == "dlaa"
-        {
-            "quality"
-        } else if Self::KEY == DLSS
-            && current_upscaler == "dlss"
-            && requested == "off"
+            && ((current_console == "series-s" && requested == "dlaa")
+                || (current_upscaler == "dlss" && requested == "off"))
         {
             "quality"
         } else {
